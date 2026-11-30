@@ -59,6 +59,78 @@ fn all_honest_pipeline_through_round_four_has_three_delay_commitments() {
 }
 
 #[test]
+fn unaligned_entry_converges_and_commits_within_five_delays() {
+    const DELTA: u64 = 10;
+    const ROUND: u64 = 6;
+    const LEADER: u32 = 1;
+    // PROG(5) reaches leader 6 in one tick. All other recipients get it at
+    // the link bound. Later PROGs and all three commitment hops use that bound.
+    let mut delays = Vec::new();
+    for to in [0, 2, 3] {
+        delays.push(DelayRule {
+            from: None,
+            to: Some(to),
+            kind: Some("PROG".into()),
+            round: Some(ROUND - 1),
+            extra: DELTA - 1,
+        });
+    }
+    for (kind, round) in [
+        ("PROG", ROUND),
+        ("PROG", ROUND + 1),
+        ("PROPOSE", ROUND),
+        ("VOTE", ROUND),
+        ("CER", ROUND),
+    ] {
+        delays.push(DelayRule {
+            from: None,
+            to: None,
+            kind: Some(kind.into()),
+            round: Some(round),
+            extra: DELTA - 1,
+        });
+    }
+    let run = simulation::run(Config {
+        delta: 1, // Base link delay; the slowest link takes DELTA ticks.
+        rounds: ROUND,
+        until: 6 * DELTA,
+        delays,
+        ..Config::default()
+    })
+    .unwrap();
+    assert!(run.sends.iter().all(|s| s.arrives_at - s.sent_at <= DELTA));
+    let entry = |id: u32| {
+        run.trace
+            .iter()
+            .find(|event| {
+                event["event"] == "admission" && event["replica"] == id && event["round"] == ROUND
+            })
+            .unwrap()["at"]
+            .as_u64()
+            .unwrap()
+    };
+    let first_entry = (0..4).map(entry).min().unwrap();
+    let broadcast = run.proposal_times[&ROUND];
+    assert_eq!(entry(LEADER), first_entry);
+    assert!(
+        (0..4).any(|id| entry(id) > broadcast),
+        "requires unaligned entry at broadcast"
+    );
+    for id in 0..4 {
+        assert!(entry(id) <= first_entry + 2 * DELTA);
+        let commit = run.direct_commits[&(id, ROUND)];
+        let elapsed = commit - broadcast;
+        assert!(elapsed <= 5 * DELTA, "replica {id} used {elapsed} ticks");
+        eprintln!(
+            "replica {id}: entry={} proposal={broadcast} direct_commit={commit}",
+            entry(id)
+        );
+    }
+    assert!((0..4).any(|id| run.direct_commits[&(id, ROUND)] > broadcast + 3 * DELTA));
+    successful(&run, &[1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
 fn round_four_binds_real_exact_endpoint_reports_and_cer_proof() {
     let run = simulation::run(Config {
         until: 70,

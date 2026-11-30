@@ -526,7 +526,7 @@ impl Run {
             "expected_distinct_transactions":expected_transactions,
             "scope":"Option A authenticated bases, autonomous signed REPORT/OBS, all-current construction and exact-batch materialization; honest producers plus optional silent replica",
             "base_contract":"leader chooses greatest locally held earlier direct certificate or genesis; Q checks supplied immutable evidence; Byzantine forks use distinct exact batch identities",
-            "readiness":"finite workload emitted at tick 0; ordering begins at 2delta and each leader requests reports on entry; selected delayed BATCH packets remain unavailable; readiness and proposal times logged separately",
+            "readiness":"finite workload emitted at tick 0; ordering begins at 2delta; the default pipeline launches REPORT when its predecessor or recovery predicate is satisfied; ordering_input_ready and proposal emission are recorded separately",
             "execution":"ordering round, producer index, height, transaction position; repeated exact batches suppressed; repeated transaction IDs deterministic no-op; zero modeled CPU/service time; indefinite in-memory custody",
             "network_contract":"authenticated scheduler peer IDs; real bounded canonical messages, Ed25519 and SHA-256; eventual old packets; no real transport or wall-clock performance claims",
             "replicas":correct.iter().map(|n|json!({"replica":n.id,"input_ready":n.input_ready,

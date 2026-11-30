@@ -1,11 +1,12 @@
-//! Transaction-freshness regressions over the production signed composed core.
+//! Transaction freshness, input readiness, and recovery in the signed composed core.
 //! Virtual time tests causality and recovery cycles, not machine throughput.
 use delugi_core::availability::AvailabilityConfig;
 use delugi_core::composed::{self, Effect, Node, ReportSchedule};
 use delugi_core::end_to_end::transactions;
 use delugi_core::replica::{Effect as OrderingEffect, OrderingSchedule};
 use delugi_core::wire::{self, Committee, Digest, Id, Message};
-use std::collections::BTreeMap;
+use delugi_core::{scanner::Status, slot::Terminal};
+use std::collections::{BTreeMap, BTreeSet};
 
 const N: Id = 4;
 const DELTA: u64 = 10;
@@ -26,27 +27,31 @@ struct Network {
     committee: Committee,
     availability: AvailabilityConfig,
     nodes: Vec<Node>,
-    silent: Option<Id>,
+    silent: BTreeSet<Id>,
+    delivery_delay: fn(u64) -> u64,
     now: u64,
     serial: u64,
     events: BTreeMap<(u64, u64), Event>,
     proposed: BTreeMap<u64, u64>,
     committed: BTreeMap<(Id, u64), u64>,
+    entered: BTreeMap<(Id, u64), u64>,
     reports: BTreeMap<u64, u64>,
     observations: BTreeMap<(Id, u64), usize>,
 }
-fn leader(round: u64) -> Id {
-    ((round - 1) % u64::from(N)) as Id
+fn leader(round: u64, members: Id) -> Id {
+    ((round - 1) % u64::from(members)) as Id
 }
 impl Network {
-    fn new(silent: Option<Id>, rounds: u64) -> Self {
+    fn new(members: Id, silent: &[Id], rounds: u64, schedule: ReportSchedule) -> Self {
         let committee = Committee::new(
             [103; 32],
-            (0..N).map(|id| wire::fixture_key(id).public).collect(),
+            (0..members)
+                .map(|id| wire::fixture_key(id).public)
+                .collect(),
         )
         .unwrap();
         let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
-        let nodes = (0..N)
+        let nodes = (0..members)
             .map(|id| {
                 let mut node = Node::new(
                     committee.clone(),
@@ -60,8 +65,7 @@ impl Network {
                 node.ordering
                     .configure_ordering(OrderingSchedule::Canonical)
                     .unwrap();
-                node.configure_report_schedule(ReportSchedule::Pipeline)
-                    .unwrap();
+                node.configure_report_schedule(schedule).unwrap();
                 node.set_opportunity_limit(rounds).unwrap();
                 node
             })
@@ -70,12 +74,14 @@ impl Network {
             committee,
             availability,
             nodes,
-            silent,
+            silent: silent.iter().copied().collect(),
+            delivery_delay: |_| DELTA,
             now: 0,
             serial: 0,
             events: BTreeMap::new(),
             proposed: BTreeMap::new(),
             committed: BTreeMap::new(),
+            entered: BTreeMap::new(),
             reports: BTreeMap::new(),
             observations: BTreeMap::new(),
         }
@@ -85,17 +91,18 @@ impl Network {
         self.serial += 1;
     }
     fn send(&mut self, from: Id, to: Option<Id>, packet: Packet) {
+        let members = self.nodes.len() as Id;
         match &packet {
             Packet::Ordering(Message::Propose(proposal)) => {
                 let r = proposal.header.body.round;
-                assert_eq!(from, leader(r));
+                assert_eq!(from, leader(r, members));
                 self.committee
                     .verify_proposal(proposal, |r, x, proof| self.availability.q(r, x, proof))
                     .unwrap();
                 assert!(self.proposed.insert(r, self.now).is_none());
             }
             Packet::Availability(composed::Message::Report { base, .. }) => {
-                assert_eq!(from, leader(base.opportunity));
+                assert_eq!(from, leader(base.opportunity, members));
                 assert!(self.reports.insert(base.opportunity, self.now).is_none());
             }
             Packet::Availability(composed::Message::Observation(observation)) => {
@@ -107,10 +114,10 @@ impl Network {
             _ => {}
         }
         // Production handles self delivery; never synthesize another self vote.
-        for recipient in to.map_or_else(|| (0..N).collect::<Vec<_>>(), |id| vec![id]) {
+        for recipient in to.map_or_else(|| (0..members).collect::<Vec<_>>(), |id| vec![id]) {
             if recipient != from {
                 self.schedule(
-                    self.now + DELTA,
+                    self.now + (self.delivery_delay)(self.now),
                     Event::Receive(from, recipient, packet.clone()),
                 );
             }
@@ -127,6 +134,9 @@ impl Network {
                 }
                 Effect::Ordering(OrderingEffect::DirectCommit { round, .. }) => {
                     assert!(self.committed.insert((id, round), self.now).is_none());
+                }
+                Effect::Ordering(OrderingEffect::Notice { kind, round }) if kind == "admission" => {
+                    assert!(self.entered.insert((id, round), self.now).is_none());
                 }
                 Effect::Send { to, message } => self.send(id, to, Packet::Availability(message)),
                 _ => {}
@@ -146,7 +156,7 @@ impl Network {
                 Event::Start(id) | Event::Produce(id, _) | Event::Timer(id) => *id,
                 Event::Receive(_, id, _) => *id,
             };
-            if self.silent == Some(id) {
+            if self.silent.contains(&id) {
                 continue;
             }
             let effects = match event {
@@ -192,7 +202,9 @@ impl Network {
         (executed[0].round, n.executed_at[&executed[0].round])
     }
     fn assert_agreement(&self) {
-        let honest: Vec<_> = (0..N).filter(|id| self.silent != Some(*id)).collect();
+        let honest: Vec<_> = (0..self.nodes.len() as Id)
+            .filter(|id| !self.silent.contains(id))
+            .collect();
         for &id in &honest {
             assert_eq!(
                 self.nodes[id as usize].executed,
@@ -208,7 +220,7 @@ impl Network {
 
 #[test]
 fn batches_arriving_during_silence_use_the_same_recovery_anchor() {
-    let mut net = Network::new(Some(0), 12);
+    let mut net = Network::new(N, &[0], 12, ReportSchedule::Pipeline);
     for id in 1..N {
         net.schedule(0, Event::Produce(id, 1));
         net.schedule(2 * DELTA, Event::Start(id));
@@ -244,7 +256,7 @@ fn batches_arriving_during_silence_use_the_same_recovery_anchor() {
 
 #[test]
 fn healthy_pipeline_keeps_delta_cadence_with_post_start_arrivals() {
-    let mut net = Network::new(None, 24);
+    let mut net = Network::new(N, &[], 24, ReportSchedule::Pipeline);
     for id in 0..N {
         net.schedule(0, Event::Start(id));
         // No preloaded payloads: repeated arrivals straddle observation cutoffs.
@@ -283,6 +295,119 @@ fn healthy_pipeline_keeps_delta_cadence_with_post_start_arrivals() {
 }
 
 #[test]
+fn admission_and_pipeline_measure_input_readiness_from_their_actual_report() {
+    let round = 4; // Its pipeline predecessor, round one, has a silent leader.
+    let leader = leader(round, N);
+    for schedule in [ReportSchedule::Admission, ReportSchedule::Pipeline] {
+        let mut net = Network::new(N, &[0], round, schedule);
+        for id in 1..N {
+            net.schedule(0, Event::Start(id));
+        }
+        net.schedule(0, Event::Produce(1, 1));
+        net.run(8 * BOUND);
+        net.assert_agreement();
+        let entry = net.entered[&(leader, round)];
+        let report = net.reports[&round];
+        let input = net.nodes[leader as usize].input_ready[&round];
+        assert_eq!(input - report, 2 * DELTA);
+        match schedule {
+            ReportSchedule::Admission => assert_eq!(report, entry),
+            ReportSchedule::Pipeline => assert!(report > entry + 2 * DELTA),
+            ReportSchedule::HistoryReady => unreachable!(),
+        }
+        for id in 1..N {
+            assert_eq!(net.nodes[id as usize].ordering.statuses()[&1], Status::Skip);
+            assert!(net.committed.contains_key(&(id, round)));
+            net.output(id, 1, 1);
+        }
+        eprintln!("{schedule:?} round {round}: entry={entry} REPORT={report} input={input}");
+    }
+}
+
+#[test]
+fn pre_gst_messages_arrive_after_stabilization_and_close_empty_rounds() {
+    const GST: u64 = 3 * BOUND;
+    const RELEASE: u64 = GST + 2 * DELTA;
+    // Only opportunity 1 admits automatic inputs, and its leader is silent.
+    // The ordering core consequently receives no application input at any time.
+    let mut net = Network::new(N, &[0], 1, ReportSchedule::Admission);
+    net.delivery_delay = |sent_at| {
+        if sent_at < GST {
+            RELEASE - sent_at
+        } else {
+            DELTA
+        }
+    };
+    for id in 1..N {
+        net.schedule(0, Event::Start(id));
+    }
+    net.run(GST);
+    for id in 1..N {
+        assert_eq!(net.nodes[id as usize].ordering.current_round(), 1);
+    }
+    net.run(RELEASE);
+    for id in 1..N {
+        assert_eq!(net.entered[&(id, 2)], RELEASE);
+    }
+    net.run(RELEASE + 8 * BOUND);
+    assert!(net.proposed.is_empty() && net.committed.is_empty());
+    let correct: Vec<_> = (1..N).collect();
+    for id in 1..N {
+        let node = &net.nodes[id as usize];
+        assert!(node.input_ready.is_empty() && node.executed.is_empty());
+        for round in 1..=3 {
+            assert_eq!(node.ordering.terminal(round), Terminal::NoCer);
+            let report = &node.ordering.own_reports()[&round];
+            delugi_core::history::verify_report(&net.committee, report).unwrap();
+            assert!(report.header.body.positives.is_empty());
+            assert_eq!(node.ordering.preparation_closed_signers(round + 3), correct);
+        }
+    }
+}
+
+#[test]
+fn two_silent_validators_in_seven_replicas_resolve_with_three_honest_anchors() {
+    // Silent rounds 1 and 4 split the five correct leaders into runs of two
+    // and three. Rounds 5, 6, 7 must cover both gaps at the maximum fault count.
+    let correct = [1, 2, 4, 5, 6];
+    let mut net = Network::new(7, &[0, 3], 7, ReportSchedule::Pipeline);
+    for id in correct {
+        net.schedule(0, Event::Produce(id, 1));
+        net.schedule(2 * DELTA, Event::Start(id));
+    }
+    net.run(16 * BOUND);
+    net.assert_agreement();
+    assert_eq!(
+        net.proposed.keys().copied().collect::<Vec<_>>(),
+        [2, 3, 5, 6, 7]
+    );
+    let deliveries = net.nodes[1].ordering.deliveries();
+    assert_eq!(
+        deliveries.iter().map(|d| d.round).collect::<Vec<_>>(),
+        [2, 3, 5, 6, 7]
+    );
+    for id in correct {
+        let node = &net.nodes[id as usize];
+        assert_eq!(node.ordering.deliveries(), deliveries);
+        let certificates: Vec<_> = node.ordering.direct_certificates_before(8).collect();
+        assert_eq!(certificates.len(), deliveries.len());
+        for (_, _, certificate) in certificates {
+            let signers: BTreeSet<_> = certificate.iter().map(|s| s.signer).collect();
+            assert_eq!(signers, BTreeSet::from(correct));
+        }
+        for round in [1, 4] {
+            assert_eq!(node.ordering.statuses()[&round], Status::Skip);
+        }
+        for round in [5, 6, 7] {
+            assert!(net.committed.contains_key(&(id, round)));
+        }
+        for producer in correct {
+            net.output(id, producer, 1);
+        }
+    }
+}
+
+#[test]
 fn speculative_preparation_requires_full_exact_predecessor_validation() {
     use delugi_core::history::{self, History};
     use delugi_core::replica::Replica;
@@ -305,7 +430,11 @@ fn speculative_preparation_requires_full_exact_predecessor_validation() {
             entries: history::project(round, &history),
         };
         Proposal {
-            header: wire::sign(&wire::fixture_key(leader(round)), leader(round), header),
+            header: wire::sign(
+                &wire::fixture_key(leader(round, N)),
+                leader(round, N),
+                header,
+            ),
             value,
             witness: witness.to_vec(),
             history,

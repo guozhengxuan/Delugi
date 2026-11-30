@@ -1,0 +1,208 @@
+{
+  "time_unit": "virtual ticks",
+  "delta": 10,
+  "Delta": 100,
+  "nodes": 4,
+  "boundary": "receiver 0 lacks producer 2 original BATCH for the whole observation horizon; injected extra delay applies to all DATA replies",
+  "traffic_scope": "serialized protocol messages over non-self links across the full fixture",
+  "rows": [
+    {
+      "case": "healthy",
+      "arguments": [],
+      "proposals": {
+        "1": 40,
+        "2": 50,
+        "3": 60,
+        "4": 70
+      },
+      "last_direct_commit_per_round": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_descriptor_delivery": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_output": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "fetch_peers": [],
+      "fetch_bytes": 0,
+      "data_bytes": 0,
+      "verified_correct_replicas": 4,
+      "distinct_transactions_per_replica": 32
+    },
+    {
+      "case": "missing-data-0",
+      "arguments": [
+        "--delay-payload",
+        "--data-delay",
+        "0"
+      ],
+      "proposals": {
+        "1": 40,
+        "2": 50,
+        "3": 60,
+        "4": 70
+      },
+      "last_direct_commit_per_round": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_descriptor_delivery": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_output": {
+        "1": 70,
+        "2": 100,
+        "3": 100,
+        "4": 100
+      },
+      "fetch_peers": [
+        1,
+        2,
+        3
+      ],
+      "fetch_bytes": 900,
+      "data_bytes": 6843,
+      "verified_correct_replicas": 4,
+      "distinct_transactions_per_replica": 32
+    },
+    {
+      "case": "missing-data-120",
+      "arguments": [
+        "--delay-payload",
+        "--data-delay",
+        "120"
+      ],
+      "proposals": {
+        "1": 40,
+        "2": 50,
+        "3": 60,
+        "4": 70
+      },
+      "last_direct_commit_per_round": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_descriptor_delivery": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_output": {
+        "1": 70,
+        "2": 220,
+        "3": 220,
+        "4": 220
+      },
+      "fetch_peers": [
+        1,
+        2,
+        3
+      ],
+      "fetch_bytes": 900,
+      "data_bytes": 6843,
+      "verified_correct_replicas": 4,
+      "distinct_transactions_per_replica": 32
+    },
+    {
+      "case": "missing-data-600",
+      "arguments": [
+        "--delay-payload",
+        "--data-delay",
+        "600"
+      ],
+      "proposals": {
+        "1": 40,
+        "2": 50,
+        "3": 60,
+        "4": 70
+      },
+      "last_direct_commit_per_round": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_descriptor_delivery": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_output": {
+        "1": 70,
+        "2": 700,
+        "3": 700,
+        "4": 700
+      },
+      "fetch_peers": [
+        1,
+        2,
+        3
+      ],
+      "fetch_bytes": 900,
+      "data_bytes": 6843,
+      "verified_correct_replicas": 4,
+      "distinct_transactions_per_replica": 32
+    },
+    {
+      "case": "missing-data-descriptor-only",
+      "arguments": [
+        "--delay-payload",
+        "--data-delay",
+        "120",
+        "--descriptor-only"
+      ],
+      "proposals": {
+        "1": 40,
+        "2": 50,
+        "3": 60,
+        "4": 70
+      },
+      "last_direct_commit_per_round": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_descriptor_delivery": {
+        "1": 70,
+        "2": 80,
+        "3": 90,
+        "4": 100
+      },
+      "receiver_output": {
+        "1": 70,
+        "2": 220,
+        "3": 220,
+        "4": 220
+      },
+      "fetch_peers": [
+        1,
+        2,
+        3
+      ],
+      "fetch_bytes": 900,
+      "data_bytes": 6843,
+      "verified_correct_replicas": 4,
+      "distinct_transactions_per_replica": 32
+    }
+  ]
+}
