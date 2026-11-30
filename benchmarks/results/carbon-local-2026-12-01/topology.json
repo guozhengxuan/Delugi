@@ -1,0 +1,411 @@
+{
+  "batches": 1000,
+  "chunk_capacity": 64,
+  "committee_order": [
+    "Singapore",
+    "Frankfurt",
+    "London",
+    "Seoul"
+  ],
+  "delta_bound_ms": 1000,
+  "nodes": 4,
+  "nov18_symmetric_rtt_proxy": {
+    "batch_weighted": {
+      "batch_to_first_proposal_ms": 288.108275,
+      "batch_to_productive_report_ms": 109.346275,
+      "batches": 1000,
+      "distinct_first_including_proposals": 105,
+      "first_responder_snapshot_to_remote_obs_ms": 13.407375,
+      "first_to_second_remote_obs_ms": 146.91025,
+      "freeze_to_proposal_ms": 5.037,
+      "predicted_first_remote_rtt_ms": 26.81475,
+      "predicted_second_remote_rtt_ms": 173.725,
+      "report_already_in_flight_at_broadcast": 18,
+      "report_to_first_remote_obs_ms": 26.81475,
+      "report_to_first_responder_snapshot_ms": 13.407375,
+      "report_to_freeze_ms": 173.725,
+      "report_to_second_responder_snapshot_ms": 86.8625,
+      "second_remote_obs_to_freeze_ms": 0.0,
+      "second_responder_snapshot_to_remote_obs_ms": 86.8625
+    },
+    "by_first_including_leader": [
+      {
+        "leader": 0,
+        "summary": {
+          "batch_to_first_proposal_ms": 235.9889502762431,
+          "batch_to_productive_report_ms": 76.98895027624309,
+          "batches": 181,
+          "distinct_first_including_proposals": 26,
+          "first_responder_snapshot_to_remote_obs_ms": 32.2,
+          "first_to_second_remote_obs_ms": 94.6,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 64.4,
+          "predicted_second_remote_rtt_ms": 159.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 64.4,
+          "report_to_first_responder_snapshot_ms": 32.2,
+          "report_to_freeze_ms": 159.0,
+          "report_to_second_responder_snapshot_ms": 79.5,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 79.5
+        }
+      },
+      {
+        "leader": 1,
+        "summary": {
+          "batch_to_first_proposal_ms": 266.2478310502283,
+          "batch_to_productive_report_ms": 84.24783105022831,
+          "batches": 219,
+          "distinct_first_including_proposals": 26,
+          "first_responder_snapshot_to_remote_obs_ms": 6.975,
+          "first_to_second_remote_obs_ms": 145.05,
+          "freeze_to_proposal_ms": 23.0,
+          "predicted_first_remote_rtt_ms": 13.95,
+          "predicted_second_remote_rtt_ms": 159.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 13.95,
+          "report_to_first_responder_snapshot_ms": 6.975,
+          "report_to_freeze_ms": 159.0,
+          "report_to_second_responder_snapshot_ms": 79.5,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 79.5
+        }
+      },
+      {
+        "leader": 2,
+        "summary": {
+          "batch_to_first_proposal_ms": 323.86406844106466,
+          "batch_to_productive_report_ms": 141.86406844106463,
+          "batches": 526,
+          "distinct_first_including_proposals": 27,
+          "first_responder_snapshot_to_remote_obs_ms": 6.975,
+          "first_to_second_remote_obs_ms": 168.05,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 13.95,
+          "predicted_second_remote_rtt_ms": 182.0,
+          "report_already_in_flight_at_broadcast": 5,
+          "report_to_first_remote_obs_ms": 13.95,
+          "report_to_first_responder_snapshot_ms": 6.975,
+          "report_to_freeze_ms": 182.0,
+          "report_to_second_responder_snapshot_ms": 91.0,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 91.0
+        }
+      },
+      {
+        "leader": 3,
+        "summary": {
+          "batch_to_first_proposal_ms": 226.1283783783784,
+          "batch_to_productive_report_ms": 31.62837837837838,
+          "batches": 74,
+          "distinct_first_including_proposals": 26,
+          "first_responder_snapshot_to_remote_obs_ms": 32.2,
+          "first_to_second_remote_obs_ms": 130.1,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 64.4,
+          "predicted_second_remote_rtt_ms": 194.5,
+          "report_already_in_flight_at_broadcast": 13,
+          "report_to_first_remote_obs_ms": 64.4,
+          "report_to_first_responder_snapshot_ms": 32.2,
+          "report_to_freeze_ms": 194.5,
+          "report_to_second_responder_snapshot_ms": 97.25,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 97.25
+        }
+      }
+    ],
+    "one_way_us": [
+      [
+        0,
+        79500,
+        91000,
+        32200
+      ],
+      [
+        79500,
+        0,
+        6975,
+        97250
+      ],
+      [
+        91000,
+        6975,
+        0,
+        111000
+      ],
+      [
+        32200,
+        97250,
+        111000,
+        0
+      ]
+    ]
+  },
+  "offered_batches_per_second": 100,
+  "transactions_per_batch": 1,
+  "uniform_10ms": {
+    "batch_weighted": {
+      "batch_to_first_proposal_ms": 25.0,
+      "batch_to_productive_report_ms": 5.0,
+      "batches": 1000,
+      "distinct_first_including_proposals": 1000,
+      "first_responder_snapshot_to_remote_obs_ms": 10.0,
+      "first_to_second_remote_obs_ms": 0.0,
+      "freeze_to_proposal_ms": 0.0,
+      "predicted_first_remote_rtt_ms": 20.0,
+      "predicted_second_remote_rtt_ms": 20.0,
+      "report_already_in_flight_at_broadcast": 0,
+      "report_to_first_remote_obs_ms": 20.0,
+      "report_to_first_responder_snapshot_ms": 10.0,
+      "report_to_freeze_ms": 20.0,
+      "report_to_second_responder_snapshot_ms": 10.0,
+      "second_remote_obs_to_freeze_ms": 0.0,
+      "second_responder_snapshot_to_remote_obs_ms": 10.0
+    },
+    "by_first_including_leader": [
+      {
+        "leader": 0,
+        "summary": {
+          "batch_to_first_proposal_ms": 25.0,
+          "batch_to_productive_report_ms": 5.0,
+          "batches": 250,
+          "distinct_first_including_proposals": 250,
+          "first_responder_snapshot_to_remote_obs_ms": 10.0,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 20.0,
+          "predicted_second_remote_rtt_ms": 20.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 20.0,
+          "report_to_first_responder_snapshot_ms": 10.0,
+          "report_to_freeze_ms": 20.0,
+          "report_to_second_responder_snapshot_ms": 10.0,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 10.0
+        }
+      },
+      {
+        "leader": 1,
+        "summary": {
+          "batch_to_first_proposal_ms": 25.0,
+          "batch_to_productive_report_ms": 5.0,
+          "batches": 250,
+          "distinct_first_including_proposals": 250,
+          "first_responder_snapshot_to_remote_obs_ms": 10.0,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 20.0,
+          "predicted_second_remote_rtt_ms": 20.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 20.0,
+          "report_to_first_responder_snapshot_ms": 10.0,
+          "report_to_freeze_ms": 20.0,
+          "report_to_second_responder_snapshot_ms": 10.0,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 10.0
+        }
+      },
+      {
+        "leader": 2,
+        "summary": {
+          "batch_to_first_proposal_ms": 25.0,
+          "batch_to_productive_report_ms": 5.0,
+          "batches": 250,
+          "distinct_first_including_proposals": 250,
+          "first_responder_snapshot_to_remote_obs_ms": 10.0,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 20.0,
+          "predicted_second_remote_rtt_ms": 20.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 20.0,
+          "report_to_first_responder_snapshot_ms": 10.0,
+          "report_to_freeze_ms": 20.0,
+          "report_to_second_responder_snapshot_ms": 10.0,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 10.0
+        }
+      },
+      {
+        "leader": 3,
+        "summary": {
+          "batch_to_first_proposal_ms": 25.0,
+          "batch_to_productive_report_ms": 5.0,
+          "batches": 250,
+          "distinct_first_including_proposals": 250,
+          "first_responder_snapshot_to_remote_obs_ms": 10.0,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 20.0,
+          "predicted_second_remote_rtt_ms": 20.0,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 20.0,
+          "report_to_first_responder_snapshot_ms": 10.0,
+          "report_to_freeze_ms": 20.0,
+          "report_to_second_responder_snapshot_ms": 10.0,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 10.0
+        }
+      }
+    ],
+    "one_way_us": [
+      [
+        0,
+        10000,
+        10000,
+        10000
+      ],
+      [
+        10000,
+        0,
+        10000,
+        10000
+      ],
+      [
+        10000,
+        10000,
+        0,
+        10000
+      ],
+      [
+        10000,
+        10000,
+        10000,
+        0
+      ]
+    ]
+  },
+  "uniform_mean_link": {
+    "batch_weighted": {
+      "batch_to_first_proposal_ms": 174.71027,
+      "batch_to_productive_report_ms": 35.40227,
+      "batches": 1000,
+      "distinct_first_including_proposals": 145,
+      "first_responder_snapshot_to_remote_obs_ms": 69.654,
+      "first_to_second_remote_obs_ms": 0.0,
+      "freeze_to_proposal_ms": 0.0,
+      "predicted_first_remote_rtt_ms": 139.308,
+      "predicted_second_remote_rtt_ms": 139.308,
+      "report_already_in_flight_at_broadcast": 0,
+      "report_to_first_remote_obs_ms": 139.308,
+      "report_to_first_responder_snapshot_ms": 69.654,
+      "report_to_freeze_ms": 139.308,
+      "report_to_second_responder_snapshot_ms": 69.654,
+      "second_remote_obs_to_freeze_ms": 0.0,
+      "second_responder_snapshot_to_remote_obs_ms": 69.654
+    },
+    "by_first_including_leader": [
+      {
+        "leader": 0,
+        "summary": {
+          "batch_to_first_proposal_ms": 175.34607633587785,
+          "batch_to_productive_report_ms": 36.03807633587786,
+          "batches": 262,
+          "distinct_first_including_proposals": 36,
+          "first_responder_snapshot_to_remote_obs_ms": 69.654,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 139.308,
+          "predicted_second_remote_rtt_ms": 139.308,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 139.308,
+          "report_to_first_responder_snapshot_ms": 69.654,
+          "report_to_freeze_ms": 139.308,
+          "report_to_second_responder_snapshot_ms": 69.654,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 69.654
+        }
+      },
+      {
+        "leader": 1,
+        "summary": {
+          "batch_to_first_proposal_ms": 173.11366798418973,
+          "batch_to_productive_report_ms": 33.805667984189725,
+          "batches": 253,
+          "distinct_first_including_proposals": 37,
+          "first_responder_snapshot_to_remote_obs_ms": 69.654,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 139.308,
+          "predicted_second_remote_rtt_ms": 139.308,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 139.308,
+          "report_to_first_responder_snapshot_ms": 69.654,
+          "report_to_freeze_ms": 139.308,
+          "report_to_second_responder_snapshot_ms": 69.654,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 69.654
+        }
+      },
+      {
+        "leader": 2,
+        "summary": {
+          "batch_to_first_proposal_ms": 173.92517154811716,
+          "batch_to_productive_report_ms": 34.617171548117156,
+          "batches": 239,
+          "distinct_first_including_proposals": 36,
+          "first_responder_snapshot_to_remote_obs_ms": 69.654,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 139.308,
+          "predicted_second_remote_rtt_ms": 139.308,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 139.308,
+          "report_to_first_responder_snapshot_ms": 69.654,
+          "report_to_freeze_ms": 139.308,
+          "report_to_second_responder_snapshot_ms": 69.654,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 69.654
+        }
+      },
+      {
+        "leader": 3,
+        "summary": {
+          "batch_to_first_proposal_ms": 176.43790243902438,
+          "batch_to_productive_report_ms": 37.12990243902439,
+          "batches": 246,
+          "distinct_first_including_proposals": 36,
+          "first_responder_snapshot_to_remote_obs_ms": 69.654,
+          "first_to_second_remote_obs_ms": 0.0,
+          "freeze_to_proposal_ms": 0.0,
+          "predicted_first_remote_rtt_ms": 139.308,
+          "predicted_second_remote_rtt_ms": 139.308,
+          "report_already_in_flight_at_broadcast": 0,
+          "report_to_first_remote_obs_ms": 139.308,
+          "report_to_first_responder_snapshot_ms": 69.654,
+          "report_to_freeze_ms": 139.308,
+          "report_to_second_responder_snapshot_ms": 69.654,
+          "second_remote_obs_to_freeze_ms": 0.0,
+          "second_responder_snapshot_to_remote_obs_ms": 69.654
+        }
+      }
+    ],
+    "one_way_us": [
+      [
+        0,
+        69654,
+        69654,
+        69654
+      ],
+      [
+        69654,
+        0,
+        69654,
+        69654
+      ],
+      [
+        69654,
+        69654,
+        0,
+        69654
+      ],
+      [
+        69654,
+        69654,
+        69654,
+        0
+      ]
+    ]
+  },
+  "unit": "ms except for one_way_us matrices"
+}

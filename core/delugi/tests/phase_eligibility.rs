@@ -16,6 +16,9 @@ const N: Id = 4;
 const D: u64 = 10_000;
 type Links = [[u64; 4]; 4];
 
+#[path = "support/topology.rs"]
+mod topology;
+
 #[derive(Clone)]
 enum Packet {
     Ordering(Message),
@@ -64,6 +67,8 @@ struct Harness {
     batches: Vec<Batch>,
     reports: BTreeMap<u64, (u64, NamedBase)>,
     delivered_obs: BTreeMap<u64, BTreeMap<Id, Signed<Observation>>>,
+    remote_pool_arrivals: BTreeMap<u64, Vec<(Id, u64)>>,
+    audit_eligibility: bool,
     inputs: BTreeMap<u64, Input>,
     proposals: Vec<Proposal>,
     received_proposal: BTreeMap<(Id, u64), u64>,
@@ -112,6 +117,8 @@ impl Harness {
             batches: vec![],
             reports: BTreeMap::new(),
             delivered_obs: BTreeMap::new(),
+            remote_pool_arrivals: BTreeMap::new(),
+            audit_eligibility: true,
             inputs: BTreeMap::new(),
             proposals: vec![],
             received_proposal: BTreeMap::new(),
@@ -196,7 +203,12 @@ impl Harness {
             let (value, proof) = self.availability.construct(base, store, &pool).unwrap();
             let descriptor: Descriptor = self.committee.decode(&value).unwrap();
             let mut eligibility = BTreeMap::new();
-            for batch in &self.batches {
+            let batches = if self.audit_eligibility {
+                &self.batches[..]
+            } else {
+                &[]
+            };
+            for batch in batches {
                 let k = batch.origin as usize;
                 let support = pool
                     .iter()
@@ -352,6 +364,12 @@ impl Harness {
                             if let Some(o) = obs {
                                 let r = o.body.opportunity;
                                 if !self.inputs.contains_key(&r) {
+                                    let arrivals = self.remote_pool_arrivals.entry(r).or_default();
+                                    if !arrivals.iter().any(|(signer, _)| *signer == o.signer) {
+                                        assert_eq!(id, leader(r));
+                                        assert_ne!(o.signer, id);
+                                        arrivals.push((o.signer, at));
+                                    }
                                     self.delivered_obs
                                         .entry(r)
                                         .or_default()
