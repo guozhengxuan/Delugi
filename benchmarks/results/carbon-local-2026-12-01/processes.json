@@ -1,0 +1,1745 @@
+{
+  "scope": "Four independent local replicas on one macOS host, serial trials, unshaped loopback. Functional and instrumentation evidence. Measured latencies depend on host scheduling.",
+  "workload": {
+    "offered_honest_tps": 100,
+    "useful_transaction_bytes": 1,
+    "measure_seconds": 30,
+    "drain_seconds": 15,
+    "nodes": 4,
+    "delay_bound_ms": 1000,
+    "added_one_way_delay_ms": 0,
+    "link_shaping": null,
+    "shared_prior_settings": {
+      "path": "benchmarks/results/delta-wan-2026-11-18/parameters.json",
+      "sha256": "9861305cbc4f66e9a6b338c5fc4e995d17346cda796f22b4a8cac1fadaef51e8"
+    }
+  },
+  "platform": {
+    "machine": "arm64",
+    "system": "Darwin",
+    "release": "25.6.0"
+  },
+  "artifacts": {
+    "delugi": {
+      "source_snapshot": "74ce311",
+      "receipt": {
+        "path": "results/local/delta-wan-20261118/verifier-build/build-receipt.json",
+        "sha256": "a7113059aead4ca5693d43d351d468ed97861d352b4b1460b01384e47f6d1810"
+      },
+      "binary_sha256": "4e7ceeb1872ae8eba86e850b81f9f8b6ee50301de52d24cf8403dda59d64d06a",
+      "profile": "dev",
+      "runner": {
+        "path": "scripts/run_sustained.py",
+        "sha256": "7a030da6c6535dc2d62d1ee7913e88f8b493abf219a324f46976fa39bd651c55"
+      }
+    },
+    "raptr": {
+      "source_snapshot": "74ce311",
+      "receipt": {
+        "path": "results/local/delta-wan-20261118/verifier-build/build-receipt.json",
+        "sha256": "a7113059aead4ca5693d43d351d468ed97861d352b4b1460b01384e47f6d1810"
+      },
+      "binary_sha256": "4e7ceeb1872ae8eba86e850b81f9f8b6ee50301de52d24cf8403dda59d64d06a",
+      "profile": "dev",
+      "runner": {
+        "path": "scripts/run_raptr_sustained.py",
+        "sha256": "90af6b1fefc5dfba9f17149aa5dc1910d8927f349f3cea3d938b076c602a2196"
+      }
+    },
+    "simpleit-mempool": {
+      "native_commit": "e9235246880486439265cf86f13fae0ed99e62c0",
+      "receipt": {
+        "path": "results/local/simpleit-mempool-artifact-20261027-atomic/build-receipt.json",
+        "sha256": "73f333731f7b1cedd1c5c1d25447085aea02a594e6e9a1a5045f34db91049452"
+      },
+      "binary_sha256": "bbd1d65942696cb45f0a430bc7ba19b7979424628a8b2ef78e6706fc8d110d51",
+      "profile": "dev",
+      "runner": {
+        "path": "scripts/run_simpleit_local.py",
+        "sha256": "003cb60491acd77e540f980d2f2e79e04a861f47574bcfa16c86059fc0e0eb2e"
+      }
+    },
+    "simpleit-dispersed": {
+      "native_commit": "ad8935a9e989bdfd113a8c136f9b5d0011038931",
+      "receipt": {
+        "path": "results/local/simpleit-dispersed-artifact-20261027-atomic/build-receipt.json",
+        "sha256": "2fa86e47ec0b182f5b4026d013f5344fef54ab2978a6c02d9cb38b59a48d31b3"
+      },
+      "binary_sha256": "48e53f866bf88f1ce65faa2594c7d9a5b93e93b3ff7d92c9642d845f6a586414",
+      "profile": "dev",
+      "runner": {
+        "path": "scripts/run_simpleit_local.py",
+        "sha256": "003cb60491acd77e540f980d2f2e79e04a861f47574bcfa16c86059fc0e0eb2e"
+      }
+    },
+    "autobahn": {
+      "native_commit": "6d77e0307e9dc09cc8def2c846a20523646ab4de",
+      "receipt": {
+        "path": "benchmarks/.cache/autobahn-target/build-provenance.json",
+        "sha256": "9969d6361e336163c73dbf569896e40541f747d7dec59ebc2fc03cf68c389b4f"
+      },
+      "profile": "release",
+      "binary_sha256": {
+        "node": "94ab120726a9f80841411c59e882fdce17e775fd354ff33eba1db2bb47491412",
+        "benchmark_client": "a31243ff612e9cb038fc26c0f21d0c4c9db984b3ae7c6c67276aa3d87e6c4773"
+      },
+      "runner": {
+        "path": "scripts/baselines/autobahn.py",
+        "sha256": "e0dc49e3323c35ceab36f4607640fd1c0570c13e2a88e7f151669aca9cf64382"
+      }
+    },
+    "mysticeti-c": {
+      "native_commit": "96fd83154bb5e168def9a81ee8f3e90e94e46a2e",
+      "receipt": {
+        "path": "benchmarks/.cache/mysticeti-target/build-provenance.json",
+        "sha256": "a819156c7d87c4a7d730790fbdd75dfd3325981d5e555290cd7f19b309590683"
+      },
+      "profile": "release",
+      "binary_sha256": "c3ebd72023f118a78ff95b4deb865da62e31758145b3e744401bcae1055112a6",
+      "runner": {
+        "path": "scripts/baselines/mysticeti.py",
+        "sha256": "78f5cdc4778639a2765f9d48e7f55d6601e9da190bb8043b1867583ae8fdbd30"
+      }
+    }
+  },
+  "missing_fault_mapping": {
+    "autobahn": "Exact first-leader startup silence is unavailable in the local adapter.",
+    "mysticeti-c": "Exact first-leader startup silence is unavailable in the local adapter."
+  },
+  "rows": [
+    {
+      "protocol": "autobahn",
+      "case": "finite-process-pause",
+      "launcher": {
+        "path": "results/local/carbon-20261201/autobahn-finite-process-pause.job.json",
+        "sha256": "957b74fff5954ce6a28b57729127cc016d3f1df02bf538d41f204e345d333d07"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/autobahn-finite-process-pause/manifest.json",
+        "sha256": "aa184189d0ce047b4cdacceb22b3c66e1931141b09ed6ee154cf931f9e42aef2"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 3000,
+        "sequence_lengths": [
+          3000,
+          3000,
+          3000
+        ]
+      },
+      "in_window_completed_tps": 99.93333333333332,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 16.945,
+          "lower_bound_ms": 16.945,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": 3642.014,
+          "lower_bound_ms": 3642.014,
+          "status": "observed"
+        },
+        "p99": {
+          "value_ms": 4799.678,
+          "lower_bound_ms": 4799.678,
+          "status": "observed"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 53461741,
+      "fault_profile": {
+        "replica": 1,
+        "pause_after_measurement_start_s": 5,
+        "pause_s": 5,
+        "recorded_evidence": "Autobahn native runner settings; individual signal receipt times were not journaled"
+      }
+    },
+    {
+      "protocol": "autobahn",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/autobahn-healthy.job.json",
+        "sha256": "be280e202ec9a089429a463a0f91a965135a633155bb4e8e74b949b3c7d19081"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/autobahn-healthy/manifest.json",
+        "sha256": "c61cfed49710ce365fb7808c10e25674c93b59a26f139bebe5289f67b9d05cf0"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 3000,
+        "sequence_lengths": [
+          3000,
+          3000,
+          3000,
+          3000
+        ]
+      },
+      "in_window_completed_tps": 99.96666666666667,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 15.982,
+          "lower_bound_ms": 15.982,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": 25.111,
+          "lower_bound_ms": 25.111,
+          "status": "observed"
+        },
+        "p99": {
+          "value_ms": 30.187,
+          "lower_bound_ms": 30.187,
+          "status": "observed"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 57306828
+    },
+    {
+      "protocol": "autobahn",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/autobahn-missing-data.job.json",
+        "sha256": "717f58e7dbbf9ef10df7ef55006bd628bda7fb156d4ad70c6f59176e0bb343bd"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/autobahn-missing-data/manifest.json",
+        "sha256": "54c00bf77019232ef0d5f3ed733a159ea880eef20db2a50d482aff5bc8e35fff"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 2000,
+        "unfinished": 1000,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 0,
+          "unfinished": 1000,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 0,
+        "sequence_lengths": [
+          0,
+          6000,
+          6000
+        ]
+      },
+      "in_window_completed_tps": 46.8,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 11403.7,
+          "lower_bound_ms": 11403.7,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": null,
+          "lower_bound_ms": 40499.716,
+          "status": "censored"
+        },
+        "p99": {
+          "value_ms": null,
+          "lower_bound_ms": 44099.572,
+          "status": "censored"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 87702064,
+      "fault_evidence_fields": [
+        "omission_observation",
+        "native_fault_scope"
+      ],
+      "omission": {
+        "messages_omitted": 2569,
+        "serialized_bytes_omitted": 177828,
+        "by_native_unit": {
+          "payload_initial": 2569
+        },
+        "journals": [
+          {
+            "path": "omissions-0-worker-0.jsonl",
+            "events": 2569,
+            "bytes": 290726,
+            "sha256": "f6e94e344309c008d74f493fd08916e089fcbffe991949493cf8de236c353084"
+          }
+        ],
+        "note": "Omitted bytes are attempted publications, excluded from actual network transmissions. All actual traffic and retained attacker outputs remain charged."
+      }
+    },
+    {
+      "protocol": "delugi",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/delugi-healthy.job.json",
+        "sha256": "9e551c2b0a6eec8865352af4c1d58088ba6874c124622443baff3b1b692431e7"
+      },
+      "exit_code": 0,
+      "status": "passed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/delugi-healthy/manifest.json",
+        "sha256": "fecd65b911b7c060852bb9c985e1ebce788c596977f2c320ee9b267f6ae8838c"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_count": 3000,
+        "correct_replicas": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "in_window_completed_tps": 98.63333333333333,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 244.574,
+          "lower_bound_ms": 244.574,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": 682.98,
+          "lower_bound_ms": 682.98,
+          "status": "observed"
+        },
+        "p99": {
+          "value_ms": 813.03,
+          "lower_bound_ms": 813.03,
+          "status": "observed"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 90591672,
+      "stages": {
+        "population": {
+          "completed": 3000,
+          "covered": 3000,
+          "excluded": {}
+        },
+        "admitted_to_append_mean_ms": 299.07781366666666,
+        "components": [
+          {
+            "stage": "Batch formation",
+            "mean_ms": 10.241221333333334
+          },
+          {
+            "stage": "Await execution proposal",
+            "mean_ms": 199.55633733333332
+          },
+          {
+            "stage": "Agreement",
+            "mean_ms": 85.930476
+          },
+          {
+            "stage": "Contiguous prefix wait",
+            "mean_ms": 1.8436966666666668
+          },
+          {
+            "stage": "Payload wait",
+            "mean_ms": 0.533965
+          },
+          {
+            "stage": "Application append",
+            "mean_ms": 0.9721173333333334
+          }
+        ],
+        "middle_event": "origin validates proposal binding the batch"
+      }
+    },
+    {
+      "protocol": "delugi",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/delugi-missing-data.job.json",
+        "sha256": "ce327df28fa4fdc61d04bf2669a48ca67c4446692a4b73931cba434c0b9da3e8"
+      },
+      "exit_code": 0,
+      "status": "passed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/delugi-missing-data/manifest.json",
+        "sha256": "2bc0ba8fd135c11c119526ec25f8471b733bae240a62145d79d11f63aec7a68c"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_count": 3192,
+        "correct_replicas": [
+          1,
+          2,
+          3
+        ]
+      },
+      "in_window_completed_tps": 99.66666666666667,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 112.463,
+          "lower_bound_ms": 112.463,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": 138.142,
+          "lower_bound_ms": 138.142,
+          "status": "observed"
+        },
+        "p99": {
+          "value_ms": 147.671,
+          "lower_bound_ms": 147.671,
+          "status": "observed"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 140026384,
+      "stages": {
+        "population": {
+          "completed": 3000,
+          "covered": 3000,
+          "excluded": {}
+        },
+        "admitted_to_append_mean_ms": 113.200052,
+        "components": [
+          {
+            "stage": "Batch formation",
+            "mean_ms": 3.187131
+          },
+          {
+            "stage": "Await execution proposal",
+            "mean_ms": 74.70102899999999
+          },
+          {
+            "stage": "Agreement",
+            "mean_ms": 34.39820133333333
+          },
+          {
+            "stage": "Contiguous prefix wait",
+            "mean_ms": 0.3352873333333333
+          },
+          {
+            "stage": "Payload wait",
+            "mean_ms": 0.3204073333333333
+          },
+          {
+            "stage": "Application append",
+            "mean_ms": 0.257996
+          }
+        ],
+        "middle_event": "origin validates proposal binding the batch"
+      },
+      "fault_evidence_fields": [
+        "fault",
+        "fault_accounting"
+      ],
+      "attempted_omissions_by_sender": {
+        "0": {
+          "BATCH": {
+            "messages": 3,
+            "encoded_bytes": 8580,
+            "x_bytes": 0,
+            "pi_bytes": 0,
+            "payload_bytes": 7896
+          },
+          "DATA": {
+            "messages": 1,
+            "encoded_bytes": 9345,
+            "x_bytes": 0,
+            "pi_bytes": 0,
+            "payload_bytes": 7896
+          }
+        },
+        "1": {},
+        "2": {},
+        "3": {}
+      }
+    },
+    {
+      "protocol": "delugi",
+      "case": "silent-first-leader",
+      "launcher": {
+        "path": "results/local/carbon-20261201/delugi-silent-first-leader.job.json",
+        "sha256": "a55c8de26ad2c05f653626a65ef265d2695907696dd9e4c858791e1d16a20219"
+      },
+      "exit_code": 0,
+      "status": "passed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/delugi-silent-first-leader/manifest.json",
+        "sha256": "45864af1255bcb0325eb879174a522a15cf060ef40b6b6854ab0872b919ad9b2"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_count": 3000,
+        "correct_replicas": [
+          1,
+          2,
+          3
+        ]
+      },
+      "in_window_completed_tps": 90.36666666666667,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "value_ms": 3913.094,
+          "lower_bound_ms": 3913.094,
+          "status": "observed"
+        },
+        "p95": {
+          "value_ms": 6831.623,
+          "lower_bound_ms": 6831.623,
+          "status": "observed"
+        },
+        "p99": {
+          "value_ms": 7120.938,
+          "lower_bound_ms": 7120.938,
+          "status": "observed"
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 32224166,
+      "stages": {
+        "population": {
+          "completed": 3000,
+          "covered": 3000,
+          "excluded": {}
+        },
+        "admitted_to_append_mean_ms": 3778.461329333333,
+        "components": [
+          {
+            "stage": "Batch formation",
+            "mean_ms": 3.823261666666667
+          },
+          {
+            "stage": "Await execution proposal",
+            "mean_ms": 3605.3118546666665
+          },
+          {
+            "stage": "Agreement",
+            "mean_ms": 54.866146666666666
+          },
+          {
+            "stage": "Contiguous prefix wait",
+            "mean_ms": 82.86607466666666
+          },
+          {
+            "stage": "Payload wait",
+            "mean_ms": 17.835022000000002
+          },
+          {
+            "stage": "Application append",
+            "mean_ms": 13.758969666666665
+          }
+        ],
+        "middle_event": "origin validates proposal binding the batch"
+      }
+    },
+    {
+      "protocol": "mysticeti-c",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/mysticeti-c-missing-data.job.json",
+        "sha256": "ab64fb1a460f2e6e00dd210a388b8d352718163d647d03bca2e8ec37f735877f"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/mysticeti-c-missing-data/manifest.json",
+        "sha256": "ac50ed704b69514101fa01d78e8138b3a786025e87a64c1ad00e8f93d67bc4b7"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 2034,
+        "unfinished": 966,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 34,
+          "unfinished": 966,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 4661,
+        "sequence_lengths": [
+          4661,
+          6000,
+          6000
+        ]
+      },
+      "in_window_completed_tps": 60.8,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 2789.909,
+          "status": "observed",
+          "value_ms": 2789.909
+        },
+        "p95": {
+          "lower_bound_ms": 39798.868,
+          "status": "censored",
+          "value_ms": null
+        },
+        "p99": {
+          "lower_bound_ms": 43159.275,
+          "status": "censored",
+          "value_ms": null
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 857036,
+      "fault_evidence_fields": [
+        "omission_observation",
+        "native_fault_scope"
+      ],
+      "omission": {
+        "by_native_unit": {
+          "own_signed_block": 66
+        },
+        "journals": [
+          {
+            "bytes": 6698,
+            "events": 66,
+            "path": "omissions-0-validator.jsonl",
+            "sha256": "729515d4ebb7bb32aca5b34f6382d3e2266d03cbf091ab61b9c8a39b1e88c344"
+          }
+        ],
+        "messages_omitted": 66,
+        "note": "Omitted bytes are attempted publications, excluded from actual network transmissions. All actual traffic and retained attacker outputs remain charged.",
+        "serialized_bytes_omitted": 194503
+      },
+      "native_wal_order_fidelity": {
+        "status": "verified",
+        "frozen_prefix_proofs": [
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-missing-data/wal-prefix-0.json",
+              "sha256": "55068a3054f7c8cfb6ae865d39ea8e8a2478903c0f31caef4f8c0830012366a7"
+            },
+            "status": "verified",
+            "batch_count": 268,
+            "verified_blocks": 276
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-missing-data/wal-prefix-1.json",
+              "sha256": "a95b3af8529e27efbe0f731922f1cec130ecb9e2ba8c2fd95b93b3914ad44bf5"
+            },
+            "status": "verified",
+            "batch_count": 180,
+            "verified_blocks": 193
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-missing-data/wal-prefix-2.json",
+              "sha256": "c88c092a79be5e66ffc2c3c20fd86277faed18c4975cb52b615f62fe9a479499"
+            },
+            "status": "verified",
+            "batch_count": 268,
+            "verified_blocks": 276
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-missing-data/wal-prefix-3.json",
+              "sha256": "967c9e8e03a1787c099061a43960c80cfed14da9638cf3dff1a149e3a85ef887"
+            },
+            "status": "verified",
+            "batch_count": 268,
+            "verified_blocks": 276
+          }
+        ]
+      }
+    },
+    {
+      "protocol": "raptr",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/raptr-healthy.job.json",
+        "sha256": "dba024da1ed0061910afecaf680526aa86eda09c3339ef072241137663614560"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/raptr-healthy/manifest.json",
+        "sha256": "f49f575e4d533ae9870584dc54c0d3e46f3f95c8e553b235f97cae8d93533637"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {},
+      "in_window_completed_tps": 99.6,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 134.912,
+          "status": "observed",
+          "value_ms": 134.912
+        },
+        "p95": {
+          "lower_bound_ms": 254.674,
+          "status": "observed",
+          "value_ms": 254.674
+        },
+        "p99": {
+          "lower_bound_ms": 337.127,
+          "status": "observed",
+          "value_ms": 337.127
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "native_populations": {
+        "admitted": 3000,
+        "cancelled": 0,
+        "completed": 3000,
+        "offered": 3000,
+        "planned": 3000,
+        "rejected": 0,
+        "unfinished": 0,
+        "unoffered": 0
+      },
+      "cohort_normalization": "The common rejected and unfinished counters include native pre-admission cancellations.",
+      "window_written_bytes": 42866292,
+      "stages": {
+        "population": {
+          "admitted": 3000,
+          "completed": 3000,
+          "covered": 3000,
+          "excluded": {}
+        },
+        "admitted_to_append_mean_ms": 139.726207,
+        "components": [
+          {
+            "mean_ms": 75.46901466666667,
+            "stage": "Batch formation",
+            "sum_us": 226407044
+          },
+          {
+            "mean_ms": 42.34444733333333,
+            "stage": "Dissemination / inclusion",
+            "sum_us": 127033342
+          },
+          {
+            "mean_ms": 18.847454000000003,
+            "stage": "Consensus",
+            "sum_us": 56542362
+          },
+          {
+            "mean_ms": 1.2409396666666666,
+            "stage": "Payload retrieval / validation",
+            "sum_us": 3722819
+          },
+          {
+            "mean_ms": 0.027787,
+            "stage": "Contiguous output wait",
+            "sum_us": 83361
+          },
+          {
+            "mean_ms": 0.342902,
+            "stage": "Output consumer wait",
+            "sum_us": 1028706
+          },
+          {
+            "mean_ms": 1.4536623333333334,
+            "stage": "Application acceptance",
+            "sum_us": 4360987
+          }
+        ],
+        "middle_event": "origin accepts consensus proposal binding the batch"
+      }
+    },
+    {
+      "protocol": "raptr",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/raptr-missing-data.job.json",
+        "sha256": "99c539d407ff0145843129bec98fcc8526ffcfd94eb65a6e261b7e57f203f1f2"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/raptr-missing-data/manifest.json",
+        "sha256": "333abcab886db36a3e85adc458371565260555b15a41d8507709023dad63ab79"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 0,
+          "admitted": 0,
+          "completed": 0,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {},
+      "in_window_completed_tps": 99.66666666666667,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 139.795,
+          "status": "observed",
+          "value_ms": 139.795
+        },
+        "p95": {
+          "lower_bound_ms": 210.591,
+          "status": "observed",
+          "value_ms": 210.591
+        },
+        "p99": {
+          "lower_bound_ms": 226.361,
+          "status": "observed",
+          "value_ms": 226.361
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "native_populations": {
+        "admitted": 3000,
+        "cancelled": 0,
+        "completed": 3000,
+        "offered": 3000,
+        "planned": 3000,
+        "rejected": 0,
+        "unfinished": 0,
+        "unoffered": 0
+      },
+      "cohort_normalization": "The common rejected and unfinished counters include native pre-admission cancellations.",
+      "window_written_bytes": 37731495,
+      "stages": {
+        "population": {
+          "admitted": 3000,
+          "completed": 3000,
+          "covered": 3000,
+          "excluded": {}
+        },
+        "admitted_to_append_mean_ms": 140.08422,
+        "components": [
+          {
+            "mean_ms": 78.39847666666667,
+            "stage": "Batch formation",
+            "sum_us": 235195430
+          },
+          {
+            "mean_ms": 41.23103733333333,
+            "stage": "Dissemination / inclusion",
+            "sum_us": 123693112
+          },
+          {
+            "mean_ms": 17.678978999999998,
+            "stage": "Consensus",
+            "sum_us": 53036937
+          },
+          {
+            "mean_ms": 0.9869953333333333,
+            "stage": "Payload retrieval / validation",
+            "sum_us": 2960986
+          },
+          {
+            "mean_ms": 0.030245333333333336,
+            "stage": "Contiguous output wait",
+            "sum_us": 90736
+          },
+          {
+            "mean_ms": 0.095072,
+            "stage": "Output consumer wait",
+            "sum_us": 285216
+          },
+          {
+            "mean_ms": 1.6634143333333333,
+            "stage": "Application acceptance",
+            "sum_us": 4990243
+          }
+        ],
+        "middle_event": "origin accepts consensus proposal binding the batch"
+      },
+      "fault_evidence_fields": [
+        "payload_recovery"
+      ],
+      "payload_evidence": {
+        "scope": "authenticated original QS batch omission followed by real native request/response and independently verified materialization",
+        "status": "passed",
+        "target": 0,
+        "matched_repairs": 2
+      }
+    },
+    {
+      "protocol": "raptr",
+      "case": "silent-first-leader",
+      "launcher": {
+        "path": "results/local/carbon-20261201/raptr-silent-first-leader.job.json",
+        "sha256": "893bceb824bf05fbcf6f9f3277b43e816d4371539caa7bbd97c2c3210253d1e4"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/raptr-silent-first-leader/manifest.json",
+        "sha256": "588dbb8c7f2dcdbde33b40ff77980dc301c0b8199c356bb9a1b3cd20e481fbab"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 2951,
+        "completed": 2951,
+        "unfinished": 49,
+        "rejected": 49
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 1000,
+          "admitted": 984,
+          "completed": 984,
+          "unfinished": 16,
+          "rejected": 16
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 984,
+          "completed": 984,
+          "unfinished": 16,
+          "rejected": 16
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 983,
+          "completed": 983,
+          "unfinished": 17,
+          "rejected": 17
+        }
+      ],
+      "prefix_agreement": {},
+      "in_window_completed_tps": 65.16666666666666,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 7546.111,
+          "status": "observed",
+          "value_ms": 7546.111
+        },
+        "p95": {
+          "lower_bound_ms": 9933.185,
+          "status": "observed",
+          "value_ms": 9933.185
+        },
+        "p99": {
+          "lower_bound_ms": 11961.934,
+          "status": "observed",
+          "value_ms": 11961.934
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "native_populations": {
+        "admitted": 2951,
+        "cancelled": 49,
+        "completed": 2951,
+        "offered": 3000,
+        "planned": 3000,
+        "rejected": 0,
+        "unfinished": 0,
+        "unoffered": 0
+      },
+      "cohort_normalization": "The common rejected and unfinished counters include native pre-admission cancellations.",
+      "window_written_bytes": 33634056,
+      "stages": {
+        "population": {
+          "admitted": 2951,
+          "completed": 2951,
+          "covered": 2951,
+          "excluded": {
+            "unfinished_or_not_admitted": 49
+          }
+        },
+        "admitted_to_append_mean_ms": 7237.749362250085,
+        "components": [
+          {
+            "mean_ms": 616.1596577431379,
+            "stage": "Batch formation",
+            "sum_us": 1818287150
+          },
+          {
+            "mean_ms": 2650.7685347339884,
+            "stage": "Dissemination / inclusion",
+            "sum_us": 7822417946
+          },
+          {
+            "mean_ms": 18.40431413080312,
+            "stage": "Consensus",
+            "sum_us": 54311131
+          },
+          {
+            "mean_ms": 693.6573737716029,
+            "stage": "Payload retrieval / validation",
+            "sum_us": 2046982910
+          },
+          {
+            "mean_ms": 0.0867885462555066,
+            "stage": "Contiguous output wait",
+            "sum_us": 256113
+          },
+          {
+            "mean_ms": 0.039647577092511016,
+            "stage": "Output consumer wait",
+            "sum_us": 117000
+          },
+          {
+            "mean_ms": 3258.633045747204,
+            "stage": "Application acceptance",
+            "sum_us": 9616226118
+          }
+        ],
+        "middle_event": "origin accepts consensus proposal binding the batch"
+      }
+    },
+    {
+      "protocol": "simpleit-dispersed",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-healthy.job.json",
+        "sha256": "76b85cfc06abf9da7c966c6cb3e4599743b8a46bb4136e9049e87090e2e0039d"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-healthy/manifest.json",
+        "sha256": "1260e3f567034314f3c28057cb38f4eaef1090c135db78828f26204c7a869a7a"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 99.83333333333333,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 41.538,
+          "status": "observed",
+          "value_ms": 41.538
+        },
+        "p95": {
+          "lower_bound_ms": 112.38,
+          "status": "observed",
+          "value_ms": 112.38
+        },
+        "p99": {
+          "lower_bound_ms": 153.188,
+          "status": "observed",
+          "value_ms": 153.188
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 25781590
+    },
+    {
+      "protocol": "simpleit-dispersed",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-missing-data.job.json",
+        "sha256": "4346da7bb8751da6f315a6619e7273b6d5428aec0030aaacf068ce5e0abe10e6"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-missing-data/manifest.json",
+        "sha256": "03d1fd7161b72929cdf20fa42a3ed50287238a0ce696fe1ffa01795b2d74bbb5"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 99.8,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 35.582,
+          "status": "observed",
+          "value_ms": 35.582
+        },
+        "p95": {
+          "lower_bound_ms": 77.485,
+          "status": "observed",
+          "value_ms": 77.485
+        },
+        "p99": {
+          "lower_bound_ms": 99.76,
+          "status": "observed",
+          "value_ms": 99.76
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 29780900,
+      "fault_evidence_fields": [
+        "payload_recovery"
+      ],
+      "payload_evidence": {
+        "native_repair": 3,
+        "omitted": 3,
+        "target_materialized_us": 3
+      }
+    },
+    {
+      "protocol": "simpleit-dispersed",
+      "case": "silent-first-leader",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-silent-first-leader.job.json",
+        "sha256": "982fefa2d3f104303a316e50dfc99a23860220f58a95c439e5929e68d3f8d0a1"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-dispersed-silent-first-leader/manifest.json",
+        "sha256": "0dbea0612916dc5cbde586d6630f3ef42adb73894095e494737b7f4e2de7777e"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 98.63333333333333,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 528.36,
+          "status": "observed",
+          "value_ms": 528.36
+        },
+        "p95": {
+          "lower_bound_ms": 980.703,
+          "status": "observed",
+          "value_ms": 980.703
+        },
+        "p99": {
+          "lower_bound_ms": 1021.138,
+          "status": "observed",
+          "value_ms": 1021.138
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 1157584
+    },
+    {
+      "protocol": "simpleit-mempool",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-healthy.job.json",
+        "sha256": "2e0b1551eea6c901f18633331649bb39dc282f5cd612465a08a7ff333086374f"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-healthy/manifest.json",
+        "sha256": "da5a3f0fd2245460156d8d8cec6925ab24c7507b05cc1aefe55547d60c8a9544"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 100.0,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 2.889,
+          "status": "observed",
+          "value_ms": 2.889
+        },
+        "p95": {
+          "lower_bound_ms": 6.237,
+          "status": "observed",
+          "value_ms": 6.237
+        },
+        "p99": {
+          "lower_bound_ms": 154.18,
+          "status": "observed",
+          "value_ms": 154.18
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 764550627
+    },
+    {
+      "protocol": "simpleit-mempool",
+      "case": "missing-data",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-missing-data.job.json",
+        "sha256": "98a00fe7b63c75a059e3ba64699737bf94d30b0ffd9ee3f1498f670a74b3ead6"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-missing-data/manifest.json",
+        "sha256": "66f3c970c7190bcce09c97ad78af9c0562a149638bbfc7e089cfe5b1da622c71"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 1,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 100.0,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 2.848,
+          "status": "observed",
+          "value_ms": 2.848
+        },
+        "p95": {
+          "lower_bound_ms": 4.544,
+          "status": "observed",
+          "value_ms": 4.544
+        },
+        "p99": {
+          "lower_bound_ms": 18.106,
+          "status": "observed",
+          "value_ms": 18.106
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 791924032,
+      "fault_evidence_fields": [
+        "payload_recovery"
+      ],
+      "payload_evidence": {
+        "native_repair": 3,
+        "omitted": 3,
+        "target_materialized_us": 3
+      }
+    },
+    {
+      "protocol": "simpleit-mempool",
+      "case": "silent-first-leader",
+      "launcher": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-silent-first-leader.job.json",
+        "sha256": "eab3d7500299fb1fe2de0f7af8cf2dc8dafa78fa678e6754c9038d04873647c9"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/simpleit-mempool-silent-first-leader/manifest.json",
+        "sha256": "c0df71a84a2a21094206a68efd5f9c8e2b56856ea61f8ba98a1ae564b4490db7"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "observed": true
+      },
+      "in_window_completed_tps": 96.73333333333333,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 578.99,
+          "status": "observed",
+          "value_ms": 578.99
+        },
+        "p95": {
+          "lower_bound_ms": 1019.444,
+          "status": "observed",
+          "value_ms": 1019.444
+        },
+        "p99": {
+          "lower_bound_ms": 1079.109,
+          "status": "observed",
+          "value_ms": 1079.109
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 89636087
+    }
+  ],
+  "fault_definitions": {
+    "delugi/silent-first-leader": "replica 0 (the first leader) suppresses native protocol participation from startup throughout the observation; three honest origins",
+    "raptr/silent-first-leader": "replica 1 stopped after readiness and before workload arm, then kept stopped throughout observation",
+    "simpleit/silent-first-leader": "replica 1 stopped after readiness before workload arm, three honest input origins",
+    "delugi/missing-data": "replica 0 authors three fixture batches and withholds selected outgoing payloads from peer 1 during load; fixtures receive zero honest-throughput credit",
+    "raptr/missing-data": "replica 0 drops three initial native batch messages; recovery is checked against the native evidence",
+    "simpleit/missing-data": "replica 0 withholds selected native headers from replica 1, verified against repair and materialization journals",
+    "autobahn/missing-data": "faulty worker 0 withholds initial native broadcasts to peer 1; native repair stays enabled; 100 additional tx/s from the faulty source excluded",
+    "mysticeti-c/missing-data": "faulty validator 0 selectively publishes signed native blocks to peers 2 and 3; 100 additional tx/s excluded from honest populations"
+  }
+}

@@ -13,9 +13,11 @@ Replaying the November 18 healthy traces reproduced both published JSON summarie
 
 With uniform links and regular REPORT spacing, a batch that misses the current snapshot waits an average of half an interval for the next launch. The real signed core reproduced 25.0 ms to first proposal at δ = 10 ms. In the archived WAN run half the mean REPORT spacing was 49.3 ms. The measured delay to the REPORT actually used for inclusion was 110.0 ms. Even removing that entire interval arithmetically leaves a 42.7 ms broadcast-to-proposal gap, with paired clock bounds of 24.8–53.5 ms. These bounds apply to this one pair of runs. Raptr took 95.96 ms from payload receipt at the including leader to its payload pull in this sample. Its proposer can include an optimistic batch before obtaining its proof. [Per-hop trace summaries](../delta-wan-2026-11-18/utc-comparison.json) · [Signed-core phase sweep](../phase-verification-2026-10-30/README.md)
 
-**The third signer accounts for most of Delugi's REPORT exchange on this topology.** At each leader, the trace identifies the accepted OBS handler invocations and the exact frozen signer set. The leader's own OBS was ready before either remote reply. The first remote signer brought the count to two in 27.76 ms on average, the second brought it to three **148.04 ms later**, and freezing took another 0.14 ms. All three intervals use the leader's monotonic clock. Allowing every plausible first-proposal identity gives 114.30–151.61 ms for the extra signer. The first two signers were always on the same continent at the central first proposal. Reaching a third signer required crossing continents. Of 3,000 Raptr requests, 2,820 used optimistic inclusion. This establishes the cost of Delugi's actual collection rule on these links. Changing its quorum would change which candidates have valid evidence. [Reconstructed signer order and per-region timings](quorum.json)
+**The third signer accounts for most of Delugi's REPORT exchange on this topology.** For four validators, constructing an input requires a pool of three signed observations, and advancing a producer requires two covering observations within that pool. At each leader, the trace identifies the accepted OBS handler invocations and the exact frozen signer set. The leader's own OBS was ready before either remote reply. The first remote signer brought the count to two in 27.76 ms on average, the second brought it to three **148.04 ms later**, and freezing took another 0.14 ms. All three intervals use the leader's monotonic clock. Allowing every plausible first-proposal identity gives 114.30–151.61 ms for the extra signer. The first two signers were always on the same continent at the central first proposal. Reaching a third signer required crossing continents. Of 3,000 Raptr requests, 2,820 used optimistic inclusion. This establishes the cost of Delugi's actual collection rule on these links. Changing its quorum would change which candidates have valid evidence. [Reconstructed signer order and per-region timings](quorum.json)
 
 The pre-run ping measurements predict the size of this wait independently of the OBS timestamps. Subtract the fastest remote median RTT from the second fastest at each leader, then weight by the measured number of requests first included there. The prediction is **147.29 ms**, compared with **148.04 ms** measured. Each region is within 1.2 ms. [Pre-run RTT matrix](../delta-wan-2026-11-18/network-matrix.json)
+
+![Timing to first proposal and the independent regional RTT prediction of the extra observation wait.](wan-quorum.png)
 
 | First including Delugi leader (central estimate) | First remote OBS | Second remote OBS | Predicted from RTT | Measured extra wait | Requests |
 |---|---|---|---:|---:|---:|
@@ -23,6 +25,8 @@ The pre-run ping measurements predict the size of this wait independently of the
 | Frankfurt | London | Singapore | 145.1 ms | 145.6 ms | 694 |
 | London | Frankfurt | Singapore | 168.0 ms | 169.2 ms | 1,575 |
 | Seoul | Singapore | Frankfurt | 129.6 ms | 130.0 ms | 212 |
+
+A local replay using the signed Delugi core isolates the topology effect. It used 1,000 synthetic one-transaction batches per topology with identical arrival phases at 100 tx/s. The November RTT matrix, converted to symmetric one-way links, yielded **146.91 ms** between the first and second remote OBS, and **288.11 ms** from batch broadcast to first proposal. Setting every link to the same mean one-way distance of 69.654 ms made the two replies simultaneous and reduced broadcast-to-proposal latency to **174.71 ms**. Uniform 10 ms links reproduced **25.00 ms**. Replica processing takes zero time in this model. The RTT matrix and proposer schedule together predict the measured WAN stages without assuming a universal WAN δ. [Local topology replay](topology.md)
 
 ## Reproducible witnesses for the paper's claims
 
@@ -41,11 +45,30 @@ All times below are virtual ticks. Simulations run the protocol handlers and ver
 
 [Pipeline and fork tests](../../../core/delugi/tests/pipeline_composition.rs) · [Unaligned entry](../../../tests/ordering_scenarios.rs) · [Entry, silent faults, and stabilization](../../../core/delugi/tests/freshness_regression.rs) · [Missing-data measurements](recovery.json)
 
+The release workspace suite passed 280 tests before adding the long-gap and new topology fixtures. A separate run exercised all 20 opt-in socket tests, including authenticated maximum-size frames, interrupted delivery, bounded queues, and reconnect/replay. The following tests target the safety assumptions behind the timing experiments.
+
+- **Certificate origin and uniqueness.** Distinct VOTE and CER signers, conflicting proposals and rejected certificate substitutions are exercised in the slot, history and signed pipeline fixtures. [Slot tests](../../../core/delugi/src/slot.rs) · [History tests](../../../core/delugi/src/history.rs) · [Signed pipeline](../../../core/delugi/tests/pipeline_composition.rs)
+- **Authentic bases, exact custody and valid input construction.** Fixtures verify a certified earlier base without its local payload, advancing and equality witnesses, signatures on historical sources, independent equal-height forks, and rejection of mismatched bases or duplicate signers. The complete-witness fixture tests the authenticated parser near its size limit. [Availability tests](../../../core/delugi/src/availability.rs) · [Complete witness](../../../tests/complete_witness.rs)
+- **Coverage, agreement and contiguous output.** Scanner tests exercise missing headers, positive and negative entries, intervening pivots and three anchors. Composed scenarios check descriptor-only retrieval, parent precedence, duplicate packets and identical verified outputs. For eventual inclusion they supply finite honest batches, retain them, and allow retrieval to finish. [Scanner](../../../core/delugi/src/scanner.rs) · [End-to-end scenarios](../../../tests/end_to_end_scenarios.rs)
+
 ![At a replica missing a batch, increasing the repair delay shifts output while descriptor delivery stays at tick 80.](payload-recovery.png)
 
 The history-index optimization affects local CPU work. At 4,096 retained heights per producer it reduced median observation construction from 500–537 to 217–219 μs. The signed phase sweep produced byte-identical output for 4,160 batches. [Timing fixture, results and scope](../checkpoint-history-2026-12-01.md)
 
 Raptr's native optimistic path enforces a minimum age of 30 ms from batch creation. Six archived native trials with 10 ms of added one-way delay averaged 32.45 ms from creation to a proofless pull at 1,000 tx/s and 33.85 ms at 4,000 tx/s. The healthy WAN trace included 766 optimistic batches with a mean creation age of only 0.52 ms at broadcast. Retaining those ages under synchronized clocks would leave an average minimum-age wait of at least 29.48 ms even before proposal emission. The proof path has a different eligibility condition. Neither the fixed-link aggregate histogram nor an optimistic-only result measures a universal Raptr broadcast-to-first-proposal mean. [Native traces and endpoints](raptr-phase.md)
+
+## Four-process timed repeats
+
+Four independent validators ran on a single macOS host using the verified shared debug binary from revision `74ce311`. Each trial used 30 seconds at 100 aggregate scheduled tx/s, one useful byte per transaction, Δ = 1,000 ms and a 15-second drain. The table uses observed throughput during the input window. Latency runs from admission through verified contiguous output on the origin clock and includes completions during the drain. Localhost had no added delay. These runs exercise the pre-optimization binary.
+
+| Protocol and fault | Scheduled | Admitted | Completed | In-window goodput (tx/s) | Mean admission to output (ms) |
+|---|---:|---:|---:|---:|---:|
+| Delugi healthy | 3,000 | 3,000 | 3,000 | 98.63 | 299.08 |
+| Raptr healthy | 3,000 | 3,000 | 3,000 | 99.60 | 139.73 |
+| Delugi silent first leader | 3,000 | 3,000 | 3,000 | 90.37 | 3,778.46 |
+| Raptr silent first leader | 3,000 | 2,951 | 2,951 | 65.17 | 7,237.75 |
+
+Raptr cancelled 49 intended arrivals before admission in the silent case. Its native counters record zero rejections, while the common cohort groups cancellations under rejected attempts. The latency mean covers the 2,951 admissions that completed. On unshaped loopback both runtimes also share CPU and storage. [Experiment settings, populations and artifact digests](processes.json) · [First origin-accepted proposal analysis](processes-phase.json)
 
 ## Reproduction
 
