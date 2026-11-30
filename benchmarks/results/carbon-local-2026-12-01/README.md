@@ -70,6 +70,10 @@ Four independent validators ran on a single macOS host using the verified shared
 
 Raptr cancelled 49 intended arrivals before admission in the silent case. Its native counters record zero rejections, while the common cohort groups cancellations under rejected attempts. The latency mean covers the 2,951 admissions that completed. On unshaped loopback both runtimes also share CPU and storage. [Experiment settings, populations and artifact digests](processes.json) · [First origin-accepted proposal analysis](processes-phase.json)
 
+We ran 18 local cells across Delugi, Raptr, Simple-IT mempool, Simple-IT dispersed, Autobahn and Mysticeti-C. All six delivered 3,000/3,000 in their healthy workloads. With their respective selective-omission hooks, Delugi, Raptr and both Simple-IT variants completed 3,000 requests. Autobahn completed 2,000 and Mysticeti-C 2,034 by the cutoff. These are finite service observations under different native fault mappings. The remaining case uses persistent first-leader silence for the first four adapters and a five-second process pause for Autobahn and Mysticeti-C. [Parameters, native fault scopes and replay commands](processes.md)
+
+The first offline audit of healthy Mysticeti-C stopped at a nine-byte padding tail before a 256 MiB log mapping boundary. The corrected reader checks each padding byte before reading the next header. Replaying the unchanged fourth replica log verified 973,084 signed blocks and all 3,000 materialized requests. The three earlier successful proofs and the corrected fourth proof bind to the original frozen outputs. Both the original failed audit and its correction are retained. [Corrected audit](processes-wal-reaudit.json)
+
 ## Reproduction
 
 From the repository root, the following commands build and run the local timing and recovery witnesses.

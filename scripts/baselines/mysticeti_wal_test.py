@@ -1,10 +1,12 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import mysticeti_wal as wal
@@ -37,6 +39,39 @@ class NativeWalAuditTests(unittest.TestCase):
         changed=bytearray(payload);changed[32:40]=struct.pack("<Q",2**64-1)
         self.assertIsNone(wal.workload_identity(changed,reference["author"]))
         self.assertIsNone(wal.workload_identity(b"other application",0))
+
+    def test_map_boundary_padding_and_adjacent_record(self):
+        def record(payload):
+            return struct.pack("<QII", zlib.crc32(payload), 16 + len(payload), 3) + payload
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(wal, "MAP_SIZE", 64):
+            path = Path(directory) / "wal"
+            second = record(b"next")
+
+            def read_file(raw, end):
+                path.write_bytes(raw)
+                return list(wal.wal_entries(path, end))
+
+            def read_stream(raw, end):
+                return list(wal.stream_records(io.BytesIO(raw), end))
+
+            for padding in range(17):
+                first = record(b"x" * (48 - padding))
+                raw = first + bytes(padding) + second
+                for reader in (read_file, read_stream):
+                    with self.subTest(padding=padding, reader=reader.__name__):
+                        self.assertEqual([row[0] for row in reader(raw, len(raw))], [0, 64])
+                        self.assertEqual(len(reader(raw, 64)), 1)
+                        if padding:
+                            with self.assertRaises(ValueError):
+                                reader(first + bytes(padding - 1) + b"x" + second, len(raw))
+                        if padding > 1:
+                            with self.assertRaises(ValueError):
+                                reader(raw, 63)
+                        with self.assertRaises(ValueError):
+                            reader(raw[:-1] + b"!", len(raw))
+                        with self.assertRaises(ValueError):
+                            reader(raw[:65], 65)
 
     def test_complete_boundary_and_crc_enforced(self):
         entry=struct.pack("<QII",zlib.crc32(self.raw),len(self.raw)+16,1)+self.raw

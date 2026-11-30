@@ -739,6 +739,233 @@
     },
     {
       "protocol": "mysticeti-c",
+      "case": "finite-process-pause",
+      "launcher": {
+        "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause.job.json",
+        "sha256": "8854a60abfc39b461c3a790b42a1577d67261d61c189b3d51c70e6d9f57be556"
+      },
+      "exit_code": 0,
+      "status": "completed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause/manifest.json",
+        "sha256": "554d5963e1d65ee60b0097a5cc907cac2a1fcb87a2821836b7a9341c6777e728"
+      },
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 1000,
+          "admitted": 1000,
+          "completed": 1000,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 3000,
+        "sequence_lengths": [
+          3000,
+          3000,
+          3000
+        ]
+      },
+      "in_window_completed_tps": 100.0,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 6.083,
+          "status": "observed",
+          "value_ms": 6.083
+        },
+        "p95": {
+          "lower_bound_ms": 2569.752,
+          "status": "observed",
+          "value_ms": 2569.752
+        },
+        "p99": {
+          "lower_bound_ms": 3095.841,
+          "status": "observed",
+          "value_ms": 3095.841
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 482693604,
+      "native_wal_order_fidelity": {
+        "status": "verified",
+        "frozen_prefix_proofs": [
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause/wal-prefix-0.json",
+              "sha256": "dfce7b5639b2cef0bbde773cb42e227195af6a369508081960c6e085ddea774c"
+            },
+            "status": "verified",
+            "batch_count": 673662,
+            "verified_blocks": 673672
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause/wal-prefix-1.json",
+              "sha256": "9fbdb5755e02145849d1ebff2c0a24610ee4f7dd3d3d26d96baaedd8acec6a10"
+            },
+            "status": "verified",
+            "batch_count": 673694,
+            "verified_blocks": 673704
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause/wal-prefix-2.json",
+              "sha256": "5574cb03bfc5bb1d4278287a0da77bc9f72885c860be6081809a1608122939b8"
+            },
+            "status": "verified",
+            "batch_count": 673698,
+            "verified_blocks": 673708
+          },
+          {
+            "source": {
+              "path": "results/local/carbon-20261201/mysticeti-c-finite-process-pause/wal-prefix-3.json",
+              "sha256": "9cab9272b0ccafeafd383bf80f2a7f2263932c617415881b589dd7b196274243"
+            },
+            "status": "verified",
+            "batch_count": 673654,
+            "verified_blocks": 673665
+          }
+        ]
+      },
+      "fault_profile": {
+        "replica": 1,
+        "pause_after_measurement_start_s": 5,
+        "pause_s": 5,
+        "recorded_evidence": {
+          "after_seconds": 5.0,
+          "duration_seconds": 5.0,
+          "kind": "whole_process_pause",
+          "replica": 1
+        }
+      }
+    },
+    {
+      "protocol": "mysticeti-c",
+      "case": "healthy",
+      "launcher": {
+        "path": "results/local/carbon-20261201/mysticeti-c-healthy.job.json",
+        "sha256": "2b312cafa137effc0b8a7eaf7eef64936537dfcebbeedb87319378c7d552241b"
+      },
+      "exit_code": 1,
+      "status": "failed",
+      "manifest": {
+        "path": "results/local/carbon-20261201/mysticeti-c-healthy/manifest.json",
+        "sha256": "ede19623f2ec87d9b12a957b9a911befa8f38cddb514abbeb5a8e37e01f2ada8"
+      },
+      "error": "incomplete WAL entry before frozen prefix",
+      "population": {
+        "scheduled": 3000,
+        "admitted": 3000,
+        "completed": 3000,
+        "unfinished": 0,
+        "rejected": 0
+      },
+      "origin_counts": [
+        {
+          "origin": 0,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 1,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 2,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        },
+        {
+          "origin": 3,
+          "scheduled": 750,
+          "admitted": 750,
+          "completed": 750,
+          "unfinished": 0,
+          "rejected": 0
+        }
+      ],
+      "prefix_agreement": {
+        "replicas_agree_on_common_prefix": true,
+        "common_prefix_length": 3000,
+        "sequence_lengths": [
+          3000,
+          3000,
+          3000,
+          3000
+        ]
+      },
+      "in_window_completed_tps": 99.9,
+      "admission_to_own_output_ms": {
+        "p50": {
+          "lower_bound_ms": 5.747,
+          "status": "observed",
+          "value_ms": 5.747
+        },
+        "p95": {
+          "lower_bound_ms": 8.763,
+          "status": "observed",
+          "value_ms": 8.763
+        },
+        "p99": {
+          "lower_bound_ms": 712.596,
+          "status": "observed",
+          "value_ms": 712.596
+        }
+      },
+      "endpoint_contract": "admission_to_origin_local_payload_verified_contiguous_output_v1",
+      "window_written_bytes": 747538560,
+      "posthoc_native_order_fidelity": {
+        "status": "verified",
+        "report": {
+          "path": "benchmarks/results/carbon-local-2026-12-01/processes-wal-reaudit.json",
+          "sha256": "ca2a7756ef397d8e7d8f2533669c57bc4c942fe7b4633bb157a897a6da45a5f9"
+        },
+        "frozen_wal_proofs": 4,
+        "original_successful_wal_proofs": 3,
+        "replicas_reverified": [
+          3
+        ],
+        "fresh_workloads": 0
+      }
+    },
+    {
+      "protocol": "mysticeti-c",
       "case": "missing-data",
       "launcher": {
         "path": "results/local/carbon-20261201/mysticeti-c-missing-data.job.json",
@@ -1732,6 +1959,10 @@
       "window_written_bytes": 89636087
     }
   ],
+  "shared_replay_provenance": {
+    "path": "results/local/carbon-20261201/shared-replay-snapshot.json",
+    "sha256": "00fdcc94ae94a8f0fa1567b50ee618298e3dbccd805266e69fc5a22d32876e11"
+  },
   "fault_definitions": {
     "delugi/silent-first-leader": "replica 0 (the first leader) suppresses native protocol participation from startup throughout the observation; three honest origins",
     "raptr/silent-first-leader": "replica 1 stopped after readiness and before workload arm, then kept stopped throughout observation",

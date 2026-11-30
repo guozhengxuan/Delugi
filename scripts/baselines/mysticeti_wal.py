@@ -124,6 +124,22 @@ def decode_block(raw, public_keys, verifier):
     return ref,includes,transactions
 
 
+def read_map_header(stream, position, boundary):
+    """Read inside one native mapping; None denotes its zero-padded short tail."""
+    available = min(16, MAP_SIZE - position % MAP_SIZE)
+    if boundary - position < available:
+        raise ValueError("incomplete WAL entry: truncated native WAL header or map padding")
+    stream.seek(position)
+    header = stream.read(available)
+    if len(header) != available:
+        raise ValueError("truncated native WAL header or map padding")
+    if available < 16:
+        if any(header):
+            raise ValueError("nonzero native WAL map padding")
+        return None
+    return struct.unpack("<QII", header)
+
+
 def wal_entries(path, boundary=None):
     size=Path(path).stat().st_size
     if boundary is None:boundary=size
@@ -131,9 +147,11 @@ def wal_entries(path, boundary=None):
     position=0
     with Path(path).open("rb") as stream:
         while position<boundary:
-            stream.seek(position);header=stream.read(16)
-            if len(header)!=16:raise ValueError("truncated native WAL header")
-            crc,length,tag=struct.unpack("<QII",header)
+            header = read_map_header(stream, position, boundary)
+            if header is None:
+                position = (position // MAP_SIZE + 1) * MAP_SIZE
+                continue
+            crc,length,tag=header
             if length==0:
                 if crc or tag:raise ValueError("nonzero padding header")
                 following=(position//MAP_SIZE+1)*MAP_SIZE
@@ -279,10 +297,11 @@ def stream_records(stream, boundary):
     """CRC and byte hashes with <=64KiB reads, including 256MiB native records."""
     position = 0
     while position < boundary:
-        if boundary-position < 16: raise ValueError("truncated native WAL header")
-        stream.seek(position); header = stream.read(16)
-        if len(header) != 16: raise ValueError("truncated native WAL header")
-        crc, length, tag = struct.unpack("<QII", header)
+        header = read_map_header(stream, position, boundary)
+        if header is None:
+            position = (position // MAP_SIZE + 1) * MAP_SIZE
+            continue
+        crc, length, tag = header
         if length == 0:
             following = (position//MAP_SIZE+1)*MAP_SIZE
             if crc or tag or following > boundary: raise ValueError("invalid native WAL padding")

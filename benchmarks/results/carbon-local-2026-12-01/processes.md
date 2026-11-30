@@ -53,3 +53,17 @@ python3 "$CHECKOUT/scripts/phase_delta_comparison.py" \
   --delugi "$OUT/delugi-healthy/trial" --raptr "$OUT/raptr-healthy" \
   --output "$OUT/phase-comparison.json" --rows "$OUT/phase-rows.jsonl"
 ```
+
+### Recheck the original healthy Mysticeti evidence
+
+Replica 3's WAL has nine zero padding bytes at offset 268,435,447. A 353-byte tag-3 entry begins at offset 268,435,456, the next native mapping. The original Python reader interpreted bytes from both mappings as one header. The original manifest retains this failure and its three successful per-replica prefix proofs.
+
+The corrected reader validates short zero padding within the current mapping and then checks the following record normally. The completed audit joined all four proofs. Replica 3 verified 973,084 native signed blocks, 973,074 frozen block checkpoints and 3,000 materialized transactions against its full observer journal. [Corrected audit and original manifest hash](processes-wal-reaudit.json)
+
+The post-run command below uses the frozen workload, checks the original hashes, replays replica 3 from the beginning of its WAL, and binds the resulting proof together with the original three proofs to the four frozen receipts. Run it from this report's checkout against the original unpacked trial. Use a new scratch directory and output filename. [Offline audit source](processes_wal_reaudit.py) · [Padding and corruption tests](../../../scripts/baselines/mysticeti_wal_test.py)
+
+```sh
+python3 benchmarks/results/carbon-local-2026-12-01/processes_wal_reaudit.py \
+  --raw "$OUT/mysticeti-c-healthy" --scratch "$OUT/replica-3-wal-check" \
+  --output "$OUT/replica-3-wal-check.json"
+```
