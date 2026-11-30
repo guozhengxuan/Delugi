@@ -376,6 +376,16 @@ impl BatchStore {
             .map(|(_, cp)| cp.clone())
             .collect()
     }
+    pub(crate) fn checkpoints_above(&self, producer: Id, height: u64) -> Vec<Checkpoint> {
+        use std::ops::Bound::{Excluded, Included};
+        self.checkpoints
+            .range((
+                Excluded((producer, height, [255; 32])),
+                Included((producer, u64::MAX, [255; 32])),
+            ))
+            .map(|(_, cp)| cp.clone())
+            .collect()
+    }
     fn matching_branch(&self, a: &Checkpoint, b: &Checkpoint) -> Option<&Branch> {
         self.checkpoint_branches
             .get(&mmr::checkpoint_digest(b))?
@@ -1226,6 +1236,14 @@ mod tests {
         }
         let checkpoints = receiver.checkpoints(0);
         assert_eq!(checkpoints, expected.into_values().collect::<Vec<_>>());
+        for height in [0, 3, 4, 7, 8, u64::MAX] {
+            let above: Vec<_> = checkpoints
+                .iter()
+                .filter(|cp| cp.height > height)
+                .cloned()
+                .collect();
+            assert_eq!(receiver.checkpoints_above(0, height), above);
+        }
         assert_eq!(
             receiver.branches.len(),
             7,

@@ -437,7 +437,8 @@ impl AvailabilityConfig {
         self.verify_named_base(base)?;
         let mut coordinates = Vec::with_capacity(base.frontier.len());
         for (k, a) in base.frontier.iter().enumerate() {
-            let mut candidates = store.checkpoints(k as Id);
+            // A held extension must be taller or exactly equal to the authenticated base.
+            let mut candidates = store.checkpoints_above(k as Id, a.height);
             candidates.push(a.clone());
             sort_checkpoints(&mut candidates);
             let selected = candidates
@@ -762,8 +763,7 @@ impl AvailabilityConfig {
         mut trace: Option<&mut ConstructionTrace>,
     ) -> Result<(Checkpoint, WeakAvailability), String> {
         let threshold = (self.committee.keys.len() - 1) / 3 + 1;
-        let mut candidates = store.checkpoints(k as Id);
-        candidates.retain(|target| target.height > a.height);
+        let mut candidates = store.checkpoints_above(k as Id, a.height);
         sort_checkpoints(&mut candidates);
         if let Some(trace) = trace.as_deref_mut() {
             trace
@@ -1813,6 +1813,18 @@ mod tests {
         assert_eq!(xa.targets[0].height, xb.targets[0].height);
         assert_ne!(xa.targets[0], xb.targets[0]);
         assert!(branch_a.proof(&xa.targets[0], &xb.targets[0]).is_err());
+
+        // The authenticated base can be missing locally while a fork at its height is held.
+        let binding = certified(&config, 1, 3, xa.targets);
+        let pool = observations(&config, &binding, &mut branch_b);
+        for observation in &pool {
+            let observed = &observation.body.coordinates[0];
+            assert_eq!(observed.checkpoint, binding.frontier[0]);
+            assert_eq!(observed.proof, PrefixProof::Empty);
+        }
+        let (x, pi) = decoded(&config, &binding, &pool, &branch_b);
+        assert_eq!(x.targets, binding.frontier);
+        config.verify_availability(3, &x, &pi).unwrap();
     }
 
     #[test]
