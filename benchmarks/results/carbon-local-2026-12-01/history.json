@@ -1,0 +1,63 @@
+{
+  "kind": "signed-ordering-unresolved-gap",
+  "nodes": 4,
+  "base_link_ticks": 5,
+  "configured_bound_ticks": 10,
+  "extra_delay_on_gap_proposals_ticks": 10000,
+  "rows": [
+    {
+      "all_nonself_control_and_framing_bytes_from_start_to_recovery": 193764,
+      "compact_history_attachment_bytes": 3119,
+      "complete_propose_message_bytes": 3582,
+      "gap": 1,
+      "horizon": 4,
+      "per_index_checks_per_replica": 1,
+      "pivot": 3,
+      "proposal_control_and_framing_bytes": 3528,
+      "proposal_x_plus_pi_bytes": 54,
+      "recovered_at_tick": 115,
+      "report_headers": 3,
+      "retained_cer_proofs": 3,
+      "round": 7,
+      "signed_header_bytes": 389,
+      "single_full_history3_message_bytes": 2532,
+      "triggers_in_each_retained_proof": 3
+    },
+    {
+      "all_nonself_control_and_framing_bytes_from_start_to_recovery": 405360,
+      "compact_history_attachment_bytes": 3119,
+      "complete_propose_message_bytes": 3584,
+      "gap": 8,
+      "horizon": 11,
+      "per_index_checks_per_replica": 8,
+      "pivot": 3,
+      "proposal_control_and_framing_bytes": 3528,
+      "proposal_x_plus_pi_bytes": 56,
+      "recovered_at_tick": 270,
+      "report_headers": 3,
+      "retained_cer_proofs": 3,
+      "round": 14,
+      "signed_header_bytes": 389,
+      "single_full_history3_message_bytes": 2532,
+      "triggers_in_each_retained_proof": 3
+    },
+    {
+      "all_nonself_control_and_framing_bytes_from_start_to_recovery": 1155312,
+      "compact_history_attachment_bytes": 3119,
+      "complete_propose_message_bytes": 3584,
+      "gap": 32,
+      "horizon": 35,
+      "per_index_checks_per_replica": 32,
+      "pivot": 3,
+      "proposal_control_and_framing_bytes": 3528,
+      "proposal_x_plus_pi_bytes": 56,
+      "recovered_at_tick": 870,
+      "report_headers": 3,
+      "retained_cer_proofs": 3,
+      "round": 38,
+      "signed_header_bytes": 389,
+      "single_full_history3_message_bytes": 2532,
+      "triggers_in_each_retained_proof": 3
+    }
+  ]
+}
