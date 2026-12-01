@@ -435,6 +435,13 @@ fn verify_inner(raw: &[u8], path: &Path) -> Result<Verified> {
     let (profile, hash, size) =
         json_file(&relative(root, "effective-profile.json")?, RECEIPT_LIMIT)?;
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
+    if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
+        ensure!(
+            profile.get("batch_policy") == Some(&serde_json::to_value(&config.batch_policy)?)
+                && profile.get("rotating_omission") == Some(&serde_json::to_value(&config.rotating_omission)?),
+            "native batch policy or rotating omission differs from signed configuration"
+        );
+    }
     if let Some(settings) = &config.latency_trace {
         let (trace, hash, size) =
             json_file(&relative(root, "latency-trace.json")?, MANIFEST_LIMIT)?;

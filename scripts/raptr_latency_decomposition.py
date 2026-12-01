@@ -26,7 +26,7 @@ EVENTS = {'batch_stored', 'availability_quorum', 'proposal_validated',
 BATCH_BOUNDARIES = {'batch_broadcast', 'batch_received', 'batch_queued', 'proof_queued'}
 VOTE_BOUNDARIES = {'qc_vote_sent', 'qc_vote_received', 'cc_vote_sent', 'cc_vote_received'}
 DELTA_EVENTS = BATCH_BOUNDARIES | VOTE_BOUNDARIES | {
-    'proposal_pull_started', 'proposal_payload_selected', 'proposal_emitted'}
+    'proposal_pull_started', 'proposal_payload_selected', 'proposal_emitted', 'restricted_broadcast'}
 
 
 def timestamp(value):
@@ -69,6 +69,14 @@ def indexes(events):
                 if name == 'batch_queued':
                     timestamp(event['creation_wall_us'])
                     timestamp(event['observer_wall_us'])
+            elif name == 'restricted_broadcast':
+                native.uint(event['round'], 'round')
+                batch_key(event['batch'])
+                recipients = event['recipients']
+                if not isinstance(recipients, list) or not recipients or len(set(recipients)) != len(recipients):
+                    raise ValueError('invalid restricted broadcast recipients')
+                for peer in recipients:
+                    native.uint(peer, 'recipient')
             elif name == 'proposal_pull_started':
                 native.uint(event['round'], 'round')
                 if event['minimum_batch_age_us'] is not None:

@@ -26,6 +26,7 @@ pub fn document(snapshot: Snapshot, config: &Config, hash: &str, replica: u32) -
             EventKind::BatchQueued { .. } => "batch_queued",
             EventKind::ProofQueued { .. } => "proof_queued",
             EventKind::ProposalPullStarted { .. } => "proposal_pull_started",
+            EventKind::RestrictedBroadcast { .. } => "restricted_broadcast",
             EventKind::ProposalPayloadSelected { .. } => "proposal_payload_selected",
             EventKind::ProposalEmitted { .. } => "proposal_emitted",
             EventKind::Vote { kind, .. } => match kind {
@@ -48,7 +49,8 @@ pub fn document(snapshot: Snapshot, config: &Config, hash: &str, replica: u32) -
                 json!({"batch":batch_value(&batch)}),
             EventKind::BatchQueued { batch, creation_wall_us, observer_wall_us } =>
                 json!({"batch":batch_value(&batch),"creation_wall_us":creation_wall_us,"observer_wall_us":observer_wall_us}),
-            EventKind::ProposalPullStarted { round, minimum_batch_age_us } => json!({"round":round,"minimum_batch_age_us":minimum_batch_age_us}),
+            EventKind::ProposalPullStarted { round, minimum_batch_age_us, excluded_authors } => json!({"round":round,"minimum_batch_age_us":minimum_batch_age_us,"excluded_authors":excluded_authors}),
+            EventKind::RestrictedBroadcast { round, batch, recipients } => json!({"round":round,"batch":batch_value(&batch),"recipients":recipients}),
             EventKind::ProposalPayloadSelected { round, proof_count, batches } =>
                 json!({"round":round,"proof_count":proof_count,"batches":batches.iter().map(batch_value).collect::<Vec<_>>()}),
             EventKind::Vote { round, digest, prefix, peer, .. } =>

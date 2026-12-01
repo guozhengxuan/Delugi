@@ -43,6 +43,20 @@ class SustainedTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.config(**kw)
         self.assertEqual(sum(self.config(case='empty')['finite_workload']['counts']),0)
 
+    def test_batch_policy_and_fixed_fault_set(self):
+        plain = self.config(nodes=10)
+        self.assertNotIn('batch_policy', plain)
+        self.assertNotIn('rotating_omission', plain)
+        schedule = dict(creators=[0,1], first_round=2, last_round=20, rounds_per_turn=1)
+        cfg = self.config(nodes=10, batch_policy='without_author_exclusion', rotating_omission=schedule)
+        self.assertEqual(cfg['rotating_omission'], schedule)
+        self.assertEqual(cfg['finite_workload']['counts'], plain['finite_workload']['counts'])
+        for invalid in (dict(schedule, creators=[1,1]), dict(schedule, creators=list(range(4))),
+                        dict(schedule, rounds_per_turn=0), dict(schedule, last_round=1),
+                        dict(schedule, creators=[10]), dict(schedule, creators=[True])):
+            with self.assertRaises(ValueError):
+                self.config(nodes=10, rotating_omission=invalid)
+
     def test_bounded_complete_journal_and_no_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'rows';p.write_text('{"sequence":0}\n{"sequence":1}\n')

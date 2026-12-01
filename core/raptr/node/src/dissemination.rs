@@ -2,6 +2,7 @@
 //! application callbacks and bounded owned task lifetime. Native pull, prefix,
 //! prefetch, repair, and commit-notification policies are preserved.
 use crate::{
+    config::BatchPolicy,
     network::NativeSender,
     output::{describe, Materializer},
 };
@@ -76,6 +77,7 @@ pub struct NativeDissemination {
     sink: Arc<dyn NativeCommitSink>,
     tasks: OwnedTasks,
     materialization_delay: Duration,
+    batch_policy: BatchPolicy,
 }
 
 impl NativeDissemination {
@@ -94,6 +96,7 @@ impl NativeDissemination {
         sink: Arc<dyn NativeCommitSink>,
         task_group: shared_runtime_async::TaskGroup,
         materialization_delay: Duration,
+        batch_policy: BatchPolicy,
     ) -> Result<(Self, OwnedTasks)> {
         anyhow::ensure!(
             node_id < authors.len(),
@@ -117,6 +120,7 @@ impl NativeDissemination {
                         .ok()
                         .unwrap();
                     let dissemination::ProposalReceived { round, payload, .. } = *event;
+                    module_status.observe_round(round);
                     let block_author = module_authors.get(payload.author()).copied();
                     let module_sender = module_network.new_sender();
                     let manager = module_payload_manager.clone();
@@ -195,6 +199,7 @@ impl NativeDissemination {
                 sink,
                 tasks: tasks.clone(),
                 materialization_delay,
+                batch_policy,
             },
             tasks,
         ))
@@ -213,15 +218,26 @@ impl DisseminationLayer for NativeDissemination {
     ) -> types::Payload {
         let mut optqs = self.provider.get_params();
         if let Some(parameters) = optqs.as_mut() {
-            if let Some(excluded) = exclude_authors {
-                for index in excluded.iter_ones() {
-                    parameters.exclude_authors.insert(self.authors[index]);
+            match self.batch_policy {
+                BatchPolicy::Native => {
+                    if let Some(excluded) = exclude_authors {
+                        for index in excluded.iter_ones() {
+                            parameters.exclude_authors.insert(self.authors[index]);
+                        }
+                    }
+                }
+                BatchPolicy::WithoutAuthorExclusion => parameters.exclude_authors.clear(),
+                BatchPolicy::ProofsOnly => {
+                    parameters.exclude_authors.extend(self.authors.iter().copied());
                 }
             }
         }
         raptr::latency::record(|| raptr::latency::EventKind::ProposalPullStarted {
             round,
             minimum_batch_age_us: optqs.as_ref().map(|params| params.minimum_batch_age_usecs),
+            excluded_authors: self.authors.iter().enumerate()
+                .filter_map(|(i, a)| optqs.as_ref().filter(|p| p.exclude_authors.contains(a)).map(|_| i))
+                .collect(),
         });
         let payload = self
             .payload_client

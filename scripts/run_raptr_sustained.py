@@ -22,7 +22,8 @@ CASES = ('healthy', 'empty', 'silent-first-leader', 'missing-payload-recovery')
 
 
 def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_000,
-                useful_bytes=128, case='healthy', delta_ms=100, ingress_capacity=4096, addresses=None, transport=None, node_options=None):
+                useful_bytes=128, case='healthy', delta_ms=100, ingress_capacity=4096, addresses=None, transport=None, node_options=None,
+                batch_policy='native', rotating_omission=None):
     if nodes not in (4, 10, 50) or case not in CASES:
         raise ValueError('choose a supported committee and qualification case')
     contract.integer(duration_ms, 1, 60_000, 'measurement ms')
@@ -42,6 +43,20 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
     if spool > 16*1024**3:
         raise ValueError('requested preparation exceeds the per-origin spool envelope')
     from evaluation_parameters import transport as validate_transport, raptr_options
+    if batch_policy not in ('native', 'without_author_exclusion', 'proofs_only'):
+        raise ValueError('unknown Raptr batch selection policy')
+    if rotating_omission is not None:
+        if (not isinstance(rotating_omission, dict) or set(rotating_omission) !=
+                {'creators', 'first_round', 'last_round', 'rounds_per_turn'} or
+                addresses is not None or case != 'healthy' or nodes < 7):
+            raise ValueError('rotating batch omission requires local healthy validators and an explicit schedule')
+        creators = rotating_omission['creators']
+        if (not isinstance(creators, list) or any(type(i) is not int or not 0 <= i < nodes for i in creators)
+                or not 1 <= len(creators) <= (nodes - 1) // 3 or len(set(creators)) != len(creators)
+                or any(type(rotating_omission[k]) is not int or not 1 <= rotating_omission[k] < 2**63
+                       for k in ('first_round','last_round','rounds_per_turn'))
+                or rotating_omission['first_round'] > rotating_omission['last_round']):
+            raise ValueError('invalid rotating batch omission bounds')
     result = {'schema':2, 'epoch':1, 'run_id':secrets.token_hex(32),
             'key_directory':str(output/'private-keys'), 'addresses':list(addresses) if addresses is not None else native.unused_addresses(nodes),
             'output_directory':str(output/'replicas'), 'arm_path':str(output/'arm.json'),
@@ -55,6 +70,10 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
             'materialization_delay_ms':0,
             'payload_fault':{'node':0,'drop_initial_batch_messages':3} if case == 'missing-payload-recovery' else None}
     result['transport']=validate_transport(transport or {})
+    if batch_policy != 'native':
+        result['batch_policy'] = batch_policy
+    if rotating_omission is not None:
+        result['rotating_omission'] = rotating_omission
     for k,v in raptr_options(node_options or {}).items():
         result[k]=dict(result.get(k) or {},**v)
     return result
@@ -231,7 +250,7 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
             'comparison_eligible':False}
 
 
-def execute(binary, receipt, output, **settings):
+def execute(binary, receipt, output, *, source_root=native.ROOT, **settings):
     output = Path(output).resolve()
     config = make_config(output,**settings)
     nodes = len(config['addresses']); case = settings.get('case','healthy')
@@ -242,7 +261,7 @@ def execute(binary, receipt, output, **settings):
               'case':case,'correct_replicas':correct,'cleanup':[]}
     children=[]; pause=None
     try:
-        stamp, record['artifact'] = native.archive_build(binary,receipt,output/'artifact')
+        stamp, record['artifact'] = native.archive_build(binary,receipt,output/'artifact',source_root)
         executable = Path(record['artifact']['executable'])
         path = output/'config.json'; native.atomic_json(path,config)
         config_hash=native.sha256(path)
@@ -279,7 +298,7 @@ def execute(binary, receipt, output, **settings):
         if before!=bound_files(config,correct) or native.sha256(path)!=config_hash:
             raise ValueError('evidence changed across authentication and reduction')
         record['evidence']=before
-        native.validate_build(binary,stamp)
+        native.validate_build(binary,stamp,source_root)
         record['status']='completed'
     except BaseException as error:
         record.update(status='failed',error=f'{type(error).__name__}: {error}')
@@ -300,7 +319,11 @@ def main():
     tg=p.add_mutually_exclusive_group();tg.add_argument('--transport-config',type=Path);tg.add_argument('--transport-json',type=json.loads)
     ng=p.add_mutually_exclusive_group();ng.add_argument('--node-options',type=Path);ng.add_argument('--node-options-json',type=json.loads)
     p.add_argument('--binary',type=Path,required=True);p.add_argument('--build-receipt',type=Path,required=True)
+    p.add_argument('--source-root',type=Path,default=native.ROOT,
+                   help='Source tree validated against the build receipt at both ends of the run')
     p.add_argument('--output',type=Path,required=True);p.add_argument('--case',choices=CASES,default='healthy')
+    p.add_argument('--batch-policy', choices=('native','without_author_exclusion','proofs_only'), default='native')
+    p.add_argument('--rotating-omission', type=json.loads, help='Local fixed-fault-set broadcast omission schedule in JSON')
     p.add_argument('--nodes',type=int,choices=(4,10,50),default=4)
     p.add_argument('--rate',type=int,default=1000);p.add_argument('--duration-ms',type=int,default=60_000)
     p.add_argument('--drain-ms',type=int,default=15_000);p.add_argument('--useful-bytes',type=int,default=128)

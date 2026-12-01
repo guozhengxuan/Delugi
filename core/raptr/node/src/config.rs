@@ -51,6 +51,36 @@ pub struct PayloadFault {
     pub node: u32,
     pub drop_initial_batch_messages: u64,
 }
+
+/// Batch selection experiments on the native Raptr consensus core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchPolicy {
+    #[default]
+    Native,
+    WithoutAuthorExclusion,
+    ProofsOnly,
+}
+
+/// The faulty set is fixed. One member at a time restricts its first outgoing
+/// batch per locally observed round to itself and the next scheduled proposer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotatingOmission {
+    pub creators: Vec<usize>,
+    pub first_round: i64,
+    pub last_round: i64,
+    pub rounds_per_turn: i64,
+}
+impl RotatingOmission {
+    pub fn active_creator(&self, round: i64) -> Option<usize> {
+        if !(self.first_round..=self.last_round).contains(&round) {
+            return None;
+        }
+        let turn = ((round - self.first_round) / self.rounds_per_turn) as usize;
+        Some(self.creators[turn % self.creators.len()])
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -118,6 +148,10 @@ pub struct Config {
     pub materialization_delay_ms: u64,
     #[serde(default)]
     pub payload_fault: Option<PayloadFault>,
+    #[serde(default)]
+    pub batch_policy: BatchPolicy,
+    #[serde(default)]
+    pub rotating_omission: Option<RotatingOmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_trace: Option<LatencyTraceConfig>,
 }
@@ -126,6 +160,17 @@ impl Config {
         let config: Self = serde_json::from_slice(bytes)?;
         let n = config.addresses.len();
         let l = &config.limits;
+        if let Some(schedule) = &config.rotating_omission {
+            let distinct: BTreeSet<_> = schedule.creators.iter().copied().collect();
+            ensure!(
+                n >= 7 && !distinct.is_empty() && distinct.len() == schedule.creators.len()
+                    && distinct.len() <= (n - 1) / 3 && distinct.iter().all(|id| *id < n)
+                    && schedule.first_round >= 1 && schedule.first_round <= schedule.last_round
+                    && schedule.rounds_per_turn > 0 && config.payload_fault.is_none()
+                    && config.deployment_profile.is_none(),
+                "invalid local rotating omission schedule"
+            );
+        }
         if let Some(trace) = &config.latency_trace {
             ensure!(
                 (1..=1_000_000).contains(&trace.max_events),

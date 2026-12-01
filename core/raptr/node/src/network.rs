@@ -1,6 +1,7 @@
 //! Native consensus and QS messages over the common authenticated byte service.
 //! RPC correlation is transport metadata; every response retains native types.
 use anyhow::{anyhow, ensure, Result};
+use crate::config::RotatingOmission;
 use aptos_consensus_types::{
     common::Author,
     proof_of_store::{ProofOfStore, ProofOfStoreMsg, SignedBatchInfo, SignedBatchInfoMsg},
@@ -47,6 +48,12 @@ struct Pending {
     response: oneshot::Sender<BatchResponse>,
 }
 
+struct RotatingBroadcast {
+    schedule: RotatingOmission,
+    observed_round: i64,
+    last_restricted: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct NativeSender {
     shared: Sender,
@@ -58,6 +65,7 @@ pub struct NativeSender {
     next_rpc: Arc<AtomicU64>,
     rejected: Arc<AtomicU64>,
     payload_fault: fault::PayloadFault,
+    rotating: Option<Arc<Mutex<RotatingBroadcast>>>,
 }
 
 impl NativeSender {
@@ -90,7 +98,23 @@ impl NativeSender {
             next_rpc: Arc::new(AtomicU64::new(1)),
             rejected: Arc::new(AtomicU64::new(0)),
             payload_fault: fault::PayloadFault::default(),
+            rotating: None,
         })
+    }
+
+    pub fn configure_rotation(&mut self, schedule: RotatingOmission) {
+        self.rotating = Some(Arc::new(Mutex::new(RotatingBroadcast {
+            schedule,
+            observed_round: 0,
+            last_restricted: None,
+        })));
+    }
+
+    pub fn observe_round(&self, round: i64) {
+        if let Some(fault) = &self.rotating {
+            let mut fault = fault.lock().unwrap();
+            fault.observed_round = fault.observed_round.max(round);
+        }
     }
 
     pub fn rejected_messages(&self) -> u64 {
@@ -319,7 +343,32 @@ impl NetworkTransport for NativeSender {
             Err(error) => self.fail(error),
         }
     }
-    async fn broadcast_batch_msg(&self, batches: Vec<Batch>) {
+    async fn broadcast_batch_msg(&self, mut batches: Vec<Batch>) {
+        let restricted_round = self.rotating.as_ref().and_then(|fault| {
+            let mut fault = fault.lock().unwrap();
+            let round = fault.observed_round;
+            if !batches.is_empty() && fault.schedule.active_creator(round) == Some(self.own_id)
+                && fault.last_restricted != Some(round) {
+                fault.last_restricted = Some(round);
+                Some(round)
+            } else {
+                None
+            }
+        });
+        if let Some(round) = restricted_round {
+            let batch = batches.remove(0);
+            let mut recipients = vec![self.own_id, (round as usize + 1) % self.authors.len()];
+            recipients.dedup();
+            raptr::latency::record(|| raptr::latency::EventKind::RestrictedBroadcast {
+                round,
+                batch: raptr_qs::latency::key(batch.batch_info()),
+                recipients: recipients.clone(),
+            });
+            self.qs_or_fail(QsWire::Message(QsMessage::Batch(BatchMsg::new(vec![batch]))), recipients).await;
+            if batches.is_empty() {
+                return;
+            }
+        }
         self.qs_or_fail(
             QsWire::Message(QsMessage::Batch(BatchMsg::new(batches))),
             (0..self.authors.len()).collect(),

@@ -26,6 +26,12 @@ pub enum EventKind {
     ProposalPullStarted {
         round: i64,
         minimum_batch_age_us: Option<u64>,
+        excluded_authors: Vec<usize>,
+    },
+    RestrictedBroadcast {
+        round: i64,
+        batch: BatchKey,
+        recipients: Vec<usize>,
     },
     ProposalPayloadSelected {
         round: i64,
