@@ -1,0 +1,201 @@
+--- a/consensus/src/epoch_manager.rs
++++ b/consensus/src/epoch_manager.rs
+@@ -1300,6 +1300,27 @@
+                 rand_msg_rx,
+             )
+             .await
++        } else if std::env::var_os("DELUGI_EVAL_APTOS_PLUS").is_some() {
++            assert!(self.quorum_store_enabled);
++            assert!(!self.config.quorum_store.enable_opt_quorum_store);
++            assert!(!self.config.quorum_store.allow_batches_without_pos_in_proposal);
++            assert!(consensus_config.order_vote_enabled(), "Jolteon* requires order votes");
++            eprintln!("DELUGI_EVAL_APTOS_PLUS activated proof-only Jolteon* with order votes");
++            self.start_new_epoch_with_joltean(
++                loaded_consensus_key.clone(),
++                epoch_state,
++                consensus_config,
++                execution_config,
++                onchain_randomness_config,
++                jwk_consensus_config,
++                network_sender,
++                payload_client,
++                payload_manager,
++                rand_config,
++                fast_rand_config,
++                rand_msg_rx,
++            )
++            .await
+         } else {
+             self.start_new_epoch_with_raikou(
+                 loaded_consensus_key.clone(),
+--- a/aptos-node/src/lib.rs
++++ b/aptos-node/src/lib.rs
+@@ -958,6 +958,14 @@
+         read_config_bytes::<ConfigurationResource>(genesis_write_set),
+     );
+ 
++    if std::env::var_os("DELUGI_EVAL_APTOS_PLUS").is_some() {
++        use aptos_types::on_chain_config::OnChainConsensusConfig;
++        configs.insert(
++            StateKey::on_chain_config::<OnChainConsensusConfig>().unwrap(),
++            read_config_bytes::<OnChainConsensusConfig>(genesis_write_set),
++        );
++    }
++
+     let mut configs2 = HashMap::new();
+     let valset = read_config::<ValidatorSet>(genesis_write_set);
+     let valset = ValidatorSet {
+--- a/consensus/src/network.rs
++++ b/consensus/src/network.rs
+@@ -169,6 +169,25 @@
+     >,
+ }
+ 
++// The two fixed local-test producers alternate on verified proposal rounds.
++static ROTATING_QS: std::sync::Mutex<Option<(u64, Author, bool)>> = std::sync::Mutex::new(None);
++
++pub(crate) fn observe_local_rotating_round(round: u64, next_proposer: Author) {
++    let mut observed = ROTATING_QS.lock().unwrap();
++    if observed.as_ref().map_or(true, |(previous, _, _)| round > *previous) {
++        *observed = Some((round, next_proposer, false));
++    }
++}
++
++fn take_local_rotating_omission() -> Option<(u64, Author)> {
++    let index: u64 = std::env::var("DELUGI_EVAL_APTOS_ROTATING_INDEX").ok()?.parse().unwrap();
++    let mut observed = ROTATING_QS.lock().unwrap();
++    let (round, next_proposer, restricted) = observed.as_mut()?;
++    if *round == 0 || (*round - 1) % 2 != index || *restricted { return None; }
++    *restricted = true;
++    Some((*round, *next_proposer))
++}
++
+ #[async_trait::async_trait]
+ pub trait QuorumStoreSender: Send + Clone {
+     async fn request_batch(
+@@ -659,9 +678,29 @@
+         self.send_qs2(msg, recipients).await
+     }
+ 
+-    async fn broadcast_batch_msg(&mut self, batches: Vec<Batch>) {
++    async fn broadcast_batch_msg(&mut self, mut batches: Vec<Batch>) {
+         fail_point!("consensus::send::broadcast_batch", |_| ());
++        if !batches.is_empty() {
++            if let Some((round, next_proposer)) = take_local_rotating_omission() {
++                let batch = batches.remove(0);
++                let mut recipients = vec![self.author, next_proposer];
++                recipients.dedup();
++                eprintln!("DELUGI_EVAL_APTOS_PLUS rotating batch round={} recipients={} digest={}",
++                          round, recipients.len(), batch.batch_info().digest());
++                let restricted = ConsensusMsg::BatchMsg(Box::new(BatchMsg::new(vec![batch])));
++                self.send_qs(restricted, recipients).await;
++                if batches.is_empty() { return; }
++            }
++        }
+         let msg = ConsensusMsg::BatchMsg(Box::new(BatchMsg::new(batches)));
++        if std::env::var_os("DELUGI_EVAL_WITHHOLD_FIRST_BATCH").is_some() {
++            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++            if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
++                eprintln!("DELUGI_EVAL_APTOS_PLUS restricted initial QS message to its creator");
++                self.send_qs(msg, vec![self.author]).await;
++                return;
++            }
++        }
+         self.broadcast_qs(msg).await
+     }
+ 
+--- a/consensus/src/round_manager.rs
++++ b/consensus/src/round_manager.rs
+@@ -1147,6 +1147,10 @@
+     pub async fn process_verified_proposal(&mut self, proposal: Block) -> anyhow::Result<()> {
+         let proposal_round = proposal.round();
+         let vote = self.create_vote(proposal).await?;
++        if std::env::var_os("DELUGI_EVAL_APTOS_ROTATING_INDEX").is_some() {
++            crate::network::observe_local_rotating_round(
++                proposal_round, self.proposer_election.get_valid_proposer(proposal_round + 1));
++        }
+         self.round_state.record_vote(vote.clone());
+         let vote_msg = VoteMsg::new(vote.clone(), self.block_store.sync_info());
+ 
+--- a/consensus/src/block_storage/block_store.rs
++++ b/consensus/src/block_storage/block_store.rs
+@@ -306,6 +306,9 @@
+             .write()
+             .insert_ordered_cert(finality_proof_clone.clone());
+         update_counters_for_ordered_blocks(&blocks_to_commit);
++        if std::env::var_os("DELUGI_EVAL_APTOS_PLUS").is_some() {
++            observe_local_ordered_payloads(self.payload_manager.clone(), blocks_to_commit);
++        }
+ 
+         Ok(())
+     }
+@@ -543,6 +546,49 @@
+     }
+ }
+ 
++// The upstream consensus-only execution client immediately acknowledges the ordered block
++// path without resolving transactions. A local output worker consumes that same path in
++// FIFO order and uses the epoch's native Quorum Store payload manager and proof fetch.
++fn observe_local_ordered_payloads(manager: Arc<dyn TPayloadManager>, blocks: Vec<Arc<PipelinedBlock>>) {
++    type Work = (Arc<dyn TPayloadManager>, Vec<Arc<PipelinedBlock>>);
++    static QUEUE: std::sync::OnceLock<tokio::sync::mpsc::Sender<Work>> = std::sync::OnceLock::new();
++    let queue = QUEUE.get_or_init(|| {
++        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Work>(1024);
++        tokio::spawn(async move {
++            let mut previous = None;
++            let mut seen = std::collections::HashSet::new();
++            while let Some((manager, blocks)) = receiver.recv().await {
++                for block in blocks {
++                    if let Some(parent) = previous {
++                        assert_eq!(block.block().parent_id(), parent, "noncontiguous local ordered output");
++                    }
++                    previous = Some(block.id());
++                    let (txns, _) = manager.get_transactions(block.block(), None).await
++                        .expect("native certified payload resolution");
++                    let mut digests = vec![];
++                    for txn in txns {
++                        txn.verify_signature().expect("ordered transaction signature");
++                        let digest = aptos_crypto::HashValue::sha3_256_of(&bcs::to_bytes(&txn).unwrap());
++                        if seen.insert(digest) {
++                            digests.push(hex::encode(digest.as_ref()));
++                        }
++                    }
++                    if !digests.is_empty() {
++                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
++                        println!("DELUGI_EVAL_APTOS_APPEND {} {} {} {}", ts.as_micros(),
++                                 block.round(), block.id(), digests.join(","));
++                    }
++                    if let Some(payload) = block.payload() {
++                        manager.notify_commit(block.timestamp_usecs(), vec![payload.clone()]);
++                    }
++                }
++            }
++        });
++        sender
++    });
++    assert!(queue.try_send((manager, blocks)).is_ok(), "local ordered output queue unavailable");
++}
++
+ impl BlockReader for BlockStore {
+     fn block_exists(&self, block_id: HashValue) -> bool {
+         self.inner.read().block_exists(&block_id)
+--- a/consensus/src/payload_manager/quorum_store_payload_manager.rs
++++ b/consensus/src/payload_manager/quorum_store_payload_manager.rs
+@@ -655,6 +655,17 @@
+         //     consensus_publisher.publish_message(message);
+         // }
+ 
++        // In this pin only the Raikou arm populates the separate txns vector.
++        // For a certified-only local observer, return the actual native reconstructed payload.
++        if std::env::var_os("DELUGI_EVAL_APTOS_PLUS").is_some() {
++            let certified_only = match &transaction_payload {
++                BlockTransactionPayload::InQuorumStore(_) | BlockTransactionPayload::InQuorumStoreWithLimit(_) => true,
++                BlockTransactionPayload::QuorumStoreInlineHybrid(_, inline) => inline.is_empty(),
++                _ => false,
++            };
++            assert!(certified_only, "unexpected non-certified Aptos+ block payload");
++            return Ok((transaction_payload.transactions(), transaction_payload.limit()));
++        }
+         Ok((txns, transaction_payload.limit()))
+     }
+ }
