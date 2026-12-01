@@ -24,7 +24,7 @@ fn compact_evidence_covers_long_unresolved_gaps() {
     )
     .unwrap();
     let mut previous_sizes = None;
-    for gap in [1_u64, 8, 32] {
+    for gap in [1_u64, 8, 32, 52] {
         let horizon = 3 + gap;
         let round = horizon + 3;
         // Postpone network copies of full proposals in the gap. All other packets

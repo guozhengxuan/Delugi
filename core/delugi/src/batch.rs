@@ -408,16 +408,11 @@ impl BatchStore {
         if a == b {
             return true;
         }
-        let Some(branch) = self.matching_branch(a, b) else {
-            return false;
-        };
-        (a.height + 1..=b.height).all(|h| {
-            branch
-                .state
-                .digest_at(h)
-                .map(|d| self.records.contains_key(&(a.producer, d)))
-                .unwrap_or(false)
-        })
+        // The store never evicts records. extend_buffered indexes each link after
+        // its record is written, and accept_data installs a branch only after
+        // every record in the suffix is written. matching_branch also enforces
+        // the custody anchor, so an imported boundary cannot vouch for older data.
+        self.matching_branch(a, b).is_some()
     }
     pub fn proof(&self, a: &Checkpoint, b: &Checkpoint) -> Result<PrefixProof, String> {
         self.check_endpoint(a)?;

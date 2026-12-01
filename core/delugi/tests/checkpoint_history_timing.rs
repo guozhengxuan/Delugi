@@ -112,3 +112,57 @@ fn checkpoint_history_timing() {
             obs_ns[199], obs_ns[379], wa_ns[199], wa_ns[379], wire::hash(&(&pool, &expected)));
     }
 }
+
+#[test]
+#[ignore = "local release timing with a lagging certified base"]
+fn long_custody_suffix() {
+    let keys: Vec<_> = (0..4).map(fixture_key).collect();
+    let committee = Committee::new([72; 32], keys.iter().map(|key| key.public).collect()).unwrap();
+    let config = AvailabilityConfig::new(committee.clone(), 64).unwrap();
+    let mut store = BatchStore::new(committee, 64).unwrap();
+    let mut previous = 0;
+    for height in [16_u64, 128, 1024] {
+        for h in previous + 1..=height {
+            for (id, key) in keys.iter().enumerate() {
+                store
+                    .produce(key, id as u32, h.to_le_bytes().to_vec())
+                    .unwrap();
+            }
+        }
+        previous = height;
+        let base = certified_base(&config, &store, 1, &keys);
+        let pool: Vec<_> = (0..3)
+            .map(|id| {
+                config
+                    .observe(&base, &mut store, &keys[id], id as u32)
+                    .unwrap()
+            })
+            .collect();
+        let expected = config.build_all_current(&base, &pool, &store).unwrap();
+        assert!(config.q(base.opportunity, &expected.0, &expected.1));
+        let x = config.decode_descriptor(&expected.0).unwrap();
+        assert!(x.targets.iter().all(|cp| cp.height == height));
+        let mut samples = Vec::new();
+        for rep in 0..70 {
+            let t = Instant::now();
+            let observation = config.observe(&base, &mut store, &keys[0], 0).unwrap();
+            let obs = t.elapsed();
+            let t = Instant::now();
+            let input = config.build_all_current(&base, &pool, &store).unwrap();
+            let wa = t.elapsed();
+            assert_eq!(observation, pool[0]);
+            assert_eq!(input, expected);
+            if rep >= 10 {
+                samples.push((obs.as_nanos(), wa.as_nanos()));
+            }
+        }
+        samples.sort_by_key(|s| s.0);
+        let obs = samples[29].0;
+        samples.sort_by_key(|s| s.1);
+        println!(
+            "{}",
+            serde_json::json!({"height":height, "base":1, "samples":samples.len(),
+            "obs_median_ns":obs, "wa_median_ns":samples[29].1, "digest":wire::hash(&(&pool,&expected))})
+        );
+    }
+}
