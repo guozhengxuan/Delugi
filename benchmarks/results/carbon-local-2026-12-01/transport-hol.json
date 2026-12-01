@@ -1,0 +1,274 @@
+{
+  "cross_frame_dependency": {
+    "batch_then_report_signed_height": 1,
+    "report_then_batch_signed_height": 0
+  },
+  "scheduler_chunk_bytes": 4096,
+  "shared_rate_Bps": 2500000,
+  "trials": [
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 292,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 0,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 282,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 0,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 25471,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 0,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 312,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 0,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 106618,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 0,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 482,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 0,
+      "split": true
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 420124,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 0,
+      "split": false
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 1255,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 0,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 6243,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 1,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 297,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 1,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 289,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 1,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 25439,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 1,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 241,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 1,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 104482,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 1,
+      "split": false
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 299,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 1,
+      "split": true
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 420055,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 1,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 288,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 2,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 69,
+      "bulk_tcp_bytes": 501,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 288,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 0,
+      "repeat": 2,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 25496,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 2,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 65536,
+      "bulk_tcp_bytes": 65968,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 292,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 61872,
+      "repeat": 2,
+      "split": true
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 105954,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 2,
+      "split": false
+    },
+    {
+      "batch_count": 1,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 262576,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 313,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 258480,
+      "repeat": 2,
+      "split": true
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": false,
+      "control_ready_to_verified_mailbox_us": 419330,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 2,
+      "split": false
+    },
+    {
+      "batch_count": 4,
+      "batch_payload_bytes": 262144,
+      "bulk_tcp_bytes": 1050304,
+      "control_preceded_last_bulk": true,
+      "control_ready_to_verified_mailbox_us": 316,
+      "control_tcp_bytes": 361,
+      "remaining_bulk_bytes_when_control_ready": 1046208,
+      "repeat": 2,
+      "split": true
+    }
+  ]
+}

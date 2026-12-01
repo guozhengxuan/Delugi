@@ -41,3 +41,5 @@ cargo test --release --locked --offline -p delugi-core --test checkpoint_history
 ```
 
 The timing control uses revision `7580921` with the same timing fixture copied into its test directory.
+
+After the index change the release phase-and-topology fixture reproduced the previously retained report byte for byte for 4,160 batches (SHA-256 `590b64272115857e8677d362d4a4795157c7c26b285798ca1410a3c5672474f9`).

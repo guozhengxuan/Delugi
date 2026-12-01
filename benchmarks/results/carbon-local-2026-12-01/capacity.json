@@ -1,0 +1,482 @@
+[
+  {
+    "nodes": 16,
+    "offered_tps": 40,
+    "measurement_s": 10,
+    "warmup_s": 2,
+    "drain_s": 8,
+    "native_status": "passed",
+    "native_result_sha256": "a2d89bd820cec57f78e64677abd5a4ce0484fb9aaa0d6a347b1f59484ce103b5",
+    "binary_sha256": "1e99b6747c1095cc6e2be8d345e06884a4d2b3b4a2330ab60a2a46e50c829c33",
+    "error": null,
+    "cleanup_errors": null,
+    "scheduled": 400,
+    "admitted": 400,
+    "completed": 400,
+    "rejected": 0,
+    "unfinished": 0,
+    "window": {
+      "completion_count": 373,
+      "admission_count": 400,
+      "admission_tps": 40.0,
+      "unique_completion_tps": 37.29999999999999,
+      "pending_at_start": 8,
+      "pending_at_end": 35,
+      "carried_in_completion_count": 8
+    },
+    "subwindows": [
+      {
+        "interval": 0,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 38,
+        "rejected": 0
+      },
+      {
+        "interval": 1,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 42,
+        "rejected": 0
+      },
+      {
+        "interval": 2,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 39,
+        "rejected": 0
+      },
+      {
+        "interval": 3,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 34,
+        "rejected": 0
+      },
+      {
+        "interval": 4,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 43,
+        "rejected": 0
+      },
+      {
+        "interval": 5,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 37,
+        "rejected": 0
+      },
+      {
+        "interval": 6,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 47,
+        "rejected": 0
+      },
+      {
+        "interval": 7,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 38,
+        "rejected": 0
+      },
+      {
+        "interval": 8,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 38,
+        "rejected": 0
+      },
+      {
+        "interval": 9,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 17,
+        "rejected": 0
+      }
+    ],
+    "admission_to_output": {
+      "population": 400,
+      "completed": 400,
+      "unfinished": 0,
+      "p50": {
+        "value_ms": 281.705,
+        "lower_bound_ms": 281.705,
+        "status": "observed"
+      },
+      "p95": {
+        "value_ms": 660.897,
+        "lower_bound_ms": 660.897,
+        "status": "observed"
+      },
+      "p99": {
+        "value_ms": 884.92,
+        "lower_bound_ms": 884.92,
+        "status": "observed"
+      }
+    },
+    "mean_completed_latency_ms": 326.2496325,
+    "replica_written_bytes": 572854611,
+    "prefixes_verified": true,
+    "cohort_authentication": true,
+    "all_correct_completed": 480,
+    "correct_committee_observers": 16,
+    "per_origin_window_ms": [
+      9982.08,
+      10050.87,
+      9978.19,
+      10000.51,
+      9993.29,
+      9985.35,
+      9995.24,
+      9978.68,
+      9987.21,
+      10017.48,
+      9985.25,
+      10017.29,
+      10003.81,
+      9999.25,
+      9994.25,
+      9977.28
+    ],
+    "mean_counted_window_s": 9.9966276875,
+    "host_measurement_samples": 5,
+    "sampled_mean_validator_cpu_pct": 558.3399999999999,
+    "sampled_mean_other_cpu_pct": 519.78,
+    "sampled_mean_compiler_cpu_pct": 0.0,
+    "sampled_mean_other_benchmark_cpu_pct": 5.34,
+    "sampled_max_validator_rss_bytes": 808517632,
+    "user_cpu_us": 49216165,
+    "system_cpu_us": 9700016,
+    "validator_cpu_seconds": 58.916181
+  },
+  {
+    "nodes": 16,
+    "offered_tps": 400,
+    "measurement_s": 10,
+    "warmup_s": 2,
+    "drain_s": 8,
+    "native_status": "passed",
+    "native_result_sha256": "809fa767b0ecb26a64c50282a259a07eac80e7ed8a588908ae2ab261c91eb865",
+    "binary_sha256": "1e99b6747c1095cc6e2be8d345e06884a4d2b3b4a2330ab60a2a46e50c829c33",
+    "error": null,
+    "cleanup_errors": null,
+    "scheduled": 4000,
+    "admitted": 4000,
+    "completed": 4000,
+    "rejected": 0,
+    "unfinished": 0,
+    "window": {
+      "completion_count": 4016,
+      "admission_count": 4000,
+      "admission_tps": 400.0,
+      "unique_completion_tps": 401.6000000000001,
+      "pending_at_start": 143,
+      "pending_at_end": 127,
+      "carried_in_completion_count": 143
+    },
+    "subwindows": [
+      {
+        "interval": 0,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 419,
+        "rejected": 0
+      },
+      {
+        "interval": 1,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 377,
+        "rejected": 0
+      },
+      {
+        "interval": 2,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 400,
+        "rejected": 0
+      },
+      {
+        "interval": 3,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 420,
+        "rejected": 0
+      },
+      {
+        "interval": 4,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 415,
+        "rejected": 0
+      },
+      {
+        "interval": 5,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 301,
+        "rejected": 0
+      },
+      {
+        "interval": 6,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 444,
+        "rejected": 0
+      },
+      {
+        "interval": 7,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 454,
+        "rejected": 0
+      },
+      {
+        "interval": 8,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 388,
+        "rejected": 0
+      },
+      {
+        "interval": 9,
+        "scheduled": 400,
+        "admitted": 400,
+        "completed": 398,
+        "rejected": 0
+      }
+    ],
+    "admission_to_output": {
+      "population": 4000,
+      "completed": 4000,
+      "unfinished": 0,
+      "p50": {
+        "value_ms": 316.649,
+        "lower_bound_ms": 316.649,
+        "status": "observed"
+      },
+      "p95": {
+        "value_ms": 525.911,
+        "lower_bound_ms": 525.911,
+        "status": "observed"
+      },
+      "p99": {
+        "value_ms": 649.832,
+        "lower_bound_ms": 649.832,
+        "status": "observed"
+      }
+    },
+    "mean_completed_latency_ms": 333.870787,
+    "replica_written_bytes": 598921278,
+    "prefixes_verified": true,
+    "cohort_authentication": true,
+    "all_correct_completed": 4800,
+    "correct_committee_observers": 16,
+    "per_origin_window_ms": [
+      10006.04,
+      10020.06,
+      9974.11,
+      10060.1,
+      10000.54,
+      9997.37,
+      10059.01,
+      9999.02,
+      10000.11,
+      9998.21,
+      9971.21,
+      10052.69,
+      9974.3,
+      10000.48,
+      10000.86,
+      9965.6
+    ],
+    "mean_counted_window_s": 10.004983125,
+    "host_measurement_samples": 5,
+    "sampled_mean_validator_cpu_pct": 498.3,
+    "sampled_mean_other_cpu_pct": 535.1200000000001,
+    "sampled_mean_compiler_cpu_pct": 0.0,
+    "sampled_mean_other_benchmark_cpu_pct": 6.12,
+    "sampled_max_validator_rss_bytes": 1177780224,
+    "user_cpu_us": 49192801,
+    "system_cpu_us": 9267954,
+    "validator_cpu_seconds": 58.460755
+  },
+  {
+    "nodes": 40,
+    "offered_tps": 40,
+    "measurement_s": 10.0,
+    "warmup_s": 2.0,
+    "drain_s": 8.0,
+    "native_status": "passed",
+    "native_result_sha256": "fc68a5559cd2aaebdae509b176642a19ab6c782375322fe8b7516131222a46eb",
+    "binary_sha256": "1e99b6747c1095cc6e2be8d345e06884a4d2b3b4a2330ab60a2a46e50c829c33",
+    "error": null,
+    "cleanup_errors": null,
+    "scheduled": 400,
+    "admitted": 400,
+    "completed": 400,
+    "rejected": 0,
+    "unfinished": 0,
+    "window": {
+      "completion_count": 341,
+      "admission_count": 400,
+      "admission_tps": 40.0,
+      "unique_completion_tps": 34.099999999999994,
+      "pending_at_start": 80,
+      "pending_at_end": 139,
+      "carried_in_completion_count": 80
+    },
+    "subwindows": [
+      {
+        "interval": 0,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 0,
+        "rejected": 0
+      },
+      {
+        "interval": 1,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 44,
+        "rejected": 0
+      },
+      {
+        "interval": 2,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 23,
+        "rejected": 0
+      },
+      {
+        "interval": 3,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 9,
+        "rejected": 0
+      },
+      {
+        "interval": 4,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 66,
+        "rejected": 0
+      },
+      {
+        "interval": 5,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 5,
+        "rejected": 0
+      },
+      {
+        "interval": 6,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 80,
+        "rejected": 0
+      },
+      {
+        "interval": 7,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 8,
+        "rejected": 0
+      },
+      {
+        "interval": 8,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 73,
+        "rejected": 0
+      },
+      {
+        "interval": 9,
+        "scheduled": 40,
+        "admitted": 40,
+        "completed": 33,
+        "rejected": 0
+      }
+    ],
+    "admission_to_output": {
+      "population": 400,
+      "completed": 400,
+      "unfinished": 0,
+      "p50": {
+        "value_ms": 3749.489,
+        "lower_bound_ms": 3749.489,
+        "status": "observed"
+      },
+      "p95": {
+        "value_ms": 4805.483,
+        "lower_bound_ms": 4805.483,
+        "status": "observed"
+      },
+      "p99": {
+        "value_ms": 5216.046,
+        "lower_bound_ms": 5216.046,
+        "status": "observed"
+      }
+    },
+    "mean_completed_latency_ms": 3802.7926775,
+    "replica_written_bytes": 584074596,
+    "prefixes_verified": true,
+    "cohort_authentication": true,
+    "all_correct_completed": 480,
+    "correct_committee_observers": 40,
+    "per_origin_window_ms": [
+      10096.89,
+      10007.02,
+      10299.32,
+      10107.4,
+      10113.69,
+      9913.26,
+      10028.18,
+      9893.92,
+      9988.03,
+      10001.44,
+      10024.82,
+      9999.34,
+      10004.25,
+      10047.97,
+      10087.0,
+      10089.76,
+      10085.59,
+      10089.19,
+      10482.56,
+      10682.3,
+      10490.44,
+      9978.8,
+      10009.02,
+      10008.69,
+      10008.53,
+      10008.93,
+      9921.13,
+      9973.02,
+      9997.45,
+      9961.55,
+      10004.07,
+      10008.89,
+      10038.24,
+      10004.96,
+      9977.05,
+      9951.76,
+      9896.19,
+      9943.26,
+      9946.2,
+      10053.36
+    ],
+    "mean_counted_window_s": 10.055587,
+    "host_measurement_samples": 5,
+    "sampled_mean_validator_cpu_pct": 305.13999999999993,
+    "sampled_mean_other_cpu_pct": 479.22000000000014,
+    "sampled_mean_compiler_cpu_pct": 0.0,
+    "sampled_mean_other_benchmark_cpu_pct": 168.28,
+    "sampled_max_validator_rss_bytes": 1605353472,
+    "user_cpu_us": 43774358,
+    "system_cpu_us": 14710330,
+    "validator_cpu_seconds": 58.484688
+  }
+]

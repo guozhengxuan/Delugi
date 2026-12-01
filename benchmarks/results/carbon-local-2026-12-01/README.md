@@ -1,5 +1,20 @@
 # Local evaluation of Delugi
 
+The design review with Gemini Carbon led to three checks that change how we interpret the results. We used identical frozen evidence to test prefix selection, tracked the original signed proposal separately from the underlying transactions under faults, and joined the batch, proposal, certificate, delivery and materialization events by identity. The protocols show advantages at different stages.
+
+| Question | Local result | Evidence |
+|---|---|---|
+| Can a lagging observer still help advance a prefix? | Across three jitter seeds Delugi advanced 101/104 producer coordinates, against 10/104 when signers had to agree on the exact endpoint. All runs eventually delivered the same 480 batches. | [Prefix experiment](prefix-ablation.md) |
+| Does a missing batch delay direct commit? | Delaying six original transmissions left all 384 Delugi leader/recipient direct commits at 30 ms. In Mysticeti-C 26/768 decisions slowed, by at most 30 ms. Its p99 stayed at 70 ms. | [Paired omission](sparse-omission.md) |
+| Does a split predecessor invalidate the next honest proposal? | With five equivocators among 16 validators, Delugi directly certified 11/11 original honest proposals. Commit Moonshot certified 6/11 originals and recovered all 11 payloads. Delugi's ordered release averaged 11.25 s under this placement. | [Regional split-leader comparison](moonshot.md) |
+| Does the healthy timing bound survive larger committees? | At 16 and 40 validators on uniform 10 ms links, spacing was 10 ms, entry to input 20 ms, and proposal to last direct commit 30 ms. With heterogeneous links the immediate-REPORT policy met the entry bound in all eight tested rounds. The default scheduling policy exceeded it in two. | [Schedules and timing boundaries](prefix-ablation.md) |
+| How much work did the larger committees complete on this host? | At 16 validators the highest measured point admitted and drained all 4,000 transactions offered at 400 tx/s. At 40 validators all 400 offered at 40 tx/s drained. These three timed cells leave the saturation rate open. | [Wall-clock load and backlog](capacity.md) |
+| Did local custody or waiting for history cause the recorded WAN delay? | Replaying the same signed observations at proposal readiness improved 0/1,368 targets. A retained-index optimization reduced measured construction CPU time on long histories. | [Proposal replay and CPU measurements](proposal-ready.md) |
+| Do fewer availability signatures save overall bytes? | In a matched four-process workload Delugi amortized 2,248 OBS over 2,627 materialized batches. Its measured stream traffic was 72.90 MB to native Autobahn's 54.87 MB. | [Native signature and traffic accounting](process-costs.md) |
+| Did bulk frames stall healthy WAN control traffic? | Across 909 in-window REPORT/OBS round trips, the largest excess over the path's reference RTT was 3.98 ms. A queued 256 KiB batch on a 20 Mbit/s local link did delay a PROG by about 106 ms. Allowing REPORT to overtake BATCH can change the signed observation. | [Socket experiment and archived packet sizes](transport-hol.md) |
+
+![Paired prefix, missing-data and split-leader measurements.](paired-faults.png)
+
 ## What the four-region trace can explain
 
 Replaying the November 18 healthy traces reproduced both published JSON summaries and all 31,194 paired remote message legs. The healthy and silent trials also reproduced the original end-to-end means and stage coverage for all 12,000 transactions. Silent-leader means were 4,133.65 ms for Delugi and 3,042.70 ms for Raptr, with the silent validator in different regions. This is a repeat of the analysis on the same observations. [Original four-region run and clock calibration](../delta-wan-2026-11-18/README.md)
