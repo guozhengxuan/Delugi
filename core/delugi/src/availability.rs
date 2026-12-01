@@ -223,6 +223,9 @@ pub struct AvailabilityConfig {
     base_certificate_budget: usize,
     #[cfg(test)]
     base_verification_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Experimental constructor filter. Only advancing targets require exact endpoints.
+    #[cfg(test)]
+    horizontal_exact: bool,
 }
 
 impl AvailabilityConfig {
@@ -240,6 +243,8 @@ impl AvailabilityConfig {
             base_certificate_budget,
             #[cfg(test)]
             base_verification_calls: Default::default(),
+            #[cfg(test)]
+            horizontal_exact: false,
         })
     }
 
@@ -789,6 +794,10 @@ impl AvailabilityConfig {
             let mut usable = Vec::new();
             for (index, observation) in pool.iter().enumerate() {
                 let source_cp = &observation.body.coordinates[k].checkpoint;
+                #[cfg(test)]
+                if self.horizontal_exact && source_cp != &target {
+                    continue;
+                }
                 if !store.holds(a, source_cp) {
                     metrics.source_suffix_unavailable += 1;
                     continue;
@@ -1021,6 +1030,10 @@ fn sort_checkpoints(checkpoints: &mut Vec<Checkpoint>) {
     checkpoints.sort_by(checkpoint_order);
     checkpoints.dedup();
 }
+
+#[cfg(test)]
+#[path = "../tests/support/prefix_ablation.rs"]
+mod prefix_ablation;
 
 #[cfg(test)]
 mod tests {

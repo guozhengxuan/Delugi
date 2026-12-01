@@ -1,0 +1,414 @@
+{
+  "regional": {
+    "links": [
+      [
+        1000,
+        79500,
+        91000,
+        32200
+      ],
+      [
+        79500,
+        1000,
+        6975,
+        97250
+      ],
+      [
+        91000,
+        6975,
+        1000,
+        111000
+      ],
+      [
+        32200,
+        97250,
+        111000,
+        1000
+      ]
+    ],
+    "regions": [
+      "Singapore",
+      "Frankfurt",
+      "London",
+      "Seoul"
+    ],
+    "mapping": "validator_id % 4",
+    "faults": [
+      0,
+      3,
+      6,
+      9,
+      12
+    ],
+    "bound": 555000
+  },
+  "cases": {
+    "healthy": {
+      "honest_proposer_views": 16,
+      "delugi_originals_committed": 16,
+      "moonshot_originals_committed": 16,
+      "delugi_unique_honest_values_delivered": 16,
+      "moonshot_unique_honest_values_committed": 16,
+      "mean_ms": {
+        "delugi_first_send_to_last_direct": 261.609375,
+        "delugi_first_send_to_last_delivery": 261.609375,
+        "moonshot_first_send_to_same_payload_last_commit": 276.15,
+        "moonshot_winning_send_to_last_commit": 276.15
+      },
+      "per_view_microseconds": [
+        {
+          "view": 1,
+          "leader": 0,
+          "delugi_first_send": 0,
+          "delugi_last_direct": 256250,
+          "delugi_last_delivery": 256250,
+          "moonshot_first_send": 0,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 0,
+          "moonshot_last_commit": 245475
+        },
+        {
+          "view": 2,
+          "leader": 1,
+          "delugi_first_send": 79500,
+          "delugi_last_direct": 335750,
+          "delugi_last_delivery": 335750,
+          "moonshot_first_send": 79500,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 79500,
+          "moonshot_last_commit": 335750
+        },
+        {
+          "view": 3,
+          "leader": 2,
+          "delugi_first_send": 170500,
+          "delugi_last_direct": 438250,
+          "delugi_last_delivery": 438250,
+          "moonshot_first_send": 92000,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 92000,
+          "moonshot_last_commit": 404475
+        },
+        {
+          "view": 4,
+          "leader": 3,
+          "delugi_first_send": 256250,
+          "delugi_last_direct": 524000,
+          "delugi_last_delivery": 524000,
+          "moonshot_first_send": 203000,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 203000,
+          "moonshot_last_commit": 494750
+        },
+        {
+          "view": 5,
+          "leader": 4,
+          "delugi_first_send": 318000,
+          "delugi_last_direct": 574250,
+          "delugi_last_delivery": 574250,
+          "moonshot_first_send": 318000,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 318000,
+          "moonshot_last_commit": 563475
+        },
+        {
+          "view": 6,
+          "leader": 5,
+          "delugi_first_send": 397500,
+          "delugi_last_direct": 653750,
+          "delugi_last_delivery": 653750,
+          "moonshot_first_send": 397500,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 397500,
+          "moonshot_last_commit": 653750
+        },
+        {
+          "view": 7,
+          "leader": 6,
+          "delugi_first_send": 524000,
+          "delugi_last_direct": 791750,
+          "delugi_last_delivery": 791750,
+          "moonshot_first_send": 466225,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 466225,
+          "moonshot_last_commit": 733975
+        },
+        {
+          "view": 8,
+          "leader": 7,
+          "delugi_first_send": 574250,
+          "delugi_last_direct": 842000,
+          "delugi_last_delivery": 842000,
+          "moonshot_first_send": 577225,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 577225,
+          "moonshot_last_commit": 840450
+        },
+        {
+          "view": 9,
+          "leader": 8,
+          "delugi_first_send": 636000,
+          "delugi_last_direct": 892250,
+          "delugi_last_delivery": 892250,
+          "moonshot_first_send": 636000,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 636000,
+          "moonshot_last_commit": 930725
+        },
+        {
+          "view": 10,
+          "leader": 9,
+          "delugi_first_send": 738500,
+          "delugi_last_direct": 994750,
+          "delugi_last_delivery": 994750,
+          "moonshot_first_send": 715500,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 715500,
+          "moonshot_last_commit": 1003975
+        },
+        {
+          "view": 11,
+          "leader": 10,
+          "delugi_first_send": 842000,
+          "delugi_last_direct": 1109750,
+          "delugi_last_delivery": 1109750,
+          "moonshot_first_send": 840450,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 840450,
+          "moonshot_last_commit": 1108200
+        },
+        {
+          "view": 12,
+          "leader": 11,
+          "delugi_first_send": 892250,
+          "delugi_last_direct": 1160000,
+          "delugi_last_delivery": 1160000,
+          "moonshot_first_send": 951450,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 951450,
+          "moonshot_last_commit": 1214675
+        },
+        {
+          "view": 13,
+          "leader": 12,
+          "delugi_first_send": 977000,
+          "delugi_last_direct": 1227000,
+          "delugi_last_delivery": 1227000,
+          "moonshot_first_send": 983650,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 983650,
+          "moonshot_last_commit": 1304950
+        },
+        {
+          "view": 14,
+          "leader": 13,
+          "delugi_first_send": 1056500,
+          "delugi_last_direct": 1312750,
+          "delugi_last_delivery": 1312750,
+          "moonshot_first_send": 1069425,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 1069425,
+          "moonshot_last_commit": 1378200
+        },
+        {
+          "view": 15,
+          "leader": 14,
+          "delugi_first_send": 1160000,
+          "delugi_last_direct": 1427750,
+          "delugi_last_delivery": 1427750,
+          "moonshot_first_send": 1214675,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 1214675,
+          "moonshot_last_commit": 1482425
+        },
+        {
+          "view": 16,
+          "leader": 15,
+          "delugi_first_send": 1210250,
+          "delugi_last_direct": 1478000,
+          "delugi_last_delivery": 1478000,
+          "moonshot_first_send": 1325675,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 1325675,
+          "moonshot_last_commit": 1593425
+        }
+      ]
+    },
+    "five-split-leaders": {
+      "honest_proposer_views": 11,
+      "delugi_originals_committed": 11,
+      "moonshot_originals_committed": 6,
+      "delugi_unique_honest_values_delivered": 11,
+      "moonshot_unique_honest_values_committed": 11,
+      "mean_ms": {
+        "delugi_first_send_to_last_direct": 328.1136363636364,
+        "delugi_first_send_to_last_delivery": 11248.659090909092,
+        "moonshot_first_send_to_same_payload_last_commit": 1116.8886363636366,
+        "moonshot_winning_send_to_last_commit": 353.50454545454545
+      },
+      "per_view_microseconds": [
+        {
+          "view": 1,
+          "leader": 0,
+          "split_vote_counts": [
+            5,
+            6
+          ]
+        },
+        {
+          "view": 2,
+          "leader": 1,
+          "delugi_first_send": 97250,
+          "delugi_last_direct": 444000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 79500,
+          "moonshot_replaced": true,
+          "moonshot_winning_send": 1762250,
+          "moonshot_last_commit": 2074725
+        },
+        {
+          "view": 3,
+          "leader": 2,
+          "delugi_first_send": 222000,
+          "delugi_last_direct": 555000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 1769225,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 1769225,
+          "moonshot_last_commit": 2185725
+        },
+        {
+          "view": 4,
+          "leader": 3,
+          "split_vote_counts": [
+            5,
+            6
+          ]
+        },
+        {
+          "view": 5,
+          "leader": 4,
+          "delugi_first_send": 4198000,
+          "delugi_last_direct": 4511000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 2106925,
+          "moonshot_replaced": true,
+          "moonshot_winning_send": 3771925,
+          "moonshot_last_commit": 4078150
+        },
+        {
+          "view": 6,
+          "leader": 5,
+          "delugi_first_send": 4204250,
+          "delugi_last_direct": 4523500,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 3851425,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 3851425,
+          "moonshot_last_commit": 4189150
+        },
+        {
+          "view": 7,
+          "leader": 6,
+          "split_vote_counts": [
+            5,
+            6
+          ]
+        },
+        {
+          "view": 8,
+          "leader": 7,
+          "delugi_first_send": 8214000,
+          "delugi_last_direct": 8547000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 4189150,
+          "moonshot_replaced": true,
+          "moonshot_winning_send": 5854150,
+          "moonshot_last_commit": 6173600
+        },
+        {
+          "view": 9,
+          "leader": 8,
+          "delugi_first_send": 8194000,
+          "delugi_last_direct": 8507000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 5886350,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 5886350,
+          "moonshot_last_commit": 6284600
+        },
+        {
+          "view": 10,
+          "leader": 9,
+          "split_vote_counts": [
+            5,
+            6
+          ]
+        },
+        {
+          "view": 11,
+          "leader": 10,
+          "delugi_first_send": 12210000,
+          "delugi_last_direct": 12543000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 6173600,
+          "moonshot_replaced": true,
+          "moonshot_winning_send": 7857575,
+          "moonshot_last_commit": 8183800
+        },
+        {
+          "view": 12,
+          "leader": 11,
+          "delugi_first_send": 12210000,
+          "delugi_last_direct": 12543000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 7968575,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 7968575,
+          "moonshot_last_commit": 8294800
+        },
+        {
+          "view": 13,
+          "leader": 12,
+          "split_vote_counts": [
+            5,
+            6
+          ]
+        },
+        {
+          "view": 14,
+          "leader": 13,
+          "delugi_first_send": 16192250,
+          "delugi_last_direct": 16511500,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 8245550,
+          "moonshot_replaced": true,
+          "moonshot_winning_send": 9946050,
+          "moonshot_last_commit": 10258525
+        },
+        {
+          "view": 15,
+          "leader": 14,
+          "delugi_first_send": 16206000,
+          "delugi_last_direct": 16539000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 9953025,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 9953025,
+          "moonshot_last_commit": 10369525
+        },
+        {
+          "view": 16,
+          "leader": 15,
+          "delugi_first_send": 20202000,
+          "delugi_last_direct": 20535000,
+          "delugi_last_delivery": 20535000,
+          "moonshot_first_send": 10064025,
+          "moonshot_replaced": false,
+          "moonshot_winning_send": 10064025,
+          "moonshot_last_commit": 10480525
+        }
+      ]
+    }
+  }
+}

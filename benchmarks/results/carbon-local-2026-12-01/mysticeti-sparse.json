@@ -1,0 +1,70 @@
+{
+  "upstream_commit": "96fd83154bb5e168def9a81ee8f3e90e94e46a2e",
+  "nodes": 16,
+  "rounds": 24,
+  "delay_ms": 10,
+  "wake_ms": 50,
+  "repair_round_trip_ms": 20,
+  "runs": {
+    "healthy": {
+      "leader_receiver_pairs": 768,
+      "commit_after_leader_block_ms": {
+        "p50": 30.0,
+        "p99": 70,
+        "mean": 31.666666666666668,
+        "max": 70
+      },
+      "eligible_original_copies": 360,
+      "omitted_copies": 0,
+      "distinct_missing_repairs": 0,
+      "arrivals_suspended_at_handler_return": 0,
+      "omitted_round_recipient_pairs": []
+    },
+    "sparse": {
+      "leader_receiver_pairs": 768,
+      "commit_after_leader_block_ms": {
+        "p50": 30.0,
+        "p99": 70,
+        "mean": 32.213541666666664,
+        "max": 90
+      },
+      "eligible_original_copies": 360,
+      "omitted_copies": 6,
+      "distinct_missing_repairs": 6,
+      "arrivals_suspended_at_handler_return": 180,
+      "omitted_round_recipient_pairs": [
+        [
+          2,
+          9
+        ],
+        [
+          6,
+          13
+        ],
+        [
+          11,
+          2
+        ],
+        [
+          15,
+          6
+        ],
+        [
+          19,
+          10
+        ],
+        [
+          23,
+          14
+        ]
+      ]
+    }
+  },
+  "paired_proposal_to_commit_shift_ms": {
+    "longer": 26,
+    "unchanged": 742,
+    "shorter": 0,
+    "min": 0,
+    "max": 30
+  }
+}

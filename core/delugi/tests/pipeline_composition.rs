@@ -910,3 +910,98 @@ fn silent_leader_still_recovers_when_link_delay_is_close_to_the_timer_bound() {
     assert!(run.only_send_time(leader(12), "REPORT", 12) > 4 * run.delta);
     run.assert_typed_causality();
 }
+
+#[test]
+fn split_predecessor_without_a_quorum_preserves_the_original_successor() {
+    let mut run = Harness::new(Some(0), 8);
+    run.workload(1, 0);
+    let (x, y, record_x, record_y) = fork_proposals(&run);
+    for (to, record) in [(1, record_x), (2, record_y)] {
+        run.schedule(
+            0,
+            Event::Deliver {
+                from: 0,
+                to,
+                packet: Packet::Availability(composed::Message::Batch(record)),
+                reject: false,
+            },
+        );
+    }
+    // The faulty leader sends X to its successor, Y to both other voters,
+    // withholds every ballot, and is silent when it leads again at round 5.
+    for id in 1..N {
+        run.schedule(
+            35,
+            Event::Deliver {
+                from: 0,
+                to: id,
+                packet: Packet::Ordering(Message::Propose(if id == 1 {
+                    x.clone()
+                } else {
+                    y.clone()
+                })),
+                reject: false,
+            },
+        );
+    }
+    run.run_until(6 * DELTA);
+    let second = run.only_send_time(leader(2), "PROPOSE", 2);
+    run.run_until(second + 3 * DELTA);
+    for id in 1..N {
+        let node = &run.nodes[id as usize];
+        assert!(run.commits.contains_key(&(id, 2)));
+        assert!(matches!(
+            node.ordering.statuses().get(&1),
+            None | Some(Status::Undecided)
+        ));
+        assert_eq!(node.ordering.last_delivered(), 0);
+        assert!(node.executed_rounds.is_empty());
+    }
+    run.run_until(2500);
+    for id in 1..N {
+        let expected = if id == 1 { &x } else { &y };
+        let votes = run.sends(id, "VOTE", 1);
+        assert_eq!(votes.len(), 1);
+        let Packet::Ordering(Message::Vote { vote, .. }) = &votes[0].packet else {
+            unreachable!()
+        };
+        assert_eq!(
+            vote.body.digest,
+            Some(wire::proposal_digest(&expected.header.body))
+        );
+        for skipped in [1, 5] {
+            assert!(run.sends(id, "CER", skipped).is_empty());
+            assert_eq!(
+                run.nodes[id as usize].ordering.statuses()[&skipped],
+                Status::Skip
+            );
+        }
+        assert_eq!(
+            run.nodes[id as usize].executed_rounds,
+            vec![2, 3, 4, 6, 7, 8]
+        );
+        assert_eq!(run.nodes[id as usize].executed, run.nodes[1].executed);
+    }
+    for round in [2, 3, 4, 6, 7, 8] {
+        let sends = run.sends(leader(round), "PROPOSE", round);
+        assert_eq!(sends.len(), 1);
+        let Packet::Ordering(Message::Propose(proposal)) = &sends[0].packet else {
+            unreachable!()
+        };
+        let digest = wire::proposal_digest(&proposal.header.body);
+        let at = sends[0].at;
+        let commit_times: Vec<_> = (1..N)
+            .map(|id| {
+                let (time, committed) = run.commits[&(id, round)];
+                assert_eq!(digest, committed);
+                assert_eq!(time - at, 3 * DELTA);
+                time
+            })
+            .collect();
+        println!(
+            "round={round} first_proposal={at} direct_commits={commit_times:?} origin_output={:?}",
+            run.nodes[leader(round) as usize].executed_at[&round]
+        );
+    }
+    run.assert_typed_causality();
+}
