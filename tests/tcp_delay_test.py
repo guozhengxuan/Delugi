@@ -40,6 +40,15 @@ class Writer:
 
 
 class Pipeline(unittest.IsolatedAsyncioTestCase):
+    def test_shared_source_budget_includes_reverse_traffic_and_releases_when_idle(self):
+        link = runner.EgressLink(20)
+        self.assertAlmostEqual(link.schedule(1.0, 2500), 1.001)
+        self.assertAlmostEqual(link.schedule(1.0, 5000), 1.003)
+        self.assertAlmostEqual(link.schedule(1.1, 2500), 1.101)
+        self.assertEqual(link.bytes, 10000)
+        with self.assertRaises(ValueError):
+            runner.DelayProxy(["127.0.0.1:1000"], 10, egress_mbps=20)
+
     async def test_ingests_future_chunks_before_first_delayed_write_and_preserves_bytes(self):
         reader = Reader([b"first", b"second", b"third"])
         writer = Writer(reader)
@@ -186,7 +195,7 @@ class Harness(unittest.TestCase):
                     expected = list(rows[source]); expected[source] = config["addresses"][source]
                     self.assertEqual(actual["addresses"], expected)
                     self.assertEqual(actual["control_addresses"], config["control_addresses"])
-                create.assert_called_once_with(config["addresses"], 10, matrix)
+                create.assert_called_once_with(config["addresses"], 10, matrix, None)
             self.assertEqual(json.loads(path.read_text()), config)
 
     def test_matrix_shape_values_and_provenance_are_validated(self):

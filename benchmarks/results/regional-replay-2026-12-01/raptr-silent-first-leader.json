@@ -1,0 +1,78 @@
+{
+  "case": "silent-first-leader",
+  "protocol": "raptr",
+  "status": "completed",
+  "sha256": "1b5bd98bab7dd81b0816136e3579529b1a0e437aca1ef3475b7c3d67f078ceca",
+  "scheduled": 3000,
+  "admitted": 3000,
+  "completed": 2711,
+  "unfinished": 289,
+  "goodput_tps": 42.63333333333333,
+  "p50_ms": null,
+  "p95_ms": null,
+  "p99_ms": null,
+  "traffic_measurement_written_bytes": 32311974,
+  "mean_admission_to_output_ms": 15773.87791626706,
+  "validated_origin_stages": [
+    {
+      "stage": "Batch formation",
+      "sum_us": 3480864337,
+      "mean_ms": 1283.977992253781
+    },
+    {
+      "stage": "Dissemination / inclusion",
+      "sum_us": 10795824441,
+      "mean_ms": 3982.229598303209
+    },
+    {
+      "stage": "Consensus",
+      "sum_us": 4967329475,
+      "mean_ms": 1832.2867853190705
+    },
+    {
+      "stage": "Payload retrieval / validation",
+      "sum_us": 9419727122,
+      "mean_ms": 3474.6319151604575
+    },
+    {
+      "stage": "Contiguous output wait",
+      "sum_us": 72978122,
+      "mean_ms": 26.919263002582074
+    },
+    {
+      "stage": "Output consumer wait",
+      "sum_us": 2322285016,
+      "mean_ms": 856.6156458871266
+    },
+    {
+      "stage": "Application acceptance",
+      "sum_us": 11703974518,
+      "mean_ms": 4317.216716340833
+    }
+  ],
+  "covered": 2711,
+  "stage_exclusions": {
+    "unfinished_or_not_admitted": 289
+  },
+  "p95_status": "censored",
+  "censored_cohort_latency": {
+    "completed": 2711,
+    "p50": {
+      "lower_bound_ms": 16937.617,
+      "status": "censored",
+      "value_ms": null
+    },
+    "p95": {
+      "lower_bound_ms": 29711.734,
+      "status": "censored",
+      "value_ms": null
+    },
+    "p99": {
+      "lower_bound_ms": 30437.104,
+      "status": "censored",
+      "value_ms": null
+    },
+    "population": 3000,
+    "unfinished": 289
+  }
+}

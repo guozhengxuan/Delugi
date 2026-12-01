@@ -133,7 +133,7 @@ def next_launch(start, reports):
 
 
 class Trial:
-    def __init__(self, root, protocol, samples, rows):
+    def __init__(self, root, protocol, samples, rows, *, clock_factory=HostClock):
         self.root = root
         self.protocol = protocol
         self.rows = rows
@@ -151,7 +151,7 @@ class Trial:
         for i,d in enumerate(docs):
             phase.require(d['replica'] == i and d['dropped'] == 0,'incomplete trace')
             anchor = d['host_clock_anchor'] if protocol == 'delugi' else None
-            self.clocks.append(HostClock(i,[s for s in samples if s['replica']==i],anchor))
+            self.clocks.append(clock_factory(i,[s for s in samples if s['replica']==i],anchor))
         for i,d in enumerate(docs):
             if protocol == 'delugi':
                 self.read_delugi(i, d['events'])

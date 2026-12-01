@@ -63,14 +63,30 @@ def address_tuple(address):
     return host, int(port)
 
 
-async def delayed_stream(reader, writer, delay_seconds, counters):
+class EgressLink:
+    """Serialize all outgoing flows of one emulated validator on one clock."""
+
+    def __init__(self, mbps):
+        if isinstance(mbps, bool) or not math.isfinite(mbps) or mbps <= 0:
+            raise ValueError("egress Mbps must be finite and positive")
+        self.bytes_per_second = mbps * 1_000_000 / 8
+        self.next_free = 0.0
+        self.bytes = 0
+
+    def schedule(self, arrival, size):
+        self.next_free = max(self.next_free, arrival) + size / self.bytes_per_second
+        self.bytes += size
+        return self.next_free
+
+
+async def delayed_stream(reader, writer, delay_seconds, counters, egress=None):
     """Separate read and write tasks: delay never gates the next incoming read."""
     queue = asyncio.Queue(maxsize=QUEUE_CHUNKS)
     loop = asyncio.get_running_loop()
 
     async def read():
         while True:
-            data = await reader.read(CHUNK_BYTES)
+            data = await reader.read(CHUNK_BYTES if egress is None else min(4096, CHUNK_BYTES))
             if not data:
                 await queue.put(None)
                 return
@@ -79,7 +95,8 @@ async def delayed_stream(reader, writer, delay_seconds, counters):
             counters["read_chunks"] += 1
             if queue.full():
                 counters["queue_capacity_waits"] += 1
-            await queue.put((received, data))
+            serialized = received if egress is None else egress.schedule(received, len(data))
+            await queue.put((received, serialized + delay_seconds, data))
             counters["peak_queued_chunks"] = max(counters["peak_queued_chunks"], queue.qsize())
 
     async def write():
@@ -90,8 +107,8 @@ async def delayed_stream(reader, writer, delay_seconds, counters):
                     writer.write_eof()
                     await writer.drain()
                 return
-            received, data = item
-            await asyncio.sleep(max(0, received + delay_seconds - loop.time()))
+            received, eligible, data = item
+            await asyncio.sleep(max(0, eligible - loop.time()))
             forwarded = loop.time()
             writer.write(data)
             await writer.drain()
@@ -120,13 +137,17 @@ def stream_counters():
 
 class DelayProxy:
     """One event-loop thread owns all proxy sockets and connection tasks."""
-    def __init__(self, targets, delay_ms, delay_matrix_ms=None):
+    def __init__(self, targets, delay_ms, delay_matrix_ms=None, egress_mbps=None):
         self.targets = [address_tuple(target) for target in targets]
         if not 0 <= delay_ms <= 1000:
             raise ValueError("delay_ms must be between zero and 1000")
         self.delay_ms = delay_ms
         self.delay_matrix_ms = (None if delay_matrix_ms is None
                                else validate_delay_matrix(delay_matrix_ms, len(targets)))
+        if egress_mbps is not None and self.delay_matrix_ms is None:
+            raise ValueError("shared egress requires source-specific routing")
+        self.egress_mbps = egress_mbps
+        self.egress = [EgressLink(egress_mbps) for _ in targets] if egress_mbps is not None else None
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="delugi-tcp-delay")
         self.servers, self.connections, self.records = [], set(), []
@@ -179,9 +200,11 @@ class DelayProxy:
             for stream in (writer, backend):
                 stream.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             pumps = [asyncio.create_task(delayed_stream(reader, backend, forward / 1000,
-                                                      record["client_to_replica"])),
+                                                      record["client_to_replica"],
+                                                      self.egress[source] if self.egress else None)),
                      asyncio.create_task(delayed_stream(incoming, writer, reverse / 1000,
-                                                      record["replica_to_client"]))]
+                                                      record["replica_to_client"],
+                                                      self.egress[replica] if self.egress else None))]
             await asyncio.gather(*pumps)
         except asyncio.CancelledError:
             record["cancelled_at_cleanup"] = True
@@ -241,6 +264,8 @@ class DelayProxy:
                     counters["forward_delay_min_us"] = None
         return {"delay_ms_per_direction": self.delay_ms if self.delay_matrix_ms is None else None,
                 "delay_matrix_ms": self.delay_matrix_ms,
+                "source_egress_mbps": self.egress_mbps,
+                "source_serialized_bytes": [link.bytes for link in self.egress] if self.egress else None,
                 "proxy_addresses": self.addresses,
                 "proxy_addresses_by_source": self.addresses_by_source,
                 "backend_addresses": [f"{host}:{port}" for host, port in self.targets],
@@ -250,15 +275,16 @@ class DelayProxy:
 
 class ProxiedChildren:
     """Inject addresses without changing production Config or runner semantics."""
-    def __init__(self, delay_ms, delay_matrix_ms=None):
+    def __init__(self, delay_ms, delay_matrix_ms=None, egress_mbps=None):
         self.delay_ms, self.proxy, self.children = delay_ms, None, []
         self.delay_matrix_ms = delay_matrix_ms
+        self.egress_mbps = egress_mbps
         self.original_child = run_network.Child
 
     def child(self, binary, config_path, node_id, directory):
         config = json.loads(config_path.read_text())
         if self.proxy is None:
-            self.proxy = DelayProxy(config["addresses"], self.delay_ms, self.delay_matrix_ms).start()
+            self.proxy = DelayProxy(config["addresses"], self.delay_ms, self.delay_matrix_ms, self.egress_mbps).start()
         own_listener = config["addresses"][node_id]
         config["addresses"] = list(self.proxy.addresses if self.delay_matrix_ms is None
                                    else self.proxy.addresses_by_source[node_id])
@@ -379,8 +405,8 @@ def calibration(delay_ms):
             raise RuntimeError(f"calibration cleanup failed: {errors}")
 
 
-def run_proxied(binary, directory, delay_ms, operation, delay_matrix_ms=None):
-    factory = ProxiedChildren(delay_ms, delay_matrix_ms)
+def run_proxied(binary, directory, delay_ms, operation, delay_matrix_ms=None, egress_mbps=None):
+    factory = ProxiedChildren(delay_ms, delay_matrix_ms, egress_mbps)
     result, report, cleanup_errors = None, None, []
     try:
         with patch.object(run_network, "Child", factory.child), patch.object(run_sustained, "Child", factory.child):

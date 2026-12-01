@@ -17,6 +17,8 @@ The design review with Gemini Carbon led to three checks that change how we inte
 
 ## What the four-region trace can explain
 
+A fresh timed replay ran the macOS build of the November source in four processes with the saved link delays. Healthy broadcast to first proposal took 342.1 ms for Delugi and 169.6 ms for Raptr. Of the 172.6 ms gap, 118.0 ms elapsed before the REPORT that enabled Delugi's first inclusion. The remaining 54.5 ms agrees in sign with the 42.7 ms residual in the original WAN run. [Local replay](../regional-replay-2026-12-01/README.md)
+
 Replaying the November 18 healthy traces reproduced both published JSON summaries and all 31,194 paired remote message legs. The healthy and silent trials also reproduced the original end-to-end means and stage coverage for all 12,000 transactions. Silent-leader means were 4,133.65 ms for Delugi and 3,042.70 ms for Raptr, with the silent validator in different regions. This is a repeat of the analysis on the same observations. [Original four-region run and clock calibration](../delta-wan-2026-11-18/README.md)
 
 | Boundary, request-weighted healthy mean | Delugi | Raptr |

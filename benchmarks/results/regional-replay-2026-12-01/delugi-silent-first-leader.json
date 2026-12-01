@@ -1,0 +1,45 @@
+{
+  "case": "silent-first-leader",
+  "protocol": "delugi",
+  "status": "passed",
+  "sha256": "f25101301b76304e234d7a66f94627b92b14d74e283fe60c5dd03c4d0fdde370",
+  "scheduled": 3000,
+  "admitted": 3000,
+  "completed": 3000,
+  "unfinished": 0,
+  "goodput_tps": 92.33333333333333,
+  "p50_ms": 4365.053,
+  "p95_ms": 7367.134,
+  "p99_ms": 7657.609,
+  "traffic_measurement_written_bytes": 8542407,
+  "mean_admission_to_output_ms": 4278.924062666667,
+  "validated_origin_stages": [
+    {
+      "stage": "Batch formation",
+      "mean_ms": 2.930582
+    },
+    {
+      "stage": "Await execution proposal",
+      "mean_ms": 3672.013632333333
+    },
+    {
+      "stage": "Agreement",
+      "mean_ms": 258.1352576666667
+    },
+    {
+      "stage": "Contiguous prefix wait",
+      "mean_ms": 312.49532866666664
+    },
+    {
+      "stage": "Payload wait",
+      "mean_ms": 18.767075000000002
+    },
+    {
+      "stage": "Application append",
+      "mean_ms": 14.582187
+    }
+  ],
+  "covered": 3000,
+  "stage_exclusions": {},
+  "p95_status": "observed"
+}
