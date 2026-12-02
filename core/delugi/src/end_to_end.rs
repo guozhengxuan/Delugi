@@ -3,12 +3,12 @@
 //! serialization and signature verification. Local CPU and execution take zero
 //! modeled time; this is deliberately not a distributed performance benchmark.
 use crate::availability::AvailabilityConfig;
-use crate::composed::{self, Effect, Node, Transaction};
+use crate::composed::{self, Effect, Node};
 use crate::mmr;
 use crate::replica::Effect as OrderingEffect;
 use crate::scanner::Status;
-use crate::simulation::message_kind;
-use crate::wire::{self, Committee, Id};
+use crate::wire::{self, message_kind, Committee, Id};
+pub use crate::workload::fixture_transactions as transactions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -318,17 +318,6 @@ fn run_with_schedules(config: Config, production_interval: u64,
         run.emit(id, effects)?;
     }
     Ok(run)
-}
-
-pub fn transactions(producer: Id, height: u64, count: u64, size: usize) -> Vec<Transaction> {
-    (0..count)
-        .map(|i| Transaction {
-            id: wire::hash(&("fixture-transaction", producer, height, i)),
-            bytes: (0..size)
-                .map(|j| (producer as u64 + height + i + j as u64) as u8)
-                .collect(),
-        })
-        .collect()
 }
 
 impl Run {

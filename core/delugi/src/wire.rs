@@ -132,6 +132,19 @@ pub enum Message {
     History3(Report),
 }
 
+/// Logical message label and round used by the process and trace tools.
+/// HISTORY3 is indexed by the report horizon.
+pub fn message_kind(message: &Message) -> (&'static str, u64) {
+    match message {
+        Message::Propose(p) => ("PROPOSE", p.header.body.round),
+        Message::Vote { vote, .. } => ("VOTE", vote.body.round),
+        Message::Cer(s) => ("CER", s.body.round),
+        Message::Prog(s) => ("PROG", s.body.round),
+        Message::Closed(s) => ("CLOSED", s.body.round),
+        Message::History3(report) => ("HISTORY3", report.header.body.horizon),
+    }
+}
+
 /// Borrowed layout of `Message`, including every variant in the same order.
 /// Used only for bounded sizing, so complete proposal/report guards need no
 /// deep clone. Tests compare both its bytes and sizes with every owned variant.

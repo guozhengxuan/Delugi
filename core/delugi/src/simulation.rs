@@ -6,6 +6,7 @@
 //! performance. The observation horizon stops the scheduler, never round entry.
 use crate::replica::{Effect, Replica};
 use crate::scanner::Status;
+pub use crate::wire::message_kind;
 use crate::wire::{self, Committee, Message};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -366,16 +367,5 @@ impl Run {
             "emitted_signed_messages":self.messages,
             "replica_snapshots":correct.iter().map(|id| json!({"replica":id,
                 "state":self.nodes[*id as usize].snapshot()})).collect::<Vec<_>>()})
-    }
-}
-
-pub fn message_kind(message: &Message) -> (&'static str, u64) {
-    match message {
-        Message::Propose(p) => ("PROPOSE", p.header.body.round),
-        Message::Vote { vote, .. } => ("VOTE", vote.body.round),
-        Message::Cer(s) => ("CER", s.body.round),
-        Message::Prog(s) => ("PROG", s.body.round),
-        Message::Closed(s) => ("CLOSED", s.body.round),
-        Message::History3(report) => ("HISTORY3", report.header.body.horizon),
     }
 }

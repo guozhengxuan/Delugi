@@ -7,12 +7,10 @@ pub use crate::batch::StorageProfile;
 pub use crate::causal::Settings as CausalTraceSettings;
 use crate::causal::{self, Trace as CausalTrace};
 use crate::composed::{self, Effect, Node};
-use crate::end_to_end::transactions;
 use crate::mmr;
 use crate::replica::{Effect as OrderingEffect, OrderingSchedule};
-use crate::simulation::message_kind;
 use crate::transport::{Layer, PayloadAccounting, Received, Transport, TransportSettings};
-use crate::wire::{self, Committee, Digest, Id};
+use crate::wire::{self, message_kind, Committee, Digest, Id};
 use crate::workload::{self, Arrival, Ingress};
 use ed25519_dalek::{Keypair, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -1721,7 +1719,7 @@ impl Runtime {
                 {
                     return Err("submission must be the next bounded workload batch".into());
                 }
-                let txs = transactions(self.id, r, count, size);
+                let txs = workload::fixture_transactions(self.id, r, count, size);
                 let payload = wire::encode(&txs)?;
                 if payload.len() > crate::batch::MAX_BATCH_PAYLOAD {
                     return Err("batch payload limit exceeded".into());

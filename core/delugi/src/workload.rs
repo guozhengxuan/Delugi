@@ -67,6 +67,18 @@ impl Manifest {
     }
 }
 
+/// Deterministic batches for finite `submit` commands and trace fixtures.
+pub fn fixture_transactions(producer: Id, height: u64, count: u64, size: usize) -> Vec<Transaction> {
+    (0..count)
+        .map(|i| Transaction {
+            id: wire::hash(&("fixture-transaction", producer, height, i)),
+            bytes: (0..size)
+                .map(|j| (producer as u64 + height + i + j as u64) as u8)
+                .collect(),
+        })
+        .collect()
+}
+
 pub fn transaction(
     instance: Digest,
     origin: Id,
