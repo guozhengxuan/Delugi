@@ -1,0 +1,45 @@
+{
+  "baseline_checkout": "/Users/zhengxuanguo/gitrepo/Delugi/benchmarks/baselines/mysticeti",
+  "pin": "96fd83154bb5e168def9a81ee8f3e90e94e46a2e",
+  "separate_pristine_exports_checked": 2,
+  "fresh_reference_repetitions": 2,
+  "negative_checker_controls_rejected": 6,
+  "new_candidate_outputs_inspected": false,
+  "case_counts": {
+    "healthy": {
+      "inputs": 40,
+      "verified_non_genesis_inputs": 36,
+      "decisions": 14,
+      "committed_subdags": 14,
+      "transactions": 52
+    },
+    "absent": {
+      "inputs": 39,
+      "verified_non_genesis_inputs": 35,
+      "decisions": 14,
+      "committed_subdags": 13,
+      "transactions": 50
+    },
+    "indirect-skip": {
+      "inputs": 40,
+      "verified_non_genesis_inputs": 36,
+      "decisions": 14,
+      "committed_subdags": 13,
+      "transactions": 52
+    },
+    "indirect-commit": {
+      "inputs": 40,
+      "verified_non_genesis_inputs": 36,
+      "decisions": 14,
+      "committed_subdags": 12,
+      "transactions": 52
+    }
+  },
+  "sha256": {
+    "reference_oracle.rs": "a741512f1cae10d3eaa26b60baf84bc598702745dd847a4d0b1be4e4ffdb3371",
+    "reproduce.py": "a8a562f82bf431011a895dd3aaf8accfa4786f9535bf9cd01d409de48e6c6b37",
+    "compare.py": "c45a3489c3618e5a108f337d2978f85ec2bbff9c51b28cb383c50cb7a20a4607",
+    "acceptance-v1.json": "aa70e41998821647858675c3054917ef9a51bdf97d1f03cf647a24f5027604af",
+    "README.md": "0d67529b7a4f3e866b93f86ce8ba0da89c4e732a93726b02b09cf8fca05df1f1"
+  }
+}

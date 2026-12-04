@@ -1,0 +1,528 @@
+{
+  "schema": "commit-moonshot/oracle-v1",
+  "protocol": "paper-derived Commit Moonshot (DSN 2024, Figures 3 and 4)",
+  "n": 4,
+  "f": 1,
+  "quorum": 3,
+  "leader_of_view": "(view - 1) % 4",
+  "fixture_public_keys_ed25519": [
+    "424f2f5057bc1f0fcbb633580ab4ad77261c5a5fb8b2157b8aab4297dcac6402",
+    "a7728bf8b60b3b9e0053d363c62358b54131d36fb15e4ccb1a55156c47e35b31",
+    "8ecebe7f1fe48cfee4e346e622fe1b10e8f80ee2d4378ffe18530d47a6d2bbd1",
+    "86f865a1e868a4d2797c2fae8f620477953414f8edc2601fa5a2af6c82ff48f6"
+  ],
+  "cases": [
+    {
+      "case": "healthy",
+      "unavailable": [],
+      "observer": 0,
+      "views": [
+        1,
+        2
+      ],
+      "blocks": {
+        "G": {
+          "view": 0,
+          "parent": null,
+          "transactions": [],
+          "fixture_id": "4750c5cd89c4a0eeb10f32d54f370ba9372b01ad4dc790f42c8c0ae4e404e938"
+        },
+        "H1": {
+          "view": 1,
+          "parent": "4750c5cd89c4a0eeb10f32d54f370ba9372b01ad4dc790f42c8c0ae4e404e938",
+          "transactions": [
+            {
+              "application_id": "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+              "bytes_hex": "4d6f6f6e73686f742f68312f6f72616e6765"
+            },
+            {
+              "application_id": "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86",
+              "bytes_hex": "4d6f6f6e73686f742f68312f626c7565"
+            }
+          ],
+          "fixture_id": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749"
+        },
+        "H2": {
+          "view": 2,
+          "parent": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749",
+          "transactions": [
+            {
+              "application_id": "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a",
+              "bytes_hex": "4d6f6f6e73686f742f68322f677265656e"
+            }
+          ],
+          "fixture_id": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64"
+        }
+      },
+      "certificates": [
+        {
+          "name": "H-Q1",
+          "kind": "normal",
+          "view": 1,
+          "block": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749",
+          "votes": [
+            {
+              "block": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749",
+              "kind": "normal",
+              "signer": 0,
+              "view": 1,
+              "fixture_signature": "4a98b07210989c3bc7e59a4bf302f31ff1680c200c1cd31cc677c2d22623d8599cdd18ee60b2d5a4df0f73019b210b5e354997134b8faf5d8a79546b683fc60a"
+            },
+            {
+              "block": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749",
+              "kind": "normal",
+              "signer": 1,
+              "view": 1,
+              "fixture_signature": "3d3675967dc5848f686aedefdef55ee9c5204f3f06cd827d0d0ccbb7d2883850b042ae39f4c446c3a5c2d3fa6f949ab2c39923bdf9fedb2f56fd41c157a0ba00"
+            },
+            {
+              "block": "823ef55b2687f65def683b64a4c5acb3ec0d8939da688a2d2351a2960fde8749",
+              "kind": "normal",
+              "signer": 2,
+              "view": 1,
+              "fixture_signature": "586b810ae3d29bc2047d1807d316cbacad0d00ad74e17c6963aa6922c7cccb033c57f5b7f12eb87e467f22af60bc48ed96461020b63dd9d65d6341ceda53610f"
+            }
+          ]
+        },
+        {
+          "name": "H-Q2",
+          "kind": "optimistic",
+          "view": 2,
+          "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+          "votes": [
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "optimistic",
+              "signer": 0,
+              "view": 2,
+              "fixture_signature": "835ef72cc224d98cb15a3c071547ea318269061254247572fa932ea0df9c86531b7721e0a2b91099136ab9b595336daa568edad32d6697630a824f840091a205"
+            },
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "optimistic",
+              "signer": 2,
+              "view": 2,
+              "fixture_signature": "9edbbed245bb2ee8926ec61b6b9732b3d7499ddd44a03d0ad64f2db6935e1e1c0ffcee1693afaf9b9da34a2b46a6cb8722cb62c689a59aaffc8084ad5b395801"
+            },
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "optimistic",
+              "signer": 3,
+              "view": 2,
+              "fixture_signature": "201b23f77f03fac85234e3cf6d13ada69e4ce6479d5872a7e27bed306feabbb073fcd531fb097d11a0938db5717f0ab2d9630d8a71db36a10aee8e4200921106"
+            }
+          ]
+        },
+        {
+          "name": "H-C2",
+          "kind": "commit",
+          "view": 2,
+          "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+          "votes": [
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "commit",
+              "signer": 0,
+              "view": 2,
+              "fixture_signature": "31ebcc4eb49bf2e5a2aaed83fa956dd974b22ca886176d4a37d4a5d122c7c3f0ae5beacec548edffb87a825172ee9df1140f174afc9cff165db682a5eb5ba906"
+            },
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "commit",
+              "signer": 2,
+              "view": 2,
+              "fixture_signature": "dd47e38b0022182cb7fb48ba3cdfe8a24305bafc0da56e10ce65641456e07870812df4fad5a280026c90d1dc19a4a37fcba0c58cd34b64393c55dcf9a23c9c0b"
+            },
+            {
+              "block": "4a38fa1b7b89d582776d895222ef4dfb128533a1c3ec653e23a4d7514b0feb64",
+              "kind": "commit",
+              "signer": 3,
+              "view": 2,
+              "fixture_signature": "9a0611545010656e3d733d7517817de9d41acf52d5884c297445737feec95d345d7c417a5e616aa63d339b7ed4a3759d133e11d1b0b47f418933787eb3b2fa0a"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "name": "normal-proposal",
+          "schedule": "From genesis, leader 0 sends normal H1. Release it to the committee. In particular release it to leader 1 so 1 votes for H1 and sends optimistic H2 before Q1 is observed. Do not let Q1 form at the observer yet.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 1,
+              "kind": "send-optimistic-proposal",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-first",
+          "schedule": "Release normal votes for H1 to form H-Q1 at nodes including 0,1,2,3. Deliver the QC to all. Hold explicit commit votes from other replicas away from observer 0. Hold the normal H2 proposal sent on entering view 2 so the optimistic H2 can be delivered first.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 1,
+              "kind": "send-normal-proposal",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "prepare-child",
+          "schedule": "Release optimistic H2 to the view-2 voters. Each voter in H-Q2 must have locked H-Q1 first. Release two distinct H2 optimistic votes to observer 0, including its own if present. Delay other H2 votes and QCs to 0.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 0,
+              "kind": "send-optimistic-vote",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-child",
+          "schedule": "Release the remaining H-Q2 signature or its complete certificate to 0, and release H-Q2 to peers. No explicit commit quorum or later QC has been delivered to observer 0. The consecutive matching parent-child QCs commit H1, exactly once.",
+          "output_blocks": [
+            "H1"
+          ],
+          "required_effects": [
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86"
+          ]
+        },
+        {
+          "name": "incomplete-explicit",
+          "schedule": "Deliver H2 commit votes from signers 0 and 2 to observer 0; replay 2's existing signature. Hold 3's vote, other commit votes and all higher QCs away from 0.",
+          "output_blocks": [
+            "H1"
+          ],
+          "required_effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86"
+          ]
+        },
+        {
+          "name": "explicit-child",
+          "schedule": "Deliver the third distinct H-C2 matching commit vote (3) to 0. No view-3 QC is present. The explicit commit now releases H2.",
+          "output_blocks": [
+            "H1",
+            "H2"
+          ],
+          "required_effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86",
+            "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a"
+          ]
+        },
+        {
+          "name": "replay",
+          "schedule": "Replay the two prior QCs and H-C2 to the materialized observer. The application prefix remains unchanged.",
+          "output_blocks": [
+            "H1",
+            "H2"
+          ],
+          "required_effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86",
+            "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a"
+          ]
+        }
+      ]
+    },
+    {
+      "case": "silent-second-leader",
+      "unavailable": [
+        1
+      ],
+      "observer": 0,
+      "views": [
+        1,
+        2,
+        3
+      ],
+      "blocks": {
+        "G": {
+          "view": 0,
+          "parent": null,
+          "transactions": [],
+          "fixture_id": "4750c5cd89c4a0eeb10f32d54f370ba9372b01ad4dc790f42c8c0ae4e404e938"
+        },
+        "R1": {
+          "view": 1,
+          "parent": "4750c5cd89c4a0eeb10f32d54f370ba9372b01ad4dc790f42c8c0ae4e404e938",
+          "transactions": [
+            {
+              "application_id": "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+              "bytes_hex": "4d6f6f6e73686f742f72312f79656c6c6f77"
+            },
+            {
+              "application_id": "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186",
+              "bytes_hex": "4d6f6f6e73686f742f72312f726564"
+            }
+          ],
+          "fixture_id": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d"
+        },
+        "R3": {
+          "view": 3,
+          "parent": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d",
+          "transactions": [
+            {
+              "application_id": "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+              "bytes_hex": "4d6f6f6e73686f742f72332f73696c766572"
+            },
+            {
+              "application_id": "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c",
+              "bytes_hex": "4d6f6f6e73686f742f72332f626c61636b"
+            }
+          ],
+          "fixture_id": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624"
+        }
+      },
+      "certificates": [
+        {
+          "name": "R-Q1",
+          "kind": "normal",
+          "view": 1,
+          "block": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d",
+          "votes": [
+            {
+              "block": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d",
+              "kind": "normal",
+              "signer": 0,
+              "view": 1,
+              "fixture_signature": "6dd9f6773ae915f8c7b77ad4b06b4af445719b88ac078ab1763f08c3c830f8447daa6f22fddf52d52475a3c64c34ecdef56e628c599d8ddbcf2ce04eb3028307"
+            },
+            {
+              "block": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d",
+              "kind": "normal",
+              "signer": 2,
+              "view": 1,
+              "fixture_signature": "1c3fb426e4844547034be65f091e12922fef577a35063e545f415e982113345e96d0f702637f620811094d548685a65dfe2921c14005844d3eb14ac7ba7ab70d"
+            },
+            {
+              "block": "4db71d4dc5bed5e6aa3ead39b27dd05206e81238921e3db819fe5fa4bbd3d02d",
+              "kind": "normal",
+              "signer": 3,
+              "view": 1,
+              "fixture_signature": "5df3cb044ff5f2588a91c871cf71aea10a53ad1cc2a95b26517c68d1ba55609d5b65900200337576ea0bfd126702c624d524553bea9db44a19765bb8ca78be0e"
+            }
+          ]
+        },
+        {
+          "name": "R-T2",
+          "kind": "timeout",
+          "view": 2,
+          "block": null,
+          "votes": [
+            {
+              "block": null,
+              "kind": "timeout",
+              "signer": 0,
+              "view": 2,
+              "lock_qc": "R-Q1",
+              "fixture_signature": "1ba9f1ec558d169b5801d1a4f88b37200952df64c4ada9d7c5389c3e81ad376ff4e4c0bcde11ced6e81ede0672b0d9b531f71deb5b067bbc37ccbc386ef0f603"
+            },
+            {
+              "block": null,
+              "kind": "timeout",
+              "signer": 2,
+              "view": 2,
+              "lock_qc": "R-Q1",
+              "fixture_signature": "a498dce27d1557773eec146c7aa415504e4fac4521101ed1c0adc33957bdcf15545778a8494660de600704f636a5e5dd7bf5debc3ae2eeb4389eb8a23cb67e0c"
+            },
+            {
+              "block": null,
+              "kind": "timeout",
+              "signer": 3,
+              "view": 2,
+              "lock_qc": "R-Q1",
+              "fixture_signature": "f74373928b359ae7349905093bb4e19d1dcd734acfcccec1597b0e52353e0e885d978d30fcc222e3a18135a7ffdb461262e7ab1ab31f249e51606021e9d9f00f"
+            }
+          ]
+        },
+        {
+          "name": "R-Q3",
+          "kind": "fallback",
+          "view": 3,
+          "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+          "votes": [
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "fallback",
+              "signer": 0,
+              "view": 3,
+              "fixture_signature": "065ea0367beb64b2d4bf2c92e8e5707675f2f081d6f76513917570a1a2672cceb02a33f390b790216531bac7a9e1afcf1b69226fab1085a425e8cc9acabda002"
+            },
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "fallback",
+              "signer": 2,
+              "view": 3,
+              "fixture_signature": "fc5d8f33c1a4226f0689c2502fc789ca061e427d2b7c117d21a2953fb73906f709a90a8dd7a67c71a7010f1045e2d143bee081a70349a9bf68a2fd0ca9267e09"
+            },
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "fallback",
+              "signer": 3,
+              "view": 3,
+              "fixture_signature": "eeca1555293f7b05a605678924cbcb223bea7d0ed344f3e4059ada8e4d350ad6e823a29fa55db82710bab46eb4b804b5b66c597dec02aee1f33a9a91d5668906"
+            }
+          ]
+        },
+        {
+          "name": "R-C3",
+          "kind": "commit",
+          "view": 3,
+          "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+          "votes": [
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "commit",
+              "signer": 0,
+              "view": 3,
+              "fixture_signature": "88eaa410ea7edbd55bfa4207c7fcc9d389a056b7ded407f780683cbdfe05d5022ad941da3d3224f550537f7a3a7009530b79014438a0fe2bcbd875fa4423f702"
+            },
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "commit",
+              "signer": 2,
+              "view": 3,
+              "fixture_signature": "11dcfffefbb90714559423966b3c101a7f81e9ec3d9f30d7c384c46863c709c2632e9f4838f349e31f3d7c03162a707849e4d76572f05fc98fb471a61366130a"
+            },
+            {
+              "block": "1b3104a5f77b1e704be5ef210635f2ed15d8255a4bf9c5eb3479353b6f62e624",
+              "kind": "commit",
+              "signer": 3,
+              "view": 3,
+              "fixture_signature": "bc6b1c245a8e7593c61551e62ce5f290a2717f94377771a644e1ee231dd03fadfa40bf6d116df8984ca4829bff8946b657e2d65e10b9625f236034ce66e23901"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "name": "before-silence",
+          "schedule": "Leader 0 sends normal R1. Active nodes 0,2,3 enter view 2 with R-Q1 and lock R1. Hold all R1 peer commit votes from observer 0; the silent node never votes or proposes. No view-2 block exists.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "R1"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "timeout-amplification",
+          "schedule": "Expire view 2 separately at 0 and 2. Deliver these two distinct signed T2 messages to node 3 before its own view-2 timer fires. Each lock in these timeouts is R-Q1. This f+1 evidence causes 3 to send its own T2. Hold full TC2 away from 0.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 3,
+              "kind": "send-timeout",
+              "view": 2
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "timeout-certificate",
+          "schedule": "Release the third distinct timeout and TC2 to the three active nodes. All enter view 3; leader 2 sends a fallback proposal extending R1 justified by R-Q1 and R-T2. The timeout certificate itself commits nothing.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 2,
+              "kind": "send-fallback-proposal",
+              "view": 3,
+              "block_label": "R3"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-across-gap",
+          "schedule": "Release fallback R3 and R-Q3 to all active nodes. The previous block is the parent in height but its QC is from view 1. Q1 and Q3 do not satisfy consecutive-view chaining. Hold third-party commit votes from observer 0.",
+          "output_blocks": [],
+          "required_effects": [
+            {
+              "node": 0,
+              "kind": "send-fallback-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 3,
+              "block_label": "R3"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "incomplete-explicit",
+          "schedule": "Release matching R3 commit votes from 0 and 2 to observer 0; replay 2's vote. Keep all R1 commit quorums, a third distinct R3 commit vote, and higher QCs away.",
+          "output_blocks": [],
+          "required_effects": [],
+          "output_tx_ids": []
+        },
+        {
+          "name": "explicit-plus-ancestry",
+          "schedule": "Release R3 commit vote from 3 to complete R-C3. The explicit rule commits R3 and its outstanding ancestor R1; the first actual output must contain R1 transactions before R3 transactions.",
+          "output_blocks": [
+            "R1",
+            "R3"
+          ],
+          "required_effects": [],
+          "output_tx_ids": [
+            "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+            "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186",
+            "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+            "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c"
+          ]
+        },
+        {
+          "name": "replay",
+          "schedule": "Replay R-T2, R-Q3, and R-C3 to observer 0. No transaction is repeated.",
+          "output_blocks": [
+            "R1",
+            "R3"
+          ],
+          "required_effects": [],
+          "output_tx_ids": [
+            "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+            "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186",
+            "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+            "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c"
+          ]
+        }
+      ]
+    }
+  ]
+}

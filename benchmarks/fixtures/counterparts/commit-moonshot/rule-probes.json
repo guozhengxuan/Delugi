@@ -1,0 +1,11 @@
+{
+  "scope": "Additional per-node receive probes, independent of the two integration histories",
+  "primary_source": "Doidge et al., DSN 2024, Fig. 4 rules 1 and 2, p. 477; Fig. 3 vote constraints, p. 476",
+  "label_definitions": "A is a view-1 child of genesis. B is a view-2 child of A. QC1(A) and QC2(B) already have distinct valid matching quorums. A view-1 node can enter view 3 upon receiving QC2(B) directly, without observing QC1(A). Its local store has the complete block bodies of A and B.",
+  "probes": [
+    {"node": 0, "initial": "view 1, no timeout sent, no prior precommit", "receive": ["QC2(B)", "QC1(A)", "QC1(A) again"], "expect_new_commit_votes_by_event": [["B"], ["A"], []], "reason": "The first QC permits direct precommit for B and entry to view 3. In view 3 the later QC1 permits only indirect precommit via precommitted B. Reprocessing it emits no further A vote."},
+    {"node": 0, "initial": "view 1, has already sent timeout for view 1, no prior precommit", "receive": ["QC2(B)", "QC1(A)"], "expect_new_commit_votes_by_event": [["B"], []], "reason": "timeout_view 1 is less than 2 for B but not less than 1 for A; ancestry alone cannot authorize the second precommit."},
+    {"node": 0, "initial": "view 2 via QC1(A), lock QC1(A), timeout_view 0, no view-2 votes", "receive": ["eligible optimistic B", "normal B justified by QC1(A)", "normal B repeated"], "expect_new_prepare_votes_by_event": [["optimistic(B)"], ["normal(B)"], []], "reason": "The paper allows one optimistic and one matching normal vote, but only one nonoptimistic vote. Any prepare QC counts distinct signers of one type."},
+    {"node": 0, "initial": "view 3 via TC2 containing at least one QC1(A) and other valid locks of rank 0 or 1, timeout_view 2", "receive": ["properly attributed fallback proposal carrying TC2 but extending genesis with rank-0 genesis certificate"], "expect_new_prepare_votes_by_event": [[]], "reason": "The justification ranks below the highest certificate in TC2."}
+  ]
+}
