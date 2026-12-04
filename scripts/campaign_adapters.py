@@ -49,7 +49,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol=='commit-moonshot':
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
-        allowed={'max_block_txs','view_timeout_multiplier'}
+        allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
     if local_ports and protocol in ('autobahn','autobahn-blips'):
         allowed=allowed | {'leader_pause'}
     if local_ports and protocol=='mysticeti-c':
@@ -72,7 +72,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         (proposal['max_payload_refs'],cap['proposal_reference_cap'],'proposal reference cap')):
         if value is not None and not supported:unsupported.append(name)
     if unsupported:raise ValueError(protocol+' does not enforce '+', '.join(unsupported)+'; select explicit null for native defaults')
-    selected_transport=transport(dict(config.get('shared_transport',{}),**transport(options.get('transport',{})))) if protocol in ('delugi','raptr') else None
+    selected_transport=transport(dict(config.get('shared_transport',{}),**transport(options.get('transport',{})))) if protocol in ('delugi','raptr','commit-moonshot') else None
     useful=config['useful_transaction_bytes'];delta=config['timing']['Delta_ms']
     # A missing-data sender and a stopped leader contribute no honest arrivals.
     faulty=None if case=='healthy' else (0 if case in ('missing-data','finite-missing-data') or protocol in ('delugi','commit-moonshot') else 1)
@@ -150,6 +150,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         f=(nodes-1)//3
         effective.update(implementation='paper-derived Rust', committee={'nodes':nodes,'f':f,'quorum':2*f+1})
         effective['storage']='fresh in-memory consensus state; local signed observer files'
+        effective['max_wire_bytes']=contract.integer(options.get('max_wire_bytes',4*1024**2),64*1024,2**32-1-85,'Moonshot maximum wire payload')
         effective['batching']={'policy':'transactions included directly in leader block'}
         effective['proposal_budget']={'max_transactions':maximum, 'unit':'transactions per proposed block'}
         multiplier=contract.integer(options.get('view_timeout_multiplier',3),1,60_000,'Moonshot view timer multiplier')
@@ -220,7 +221,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         return base+['--source-build-receipt',artifacts['source_build_receipt'],'--output',out,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--delta-ms',str(d),'--max-block-txs',str(e['proposal_budget']['max_transactions']),
-            '--view-timeout-multiplier',str(e['timing']['view_timeout_multiplier']),'--case',case]
+            '--view-timeout-multiplier',str(e['timing']['view_timeout_multiplier']),
+            '--max-wire-bytes',str(e['max_wire_bytes']),'--transport-json',json.dumps(e['transport'],sort_keys=True),'--case',case]
     if p.startswith('simpleit'):
         if set(artifacts) not in ({'build_receipt'}, {'source_build_receipt'}):raise ValueError('exact Simple-IT build receipt required')
         key=next(iter(artifacts))

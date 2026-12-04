@@ -38,7 +38,8 @@ class Adapters(unittest.TestCase):
     def test_local_moonshot_uses_paper_committee_and_leader_zero(self):
         conf=copy.deepcopy(self.config)
         conf['protocols']=['commit-moonshot']
-        conf['protocol_options']={'commit-moonshot':{'max_block_txs':64}}
+        conf['protocol_options']={'commit-moonshot':{'max_block_txs':64,'max_wire_bytes':262144,
+                                                     'transport':{'connect_timeout_ms':417}}}
         receipt={'source_build_receipt':'/bundle/build-receipt.json'}
         with self.assertRaises(ValueError):
             adapters.resolve(conf,'commit-moonshot',4,100)
@@ -48,6 +49,8 @@ class Adapters(unittest.TestCase):
         self.assertEqual(run['allocation']['honest_origins'],[1,2,3])
         cmd=adapters.local_command(run,receipt,'/tmp/out',nodes=4,seconds=3)
         self.assertEqual(cmd[cmd.index('--max-block-txs')+1],'64')
+        self.assertEqual(cmd[cmd.index('--max-wire-bytes')+1],'262144')
+        self.assertEqual(json.loads(cmd[cmd.index('--transport-json')+1])['connect_timeout_ms'],417)
         self.assertEqual(cmd[cmd.index('--case')+1],'silent-first-leader')
         with self.assertRaisesRegex(ValueError,'3f'):
             adapters.resolve(conf,'commit-moonshot',50,100,local_ports=True)

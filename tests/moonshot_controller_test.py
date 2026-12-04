@@ -7,7 +7,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from run_moonshot_local import check_native_proof_counts, controls, reduce_verified_ledgers, scheduled_request, write_ingress
+from run_moonshot_local import (
+    check_native_proof_counts, controls, native_configuration, reduce_verified_ledgers, scheduled_request, write_ingress,
+)
 
 
 class MoonshotControllerTests(unittest.TestCase):
@@ -21,6 +23,23 @@ class MoonshotControllerTests(unittest.TestCase):
         for n in (5, 50):
             with self.assertRaisesRegex(ValueError, "committee of 3f"):
                 self.settings("healthy", n)
+
+    def test_transport_controls_reach_native_config(self):
+        args = (4, 37, 2000, 1000, 8, 100, 32, "healthy")
+        overrides = {"connect_timeout_ms": 3000, "max_inflight_frames": 12}
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            settings = controls(*args, view_timeout_multiplier=4, transport=overrides, max_wire_bytes=65536)
+            ingress = write_ingress(d, "ab" * 32, settings)
+            cfg = native_configuration(settings, d, "ab" * 32, list("abcd"), list("wxyz"), ingress)
+            self.assertEqual(cfg["transport"], overrides)
+            self.assertEqual(cfg["max_wire_bytes"], 65536)
+            self.assertEqual(cfg["view_timeout_multiplier"], 4)
+        for too_small_or_large in (65535, 2**32 - 85):
+            with self.assertRaises(ValueError):
+                controls(*args, max_wire_bytes=too_small_or_large)
+        with self.assertRaises(ValueError):
+            controls(*args, transport={"unsupported": 66})
 
     def test_exact_interleaved_offered_arrivals(self):
         for case, counts in [("healthy", [19, 19, 18, 18]), ("silent-first-leader", [0, 25, 25, 24])]:

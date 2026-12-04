@@ -14,6 +14,7 @@ import time
 from baselines import raptr_artifacts
 from compact_campaign import arrival_offset_us, integer, origin_plan
 from counterpart_artifacts import digest, verify_receipt
+from evaluation_parameters import transport as validate_transport
 from run_raptr_shared_local import atomic_json, clock_us, unused_addresses
 
 
@@ -21,7 +22,8 @@ PROFILE = "commit-moonshot"
 CASES = ("healthy", "silent-first-leader")
 
 
-def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs, case, view_timeout_multiplier=3):
+def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs, case,
+             view_timeout_multiplier=3, transport=None, max_wire_bytes=4 * 1024**2):
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
@@ -33,6 +35,8 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
     integer(delta_ms, 1, 60000, "Delta ms")
     integer(max_block_txs, 1, 1_000_000, "maximum transactions per block")
     integer(view_timeout_multiplier, 1, 60000, "view timeout multiplier")
+    integer(max_wire_bytes, 64 * 1024, 2**32 - 1 - 85, "maximum wire payload bytes")
+    transport = validate_transport({} if transport is None else transport)
     active = list(range(nodes)) if case == "healthy" else list(range(1, nodes))
     return {
         "profile": PROFILE,
@@ -46,6 +50,8 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
         "view_timeout_multiplier": view_timeout_multiplier,
         "view_timeout_ms": delta_ms * view_timeout_multiplier,
         "max_block_txs": max_block_txs,
+        "transport": transport,
+        "max_wire_bytes": max_wire_bytes,
         "useful_bytes": useful_bytes,
         "workload_payload_bytes": 52 + useful_bytes,
         "drain_ms": drain_ms,
@@ -155,6 +161,8 @@ def native_configuration(settings, directory, run_id, members, addresses, ingres
         "delta_ms": settings["delta_ms"],
         "view_timeout_multiplier": settings["view_timeout_multiplier"],
         "max_block_txs": settings["max_block_txs"],
+        "transport": settings["transport"],
+        "max_wire_bytes": settings["max_wire_bytes"],
         "useful_bytes": settings["useful_bytes"],
         "duration_us": settings["allocation"]["duration_us"],
         "drain_us": settings["drain_ms"] * 1000,
@@ -380,10 +388,13 @@ def main():
     parser.add_argument("--delta-ms", required=True, type=int)
     parser.add_argument("--max-block-txs", required=True, type=int)
     parser.add_argument("--view-timeout-multiplier", default=3, type=int)
+    parser.add_argument("--transport-json", type=json.loads, default={})
+    parser.add_argument("--max-wire-bytes", type=int, default=4 * 1024**2)
     parser.add_argument("--case", required=True, choices=CASES)
     args = parser.parse_args()
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
-                        args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier)
+                        args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
+                        args.transport_json, args.max_wire_bytes)
     run(args.source_build_receipt, args.output, settings)
 
 
