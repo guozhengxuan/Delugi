@@ -40,8 +40,11 @@ def header(h):
     # Parent certificate's optional vote list is unavailable in the original fixture.
     # The native verifier checks signed Header::id and the predecessor digest individually.
     pc=h.get("parent_cert")
-    parent = (key(h["author"]) + raw(h["parent_id"]) + u64(h["height"]-1)
-              + votes(pc["votes"] if pc else []))
+    if pc is None:
+        parent=key(h["author"])+raw(h["parent_id"])+u64(h["height"]-1)+votes([])
+    else:
+        parent=key(pc["author"])+raw(pc["header_digest"])+u64(pc["height"])+votes(pc["votes"])
+        assert parent==raw(pc["bincode_hex"]), "frozen Certificate bincode differs from its fields"
     return (key(h["author"])+u64(h["height"])+vector(raw(x)+u32(0) for x in h["batches"]) +
             parent+raw(h["header_id"])+raw(h["signature_hex"])+u64(0)+u64(0)+b"\0")
 
@@ -172,6 +175,9 @@ with tempfile.TemporaryDirectory(dir=args.output) as tmp:
     verified["slow-prepare"]=signers("slow prepare",q["prepare_votes"],prep,scratch)
     verified["slow-confirm"]=signers("slow confirm",q["confirm_votes"],conf,scratch)
     report["public_signature_checks"]={"header_count":len(hs),"voters_by_phase":verified}
+if all("header_bincode_hex" in h for h in hs.values()):
+    assert all(header(h)==raw(h["header_bincode_hex"]) for h in hs.values())
+    report["exact_frozen_header_and_certificate_bincode"]=len(hs)
 for name,sched,decisions,slot_headers in [
     ("healthy",healthy,healthy["qcs"],[[h for h in hs.values() if h["height"]==height] for height in (1,2)]),
     ("blip",slow,[slow["slot_1_slow_qc"],healthy["qcs"][1]],

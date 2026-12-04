@@ -1,0 +1,171 @@
+{
+  "oracle_sha256": "2f1deffef369cf964465fb7feb435069d2c18f7d6ccb5855f3d35032a46730f1",
+  "native_verifier_sha256": "aea502fd6b46144fd3150a99694b1744034fe083240571b87ab62481133ea7f3",
+  "schedules": {
+    "healthy": {
+      "exit": 0,
+      "error": "",
+      "native_parent_admission": {
+        "exit": 0,
+        "error": "",
+        "counts": "slots 2\ngenesis 4\nnon_genesis 4\nsigned_votes 8\nvalidity_threshold 2\nconsensus_threshold 3\nlane_certificate 2 2 4"
+      },
+      "qcs": [
+        {
+          "slot": 1,
+          "view": 1,
+          "phase": "fast",
+          "signers": [
+            "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+            "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+            "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+            "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+          ]
+        },
+        {
+          "slot": 2,
+          "view": 1,
+          "phase": "fast",
+          "signers": [
+            "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+            "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+            "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+            "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+          ]
+        }
+      ],
+      "native_projection_transactions": 16,
+      "header_batch_order_matches": true,
+      "oracle_identity_mismatch_count": 0,
+      "first_identity_mismatch": null,
+      "actual_request_ids_sha256": "997156a5ca49372f8a77ceb217db51b98e7f3ae91646b28661ef86342fe192d2",
+      "oracle_request_ids_sha256": "997156a5ca49372f8a77ceb217db51b98e7f3ae91646b28661ef86342fe192d2",
+      "exact_fixture_match": true,
+      "missing_then_restored": {
+        "headers_before": 0,
+        "headers_after": 8,
+        "outputs_before": 0,
+        "outputs_after": 16
+      },
+      "common_application_verifier_using_recomputed_bytes": {
+        "withheld_verified_outputs": 0,
+        "premature_emission_rejected": true,
+        "materialized": {
+          "complete_slots": 2,
+          "fast_slots": 2,
+          "first_slot": {
+            "phase": "fast",
+            "signers": [
+              "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+              "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+              "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+              "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+            ],
+            "slot": 1,
+            "view": 1
+          },
+          "id": 0,
+          "materialized_headers": 8,
+          "output_sha256": "4102dda06ba6464da2d3c8098b568f02040841209a1bf9c6a57522cd226a4a4e",
+          "slow_slots": 0,
+          "transactions": 16
+        }
+      }
+    },
+    "blip": {
+      "exit": 0,
+      "error": "",
+      "native_parent_admission": {
+        "exit": 0,
+        "error": "",
+        "counts": "slots 2\ngenesis 4\nnon_genesis 4\nsigned_votes 8\nvalidity_threshold 2\nconsensus_threshold 3\nlane_certificate 2 2 4"
+      },
+      "qcs": [
+        {
+          "slot": 1,
+          "view": 2,
+          "phase": "slow",
+          "signers": [
+            "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+            "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+            "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+          ]
+        },
+        {
+          "slot": 2,
+          "view": 1,
+          "phase": "fast",
+          "signers": [
+            "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+            "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+            "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+            "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+          ]
+        }
+      ],
+      "native_projection_transactions": 16,
+      "header_batch_order_matches": true,
+      "oracle_identity_mismatch_count": 0,
+      "first_identity_mismatch": null,
+      "actual_request_ids_sha256": "37763c4fa275e98e831f0cf17b361b4e4bc1fba83bef1249df9e4cb2b6c8e6a9",
+      "oracle_request_ids_sha256": "37763c4fa275e98e831f0cf17b361b4e4bc1fba83bef1249df9e4cb2b6c8e6a9",
+      "exact_fixture_match": true,
+      "common_application_verifier_using_recomputed_bytes": {
+        "materialized": {
+          "complete_slots": 2,
+          "fast_slots": 1,
+          "first_slot": {
+            "phase": "slow",
+            "signers": [
+              "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+              "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+              "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+            ],
+            "slot": 1,
+            "view": 2
+          },
+          "id": 0,
+          "materialized_headers": 8,
+          "output_sha256": "d33657f4dc1d1cbe0bfc745745361b417e9f931f2283844749b8cb31dda4fc5b",
+          "slow_slots": 1,
+          "transactions": 16
+        }
+      }
+    }
+  },
+  "public_signature_checks": {
+    "header_count": 8,
+    "voters_by_phase": {
+      "fast-prepare-slot-1": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "fast-prepare-slot-2": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "slow-prepare": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "slow-confirm": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ]
+    }
+  },
+  "exact_frozen_header_and_certificate_bincode": 8,
+  "negative_controls": {
+    "NC-ABB-2 insufficient Prepare fast path": "Error: commit phase or QC digest mismatch",
+    "NC-ABB-3 damaged Confirm QC": "Error: invalid native QC: Invalid signature",
+    "NC-ABB-3 damaged header": "Error: invalid native header: Invalid signature",
+    "NC-ABB-1 public CLI out-of-range tag 5": "rejected before native exec",
+    "NC-ABB-1 public CLI out-of-range tag 255": "rejected before native exec"
+  }
+}

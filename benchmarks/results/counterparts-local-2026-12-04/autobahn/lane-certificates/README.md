@@ -26,6 +26,10 @@ The per-replica records contain the SHA-256 of the public committee and an aggre
 
 The primary certificate omits the lane-tip map from its signed preimage in both pins. The two independently verifiable components are the terminal slot/view/phase QC and the signed lane ancestry. Honest-observer agreement checks the selected output prefix. Neither fixture contains timeout-certificate evidence for an executable pacemaker replay. Original fixture hashes, full ordinal/identity verdicts, actual signer sets and native error strings are retained. [V1 results](v1.json) · [V2 results](v2.json) · [Original oracle sources](../../../../fixtures/counterparts/gemini)
 
+## Corrected independent v3 fixture
+
+Gemini froze v3 at SHA-256 `2f1deffef369cf964465fb7feb435069d2c18f7d6ccb5855f3d35032a46730f1`. Both schedules passed on the certified application and native verifier. The replayer matched all eight supplied native header/certificate bincode encodings, verified both slot QCs for each schedule, and recovered exactly 16 original request IDs in the frozen order. The ordered request-ID SHA-256 was `997156a5ca49372f8a77ceb217db51b98e7f3ae91646b28661ef86342fe192d2` for healthy and `37763c4fa275e98e831f0cf17b361b4e4bc1fba83bef1249df9e4cb2b6c8e6a9` for blip. Each history contained four genesis successors and four second-height headers with two independently authenticated parent voters each. Withholding the first worker batch gave zero verified outputs while the remaining bytes were available. Restoring the batch gave all 16. The v3 fixture supplies terminal certificates for the two histories and retains the same scope for the pacemaker. [V3 certificate, signer and exact-output results](v3.json)
+
 ## Reproduce offline
 
 Run from the Delugi checkout with Python 3.12+, OpenSSL 3, the native Autobahn build prerequisites and a pre-populated Cargo home. `build.py` consumes the in-tree profile source, logs the native pin, input digests, compiler and executable hash, and adds one auditor executable only to a temporary copy. Each profile has a separate temporary Cargo target. Python removes both transient source and build target on success or failure.
@@ -54,6 +58,8 @@ python3 -B "$here/replay_oracle.py" "$fixtures/autobahn_blips_oracle.json" . "$s
   --bundle "$scratch/blips-bundle" --strict-parent-audit "$scratch/auditors/parent-audit-blips" --expect "$here/v1.json"
 python3 -B "$here/replay_oracle.py" "$fixtures/autobahn_blips_oracle_v2.json" . "$scratch/v2" \
   --bundle "$scratch/blips-bundle" --strict-parent-audit "$scratch/auditors/parent-audit-blips" --expect "$here/v2.json"
+python3 -B "$here/replay_oracle.py" "$fixtures/v3/autobahn_blips_oracle_v3.json" . "$scratch/v3" \
+  --bundle "$scratch/blips-bundle" --strict-parent-audit "$scratch/auditors/parent-audit-blips" --expect "$here/v3.json"
 ```
 
 The fixture adapter encodes the frozen signed fields into native fixed-int bincode. Empty parent vote lists represent fields absent from the frozen fixtures. It calls the compiled native commit verifier, independent lane auditor and public application archive verifier. The configuration rejection check safely places a harmless marker executable beside a temporary copy of the public CLI. No server, validator or worker starts. The saved expected status includes the original fixture failures, so a successful reproduction confirms those failures occurred at the documented boundary.
