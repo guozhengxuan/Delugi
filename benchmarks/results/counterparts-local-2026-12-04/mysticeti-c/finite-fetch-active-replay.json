@@ -1,0 +1,42 @@
+{
+  "manifest_sha256": "6ebbc4166bba6ade69f90c007100fca6d3ea1e17d8e72b8c8b2a4d3cb2fb79f0",
+  "rust_replay_sha256": "84be371462a39ea01b978f78a6da20e2d562dd051ca2585e0f920df9a5cf78ae",
+  "independent_wal_readers": [
+    "scripts/baselines/mysticeti_wal.py",
+    "src/mysticeti/src/wal_replay.rs"
+  ],
+  "observer_wal_and_full_journal_checks": {
+    "0": {
+      "verified_native_blocks": 397975,
+      "committed_batches": 397964,
+      "materialized_transactions": 5000,
+      "wal_boundary_bytes": 203054847,
+      "wal_prefix_sha256": "b22807c87560eb79a3e18c79634a3eb63de01680fac2e08d067aa9bf4b3c3f56",
+      "ordered_transactions_sha256": "7fde2ffb9a17ad18bc523ca51566c1820fe893eb24219404e84d076243cfb1d2"
+    },
+    "1": {
+      "verified_native_blocks": 397975,
+      "committed_batches": 397964,
+      "materialized_transactions": 5000,
+      "wal_boundary_bytes": 202098039,
+      "wal_prefix_sha256": "51dd11ec432088208fe5175f2da6b976269401c13b95dfb69b745bb4f2c3bb70",
+      "ordered_transactions_sha256": "7fde2ffb9a17ad18bc523ca51566c1820fe893eb24219404e84d076243cfb1d2"
+    },
+    "2": {
+      "verified_native_blocks": 397951,
+      "committed_batches": 397940,
+      "materialized_transactions": 5000,
+      "wal_boundary_bytes": 202102955,
+      "wal_prefix_sha256": "35571945a98e8516102a767f9ba7155f354e71d84e3b2fc8557a036f0fc9d4a6",
+      "ordered_transactions_sha256": "7fde2ffb9a17ad18bc523ca51566c1820fe893eb24219404e84d076243cfb1d2"
+    },
+    "3": {
+      "verified_native_blocks": 397970,
+      "committed_batches": 397960,
+      "materialized_transactions": 5000,
+      "wal_boundary_bytes": 202112246,
+      "wal_prefix_sha256": "5c7c39556af29c7f75271b484fd301b21d83df0a904013dc4d87432072d6d9c1",
+      "ordered_transactions_sha256": "7fde2ffb9a17ad18bc523ca51566c1820fe893eb24219404e84d076243cfb1d2"
+    }
+  }
+}

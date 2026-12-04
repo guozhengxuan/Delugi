@@ -12,6 +12,18 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def prefix_sha256(path, length):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while length:
+            chunk = stream.read(min(length, 1 << 20))
+            if not chunk:
+                raise ValueError(f"Short WAL file {path}")
+            digest.update(chunk)
+            length -= len(chunk)
+    return digest.hexdigest()
+
+
 def check(trial, replay):
     manifest = json.loads((trial / "manifest.json").read_bytes())
     built = manifest["build_provenance"]["artifacts"]
@@ -26,12 +38,15 @@ def check(trial, replay):
         boundary = proof["covered_wal_record_end"]
         if proof["status"] != "verified" or proof["full_journal_equal"] is not True:
             raise ValueError("This audit requires full journals and independently verified Python WAL prefixes")
+        wal_file = trial / f"genesis/storage-{replica}/wal"
         with tempfile.TemporaryDirectory(prefix="mysticeti-journal-proof-") as work:
             report = Path(work) / "wal.json"
-            subprocess.run([replay, "--wal", trial / f"genesis/storage-{replica}/wal",
+            subprocess.run([replay, "--wal", wal_file,
                             "--committee", committee, "--boundary", str(boundary),
                             "--output", report], check=True)
             wal = json.loads(report.read_bytes())
+        if wal["wal_sha256"] != prefix_sha256(wal_file, boundary):
+            raise ValueError(f"Rust and Python byte-prefix SHA-256 differ for observer {replica}")
         if wal["boundary_bytes"] != boundary or wal["native_blocks_verified"] != proof["native_blocks_verified"]:
             raise ValueError(f"WAL framing or signed block count differs for observer {replica}")
         # A receipt can freeze at a block inside a native multi-block CommitData record.

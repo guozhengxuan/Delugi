@@ -1,0 +1,979 @@
+{
+  "scope": "Python discrete-event model only",
+  "n": 4,
+  "proposal_delay": 10,
+  "vote_delay": 10,
+  "configured_bound": 100,
+  "views": 8,
+  "inputs": {
+    "model": "5e6ea049f65a57914210af00c3240f40e896680cf0186a3fc1280430ca5128ee",
+    "independent_vectors": "449f1aa933948ba455365556f7d037cad7a83f0e1d0dc584dd28c031672f634d",
+    "paper_rule_probes": "43bc3764b6480e0eb930388dc9eb573499b959ba6bedf03d4e80d93e1cae81b8"
+  },
+  "native_model_scenarios": {
+    "healthy": {
+      "committed_block_payloads": [
+        "value-1",
+        "value-2",
+        "value-3",
+        "value-4",
+        "value-5",
+        "value-6",
+        "value-7",
+        "value-8"
+      ],
+      "timeout_sends": [
+        {},
+        {},
+        {},
+        {}
+      ],
+      "tc_entries": [
+        {},
+        {},
+        {},
+        {}
+      ],
+      "blocks": [
+        {
+          "view": 1,
+          "payload": "value-1",
+          "first_send": 0,
+          "honest_commits": [
+            30,
+            30,
+            30,
+            30
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 10,
+          "honest_commits": [
+            40,
+            40,
+            40,
+            40
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 3,
+          "payload": "value-3",
+          "first_send": 20,
+          "honest_commits": [
+            50,
+            50,
+            50,
+            50
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 4,
+          "payload": "value-4",
+          "first_send": 30,
+          "honest_commits": [
+            60,
+            60,
+            60,
+            60
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 5,
+          "payload": "value-5",
+          "first_send": 40,
+          "honest_commits": [
+            70,
+            70,
+            70,
+            70
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 6,
+          "payload": "value-6",
+          "first_send": 50,
+          "honest_commits": [
+            80,
+            80,
+            80,
+            80
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 7,
+          "payload": "value-7",
+          "first_send": 60,
+          "honest_commits": [
+            90,
+            90,
+            90,
+            90
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 8,
+          "payload": "value-8",
+          "first_send": 70,
+          "honest_commits": [
+            100,
+            100,
+            100,
+            100
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        }
+      ]
+    },
+    "silent": {
+      "committed_block_payloads": [
+        "value-2",
+        "value-3",
+        "value-4",
+        "value-6",
+        "value-7",
+        "value-8"
+      ],
+      "timeout_sends": [
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        }
+      ],
+      "tc_entries": [
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        }
+      ],
+      "blocks": [
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 310,
+          "honest_commits": [
+            340,
+            340,
+            340
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 3,
+          "payload": "value-3",
+          "first_send": 320,
+          "honest_commits": [
+            350,
+            350,
+            350
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 4,
+          "payload": "value-4",
+          "first_send": 330,
+          "honest_commits": [
+            360,
+            360,
+            360
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 6,
+          "payload": "value-6",
+          "first_send": 660,
+          "honest_commits": [
+            690,
+            690,
+            690
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 7,
+          "payload": "value-7",
+          "first_send": 670,
+          "honest_commits": [
+            700,
+            700,
+            700
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 8,
+          "payload": "value-8",
+          "first_send": 680,
+          "honest_commits": [
+            710,
+            710,
+            710
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        }
+      ]
+    },
+    "split-then-silent": {
+      "committed_block_payloads": [
+        "value-2",
+        "value-3",
+        "value-4",
+        "value-6",
+        "value-7",
+        "value-8"
+      ],
+      "timeout_sends": [
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        }
+      ],
+      "tc_entries": [
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        }
+      ],
+      "blocks": [
+        {
+          "view": 1,
+          "payload": "X-1",
+          "first_send": 0,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 1,
+          "payload": "Y-1",
+          "first_send": 0,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 10,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 310,
+          "honest_commits": [
+            340,
+            340,
+            340
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 3,
+          "payload": "value-3",
+          "first_send": 320,
+          "honest_commits": [
+            350,
+            350,
+            350
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 4,
+          "payload": "value-4",
+          "first_send": 330,
+          "honest_commits": [
+            360,
+            360,
+            360
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 6,
+          "payload": "value-6",
+          "first_send": 660,
+          "honest_commits": [
+            690,
+            690,
+            690
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 7,
+          "payload": "value-7",
+          "first_send": 670,
+          "honest_commits": [
+            700,
+            700,
+            700
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 8,
+          "payload": "value-8",
+          "first_send": 680,
+          "honest_commits": [
+            710,
+            710,
+            710
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        }
+      ]
+    },
+    "split-revealed-then-silent": {
+      "committed_block_payloads": [
+        "value-2",
+        "value-3",
+        "value-4",
+        "value-6",
+        "value-7",
+        "value-8"
+      ],
+      "timeout_sends": [
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        },
+        {
+          "1": 300,
+          "5": 650
+        }
+      ],
+      "tc_entries": [
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        },
+        {
+          "2": 310,
+          "6": 660
+        }
+      ],
+      "blocks": [
+        {
+          "view": 1,
+          "payload": "X-1",
+          "first_send": 0,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 1,
+          "payload": "Y-1",
+          "first_send": 0,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 10,
+          "honest_commits": [
+            null,
+            null,
+            null
+          ],
+          "commit_paths": [
+            null,
+            null,
+            null
+          ],
+          "all_honest_latency": null
+        },
+        {
+          "view": 2,
+          "payload": "value-2",
+          "first_send": 310,
+          "honest_commits": [
+            340,
+            340,
+            340
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 3,
+          "payload": "value-3",
+          "first_send": 320,
+          "honest_commits": [
+            350,
+            350,
+            350
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 4,
+          "payload": "value-4",
+          "first_send": 330,
+          "honest_commits": [
+            360,
+            360,
+            360
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 6,
+          "payload": "value-6",
+          "first_send": 660,
+          "honest_commits": [
+            690,
+            690,
+            690
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 7,
+          "payload": "value-7",
+          "first_send": 670,
+          "honest_commits": [
+            700,
+            700,
+            700
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        },
+        {
+          "view": 8,
+          "payload": "value-8",
+          "first_send": 680,
+          "honest_commits": [
+            710,
+            710,
+            710
+          ],
+          "commit_paths": [
+            "explicit",
+            "explicit",
+            "explicit"
+          ],
+          "all_honest_latency": 30
+        }
+      ]
+    }
+  },
+  "gated_schedules": [
+    {
+      "name": "healthy",
+      "checkpoints": [
+        {
+          "step": "normal-proposal",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              1,
+              "send-optimistic-proposal",
+              2,
+              "H2"
+            ]
+          ]
+        },
+        {
+          "step": "certify-first",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              0,
+              "send-commit-vote",
+              1,
+              "H1"
+            ],
+            [
+              1,
+              "send-normal-proposal",
+              2,
+              "H2"
+            ]
+          ]
+        },
+        {
+          "step": "prepare-child",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              0,
+              "send-optimistic-vote",
+              2,
+              "H2"
+            ]
+          ]
+        },
+        {
+          "step": "certify-child",
+          "committed_blocks_in_model_report_order": [
+            "H1"
+          ],
+          "internal_commit_insertion_order": [
+            "H1"
+          ],
+          "required_effects_observed": [
+            [
+              0,
+              "send-commit-vote",
+              2,
+              "H2"
+            ]
+          ]
+        },
+        {
+          "step": "incomplete-explicit",
+          "committed_blocks_in_model_report_order": [
+            "H1"
+          ],
+          "internal_commit_insertion_order": [
+            "H1"
+          ],
+          "required_effects_observed": []
+        },
+        {
+          "step": "explicit-child",
+          "committed_blocks_in_model_report_order": [
+            "H1",
+            "H2"
+          ],
+          "internal_commit_insertion_order": [
+            "H1",
+            "H2"
+          ],
+          "required_effects_observed": []
+        },
+        {
+          "step": "replay",
+          "committed_blocks_in_model_report_order": [
+            "H1",
+            "H2"
+          ],
+          "internal_commit_insertion_order": [
+            "H1",
+            "H2"
+          ],
+          "required_effects_observed": []
+        }
+      ],
+      "model_signed_voters": {
+        "H-Q1": [
+          0,
+          1,
+          2
+        ],
+        "H-Q2": [
+          0,
+          2,
+          3
+        ],
+        "H-C2": [
+          0,
+          2,
+          3
+        ]
+      },
+      "paths": {
+        "H1": "chained",
+        "H2": "explicit"
+      },
+      "native_transaction_outputs": "not represented"
+    },
+    {
+      "name": "silent-second-leader",
+      "checkpoints": [
+        {
+          "step": "before-silence",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              0,
+              "send-commit-vote",
+              1,
+              "R1"
+            ]
+          ]
+        },
+        {
+          "step": "timeout-amplification",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              3,
+              "send-timeout",
+              2,
+              null
+            ]
+          ]
+        },
+        {
+          "step": "timeout-certificate",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              2,
+              "send-fallback-proposal",
+              3,
+              "R3"
+            ]
+          ]
+        },
+        {
+          "step": "certify-across-gap",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": [
+            [
+              0,
+              "send-fallback-vote",
+              3,
+              "R3"
+            ],
+            [
+              0,
+              "send-commit-vote",
+              3,
+              "R3"
+            ]
+          ]
+        },
+        {
+          "step": "incomplete-explicit",
+          "committed_blocks_in_model_report_order": [],
+          "internal_commit_insertion_order": [],
+          "required_effects_observed": []
+        },
+        {
+          "step": "explicit-plus-ancestry",
+          "committed_blocks_in_model_report_order": [
+            "R1",
+            "R3"
+          ],
+          "internal_commit_insertion_order": [
+            "R3",
+            "R1"
+          ],
+          "required_effects_observed": []
+        },
+        {
+          "step": "replay",
+          "committed_blocks_in_model_report_order": [
+            "R1",
+            "R3"
+          ],
+          "internal_commit_insertion_order": [
+            "R3",
+            "R1"
+          ],
+          "required_effects_observed": []
+        }
+      ],
+      "model_signed_voters": {
+        "R-Q1": [
+          0,
+          2,
+          3
+        ],
+        "R-T2": [
+          0,
+          2,
+          3
+        ],
+        "R-Q3": [
+          0,
+          2,
+          3
+        ],
+        "R-C3": [
+          0,
+          2,
+          3
+        ]
+      },
+      "paths": {
+        "R3": "explicit",
+        "R1": "ancestor"
+      },
+      "native_transaction_outputs": "not represented"
+    }
+  ],
+  "rule_probes": [
+    {
+      "probe": 1,
+      "actual": [
+        [
+          "B"
+        ],
+        [
+          "A"
+        ],
+        []
+      ],
+      "matches_frozen": true
+    },
+    {
+      "probe": 2,
+      "actual": [
+        [
+          "B"
+        ],
+        []
+      ],
+      "matches_frozen": true
+    },
+    {
+      "probe": 3,
+      "actual": [
+        [
+          "optimistic(B)"
+        ],
+        [
+          "normal(B)"
+        ],
+        []
+      ],
+      "matches_frozen": true
+    },
+    {
+      "probe": 4,
+      "actual": [
+        []
+      ],
+      "matches_frozen": true
+    }
+  ]
+}

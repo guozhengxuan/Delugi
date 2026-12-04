@@ -1,0 +1,532 @@
+{
+  "healthy": {
+    "raw_manifest": "results/local/dec4-mysticeti-staged-healthy/manifest.json",
+    "raw_manifest_sha256": "096a12cbdf623e3ba57abe5987903d12b0a06bc5481dd13443988249d1f26255",
+    "source_build_receipt_sha256": "fdedce8141d67c7d92acc53c94296a6834f44b96e33a18df6f833165647915fa",
+    "replicas": 4,
+    "honest_aggregate_rate": 100,
+    "honest_correct_replicas": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "per_authority_rate_including_attacker": [
+      25,
+      25,
+      25,
+      25
+    ],
+    "useful_bytes": 512,
+    "offered_s": 3.0,
+    "drain_s": 2.0,
+    "bound_ms": 100,
+    "ingress_batch_ms": 5,
+    "native_enable_synchronizer": false,
+    "effective_periodic_missing_block_fetch_active": true,
+    "missing_block_requests_sent_by_receiver_1_by_peer": {},
+    "faulty_sender": null,
+    "allowed_recipients": null,
+    "omitted_messages": 0,
+    "omitted_bytes": 0,
+    "scheduled_honest": 300,
+    "honest_admitted": 300,
+    "honest_completed_at_own_origins": 300,
+    "all_correct_completed": 300,
+    "native_wal_fidelity": "verified",
+    "per_observer": {
+      "0": {
+        "materialized_transactions_including_attacker": 300,
+        "counts_by_origin": {
+          "0": 75,
+          "1": 75,
+          "2": 75,
+          "3": 75
+        },
+        "first_event_us": 104632,
+        "last_event_us": 3029818,
+        "largest_event_gap_us": 18791,
+        "event_before_largest_gap_us": 2001229,
+        "event_after_largest_gap_us": 2020020,
+        "native_signed_blocks_in_observer_proof": 117791,
+        "ordered_observer_wal_proof_sha256": "c057a1c2cb446e6d22cde78e3e63123808a02168288427055dcf84966c3207a8",
+        "first_wal_verification_status": "verified"
+      },
+      "1": {
+        "materialized_transactions_including_attacker": 300,
+        "counts_by_origin": {
+          "0": 75,
+          "1": 75,
+          "2": 75,
+          "3": 75
+        },
+        "first_event_us": 104570,
+        "last_event_us": 3029726,
+        "largest_event_gap_us": 18872,
+        "event_before_largest_gap_us": 2001136,
+        "event_after_largest_gap_us": 2020008,
+        "native_signed_blocks_in_observer_proof": 117804,
+        "ordered_observer_wal_proof_sha256": "4b6c2d94381bfe5439f9d6b11528902fa5dc11bc1519a70b14989c5939554f3f",
+        "first_wal_verification_status": "verified"
+      },
+      "2": {
+        "materialized_transactions_including_attacker": 300,
+        "counts_by_origin": {
+          "0": 75,
+          "1": 75,
+          "2": 75,
+          "3": 75
+        },
+        "first_event_us": 104232,
+        "last_event_us": 3029716,
+        "largest_event_gap_us": 18812,
+        "event_before_largest_gap_us": 2001105,
+        "event_after_largest_gap_us": 2019917,
+        "native_signed_blocks_in_observer_proof": 117791,
+        "ordered_observer_wal_proof_sha256": "7f94a6e00f005fa76c058aec1fc692e8fd6f1673feaef29c095a456c6536838d",
+        "first_wal_verification_status": "verified"
+      },
+      "3": {
+        "materialized_transactions_including_attacker": 300,
+        "counts_by_origin": {
+          "0": 75,
+          "1": 75,
+          "2": 75,
+          "3": 75
+        },
+        "first_event_us": 104773,
+        "last_event_us": 3029932,
+        "largest_event_gap_us": 18861,
+        "event_before_largest_gap_us": 2001301,
+        "event_after_largest_gap_us": 2020162,
+        "native_signed_blocks_in_observer_proof": 117809,
+        "ordered_observer_wal_proof_sha256": "a38e3c0ae65ff5bd13589f3f5e5cf4488f0135bee3b2f77270e15a0074676ef1",
+        "first_wal_verification_status": "verified"
+      }
+    }
+  },
+  "full-offer-missing-data": {
+    "raw_manifest": "results/local/dec4-mysticeti-staged-omission/manifest.json",
+    "raw_manifest_sha256": "4b467f18920fcdc8979dfdbe3f65d37954e7ccec026389665cda0df2be8040f0",
+    "source_build_receipt_sha256": "fdedce8141d67c7d92acc53c94296a6834f44b96e33a18df6f833165647915fa",
+    "replicas": 4,
+    "honest_aggregate_rate": 100,
+    "honest_correct_replicas": [
+      1,
+      2,
+      3
+    ],
+    "per_authority_rate_including_attacker": [
+      100,
+      34,
+      33,
+      33
+    ],
+    "useful_bytes": 512,
+    "offered_s": 3.0,
+    "drain_s": 2.0,
+    "bound_ms": 100,
+    "ingress_batch_ms": 5,
+    "native_enable_synchronizer": false,
+    "effective_periodic_missing_block_fetch_active": true,
+    "missing_block_requests_sent_by_receiver_1_by_peer": {},
+    "faulty_sender": 0,
+    "allowed_recipients": [
+      2,
+      3
+    ],
+    "omitted_messages": 55,
+    "omitted_bytes": 184627,
+    "scheduled_honest": 300,
+    "honest_admitted": 300,
+    "honest_completed_at_own_origins": 200,
+    "all_correct_completed": 0,
+    "native_wal_fidelity": "verified",
+    "per_observer": {
+      "0": {
+        "materialized_transactions_including_attacker": 500,
+        "counts_by_origin": {
+          "0": 300,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 408262,
+        "last_event_us": 3354061,
+        "largest_event_gap_us": 182093,
+        "event_before_largest_gap_us": 1939640,
+        "event_after_largest_gap_us": 2121733,
+        "native_signed_blocks_in_observer_proof": 291,
+        "ordered_observer_wal_proof_sha256": "2aa55381016d481ad85d7aae2f7b964ea2e14dcb50826f3216303b6906522dec",
+        "first_wal_verification_status": "verified"
+      },
+      "1": {
+        "materialized_transactions_including_attacker": 0,
+        "counts_by_origin": {},
+        "first_event_us": null,
+        "last_event_us": null,
+        "largest_event_gap_us": 0,
+        "event_before_largest_gap_us": null,
+        "event_after_largest_gap_us": null,
+        "native_signed_blocks_in_observer_proof": 0,
+        "ordered_observer_wal_proof_sha256": "b6067f9400c77c41c97a6ad4b7e7c39b2cd15813d67c6e42a6d842152bc98c53",
+        "first_wal_verification_status": "verified"
+      },
+      "2": {
+        "materialized_transactions_including_attacker": 500,
+        "counts_by_origin": {
+          "0": 300,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 407400,
+        "last_event_us": 3353214,
+        "largest_event_gap_us": 187015,
+        "event_before_largest_gap_us": 1938859,
+        "event_after_largest_gap_us": 2125874,
+        "native_signed_blocks_in_observer_proof": 291,
+        "ordered_observer_wal_proof_sha256": "8a47b0a76c26227780b2c1b4587e32db7af412f71f277053326d15cb89881849",
+        "first_wal_verification_status": "verified"
+      },
+      "3": {
+        "materialized_transactions_including_attacker": 500,
+        "counts_by_origin": {
+          "0": 300,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 406188,
+        "last_event_us": 3352130,
+        "largest_event_gap_us": 187251,
+        "event_before_largest_gap_us": 1937451,
+        "event_after_largest_gap_us": 2124702,
+        "native_signed_blocks_in_observer_proof": 291,
+        "ordered_observer_wal_proof_sha256": "59344001a3b1125409d7dca023725bc3eeeb3a3153af8cd899f1578bdcb72d8e",
+        "first_wal_verification_status": "verified"
+      }
+    }
+  },
+  "finite-omission-13s-raw-false": {
+    "raw_manifest": "results/local/dec4-mysticeti-staged-finite-omission/manifest.json",
+    "raw_manifest_sha256": "7231c93eb0c62b12a472ffeb8ee279ee2147ee6443eefd09f4b27b2928309e76",
+    "source_build_receipt_sha256": "fdedce8141d67c7d92acc53c94296a6834f44b96e33a18df6f833165647915fa",
+    "replicas": 4,
+    "honest_aggregate_rate": 100,
+    "honest_correct_replicas": [
+      1,
+      2,
+      3
+    ],
+    "per_authority_rate_including_attacker": [
+      100,
+      34,
+      33,
+      33
+    ],
+    "useful_bytes": 512,
+    "offered_s": 3.0,
+    "drain_s": 10.0,
+    "bound_ms": 100,
+    "ingress_batch_ms": 5,
+    "native_enable_synchronizer": false,
+    "effective_periodic_missing_block_fetch_active": true,
+    "missing_block_requests_sent_by_receiver_1_by_peer": {},
+    "faulty_sender": 0,
+    "allowed_recipients": [
+      2,
+      3
+    ],
+    "omitted_messages": 21,
+    "omitted_bytes": 60345,
+    "scheduled_honest": 300,
+    "honest_admitted": 300,
+    "honest_completed_at_own_origins": 233,
+    "all_correct_completed": 99,
+    "native_wal_fidelity": "verified",
+    "per_observer": {
+      "0": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 204463,
+        "last_event_us": 3372859,
+        "largest_event_gap_us": 115538,
+        "event_before_largest_gap_us": 994105,
+        "event_after_largest_gap_us": 1109643,
+        "native_signed_blocks_in_observer_proof": 19910,
+        "ordered_observer_wal_proof_sha256": "13d9c692b07139b94945ae936e23f1fbb35f09ecadce818504332125139bfe08",
+        "first_wal_verification_status": "verified"
+      },
+      "1": {
+        "materialized_transactions_including_attacker": 198,
+        "counts_by_origin": {
+          "0": 99,
+          "1": 33,
+          "2": 33,
+          "3": 33
+        },
+        "first_event_us": 204516,
+        "last_event_us": 994182,
+        "largest_event_gap_us": 10318,
+        "event_before_largest_gap_us": 963140,
+        "event_after_largest_gap_us": 973458,
+        "native_signed_blocks_in_observer_proof": 19203,
+        "ordered_observer_wal_proof_sha256": "df0fc5f28788bbd82d3a523cac274fa28b3c3bab5394d6b260c982533a4599e2",
+        "first_wal_verification_status": "verified"
+      },
+      "2": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 204562,
+        "last_event_us": 3372442,
+        "largest_event_gap_us": 115378,
+        "event_before_largest_gap_us": 994216,
+        "event_after_largest_gap_us": 1109594,
+        "native_signed_blocks_in_observer_proof": 19910,
+        "ordered_observer_wal_proof_sha256": "83c47a30b0c7dedc8c747999215cf14c382121d73bc9e9235720c9061a82c932",
+        "first_wal_verification_status": "verified"
+      },
+      "3": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 203703,
+        "last_event_us": 3371849,
+        "largest_event_gap_us": 115414,
+        "event_before_largest_gap_us": 993206,
+        "event_after_largest_gap_us": 1108620,
+        "native_signed_blocks_in_observer_proof": 19910,
+        "ordered_observer_wal_proof_sha256": "b61e752a8dcd00069ba22536d27a9cd7782c07314bb458619956d85a52df4119",
+        "first_wal_verification_status": "verified"
+      }
+    }
+  },
+  "finite-omission-13s-raw-true": {
+    "raw_manifest": "results/local/dec4-mysticeti-staged-finite-omission-fetch/manifest.json",
+    "raw_manifest_sha256": "5c3df3fc1ad067b5440c36acf02f4421af46b5910809b88d7d1bdc475744b7ca",
+    "source_build_receipt_sha256": "fdedce8141d67c7d92acc53c94296a6834f44b96e33a18df6f833165647915fa",
+    "replicas": 4,
+    "honest_aggregate_rate": 100,
+    "honest_correct_replicas": [
+      1,
+      2,
+      3
+    ],
+    "per_authority_rate_including_attacker": [
+      100,
+      34,
+      33,
+      33
+    ],
+    "useful_bytes": 512,
+    "offered_s": 3.0,
+    "drain_s": 10.0,
+    "bound_ms": 100,
+    "ingress_batch_ms": 5,
+    "native_enable_synchronizer": true,
+    "effective_periodic_missing_block_fetch_active": false,
+    "missing_block_requests_sent_by_receiver_1_by_peer": {},
+    "faulty_sender": 0,
+    "allowed_recipients": [
+      2,
+      3
+    ],
+    "omitted_messages": 19,
+    "omitted_bytes": 53459,
+    "scheduled_honest": 300,
+    "honest_admitted": 300,
+    "honest_completed_at_own_origins": 233,
+    "all_correct_completed": 99,
+    "native_wal_fidelity": "verified",
+    "per_observer": {
+      "0": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 203709,
+        "last_event_us": 3281641,
+        "largest_event_gap_us": 214547,
+        "event_before_largest_gap_us": 993373,
+        "event_after_largest_gap_us": 1207920,
+        "native_signed_blocks_in_observer_proof": 19627,
+        "ordered_observer_wal_proof_sha256": "2988825b7b33995d077e15f6139ce90201fdd8e64a33c1d78a5ec2847ee7c777",
+        "first_wal_verification_status": "verified"
+      },
+      "1": {
+        "materialized_transactions_including_attacker": 198,
+        "counts_by_origin": {
+          "0": 99,
+          "1": 33,
+          "2": 33,
+          "3": 33
+        },
+        "first_event_us": 203706,
+        "last_event_us": 993374,
+        "largest_event_gap_us": 15030,
+        "event_before_largest_gap_us": 475617,
+        "event_after_largest_gap_us": 490647,
+        "native_signed_blocks_in_observer_proof": 18926,
+        "ordered_observer_wal_proof_sha256": "fd695efee4e8d395c4442d71e2acfdecbeb4423e03daf5017f914be348f76c89",
+        "first_wal_verification_status": "verified"
+      },
+      "2": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 203252,
+        "last_event_us": 3281246,
+        "largest_event_gap_us": 214406,
+        "event_before_largest_gap_us": 992913,
+        "event_after_largest_gap_us": 1207319,
+        "native_signed_blocks_in_observer_proof": 19627,
+        "ordered_observer_wal_proof_sha256": "8d3a96ff99e1a54c11009f98db3475baf1850ff7fba987d6375aac69950c10a4",
+        "first_wal_verification_status": "verified"
+      },
+      "3": {
+        "materialized_transactions_including_attacker": 534,
+        "counts_by_origin": {
+          "0": 300,
+          "1": 34,
+          "2": 100,
+          "3": 100
+        },
+        "first_event_us": 202148,
+        "last_event_us": 3280131,
+        "largest_event_gap_us": 214361,
+        "event_before_largest_gap_us": 991831,
+        "event_after_largest_gap_us": 1206192,
+        "native_signed_blocks_in_observer_proof": 19627,
+        "ordered_observer_wal_proof_sha256": "d7507d8a8ce1a268f370207e5aab63df7271f6dc3b2c9e35ce244aeb4a613079",
+        "first_wal_verification_status": "verified"
+      }
+    }
+  },
+  "finite-omission-31s-raw-true": {
+    "raw_manifest": "results/local/dec4-mysticeti-staged-fetch-31s/manifest.json",
+    "raw_manifest_sha256": "b5ecbcce1c92869536a3e7c91d208d0d0d995d4013b5710da123e0452d2131d7",
+    "source_build_receipt_sha256": "fdedce8141d67c7d92acc53c94296a6834f44b96e33a18df6f833165647915fa",
+    "replicas": 4,
+    "honest_aggregate_rate": 100,
+    "honest_correct_replicas": [
+      1,
+      2,
+      3
+    ],
+    "per_authority_rate_including_attacker": [
+      100,
+      34,
+      33,
+      33
+    ],
+    "useful_bytes": 512,
+    "offered_s": 16.0,
+    "drain_s": 15.0,
+    "bound_ms": 100,
+    "ingress_batch_ms": 5,
+    "native_enable_synchronizer": true,
+    "effective_periodic_missing_block_fetch_active": false,
+    "missing_block_requests_sent_by_receiver_1_by_peer": {},
+    "faulty_sender": 0,
+    "allowed_recipients": [
+      2,
+      3
+    ],
+    "omitted_messages": 19,
+    "omitted_bytes": 53403,
+    "scheduled_honest": 1600,
+    "honest_admitted": 1600,
+    "honest_completed_at_own_origins": 1099,
+    "all_correct_completed": 99,
+    "native_wal_fidelity": "verified",
+    "per_observer": {
+      "0": {
+        "materialized_transactions_including_attacker": 2700,
+        "counts_by_origin": {
+          "0": 1600,
+          "1": 34,
+          "2": 533,
+          "3": 533
+        },
+        "first_event_us": 204902,
+        "last_event_us": 16247540,
+        "largest_event_gap_us": 215442,
+        "event_before_largest_gap_us": 999993,
+        "event_after_largest_gap_us": 1215435,
+        "native_signed_blocks_in_observer_proof": 19873,
+        "ordered_observer_wal_proof_sha256": "554d09f324ce3d3240e038ab36458e1b8ccc0d39d9ebad39138ec8ac2dae3ae0",
+        "first_wal_verification_status": "verified"
+      },
+      "1": {
+        "materialized_transactions_including_attacker": 198,
+        "counts_by_origin": {
+          "0": 99,
+          "1": 33,
+          "2": 33,
+          "3": 33
+        },
+        "first_event_us": 204812,
+        "last_event_us": 999860,
+        "largest_event_gap_us": 12804,
+        "event_before_largest_gap_us": 718427,
+        "event_after_largest_gap_us": 731231,
+        "native_signed_blocks_in_observer_proof": 18143,
+        "ordered_observer_wal_proof_sha256": "f0e1263775b6c4cdffb08184530206a08b833005bee23fd467d7b808c55d02ab",
+        "first_wal_verification_status": "verified"
+      },
+      "2": {
+        "materialized_transactions_including_attacker": 2700,
+        "counts_by_origin": {
+          "0": 1600,
+          "1": 34,
+          "2": 533,
+          "3": 533
+        },
+        "first_event_us": 204826,
+        "last_event_us": 16247360,
+        "largest_event_gap_us": 215445,
+        "event_before_largest_gap_us": 999752,
+        "event_after_largest_gap_us": 1215197,
+        "native_signed_blocks_in_observer_proof": 19873,
+        "ordered_observer_wal_proof_sha256": "2ad45f79c404d207b9ce2db9b82770e07f1a2f5934da2d88370f05f38afd3bd2",
+        "first_wal_verification_status": "verified"
+      },
+      "3": {
+        "materialized_transactions_including_attacker": 2700,
+        "counts_by_origin": {
+          "0": 1600,
+          "1": 34,
+          "2": 533,
+          "3": 533
+        },
+        "first_event_us": 202042,
+        "last_event_us": 16243992,
+        "largest_event_gap_us": 215364,
+        "event_before_largest_gap_us": 996973,
+        "event_after_largest_gap_us": 1212337,
+        "native_signed_blocks_in_observer_proof": 19873,
+        "ordered_observer_wal_proof_sha256": "e4bbb4eca3de7afd089e8fb04c7474151854267a20c4e69108676e04086e2cab",
+        "first_wal_verification_status": "verified"
+      }
+    }
+  }
+}

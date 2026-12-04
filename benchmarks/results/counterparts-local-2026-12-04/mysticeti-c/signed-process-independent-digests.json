@@ -1,0 +1,32 @@
+{
+  "config_file_sha256": "cd28a9bb17b0cd9a576a35431e3ed416d4d4ac81daf673395d7dc50300c12f78",
+  "evidence_configuration_sha256": "69b2466eb48576ec0a50a1fc185185da479bf9bf6470019ce52ea9cc71656a61",
+  "independently_checked": [
+    "committee key identity",
+    "index configuration bytes",
+    "public option files",
+    "canonical configuration",
+    "ledger body",
+    "Ed25519 signature",
+    "journal",
+    "WAL prefix"
+  ],
+  "observers": {
+    "0": {
+      "openssl_ed25519_verified": true,
+      "body_sha256": "05a707c8c8c6acac2273634b428387cc892aa0976120d77e0343bc9e8a849646"
+    },
+    "1": {
+      "openssl_ed25519_verified": true,
+      "body_sha256": "d271c6c7a65c323a93271fc7c9619e68c915e3f4592279b2fe7eb446415df8b5"
+    },
+    "2": {
+      "openssl_ed25519_verified": true,
+      "body_sha256": "c6aa04cc36fee580b3e7192677cc98f1e66dd8b367964f93d444ee3b9981ad1d"
+    },
+    "3": {
+      "openssl_ed25519_verified": true,
+      "body_sha256": "1159539a71718bee035a17858da01a2ec12fff0c5b4317f61a79bdc30e7fd4c5"
+    }
+  }
+}
