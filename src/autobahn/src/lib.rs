@@ -33,6 +33,38 @@ enum Role {
     Worker,
 }
 
+// The disruption profile converts these tags into its native effect enum.
+// Validate the tagged schedule before starting either native process.
+#[derive(Deserialize)]
+struct BlipSchedule {
+    simulate_asynchrony: bool,
+    asynchrony_type: Vec<u8>,
+    asynchrony_start: Vec<u64>,
+    asynchrony_duration: Vec<u64>,
+    affected_nodes: Vec<u64>,
+}
+
+impl BlipSchedule {
+    fn validate(&self, nodes: u32) -> Result<(), String> {
+        let len = self.asynchrony_type.len();
+        if self.asynchrony_type.iter().any(|tag| *tag > 4)
+            || self.asynchrony_start.len() != len
+            || self.asynchrony_duration.len() != len
+            || self.affected_nodes.len() != len
+            || self.affected_nodes.iter().any(|n| *n > u64::from(nodes))
+            || self
+                .asynchrony_start
+                .iter()
+                .zip(&self.asynchrony_duration)
+                .any(|(start, duration)| start.checked_add(*duration).is_none())
+            || (self.simulate_asynchrony && len == 0)
+        {
+            return Err("invalid native Autobahn disruption schedule".into());
+        }
+        Ok(())
+    }
+}
+
 impl Autobahn {
     fn sibling(&self, suffix: &str) -> Result<PathBuf, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -130,6 +162,12 @@ impl ProtocolFactory for Autobahn {
     }
     fn run(&self, bytes: &[u8], id: u32) -> Result<(), String> {
         let c = self.config(bytes)?;
+        if self.0 == BLIPS.0 {
+            let bytes = fs::read(c.directory.join("parameters.json")).map_err(|e| e.to_string())?;
+            let schedule: BlipSchedule =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            schedule.validate(c.nodes)?;
+        }
         if id >= c.nodes {
             return Err("replica ID outside native committee".into());
         }
@@ -168,5 +206,29 @@ impl ProtocolFactory for Autobahn {
     }
     fn verify_archive(&self, c: &[u8], path: &Path) -> Result<String, String> {
         self.verify(c, path, "archive")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlipSchedule;
+
+    #[test]
+    fn disruption_schedule_checks_tags_lengths_and_committee() {
+        let mut schedule = BlipSchedule {
+            simulate_asynchrony: true,
+            asynchrony_type: vec![1, 4],
+            asynchrony_start: vec![1, 3],
+            asynchrony_duration: vec![1, 2],
+            affected_nodes: vec![1, 4],
+        };
+        assert!(schedule.validate(4).is_ok());
+        schedule.asynchrony_type[0] = 5;
+        assert!(schedule.validate(4).is_err());
+        schedule.asynchrony_type[0] = 0;
+        schedule.affected_nodes[1] = 5;
+        assert!(schedule.validate(4).is_err());
+        schedule.affected_nodes.pop();
+        assert!(schedule.validate(4).is_err());
     }
 }

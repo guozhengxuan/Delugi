@@ -1,0 +1,226 @@
+{
+  "artifact_sha256": "4c885c73ea00c29c7a6a8fc9606b2e0b08502b4b90a67f409636fdb3aa8456c8",
+  "histories": {
+    "healthy_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 165671,
+          "signed_receipt_sha256": "3786474e3fe92e5e510ba7401d4b7b86e6d0424b2da4033ba1d08136bb78ff97",
+          "typed_stdout_sha256": "fea590678408d07ed81c9a15ec96b64233d5ea743255c33958778998cf1f2d07"
+        },
+        "1": {
+          "first_seen_requests": 3000,
+          "headers": 165668,
+          "signed_receipt_sha256": "9d660e442529b4af191d7ebe1de985ca0436fc8608c887e449516d561cbd213c",
+          "typed_stdout_sha256": "576f046a853a4e941a849b54036a792010359041f44b0e993709b78e90160eb0"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 165703,
+          "signed_receipt_sha256": "59f02ede3b0c4445ddd01d29b192a0895f4599aa38d24e00f4f43565e39b5712",
+          "typed_stdout_sha256": "c47515622e7044b6f11a2456f5d615f439169fdbee8888d6d787b1d4e8ae15bc"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 165683,
+          "signed_receipt_sha256": "8ceeac5d2634c0dd8211bf9792f26efc30611f2ac5a2311aa75bcaeedf205991",
+          "typed_stdout_sha256": "42ae15acb889b1560d73840ce686f411b9259c61086a2c191f6eec93ead907e1"
+        }
+      },
+      "common_header_prefix_length": 165668,
+      "common_header_prefix_sha256": "f3328abe0a79b71efd17556b20cb10b3e308bc7a339ee87d971f7ff922516b2d",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "9705d4819b708b08d8462c6e2943b5dde949b3df297aed8caa5f9e8049d9e022",
+      "ordered_tx_with_header_sha256": "38b09980a18704718d8d675c21d3a9deca3decb9a7cefe1e74194684d3ccd07e",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-mempool-healthy"
+    },
+    "healthy_compact_3s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1200,
+          "headers": 26561,
+          "signed_receipt_sha256": "5ab838764b368bdc6430051cf9a847f462164b82803380ef9c709ce1467a502d",
+          "typed_stdout_sha256": "96e3dcc78a2e01dda6b5b175fe8f83d6c9f8f37f6d2ff9c772512f85a8fc1d4e"
+        },
+        "1": {
+          "first_seen_requests": 1200,
+          "headers": 26561,
+          "signed_receipt_sha256": "cbba722e070379acbfc87e911606f21416da817c6a26dc60b198cceb9fea9d09",
+          "typed_stdout_sha256": "77ae1bf41d8593d0386ba28c97e1458fbee5985afaa78c2b5018e8bd18c04226"
+        },
+        "2": {
+          "first_seen_requests": 1200,
+          "headers": 26561,
+          "signed_receipt_sha256": "f411cc70218009545ac061289d9f77cad4717447f82ed7065346010a4b56afa9",
+          "typed_stdout_sha256": "3cebabb3d2cac1249877bb32cb3eb0615b55e6ba71eb8a12371230d31b7a386d"
+        },
+        "3": {
+          "first_seen_requests": 1200,
+          "headers": 26561,
+          "signed_receipt_sha256": "86c3f2794fe8d26e850b56ea9a9a7d1887aa87e8daa8711e00b4e0ff63a5f003",
+          "typed_stdout_sha256": "00b1f19e03a1f42be32ca7c60d308ddbd0a4f8420b4bcd0d6218fdb04d8c6cc9"
+        }
+      },
+      "common_header_prefix_length": 26561,
+      "common_header_prefix_sha256": "e6595396e1b3c261f52a244d0ee6b3103e2ed4180581755fb90d0a1362426136",
+      "common_ordered_tx_count": 1200,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "df3afd59a8c3be7ca964acf43994bc3782b5c84e9ed3d2b25b4b0649c0e25a13",
+      "ordered_tx_with_header_sha256": "9461b9163e970f299a136615e2365153bca09e79ff36111b725c85aa0fcf3c01",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-mempool-healthy-n4-20261027"
+    },
+    "missing_data_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 213999,
+          "signed_receipt_sha256": "823fa794130bd7cb47d107e3377f4687dca68f133dcd015e5a7a6ce811aed652",
+          "typed_stdout_sha256": "000dabcdfb9d38ab389705f4c4ea84916a6fe9e4e1d6e8e2fdd95af2cc6f8118"
+        },
+        "1": {
+          "first_seen_requests": 3000,
+          "headers": 213999,
+          "signed_receipt_sha256": "723d9c296033082ea306b421e425c41ac114f8bf3d7b98e1606335d798c7856e",
+          "typed_stdout_sha256": "fea2a6734393dadc2f0074f5a201843375f7eaee5dcf7335e02fdb49c8e9228e"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 213999,
+          "signed_receipt_sha256": "9a312d961856266800ae1a307d78172056171a31e09f79fd2428ba2d3cb9b099",
+          "typed_stdout_sha256": "78424f58748c184d7b922dbefad1e3cf9b3808c7e3c9505b02f902033882df7d"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 213999,
+          "signed_receipt_sha256": "fda1fe8e2a50617221e4011c656f6e7c9aac6a87e4daf307f8ea77bed5c7c929",
+          "typed_stdout_sha256": "fe0a838ed9425ef4dbe28308ed32117413860f10d38dd1a3ef59d620d99df0f3"
+        }
+      },
+      "common_header_prefix_length": 213999,
+      "common_header_prefix_sha256": "44174088a45d18f3979c0afa1728510f1aca30345a25af989551fe29d5a58e63",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "ef10f7f1ed0003e7a349831ab7fea3bfe7418fa1df9cbde7a709e5f49ee46809",
+      "ordered_tx_with_header_sha256": "d69166a5326358ef2e8c5858cef727ebbb8a6f43744b7882f1d1b1caa0188008",
+      "recovery_matches": true,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-mempool-missing-data"
+    },
+    "missing_data_compact_3s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1200,
+          "headers": 27428,
+          "signed_receipt_sha256": "ec7025935265a7ef36851645ccdbf48c2486beb3cb1d7436e585061358cc98b9",
+          "typed_stdout_sha256": "b22891ad3d615e7ec8e90f1dd24b80c50b19a4643b29481b499a426bd4897e17"
+        },
+        "1": {
+          "first_seen_requests": 1200,
+          "headers": 27425,
+          "signed_receipt_sha256": "6bfc2841a4802b36140bd05678e1ac16db6cca32efbe74f512dc2f9ebd00f137",
+          "typed_stdout_sha256": "33b6767f676b1cd068b0521a6bc37c7755f374180b8866cbf75fba00dddd71b8"
+        },
+        "2": {
+          "first_seen_requests": 1200,
+          "headers": 27427,
+          "signed_receipt_sha256": "4a731a82083fcd5ff58a6b1f3fe10d2cb0a826d4c94330bbdf9b88c36fe948a8",
+          "typed_stdout_sha256": "f558e3210c38048ad3b180c03cfa8e0905b426ed5fe0d43c16eb1e11f26d2fad"
+        },
+        "3": {
+          "first_seen_requests": 1200,
+          "headers": 27429,
+          "signed_receipt_sha256": "8f510fef63f60515bc85d792ff084e6c5fffdb9845bece3d0b084513e149a417",
+          "typed_stdout_sha256": "2b5a20ae04044ffae01b5c4dac531c6e11fc6b0f7da9b543561e2819c686090e"
+        }
+      },
+      "common_header_prefix_length": 27425,
+      "common_header_prefix_sha256": "f1b6b73e471c995a5b332a1efa2090cb4d0e846b30513d1ce4a11d7387a15eb3",
+      "common_ordered_tx_count": 1200,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "ae4083308fec32387963634fb44aa6477f1e13a127832afa1fe6153902149706",
+      "ordered_tx_with_header_sha256": "e7caf7d48d664d44f3817921c041de2a18fa344f6fdd454d1e0340f1edfe257a",
+      "recovery_matches": true,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-mempool-missing-n4-20261027-atomic"
+    },
+    "silent_first_leader_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 65028,
+          "signed_receipt_sha256": "0438c997eafc11c5fd638918daaa28101f0558b014214d44e5e9c1d244c90993",
+          "typed_stdout_sha256": "8c4ebcbc82a891a4bff008a287cc8769400726ae3e4ed47cb9ddb0dfa7dbea12"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 65028,
+          "signed_receipt_sha256": "b8bf445bd89fb769b18d3baf120157c617afcf984ff1ead2260cdfb84bcdb5fc",
+          "typed_stdout_sha256": "6acc9d187c4ee6f4b1de3055179943c89c5f48955e94106e5fde8dd7947d22bc"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 65028,
+          "signed_receipt_sha256": "e5bfba809ae7408ea3e5356810c454b8dc69274cb72a175115ebc905ab015c18",
+          "typed_stdout_sha256": "9e9d26a1551b517a7ee597a32783f82dbdd2b59e7de3d41433dd4cb61e7464ca"
+        }
+      },
+      "common_header_prefix_length": 65028,
+      "common_header_prefix_sha256": "e9b2247e7222990a309dc3934871eaea7ebdd9ffa096e069bda0848ac0583508",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "fa381398d0c21693557d827eb0ae1b366cb5fdbf9a9690e6914ba1ab95179ae1",
+      "ordered_tx_with_header_sha256": "4604e809b7ec654c3939cf85e2140bba19ce9847fa76e0d20ac7b2211fc9432c",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-mempool-silent-first-leader"
+    },
+    "silent_first_leader_compact_4s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1600,
+          "headers": 25779,
+          "signed_receipt_sha256": "a65e37d5dd358ce8c72d10a36baa5438294c2328dacbb998b9b640beecbac41b",
+          "typed_stdout_sha256": "d9d8a009b1e28d4e0c0fb4f0a4b7ea14758848029c621ed8304d522a1e420942"
+        },
+        "2": {
+          "first_seen_requests": 1600,
+          "headers": 25779,
+          "signed_receipt_sha256": "8a2a06f5c6228c9ed3e0aadf42ed92b3d8617f295c48ca44cc29c5a79b01620e",
+          "typed_stdout_sha256": "0a13b3ccee8d513c576cc27c20c22b0946f1a0fb9bfc6a8d403fa9ce82510c8b"
+        },
+        "3": {
+          "first_seen_requests": 1600,
+          "headers": 25779,
+          "signed_receipt_sha256": "7902ac12c5b78357c92d6a74dbf3a0af7e71e708d6bab883b7ca7b2b8eaca1ea",
+          "typed_stdout_sha256": "1d6b2b329ef526dffba130b845a29d67edb6711fe86396783d1ac701ced5bcb1"
+        }
+      },
+      "common_header_prefix_length": 25779,
+      "common_header_prefix_sha256": "72fc769fc7a3f6c94d522a12a58bea00428c1ed3eb3b05b5eb3d02d5dccf6280",
+      "common_ordered_tx_count": 1600,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "95cc401aa67172dbc1e9963ba2f40c5f52a256704c0cd879cf5575208e341bca",
+      "ordered_tx_with_header_sha256": "5d76840501833dec8d9e30554e0ec979f1fcf38d4fcc7f75af760158ee7f34c9",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-mempool-silent-n4-20261027-quorum"
+    }
+  },
+  "profile": "simpleit-mempool",
+  "profile_oracle_sha256": "9a3f05be373b39b6c81d4d3fd944d3a070f64123be63e581d3786db1072eedd1",
+  "receipt_sha256": "10ce5dac52998b03296b3847c4760a12ca6f8cb7399234d7b70845af730d87a4",
+  "reference_manifest_sha256": "d36ccf845846401aa5f0aabfd2b3d2af80040aa9ac5a4fc983cf1928ae613b3b",
+  "scope": "Signed receiver evidence, typed output and exact historical ordering. These archived runs predate the new DECIDE transcript."
+}

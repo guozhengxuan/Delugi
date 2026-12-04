@@ -1,0 +1,33 @@
+{
+  "gemini_manifest_sha256": "d36ccf845846401aa5f0aabfd2b3d2af80040aa9ac5a4fc983cf1928ae613b3b",
+  "profiles": {
+    "simpleit-dispersed": {
+      "report": "gemini-final-dispersed.json",
+      "report_sha256": "3e48b2850ba7cf2bd21642401af95c6d6e8d0f5e44438e64be140b2ca9379252",
+      "native_node_sha256": "0ace2c7139da9211f6362e6bd9f333264f5ce15ae1f31fab82dcedb4ef1faa09",
+      "build_receipt_sha256": "b04782baf6a7186c11484702b3623b3e436ee79e182c89f9fa5b1bec0293cfd8",
+      "signed_replica_archives": 22,
+      "ordered_replica_headers": 48524,
+      "first_seen_request_observations": 47400,
+      "histories": 6,
+      "recovery_cases": [
+        "missing_data_30s",
+        "missing_data_compact_3s"
+      ]
+    },
+    "simpleit-mempool": {
+      "report": "gemini-final-mempool.json",
+      "report_sha256": "08c55f7b397e3dc2467b8b636852f7b472adde9c344d0561335379f83d854e8b",
+      "native_node_sha256": "4c885c73ea00c29c7a6a8fc9606b2e0b08502b4b90a67f409636fdb3aa8456c8",
+      "build_receipt_sha256": "10ce5dac52998b03296b3847c4760a12ca6f8cb7399234d7b70845af730d87a4",
+      "signed_replica_archives": 22,
+      "ordered_replica_headers": 2007095,
+      "first_seen_request_observations": 47400,
+      "histories": 6,
+      "recovery_cases": [
+        "missing_data_30s",
+        "missing_data_compact_3s"
+      ]
+    }
+  }
+}

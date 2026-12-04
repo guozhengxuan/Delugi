@@ -28,7 +28,7 @@ def build(profile, output, cache=None, jobs=2):
         if file not in overlay and digest(native/file) != expected:
             raise ValueError(f"unreviewed change to native {name}/{file}")
     owned = [*native_files,package/"PROFILES.json",package/"verify_native.rs",package/"commit_evidence.rs",
-             package/"Cargo.toml",package/"Cargo.lock",*sorted((package/"src").glob("*")),
+             package/"Cargo.toml",package/"Cargo.lock",*(package/"src"/f for f in ("lib.rs","main.rs","verify_output.py")),
              ROOT/"core-api/Cargo.toml",ROOT/"core-api/src/lib.rs",ROOT/"node/Cargo.toml",ROOT/"node/src/lib.rs",
              Path(__file__),ROOT/"scripts/counterpart_artifacts.py"]
     sources = {p.relative_to(ROOT).as_posix():p for p in owned}

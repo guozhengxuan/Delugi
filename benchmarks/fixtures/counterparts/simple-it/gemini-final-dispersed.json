@@ -1,0 +1,226 @@
+{
+  "artifact_sha256": "0ace2c7139da9211f6362e6bd9f333264f5ce15ae1f31fab82dcedb4ef1faa09",
+  "histories": {
+    "healthy_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 4319,
+          "signed_receipt_sha256": "965d40e97f4410a6e218801a44e9c31e93515341c553cd07c53bb4ee9cd4e106",
+          "typed_stdout_sha256": "446e24d8e57194cbd3103bcb31107d33f07b86192bfcfaab773a88340b04fb4a"
+        },
+        "1": {
+          "first_seen_requests": 3000,
+          "headers": 4319,
+          "signed_receipt_sha256": "ae09719a65a798e4c6ba9ae8a7b3d11100ee038165726c371b81fd6b471b773d",
+          "typed_stdout_sha256": "1aaac7212595d4593880e96614c11ab945ebe0dd09e54011de419bdc71c04ca0"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 4319,
+          "signed_receipt_sha256": "6ba5552c91e97333b9733aa8b23cd12c58cd65c57caa5c33c5eab3c922d3faf4",
+          "typed_stdout_sha256": "d2dea1f84f212caffd1a7443cd4925cf49268e2827efb8bd0ce790a51ca79bdd"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 4319,
+          "signed_receipt_sha256": "ebffc3ff6ad0f58365adef6f64229625857f00bf45c3c9d5267b9c7d1e742af1",
+          "typed_stdout_sha256": "09e64114ef8d56916327490253acc0dc658ab81b7888346ac90f48938fc30a91"
+        }
+      },
+      "common_header_prefix_length": 4319,
+      "common_header_prefix_sha256": "0aba758b5159c33ea18a5135995bd66313c891ad82faa12aecac4625f947c8c5",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "acbb56dd519bee06e90f39f951badc5610807ec1be85dae285ca183885740fdc",
+      "ordered_tx_with_header_sha256": "4540d5402debe45cf8ba1a1b47e0df6c1545b90ea85a09a876006f1734d79dfc",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-dispersed-healthy"
+    },
+    "healthy_compact_3s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1200,
+          "headers": 982,
+          "signed_receipt_sha256": "18499f06df726150296554cedae5b8b642c4cde0fd6092df0b3aae2e8944a2c4",
+          "typed_stdout_sha256": "1d68ca1d752b4f343b8706d378953e4a2c331b158b9d13b0e9d69fa214b9517a"
+        },
+        "1": {
+          "first_seen_requests": 1200,
+          "headers": 982,
+          "signed_receipt_sha256": "b096daf096300769682980574100265b7aab8ddfabc401862186995c1169968b",
+          "typed_stdout_sha256": "3250ae283b1ba144f4c68f0e26140a56c1cda2c9b3181d983bacb7dec4aeda28"
+        },
+        "2": {
+          "first_seen_requests": 1200,
+          "headers": 981,
+          "signed_receipt_sha256": "572f1f4c8960618dcae8ff8963594ac76ee92fd07cf83e4641b41fb030433775",
+          "typed_stdout_sha256": "599c348018dc1b626952bf7bdacaae04c79b26793ac802e8c8dd9a199b1490a7"
+        },
+        "3": {
+          "first_seen_requests": 1200,
+          "headers": 982,
+          "signed_receipt_sha256": "d9b90f1e24e1f901e32c3f808b005ec1aa3990d12c78faad94eb3469e5fe41a0",
+          "typed_stdout_sha256": "79bd7f840823c1fe34c51fb15098b46e92b2324bfed0fc5b0caa91524b244d4d"
+        }
+      },
+      "common_header_prefix_length": 981,
+      "common_header_prefix_sha256": "96bca2c92870946d83b4febad358929b6bcaa32bbc5a8240a6024510dd3da64c",
+      "common_ordered_tx_count": 1200,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "068bab218be613eae99082d5cd836932688b62c25628343f0cbf4863626fb0b4",
+      "ordered_tx_with_header_sha256": "35e9ca906f5aa26c44209fdb673d950531b5860f8c688eed7ef3ed4bf851d0c8",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-dispersed-healthy-n4-20261027"
+    },
+    "missing_data_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 5641,
+          "signed_receipt_sha256": "025d407429dbfa4d852908f1c8dc67e8d90ab55a140eddf0117c9e030637471f",
+          "typed_stdout_sha256": "feee864d2c94bd6952677a649286d8383d59755f3d034086633f8894261eb6af"
+        },
+        "1": {
+          "first_seen_requests": 3000,
+          "headers": 5641,
+          "signed_receipt_sha256": "eb96308873b4d70f71040e5830b7d531b0d419429810e656a9e926ea1119f00b",
+          "typed_stdout_sha256": "9e4b89b0f551617bf654c18363e0885ba289cdc5ce128a3c680311a672090b63"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 5641,
+          "signed_receipt_sha256": "95442742998982db9bac32772ad84dc2882a29ed16f52a8f08ca383bd39cbda6",
+          "typed_stdout_sha256": "746d3c30418cae07b609b0e6791dcfb9bf0bc2892169b0f64cc8867848a4a811"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 5641,
+          "signed_receipt_sha256": "d03ec255919ec38884bab660b875a3b47f2539d26ec7cef14a8e5d1f907e661f",
+          "typed_stdout_sha256": "76063e3e40f25ba47c214c8d7a2971bd2c239184ac707487ef7399bdb2bb912b"
+        }
+      },
+      "common_header_prefix_length": 5641,
+      "common_header_prefix_sha256": "dc3d90d54b37512f241079cce42481e2b5cfcdc84092e9669151d7f1d71eef7d",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "2e7b0c48780b70a8315e32332212d6eac62e96ab486f71200d2a3cb3449ab737",
+      "ordered_tx_with_header_sha256": "b0b31b5cefcfe50da9a0a60a50ba063e63a6f0985f15fd9445c7c1817d760f4c",
+      "recovery_matches": true,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-dispersed-missing-data"
+    },
+    "missing_data_compact_3s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1200,
+          "headers": 971,
+          "signed_receipt_sha256": "e6532f0f82b1f6ae22764c2d99c55bec4d0e883c614b571bfd573c8cc9085398",
+          "typed_stdout_sha256": "063f8d2dcc87d2909b44f281a810c634360b39842509b9c0f92eb07655ceef3a"
+        },
+        "1": {
+          "first_seen_requests": 1200,
+          "headers": 971,
+          "signed_receipt_sha256": "98dafb337e2d663280a6108295dc6b8731c8a2ea30289978acd1226020d34be7",
+          "typed_stdout_sha256": "f37cf76d131df1c88fa27651ba3c464b90dba68c04a0443b2f66d9efa9dd97e4"
+        },
+        "2": {
+          "first_seen_requests": 1200,
+          "headers": 971,
+          "signed_receipt_sha256": "beb9b85a585ca5c0180377e6f517237a8443a0c9cec25b76849744fdc8066e33",
+          "typed_stdout_sha256": "2e4baee1b5cf15eddcfcc94709027ee6db4dd0bfd6dfc44698893c1e57b763f6"
+        },
+        "3": {
+          "first_seen_requests": 1200,
+          "headers": 971,
+          "signed_receipt_sha256": "e6a577fdbcac71696aa68e3b76899bfa960f6189882761d6e05ae47b2d7c2a50",
+          "typed_stdout_sha256": "77787489a4c720b77b444cee36d960cc43f7e7b6afaca214a40ae1e0155555a3"
+        }
+      },
+      "common_header_prefix_length": 971,
+      "common_header_prefix_sha256": "03aae178ec38988ec22bab366ee6bf6a68035b0d3ecc093454f757a255462dd6",
+      "common_ordered_tx_count": 1200,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "7d71b011b7e4483ebb52e867ceef9ee45e678a354db5c8a0d1c5ad492f058b40",
+      "ordered_tx_with_header_sha256": "92efde7ddf5a8ec138d9e88ecc159e03dab32ee9876c120902f93bcc2ae503db",
+      "recovery_matches": true,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-dispersed-missing-n4-20261027-atomic"
+    },
+    "silent_first_leader_30s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 3000,
+          "headers": 132,
+          "signed_receipt_sha256": "cc08433ea317066cff6c085aef6b35f6a9db74fdc8232dc24a738fbdf44e5b0b",
+          "typed_stdout_sha256": "2cd981cfa40164c15fc52bd775f7acc11fcd026f151596bc23c1e986cb669771"
+        },
+        "2": {
+          "first_seen_requests": 3000,
+          "headers": 132,
+          "signed_receipt_sha256": "810ef4064e50dd5d3069d2a0a2b5ca33336465bf627da65113bb63d62b3c0cb5",
+          "typed_stdout_sha256": "3e7663b966376a5a92dce062ffe2d93775e31b7832fbccafe6862e9dfc5a3a80"
+        },
+        "3": {
+          "first_seen_requests": 3000,
+          "headers": 132,
+          "signed_receipt_sha256": "6c7103ef4c6e9a39e0881fabd27fc1e1db5d3d80fd9cc834d314b7a40a11d8c6",
+          "typed_stdout_sha256": "8bcd2dbe6a5944a9b9bbac6d0df4d3f75ddeafbe4c2a3d5de962d265c4f24cf8"
+        }
+      },
+      "common_header_prefix_length": 132,
+      "common_header_prefix_sha256": "97b58eb8963086173b0c03559de99af3ea7b0ce503832231d045d4d1549ca3c4",
+      "common_ordered_tx_count": 3000,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "ce445eeeb3181ae92d002385964de6b85c47bd5936edde4d207b2e62b56fbafb",
+      "ordered_tx_with_header_sha256": "5aeb350549575cb0b4fea7309dedfacf9cf3713411a04297a34687f28520bf97",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/carbon-20261201/simpleit-dispersed-silent-first-leader"
+    },
+    "silent_first_leader_compact_4s": {
+      "checked_receipts": {
+        "0": {
+          "first_seen_requests": 1600,
+          "headers": 159,
+          "signed_receipt_sha256": "d0aaad8c4ad467e3b580056e9d98b6ddd34c2c099360b6c21b596fce020a8218",
+          "typed_stdout_sha256": "42d51a6b93e9c6ad25f80708ea5bc979d8354c140987027773e02b9aa53c8050"
+        },
+        "2": {
+          "first_seen_requests": 1600,
+          "headers": 159,
+          "signed_receipt_sha256": "f5d73106d56879570ba91af6661809f957d94b7c3984eafd6148068c13fdd777",
+          "typed_stdout_sha256": "0e704ef4b3ff3e0c6145dfebaecc58d63a4b34142b34b223763c7ff59630b760"
+        },
+        "3": {
+          "first_seen_requests": 1600,
+          "headers": 159,
+          "signed_receipt_sha256": "834445dd6fe0eb2962827413cca85351fcd06d2fb1dea8d39e41db848a74771a",
+          "typed_stdout_sha256": "89f81792ce6807358a4c7e38296ba24df634273c43c4424c92af814dd18a02b4"
+        }
+      },
+      "common_header_prefix_length": 159,
+      "common_header_prefix_sha256": "6ef77832d0e44ab7901e9bf09c6e11afa912424d629fddc2004f5f4a7fe3c781",
+      "common_ordered_tx_count": 1600,
+      "first_outputs": 16,
+      "last_outputs": 8,
+      "ordered_tx_sequence_sha256": "1dcfe573f645a0464131b59474e6871c67e88f90fa123d5c753bdc961fcd6ebf",
+      "ordered_tx_with_header_sha256": "dcdfba14f651afc9e8eae6f63e623fc78b0262e303e32faab35946621ea6e42d",
+      "recovery_matches": false,
+      "sampled_headers": 12,
+      "trial": "results/local/simpleit-dispersed-silent-n4-20261027"
+    }
+  },
+  "profile": "simpleit-dispersed",
+  "profile_oracle_sha256": "b31df04aec3ff29b7640b917572c093c9789ab1903415bbffe4daad72c684d07",
+  "receipt_sha256": "b04782baf6a7186c11484702b3623b3e436ee79e182c89f9fa5b1bec0293cfd8",
+  "reference_manifest_sha256": "d36ccf845846401aa5f0aabfd2b3d2af80040aa9ac5a4fc983cf1928ae613b3b",
+  "scope": "Signed receiver evidence, typed output and exact historical ordering. These archived runs predate the new DECIDE transcript."
+}

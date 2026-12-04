@@ -81,10 +81,11 @@ def verify_receipt(path, profile):
     if not sources or not rec['commands'] or not {'node', 'cli'} <= rec['artifacts'].keys():
         raise ValueError('incomplete counterpart build receipt')
     for name, file in sources.items():
-        origin = Path(file['path'])
-        if origin.is_relative_to(ROOT) and origin != (ROOT / name).resolve():
-            raise ValueError(f'source path mismatch for {name}')
-        if digest(origin) != file['sha256']:
+        relative = Path(name)
+        if relative.is_absolute() or '..' in relative.parts:
+            raise ValueError(f'invalid repository source name: {name}')
+        current = (ROOT / relative).resolve()
+        if not current.is_relative_to(ROOT) or digest(current) != file['sha256']:
             raise ValueError(f'counterpart build source changed: {name}')
     result = {}
     for key, item in rec['artifacts'].items():
