@@ -872,9 +872,8 @@ fn verify_single_observer(
             return Err("non-contiguous output ordinal or run_id mismatch".into());
         }
         ev.block.verify_well_formed(committee)?;
-        let decoded_blk: Block = bincode::deserialize(&hex_decode(&ev.raw_block_bincode_hex)?)
-            .map_err(|e| format!("invalid raw_block_bincode_hex at ordinal {idx}: {e}"))?;
-        if decoded_blk != ev.block {
+        let block_bytes = bincode::serialize(&ev.block).map_err(|e| e.to_string())?;
+        if hex_decode(&ev.raw_block_bincode_hex)? != block_bytes {
             return Err(format!("raw_block_bincode_hex mismatch at ordinal {idx}"));
         }
         let decoded_proof =

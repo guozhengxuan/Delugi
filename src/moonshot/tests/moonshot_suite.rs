@@ -504,8 +504,9 @@ fn real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1() {
     let auth1 = MoonshotWireAuth::new(comm_arc, kps4[1].clone(), 1024 * 1024);
     let mut net0 = Transport::bind_at(0, auth0, addrs4.clone(), addrs4[0], settings.clone())
         .expect("bind Transport 0");
+    let address1 = addrs4[1];
     let mut net1 =
-        Transport::bind_at(1, auth1, addrs4, addrs4[1], settings).expect("bind Transport 1");
+        Transport::bind_at(1, auth1, addrs4, address1, settings).expect("bind Transport 1");
 
     let sample_payload = b"moonshot-real-tcp-frame-payload".to_vec();
     net0.send_or_defer(1, MoonshotChannel::ConsensusControl, sample_payload.clone())
@@ -759,6 +760,10 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
             out_lines.push(serde_json::to_string(&row).unwrap());
             let raw_blk = bincode::serialize(&blk).unwrap();
             let raw_prf = proof.encode_bincode().unwrap();
+            assert_eq!(CommitProof::decode_bincode(&raw_prf).unwrap(), proof);
+            let mut extended = raw_prf.clone();
+            extended.push(0);
+            assert!(CommitProof::decode_bincode(&extended).is_err());
             ev_records.push(CommittedEvidenceRecord {
                 ordinal: ord as u64,
                 block_id: hex_encode(&blk.id),

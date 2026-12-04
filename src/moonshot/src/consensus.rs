@@ -175,7 +175,12 @@ impl CommitProof {
     }
 
     pub fn decode_bincode(bytes: &[u8]) -> Result<Self, String> {
-        let raw: RawCommitProof = bincode::deserialize(bytes).map_err(|e| e.to_string())?;
+        use bincode::Options;
+        let raw: RawCommitProof = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .map_err(|e| e.to_string())?;
         Ok(Self::from_raw(raw))
     }
 }

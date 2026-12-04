@@ -77,3 +77,14 @@ python3 -B scripts/run_counterpart_matrix.py \
 A repeated `--case` applies to every profile. An `--extra-case PROFILE CASE` adds one cell for a named profile. Each output directory includes the requested and effective configuration in `resolved.json`, the executed command, a controller log and the native trial manifest. The top-level `index.json` records controller completion. Read each trial’s verified output counts and prefix agreement to determine what the replicas delivered. A validator can survive an observation window with zero delivered transactions.
 
 The loopback override uses zero injected one-way delay and uncapped egress. It clears inherited delay-helper settings from the child process. The request and its effective override are saved separately. The delay bound Δ still configures each native pacemaker according to its own mapping.
+
+## Reading workload and fault settings
+
+The aggregate offered rate is shared across honest origins. Useful transaction bytes exclude each protocol's workload identity and wire encoding. An origin's scheduled arrival, actual admission, and local materialized output can occur at different times. Each native manifest names the endpoints it records. Commit Moonshot reports scheduled arrival to the first local observation of committed transaction bytes and has no separate admission timestamp. Its reported percentiles cover completed requests; its manifest gives the number still missing at the freeze.
+
+| Setting | Behavior in a local campaign |
+|---|---|
+| Batching and payload limits | Unsupported common caps must be explicit `null`. Simple-IT and Autobahn accept native batch-byte settings. Commit Moonshot has `max_block_txs` for inline transactions, a separate `max_wire_bytes` for encoded network payloads, and native TCP timers under `transport`. Mysticeti-C uses its native block builder. |
+| Fault identity and timing | Simple-IT and Autobahn map their first leader to ID 1, Commit Moonshot to ID 0. Startup silence omits that process throughout the trial. An Autobahn finite pause resumes the same process. Mysticeti's finite omission suppresses selected publications from one running sender to a specific recipient. The resolved file records exact IDs and times. |
+| Committee and timeout | The four-member smoke test uses `f=1`. Commit Moonshot requires the explicit paper committee `n=3f+1`; the campaign accepts 4 and 10 for this profile. Its view timeout defaults to 3Δ. Other families retain their native mapping in each cell's `resolved.json`. |
+| End of observation | The runner stops arrivals at the end of the measurement interval, then drains for the configured time. Inspect delivered counts at all correct observers. For Mysticeti-C the native periodic repair has a 15-second grace period, so the short smoke-test drain can end before recovery. |

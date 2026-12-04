@@ -1,0 +1,29 @@
+{
+  "format": "delugi-local-counterpart-manifest-v1",
+  "profiles": {
+    "autobahn": {
+      "receipt": "../../../results/local/dec4-certified/autobahn/build-receipt.json",
+      "sha256": "9b23b4af1f79417979c490463c110ca952fc89f723bdca50ad69611c7c30ca61"
+    },
+    "autobahn-blips": {
+      "receipt": "../../../results/local/dec4-certified/autobahn-blips/build-receipt.json",
+      "sha256": "32f65e916875c91a582f8e86cd3e665bf960b1c5a5a40ca26a1316dca116f98b"
+    },
+    "commit-moonshot": {
+      "receipt": "../../../results/local/dec4-moonshot-final-bundle/build-receipt.json",
+      "sha256": "6fa32984f675be7af1ac8404b2245099761ee28d9e9b4385cd8992e7fc326e38"
+    },
+    "mysticeti-c": {
+      "receipt": "../../../results/local/dec4-mysticeti-final-bundle/build-receipt.json",
+      "sha256": "3b00acf185b23d0ad9538c02d7d0679037861977c5bb5844ea0282518931445a"
+    },
+    "simpleit-dispersed": {
+      "receipt": "../../../results/local/dec4-certified/simpleit-dispersed/build-receipt.json",
+      "sha256": "e32a3265651d02e0f8a5c04d4a63c97eecfeabcb96df7c57d429e39a31052360"
+    },
+    "simpleit-mempool": {
+      "receipt": "../../../results/local/dec4-certified/simpleit-mempool/build-receipt.json",
+      "sha256": "d5a0309922fc15a6b57538bf710b99d79c63453caf4210546dc1275b0ef5bf48"
+    }
+  }
+}
