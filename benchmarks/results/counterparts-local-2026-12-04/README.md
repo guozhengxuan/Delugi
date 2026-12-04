@@ -10,6 +10,8 @@ The primary observation is delivery of materialized transactions at **every corr
 
 Independent checks and exact inputs are available for [Simple-IT](../../fixtures/counterparts/simple-it/GEMINI.md), [Autobahn](autobahn/lane-certificates/README.md), [Mysticeti-C](mysticeti-c/README.md) and [Commit Moonshot](commit-moonshot/native-review/README.md). Moonshot's [secondary Python model](commit-moonshot/model/README.md) and [native build and test record](commit-moonshot/source-build.json) identify their separate roles.
 
+Gemini independently signed off on the two Simple-IT and two Autobahn ports in the Antigravity Delugi implementation chat on December 4. Its review covered six reference histories per Simple-IT revision, the normal Autobahn stall, the three successive disruption fixtures and the original ten-cell matrix. Codex independently verified Gemini's Mysticeti-C and Moonshot ports. Both collaborators exchanged source pins, reproduction commands, evidence limits and the final twelve-cell result at commit `5d0071155bb1fcf48773ed95f8806205b6b290bd`. The common Git base was `bd919c57d2b73958c9cb2a7776c05c2b4bbd2bee`.
+
 | Profile | Healthy deliveries | Fault in this matrix | Fault-case deliveries | Origin scheduled-to-output p50, healthy / fault |
 |---|---:|---|---:|---:|
 | Simple-IT mempool, `e9235246` | 300 | First leader absent | 300 | 5.545 / 76.742 ms |
