@@ -440,7 +440,7 @@ fn record_committed_events(
         serde_json::to_writer(&mut *output_writer, &row).map_err(|e| e.to_string())?;
         output_writer.write_all(b"\n").map_err(|e| e.to_string())?;
         let raw_block_bytes = bincode::serialize(&ev.block).map_err(|e| e.to_string())?;
-        let raw_proof_bytes = bincode::serialize(&ev.proof).map_err(|e| e.to_string())?;
+        let raw_proof_bytes = ev.proof.encode_bincode()?;
         evidence_records.push(CommittedEvidenceRecord {
             ordinal: cur_ord,
             block_id: block_id_hex,
@@ -877,8 +877,8 @@ fn verify_single_observer(
         if decoded_blk != ev.block {
             return Err(format!("raw_block_bincode_hex mismatch at ordinal {idx}"));
         }
-        let decoded_proof: CommitProof =
-            bincode::deserialize(&hex_decode(&ev.raw_proof_bincode_hex)?)
+        let decoded_proof =
+            CommitProof::decode_bincode(&hex_decode(&ev.raw_proof_bincode_hex)?)
                 .map_err(|e| format!("invalid raw_proof_bincode_hex at ordinal {idx}: {e}"))?;
         if decoded_proof != ev.proof {
             return Err(format!("raw_proof_bincode_hex mismatch at ordinal {idx}"));
