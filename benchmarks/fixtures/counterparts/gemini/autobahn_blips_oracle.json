@@ -1,0 +1,638 @@
+{
+  "branch_specific_native_semantics": {
+    "async_effect_enum_mismatch_hazard": "config/src/lib.rs comment says '0 delay, 1 partition, 2 failure, 3 egress', but primary/src/core.rs:45-54 defines AsyncEffectType { Off=0, TempBlip=1, Failure=2, Partition=3, Egress=4 } and converts u8 via unsafe std::mem::transmute(v) without #[repr(u8)]! Any Rust port MUST replace unsafe transmute with a total checked match (0..=4) while preserving the actual match arms 0=Off, 1=TempBlip, 2=Failure, 3=Partition, 4=Egress.",
+    "failure_log_suppression": "During AsyncEffectType::Failure (2), primary/src/core.rs:1833,1926 sends write_to_log=false to Committer, suppressing stdout 'Committed ...' logs while still executing state commits and observer slot_header/complete_slot.",
+    "header_waiter_and_fast_sync": "HeaderWaiter switches from SimpleSender to ReliableSender + CancelHandler; SyncProposals carries (PublicKey, Proposal, lower_bound_height), bounded by last_fast_sync_heights when use_fast_sync=true or 1 when false.",
+    "leader_election": "LeaderElector::get_leader explicitly sorts committee keys: sorted_keys[(view + slot) % n].",
+    "parameters_extension": "Adds VecDeque schedules (asynchrony_type, asynchrony_start, asynchrony_duration, affected_nodes), egress_penalty: u64, use_fast_sync: bool, use_exponential_timeouts: bool."
+  },
+  "deterministic_reference_histories": {
+    "batches": {
+      "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788": {
+        "batch_digest": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788",
+        "lane_origin": 0,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f483031000000000000000000000000000000002000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f48000000000000000100000000000000444c47434f4830310000000000000000010000000000000020000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "request_ids": [
+          "0:0:048de46928b857f396e75f0479ecfcaf984814f46971d7c76027a017ce2f8d09",
+          "0:1:5e96e6e321b94952236669b92cb7f946f730cc4c9d4f2c89ad3447021c3578c2"
+        ]
+      },
+      "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c": {
+        "batch_digest": "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c",
+        "lane_origin": 1,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f483031010000000000000002000000000000002000000000000000030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212248000000000000000100000000000000444c47434f4830310100000000000000030000000000000020000000000000000405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "request_ids": [
+          "1:2:8f8b1e680f2144ce475ed5919d86b222e6e096eec9cb14cff605b7e623b6e3cf",
+          "1:3:a165eeaa1baa1f41092302fabeddb10625a12051db44021c3d9afcdc45d279f7"
+        ]
+      },
+      "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574": {
+        "batch_digest": "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574",
+        "lane_origin": 0,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f48303100000000000000000200000000000000200000000000000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202148000000000000000100000000000000444c47434f483031000000000000000003000000000000002000000000000000030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122",
+        "request_ids": [
+          "0:2:861133dceda57546f7546ecda6de90f40547a46a27257ff7ec3349ed1e87c248",
+          "0:3:774859e90c419af6161d910d6edfbca700a94cb4fe02a83dabf5534d3c1cef94"
+        ]
+      },
+      "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4": {
+        "batch_digest": "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4",
+        "lane_origin": 3,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f483031030000000000000000000000000000002000000000000000030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212248000000000000000100000000000000444c47434f4830310300000000000000010000000000000020000000000000000405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "request_ids": [
+          "3:0:c03432bbe1c073ab0c96fa6f033ce953144c30f1aedc433697bbeff1d26ee1fb",
+          "3:1:0eba0b75b54c8c72692bc81668ed3447f53f21c79a0638fc4640da2a9c448834"
+        ]
+      },
+      "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2": {
+        "batch_digest": "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2",
+        "lane_origin": 2,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f48303102000000000000000000000000000000200000000000000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202148000000000000000100000000000000444c47434f483031020000000000000001000000000000002000000000000000030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122",
+        "request_ids": [
+          "2:0:c1ec410002037f919bff56811f4f4a66f4ed5b9d1839a30f68112b4726af9be1",
+          "2:1:d959d0e6d6fdf256b2f0ca0138bee7eb88b54583b51a4bcf5bdd3c2060c9714d"
+        ]
+      },
+      "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab": {
+        "batch_digest": "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab",
+        "lane_origin": 1,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f4830310100000000000000000000000000000020000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2048000000000000000100000000000000444c47434f48303101000000000000000100000000000000200000000000000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021",
+        "request_ids": [
+          "1:0:39a8e6620e79f2cadb7897f39b260f3e31d888ce3ca11606c5c229e461351360",
+          "1:1:dc28d6e8c5fbc167d8187521cf4a480796ef1ee37fbdb4038d5873bb315f6d8d"
+        ]
+      },
+      "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50": {
+        "batch_digest": "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50",
+        "lane_origin": 3,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f48303103000000000000000200000000000000200000000000000005060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232448000000000000000100000000000000444c47434f483031030000000000000003000000000000002000000000000000060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425",
+        "request_ids": [
+          "3:2:c845715d404f46fab9ce5c46f84996f53db771f23f0914e8551e3e43609bac4f",
+          "3:3:59bbe72a2fd771b0f8ebded20160a76875031856496ed31761aeeadb22e823f3"
+        ]
+      },
+      "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c": {
+        "batch_digest": "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c",
+        "lane_origin": 2,
+        "raw_bincode_hex": "00000000020000000000000048000000000000000100000000000000444c47434f4830310200000000000000020000000000000020000000000000000405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222348000000000000000100000000000000444c47434f48303102000000000000000300000000000000200000000000000005060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324",
+        "request_ids": [
+          "2:2:5bd06be01bb03459cc0cd431230e236010212dc0341107c205ff6dece612e319",
+          "2:3:82246c5bd53d513ad366056bcb5e0f6edca14a4fa3cea32662e8b7edc222dab2"
+        ]
+      }
+    },
+    "headers": [
+      {
+        "author": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "batches": [
+          "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788"
+        ],
+        "header_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+        "height": 1,
+        "lane": 0,
+        "parent_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "signature_hex": "62bee38b589aa5153b7b74e7255b9b0628d4f73ad1ff8d6f2253dfad992f449d57d4f2a8735e424f31213ad9d75b61fee23714835f96b6d104ee2cfe558efc08",
+        "slot_assigned": 1
+      },
+      {
+        "author": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "batches": [
+          "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab"
+        ],
+        "header_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+        "height": 1,
+        "lane": 1,
+        "parent_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "signature_hex": "22ba9adfe2a85a239b7b1aecd74c06fdc15bbd8baa1c21fcfd1d2b5f58545b3727e29b47aa411f43b81f11430df2eeee4b3f3a068e9e98db59cf97305955090a",
+        "slot_assigned": 1
+      },
+      {
+        "author": "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "batches": [
+          "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2"
+        ],
+        "header_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+        "height": 1,
+        "lane": 2,
+        "parent_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "signature_hex": "f4e367cf3ebb9eb4b0d3fc1a3acdf951df5494b20e91e47b0526cc3bed218bc6705960b0e7396f024fceff46a404cb494685da69342dcd40ae9cf23a86d9210f",
+        "slot_assigned": 1
+      },
+      {
+        "author": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01",
+        "batches": [
+          "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4"
+        ],
+        "header_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+        "height": 1,
+        "lane": 3,
+        "parent_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "signature_hex": "eff9391ede9b0980ffc3581989f78517b7c891eaca1b15fb316ac5fe7b2f90a9c74881a1f002a4d472a97f0eb79f7f7eb85d02dfce4c85a012074ffaa53d510b",
+        "slot_assigned": 1
+      },
+      {
+        "author": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "batches": [
+          "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574"
+        ],
+        "header_id": "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+        "height": 2,
+        "lane": 0,
+        "parent_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+        "signature_hex": "9a2586a736d2359f44540796207be99e490e0c46d455f373203ba1cc660ba2ab92c213e7c812ddd68a22f170a3c755a85f2791fb319680b8db153ac8a5b11f07",
+        "slot_assigned": 2
+      },
+      {
+        "author": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "batches": [
+          "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c"
+        ],
+        "header_id": "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+        "height": 2,
+        "lane": 1,
+        "parent_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+        "signature_hex": "dd34ac55154215834d9b82804196b2a91d65c969e218745231881d1b04ce8b25b79da77470ccd1d832c00079cbc91512b389fb8dbdeff9ac3433e6cdbd8ba502",
+        "slot_assigned": 2
+      },
+      {
+        "author": "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "batches": [
+          "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c"
+        ],
+        "header_id": "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+        "height": 2,
+        "lane": 2,
+        "parent_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+        "signature_hex": "8dbd32b09f58e7cbc0f5a1cfa4fb8a2c39d95d14a9ce51bce98cf9b31154362cadfe46db417ebdb8a4489ea04027ce37420632082bf7d109b341be6c91932a06",
+        "slot_assigned": 2
+      },
+      {
+        "author": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01",
+        "batches": [
+          "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50"
+        ],
+        "header_id": "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4",
+        "height": 2,
+        "lane": 3,
+        "parent_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+        "signature_hex": "bda79161e4ed2dc97a956887f27b3c7b638fcebf784b86fe376bfe4b7e5a9a0ecc4f33032e5e193e373f8449cd0f27ee95067179ee9931cf1695ba200aec6c06",
+        "slot_assigned": 2
+      }
+    ],
+    "private_key_seeds": [
+      "gemini-autobahn-blips-key-0",
+      "gemini-autobahn-blips-key-1",
+      "gemini-autobahn-blips-key-2",
+      "gemini-autobahn-blips-key-3"
+    ],
+    "schedules": {
+      "blip_view_change_slow_path": {
+        "description": "Slot 1 view 1 leader (index 2) suffers TempBlip(1)/Failure(2); {0,1,3} timeout into view 2 (leader index 3), commit lanes {0,1,3} via 3/4 Confirm QC; Slot 2 commits delayed lane-2 height 1 before height 2.",
+        "ordered_outputs": [
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788",
+            "header_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+            "height": 1,
+            "output_index": 0,
+            "request_id": "0:0:048de46928b857f396e75f0479ecfcaf984814f46971d7c76027a017ce2f8d09"
+          },
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788",
+            "header_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+            "height": 1,
+            "output_index": 1,
+            "request_id": "0:1:5e96e6e321b94952236669b92cb7f946f730cc4c9d4f2c89ad3447021c3578c2"
+          },
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab",
+            "header_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+            "height": 1,
+            "output_index": 2,
+            "request_id": "1:0:39a8e6620e79f2cadb7897f39b260f3e31d888ce3ca11606c5c229e461351360"
+          },
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab",
+            "header_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+            "height": 1,
+            "output_index": 3,
+            "request_id": "1:1:dc28d6e8c5fbc167d8187521cf4a480796ef1ee37fbdb4038d5873bb315f6d8d"
+          },
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4",
+            "header_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+            "height": 1,
+            "output_index": 4,
+            "request_id": "3:0:c03432bbe1c073ab0c96fa6f033ce953144c30f1aedc433697bbeff1d26ee1fb"
+          },
+          {
+            "committed_in_slot": 1,
+            "exact_batch_id": "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4",
+            "header_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+            "height": 1,
+            "output_index": 5,
+            "request_id": "3:1:0eba0b75b54c8c72692bc81668ed3447f53f21c79a0638fc4640da2a9c448834"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2",
+            "header_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+            "height": 1,
+            "output_index": 6,
+            "request_id": "2:0:c1ec410002037f919bff56811f4f4a66f4ed5b9d1839a30f68112b4726af9be1"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2",
+            "header_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+            "height": 1,
+            "output_index": 7,
+            "request_id": "2:1:d959d0e6d6fdf256b2f0ca0138bee7eb88b54583b51a4bcf5bdd3c2060c9714d"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574",
+            "header_id": "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+            "height": 2,
+            "output_index": 8,
+            "request_id": "0:2:861133dceda57546f7546ecda6de90f40547a46a27257ff7ec3349ed1e87c248"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574",
+            "header_id": "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+            "height": 2,
+            "output_index": 9,
+            "request_id": "0:3:774859e90c419af6161d910d6edfbca700a94cb4fe02a83dabf5534d3c1cef94"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c",
+            "header_id": "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+            "height": 2,
+            "output_index": 10,
+            "request_id": "1:2:8f8b1e680f2144ce475ed5919d86b222e6e096eec9cb14cff605b7e623b6e3cf"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c",
+            "header_id": "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+            "height": 2,
+            "output_index": 11,
+            "request_id": "1:3:a165eeaa1baa1f41092302fabeddb10625a12051db44021c3d9afcdc45d279f7"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c",
+            "header_id": "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+            "height": 2,
+            "output_index": 12,
+            "request_id": "2:2:5bd06be01bb03459cc0cd431230e236010212dc0341107c205ff6dece612e319"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c",
+            "header_id": "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+            "height": 2,
+            "output_index": 13,
+            "request_id": "2:3:82246c5bd53d513ad366056bcb5e0f6edca14a4fa3cea32662e8b7edc222dab2"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50",
+            "header_id": "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4",
+            "height": 2,
+            "output_index": 14,
+            "request_id": "3:2:c845715d404f46fab9ce5c46f84996f53db771f23f0914e8551e3e43609bac4f"
+          },
+          {
+            "committed_in_slot": 2,
+            "exact_batch_id": "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50",
+            "header_id": "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4",
+            "height": 2,
+            "output_index": 15,
+            "request_id": "3:3:59bbe72a2fd771b0f8ebded20160a76875031856496ed31761aeeadb22e823f3"
+          }
+        ],
+        "ordered_request_ids_sha256": "87f3a07fb7ee206cfef53e3ef3d622653a94f6dfd10fbc8aec457e64c05f7780",
+        "slot_1_linearized_headers": [
+          "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+          "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+          "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd"
+        ],
+        "slot_1_slow_qc": {
+          "blips_write_to_log_flag": {
+            "Failure_2_during_async": false,
+            "TempBlip_1": true,
+            "observer_slot_journal_still_emitted": true
+          },
+          "confirm_qc_id_hex": "88191bae2efc30b6894deb1b974fd6ded2aa70f85315e1e3c2d1eddafb48d815",
+          "confirm_votes": [
+            {
+              "signature_hex": "0bae11fa307761077e2c80b71d28f8467ce4ff19abff54c22bb0271bef1ad559acb0895b5a0c7b45080016ef2d5e520b0a3ab36f138ea8556b993ba7d9cc7105",
+              "voter": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd"
+            },
+            {
+              "signature_hex": "a8ba5fdf1ff37b04153bcc75add99d1126bce08316a8633a280587e7c76854cbde7bd4cb1d73fce9da4c4f07aa96106a79ae53e246a1aa29f8f37e63cf3d1407",
+              "voter": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa"
+            },
+            {
+              "signature_hex": "8272ce1227ed6df80f5ec940446f6d115b521303716edd930578693e7ff3f1c5675023c4142a55adcb6b5ed4e611f1d384724395a2a962f9664844703747c608",
+              "voter": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+            }
+          ],
+          "failed_view_1_leader_index": 2,
+          "path": "slow_2f_plus_1_confirm",
+          "prepare_id_hex": "f91f7efd8b84781c02c2b1eebd075a5f051099cd9aaa0f44343f7d0b1bd2c2ca",
+          "prepare_votes": [
+            {
+              "signature_hex": "1a70d844c25d4b82b995c8adf934ac1987a90887f84192410e24eae6199ad30de74ec5c892ddd9d920dc806694e22780a9343b63307335497a81ab60ec149201",
+              "voter": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd"
+            },
+            {
+              "signature_hex": "a178b1453bf83800c726c12a604bf2adb523a9ce32dbf2afa9a40e3784d2bae249ba1b770d23ecc91e4935be133c8ee8ee77562daeb9d378509921387910e30e",
+              "voter": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa"
+            },
+            {
+              "signature_hex": "07d907fd38b2aa11782b293765a76c72516d1cdd6bc4d86505407d07d030975e27ef58bd6418a6ee6915602cc328c3d8d2cdad48321bdec3ea9c923daca03b07",
+              "voter": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+            }
+          ],
+          "slot": 1,
+          "view": 2,
+          "view_2_leader_index": 3
+        },
+        "slot_2_linearized_headers": [
+          "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+          "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+          "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+          "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+          "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4"
+        ]
+      },
+      "healthy_fast_path": {
+        "description": "4 nodes, 2 slots, view=1 fast-path 4/4 Prepare QCs, canonical (height, author, header_id) slot zipper.",
+        "ordered_outputs": [
+          {
+            "exact_batch_id": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788",
+            "header_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+            "output_index": 0,
+            "request_id": "0:0:048de46928b857f396e75f0479ecfcaf984814f46971d7c76027a017ce2f8d09",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788",
+            "header_id": "8dbf92b25e365b8fafd9a4b59bde0bec334bd7d3d56e130c1202201baa3f9bd8",
+            "output_index": 1,
+            "request_id": "0:1:5e96e6e321b94952236669b92cb7f946f730cc4c9d4f2c89ad3447021c3578c2",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab",
+            "header_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+            "output_index": 2,
+            "request_id": "1:0:39a8e6620e79f2cadb7897f39b260f3e31d888ce3ca11606c5c229e461351360",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "73510152d1690e93524ac10caf3d7727bdb82cb57c752363cbace960421dd4ab",
+            "header_id": "7b7a84485ed543ae6daf59e26e8f6c813d1a9b3cdbff31bc0b2d08350b59192f",
+            "output_index": 3,
+            "request_id": "1:1:dc28d6e8c5fbc167d8187521cf4a480796ef1ee37fbdb4038d5873bb315f6d8d",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2",
+            "header_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+            "output_index": 4,
+            "request_id": "2:0:c1ec410002037f919bff56811f4f4a66f4ed5b9d1839a30f68112b4726af9be1",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "33df003648a27eaaa7a14350a5a21986f52234e6647c2e3294370c269a224cd2",
+            "header_id": "b655fab87d711ec81a8636e5f2484edd21a18d52069cbaa0c4d46e873b975665",
+            "output_index": 5,
+            "request_id": "2:1:d959d0e6d6fdf256b2f0ca0138bee7eb88b54583b51a4bcf5bdd3c2060c9714d",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4",
+            "header_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+            "output_index": 6,
+            "request_id": "3:0:c03432bbe1c073ab0c96fa6f033ce953144c30f1aedc433697bbeff1d26ee1fb",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "30e66ca355d054b87ed408f546b1acdfaa0740415cd594de3c8c699e67aef8f4",
+            "header_id": "95353d9faf956aa263b535d3281834b40a375a9e7aa1837591368645a5675fcd",
+            "output_index": 7,
+            "request_id": "3:1:0eba0b75b54c8c72692bc81668ed3447f53f21c79a0638fc4640da2a9c448834",
+            "slot": 1
+          },
+          {
+            "exact_batch_id": "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574",
+            "header_id": "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+            "output_index": 8,
+            "request_id": "0:2:861133dceda57546f7546ecda6de90f40547a46a27257ff7ec3349ed1e87c248",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "26371a15612cc991b2b2daa75db592b0d76fd075db8dea54f59bc80d8c26c574",
+            "header_id": "2f3876194889a493d85a0c39d77adf06d027b4c9b63a6ca7a8b808db94fdedfc",
+            "output_index": 9,
+            "request_id": "0:3:774859e90c419af6161d910d6edfbca700a94cb4fe02a83dabf5534d3c1cef94",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c",
+            "header_id": "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+            "output_index": 10,
+            "request_id": "1:2:8f8b1e680f2144ce475ed5919d86b222e6e096eec9cb14cff605b7e623b6e3cf",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "1bea77da25c7475c06ad579beca70e0e303bf49f1d48e3dfb5df458cc700539c",
+            "header_id": "67bc244a9c6cf007b9f4bd710c9d68fd344edd0b6dd3cf215af00202078944d3",
+            "output_index": 11,
+            "request_id": "1:3:a165eeaa1baa1f41092302fabeddb10625a12051db44021c3d9afcdc45d279f7",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c",
+            "header_id": "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+            "output_index": 12,
+            "request_id": "2:2:5bd06be01bb03459cc0cd431230e236010212dc0341107c205ff6dece612e319",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "e111f75e448d3d8ddec9ccfe4cbeda8aa00e2263ece9368d556b6c3d4b6c244c",
+            "header_id": "faa2b9f44bbfc15c681ad36f344c21f00b356bca073f49f15853a4658738c7f6",
+            "output_index": 13,
+            "request_id": "2:3:82246c5bd53d513ad366056bcb5e0f6edca14a4fa3cea32662e8b7edc222dab2",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50",
+            "header_id": "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4",
+            "output_index": 14,
+            "request_id": "3:2:c845715d404f46fab9ce5c46f84996f53db771f23f0914e8551e3e43609bac4f",
+            "slot": 2
+          },
+          {
+            "exact_batch_id": "8c2e2da11ad4e74256977e3ff5d27670d282d09cf83ce95c8b9dbb6e60e6eb50",
+            "header_id": "0126e3bea23b580d6c47595783fb677b9677c59abd5c5dca734c45a545e783f4",
+            "output_index": 15,
+            "request_id": "3:3:59bbe72a2fd771b0f8ebded20160a76875031856496ed31761aeeadb22e823f3",
+            "slot": 2
+          }
+        ],
+        "ordered_request_ids_sha256": "9f5de375edd42d35b217319b4e4663e833a208e84d62225b0dd88248d5758d0e",
+        "qcs": [
+          {
+            "leader_author": "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+            "leader_index": 2,
+            "path": "fast_3f_plus_1_prepare",
+            "qc_id_hex": "4abe93ee871995ef41709203089be96b791beb024412fa1cf881738adf073774",
+            "slot": 1,
+            "view": 1,
+            "votes": [
+              {
+                "signature_hex": "afc8812d0a28c5beb4f62ec67fd90a48283c95bb11d5a2b593822ef990e68f8bc477bd9feda51465ff4b4b7a15b1acd708a7221eb693652269d80e3e8861ea02",
+                "voter": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd"
+              },
+              {
+                "signature_hex": "332b583e11f8c8a5c2f8a8f898e3fbe24c5a51d407dc7768cd4306d04c38a427b2e6463f16fd1612735f06d578dc696e23dbd2612f5e8005e42935ff91345b0b",
+                "voter": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa"
+              },
+              {
+                "signature_hex": "b1345ed9af180d2d1e8df69d203cef597d237ab42fd28c8a497b0a578f69f3ff8d81c7bda653698bcc860186c163613c2af65c7a0f433a396ef32499cd17e80c",
+                "voter": "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2"
+              },
+              {
+                "signature_hex": "af9b5648902770ac07eda32dec98d7356f72db4d23e8e87d6856cb9d796d8a77f967bcdf48a78996acdf418b36afc20827c4a60baab895b0e6b4877161c55402",
+                "voter": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+              }
+            ]
+          },
+          {
+            "leader_author": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01",
+            "leader_index": 3,
+            "path": "fast_3f_plus_1_prepare",
+            "qc_id_hex": "95b8b50f19a9afc68c98bdf565129e7b9892a0048ec72ae5344ef6275fa0c9c6",
+            "slot": 2,
+            "view": 1,
+            "votes": [
+              {
+                "signature_hex": "247482de0f416b20ce988d947a40b2547f2c98fbd5ac0d093ceda9958148925a32cfd8409f71062adf3d18ec90040b0f680eb986dccb37ed878469de396a6602",
+                "voter": "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd"
+              },
+              {
+                "signature_hex": "88a46a94c9883658f18e8fe1a33bcee6bcadd726987586fc3ddeadc23e129e80cee0b25d2c60cd4b245abb9be7e4a2e8a071e0915976a9e378f8a9993c6b3908",
+                "voter": "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa"
+              },
+              {
+                "signature_hex": "c5922e52c57f506c9ef7e2d1cac333b750273dfa45604ee71f2c7e23ea7562cea4b736896652843fdafaf1f1363c83c24fcc01cad1acfbb8ecb847accb2af004",
+                "voter": "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2"
+              },
+              {
+                "signature_hex": "588e97693240da4b50cea408c7c1a4cb8538c139aefcddcafe491c54bbe198b0bfe4544ce62e01f00d9acab30e67a6482e8ff5e59e8312303b7a7ef049ed1608",
+                "voter": "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+              }
+            ]
+          }
+        ]
+      },
+      "missing_worker_batch_stall_and_release": {
+        "after_repair_expected": {
+          "contiguous_headers_materialized": 8,
+          "emitted_output_count": 16,
+          "ordered_request_ids_sha256": "9f5de375edd42d35b217319b4e4663e833a208e84d62225b0dd88248d5758d0e",
+          "payload_blocked_headers": 0
+        },
+        "description": "Slot 1 and Slot 2 complete in slots.jsonl at replica 1 while withheld_batch is absent from worker-0/available.jsonl; contiguous materializer must emit 0 outputs (payload_blocked_headers=8) until worker repair supplies verified batch bytes, then emit all 16 outputs in exact healthy_fast_path order.",
+        "while_missing_expected": {
+          "contiguous_headers_materialized": 0,
+          "emitted_output_count": 0,
+          "payload_blocked_headers": 8
+        },
+        "withheld_batch_digest": "08db289a1274a1a5e0f6237828d3c97c355708b5a071a9572fc8e3b55d679788"
+      }
+    },
+    "sorted_committee_public_keys_hex": [
+      "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+      "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+      "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+      "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+    ]
+  },
+  "negative_controls": [
+    {
+      "expected": "Explicit configuration error; NEVER invoke unsafe std::mem::transmute.",
+      "id": "NC-ABB-1",
+      "input": "asynchrony_type contains value >= 5 (e.g. 5 or 255)",
+      "name": "out_of_range_asynchrony_type_u8_rejected_safely"
+    },
+    {
+      "expected": "verify_commit takes slow-QC branch, computes confirm_id != prepare_id, and rejects.",
+      "id": "NC-ABB-2",
+      "input": "Commit message carrying 3 (< n=4) Prepare votes on prepare_id",
+      "name": "fast_qc_with_fewer_than_n_votes_rejected_as_fast_path"
+    },
+    {
+      "expected": "Strict Ed25519 verification fails.",
+      "id": "NC-ABB-3",
+      "input": "Mutate 1 bit in Header.signature or Confirm QC vote signature",
+      "name": "forged_header_or_confirm_vote_signature"
+    },
+    {
+      "expected": "Zero outputs emitted until Slot 1's missing batch arrives.",
+      "id": "NC-ABB-4",
+      "input": "Withhold first batch of Slot 1 while Slot 2 batches are all locally available",
+      "name": "missing_batch_blocks_slot_materialization_across_slots"
+    }
+  ],
+  "oracle_id": "autobahn-blips-phase1-oracle-v1",
+  "protocol_profile": "autobahn-blips",
+  "provenance_note": "Separate reference identity from 6d77e030 (19 upstream files differ). No pre-existing runtime trial directory in results/local/ used 9e8ab2f7, and loopback connect is blocked in the read-only Seatbelt sandbox; therefore this oracle freezes exact deterministic cryptographic, wire, QC, disruption-mode, fast-sync, and slot-zipper histories directly from 9e8ab2f7 source, plus host reproduction commands.",
+  "reproduction_commands": {
+    "native_build_and_healthy": "python3 scripts/baselines/autobahn.py --disruption-artifact --build --population-profile compact-n10-n50-v1 --nodes 4 --rate 100 --warmup 0 --duration 30 --drain 15 --useful-bytes 1 --bound-ms 1000 --output /tmp/ab-blips-healthy",
+    "native_finite_pause": "python3 scripts/baselines/autobahn.py --disruption-artifact --population-profile compact-n10-n50-v1 --nodes 4 --rate 100 --warmup 0 --duration 30 --drain 15 --useful-bytes 1 --bound-ms 1000 --faulty-replica 1 --pause-replica 1 --pause-after 5 --pause-seconds 5 --output /tmp/ab-blips-pause",
+    "native_missing_data": "python3 scripts/baselines/autobahn.py --disruption-artifact --population-profile compact-n10-n50-v1 --nodes 4 --rate 100 --warmup 0 --duration 30 --drain 15 --useful-bytes 1 --bound-ms 1000 --faulty-replica 0 --omit-replica 0 --omission-after 0 --omission-seconds 30 --publish-to-replica 2 --publish-to-replica 3 --output /tmp/ab-blips-missing"
+  },
+  "schema": 1,
+  "upstream": {
+    "branch": "autobahn-blips",
+    "commit": "9e8ab2f79ab1c4509620347bcd122c878981168d",
+    "dependency_lock": "benchmarks/locks/autobahn-cohort-2026-10-19.lock",
+    "dependency_lock_sha256": "1271a945958ec5e1d28058b7cbb553a9482f435366e392987164c9fcec5721b3",
+    "differing_upstream_files_vs_6d77e030": [
+      "Cargo.toml",
+      "config/src/lib.rs",
+      "node/src/main.rs",
+      "primary/src/committer.rs",
+      "primary/src/core.rs",
+      "primary/src/header_waiter.rs",
+      "primary/src/helper.rs",
+      "primary/src/leader.rs",
+      "primary/src/messages.rs",
+      "primary/src/primary.rs",
+      "primary/src/synchronizer.rs",
+      "primary/src/timer.rs",
+      "worker/src/batch_maker.rs",
+      "worker/src/helper.rs",
+      "worker/src/primary_connector.rs",
+      "worker/src/processor.rs",
+      "worker/src/quorum_waiter.rs",
+      "worker/src/synchronizer.rs",
+      "worker/src/worker.rs"
+    ],
+    "instrumentation_patch": "benchmarks/patches/autobahn-blips-cohort-2026-10-19.patch",
+    "instrumentation_patch_sha256": "021c5f738506abdfee5ab1ad5c9be5db7e9c01f5bc3647f85633df35fa0d6702",
+    "repository": "https://github.com/neilgiri/autobahn-artifact.git",
+    "working_diff_sha256": "021c5f738506abdfee5ab1ad5c9be5db7e9c01f5bc3647f85633df35fa0d6702"
+  }
+}
