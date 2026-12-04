@@ -1,0 +1,1213 @@
+//! Local process runner, monotonic epoch/freeze lifecycle, authenticated TCP & in-memory
+//! execution, signed observer evidence, and independent archive/ledger verification for
+//! Commit Moonshot (`--protocol commit-moonshot`).
+
+use crate::{
+    consensus::{
+        CommitProof, CommittedBlockEvent, MoonshotEngine, OutboundEnvelope, OutboundTarget,
+        StepOutcome,
+    },
+    provenance::MoonshotProvenance,
+    transport::{
+        InMemoryAuthenticatedEndpoint, MoonshotChannel, MoonshotEndpoint, MoonshotWireAuth,
+    },
+    types::{
+        hex_decode, hex_decode_32, hex_encode, sha256, Block, CommitQC, Committee, Digest, NodeId,
+        PrepareQC, Sig64, TimeoutCertificate, ValidatorKeypair, View, WireMessage,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use shared_network::{TransportConfig, TransportSettings};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, BufWriter, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+pub fn monotonic_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    assert_eq!(rc, 0, "CLOCK_MONOTONIC unavailable");
+    (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec as u64) / 1_000
+}
+
+fn sleep_until_us(target_us: u64) {
+    loop {
+        let now = monotonic_us();
+        if now >= target_us {
+            break;
+        }
+        thread::sleep(Duration::from_micros((target_us - now).min(1_000)));
+    }
+}
+
+fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("pending");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut f, value).map_err(|e| e.to_string())?;
+    f.write_all(b"\n").map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeKeyDocument {
+    pub id: NodeId,
+    pub public_key: String,
+    pub secret_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoonshotNodeEntry {
+    pub id: NodeId,
+    pub address: SocketAddr,
+    pub public_key: String,
+    pub key_path: PathBuf,
+    pub ingress_path: PathBuf,
+    #[serde(default)]
+    pub ingress_sha256: String,
+    pub observer_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoonshotConfig {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    pub run_id: String,
+    pub nodes: Vec<MoonshotNodeEntry>,
+    pub active: Vec<NodeId>,
+    pub arm_path: PathBuf,
+    #[serde(default = "default_delta_ms")]
+    pub delta_ms: u64,
+    #[serde(default = "default_view_timeout_multiplier")]
+    pub view_timeout_multiplier: u64,
+    #[serde(default = "default_max_block_txs")]
+    pub max_block_txs: usize,
+    #[serde(default = "default_useful_bytes")]
+    pub useful_bytes: usize,
+    #[serde(default = "default_duration_us")]
+    pub duration_us: u64,
+    #[serde(default = "default_drain_us")]
+    pub drain_us: u64,
+    #[serde(default = "default_total_rate")]
+    pub total_rate: u64,
+    #[serde(default)]
+    pub transport: TransportConfig,
+    #[serde(default = "default_max_wire_bytes")]
+    pub max_wire_bytes: usize,
+}
+
+fn default_schema() -> String {
+    "commit-moonshot-local-v1".to_owned()
+}
+fn default_protocol() -> String {
+    "commit-moonshot".to_owned()
+}
+fn default_delta_ms() -> u64 {
+    100
+}
+fn default_view_timeout_multiplier() -> u64 {
+    3
+}
+fn default_max_block_txs() -> usize {
+    64
+}
+fn default_useful_bytes() -> usize {
+    32
+}
+fn default_duration_us() -> u64 {
+    1_000_000
+}
+fn default_drain_us() -> u64 {
+    1_500_000
+}
+fn default_total_rate() -> u64 {
+    100
+}
+fn default_max_wire_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArmFile {
+    pub run_id: String,
+    pub epoch_us: u64,
+    #[serde(default)]
+    pub measurement_end_us: u64,
+    pub freeze_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IngressRow {
+    pub origin: u32,
+    pub sequence: u64,
+    pub offset_us: u64,
+    pub request_id: String,
+    pub payload_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputRow {
+    pub run_id: String,
+    pub ordinal: u64,
+    pub view: View,
+    pub block_id: String,
+    pub request_ids: Vec<String>,
+    pub observed_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedEvidenceRecord {
+    pub ordinal: u64,
+    pub block_id: String,
+    pub block: Block,
+    pub raw_block_bincode_hex: String,
+    pub proof: CommitProof,
+    pub raw_proof_bincode_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetainedEvidenceArchive {
+    pub schema: String,
+    pub run_id: String,
+    pub observer: NodeId,
+    pub committee_public_keys: Vec<String>,
+    pub genesis_id: String,
+    pub committed_blocks: Vec<CommittedEvidenceRecord>,
+    pub retained_prepare_qcs: Vec<PrepareQC>,
+    pub retained_commit_qcs: Vec<CommitQC>,
+    pub retained_timeout_certificates: Vec<TimeoutCertificate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProofClassCounts {
+    pub explicit: u64,
+    pub chained: u64,
+    pub ancestor_of_explicit: u64,
+    pub ancestor_of_chained: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TcSummary {
+    pub view: View,
+    pub signers: Vec<NodeId>,
+    pub highest_locked_view: View,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FinalReceiptBody {
+    pub schema: String,
+    pub provenance: MoonshotProvenance,
+    pub run_id: String,
+    pub observer: NodeId,
+    pub active: bool,
+    pub public_key: String,
+    pub config_sha256: String,
+    pub arm_sha256: String,
+    pub output_sha256: String,
+    pub evidence_sha256: String,
+    pub blocks: u64,
+    pub unique_requests: u64,
+    pub proof_counts: ProofClassCounts,
+    pub timeout_certificates: Vec<TcSummary>,
+    pub finalized_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedFinalReceipt {
+    pub body: FinalReceiptBody,
+    pub body_sha256: String,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchiveVerifyIndex {
+    pub schema: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub config_sha256: String,
+    #[serde(default)]
+    pub arm_sha256: String,
+    pub observers: Vec<NodeId>,
+}
+
+impl MoonshotConfig {
+    pub fn build_committee(&self) -> Result<Committee, String> {
+        let mut pks = Vec::with_capacity(self.nodes.len());
+        for (idx, n) in self.nodes.iter().enumerate() {
+            if n.id as usize != idx {
+                return Err("nodes must be ordered 0..N-1".into());
+            }
+            pks.push(hex_decode_32(&n.public_key)?);
+        }
+        Committee::new(pks)
+    }
+
+    pub fn view_timeout_us(&self) -> u64 {
+        self.delta_ms
+            .max(1)
+            .saturating_mul(self.view_timeout_multiplier.max(1))
+            .saturating_mul(1_000)
+    }
+}
+
+pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
+    if nodes < 4 || (nodes - 1) % 3 != 0 {
+        return Err(format!(
+            "Commit Moonshot --keygen requires explicit n = 3f + 1 (n >= 4); got nodes = {nodes}"
+        ));
+    }
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let mut public_keys = Vec::with_capacity(nodes);
+    for i in 0..nodes {
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
+        let kp = ValidatorKeypair::from_seed(i as NodeId, seed)?;
+        let pk_hex = hex_encode(&kp.public_bytes());
+        let sk_hex = hex_encode(&kp.secret_bytes());
+        let key_path = directory.join(format!("node-{i}.json"));
+        write_atomic_json(
+            &key_path,
+            &NodeKeyDocument {
+                id: i as NodeId,
+                public_key: pk_hex.clone(),
+                secret_key: sk_hex,
+            },
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
+        public_keys.push(pk_hex);
+    }
+    Ok(json!({ "public_keys": public_keys }))
+}
+
+fn load_keypair(node: &MoonshotNodeEntry) -> Result<ValidatorKeypair, String> {
+    let raw = fs::read(&node.key_path)
+        .map_err(|e| format!("read key_path {}: {e}", node.key_path.display()))?;
+    let doc: NodeKeyDocument = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if doc.id != node.id {
+        return Err("key_path node id mismatch".into());
+    }
+    let seed = hex_decode_32(&doc.secret_key)?;
+    let kp = ValidatorKeypair::from_seed(node.id, seed)?;
+    if hex_encode(&kp.public_bytes()) != node.public_key {
+        return Err("key_path public key does not match config node public_key".into());
+    }
+    Ok(kp)
+}
+
+fn load_ingress(node: &MoonshotNodeEntry) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    if !node.ingress_path.exists() {
+        if !node.ingress_sha256.is_empty() {
+            return Err(format!(
+                "missing declared ingress_path {}",
+                node.ingress_path.display()
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let raw = fs::read(&node.ingress_path).map_err(|e| e.to_string())?;
+    if !node.ingress_sha256.is_empty() && hex_encode(&sha256(&raw)) != node.ingress_sha256 {
+        return Err("ingress_path SHA-256 mismatch against config".into());
+    }
+    let mut items = Vec::new();
+    for (lineno, line) in BufReader::new(&raw[..]).lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: IngressRow = serde_json::from_str(&line)
+            .map_err(|e| format!("ingress line {}: {e}", lineno + 1))?;
+        let payload = hex_decode(&row.payload_hex)?;
+        if hex_encode(&sha256(&payload)) != row.request_id {
+            return Err(format!(
+                "ingress line {} request_id != SHA256(payload)",
+                lineno + 1
+            ));
+        }
+        items.push((row.offset_us, payload));
+    }
+    items.sort_by_key(|(off, _)| *off);
+    Ok(items)
+}
+
+fn wait_for_arm(arm_path: &Path, expected_run_id: &str) -> Result<(ArmFile, String), String> {
+    let deadline = monotonic_us() + 180_000_000;
+    while !arm_path.is_file() {
+        if monotonic_us() >= deadline {
+            return Err(format!("timed out waiting for arm_path {}", arm_path.display()));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let raw = fs::read(arm_path).map_err(|e| e.to_string())?;
+    let arm: ArmFile = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if arm.run_id != expected_run_id {
+        return Err("arm.run_id does not match config.run_id".into());
+    }
+    if arm.freeze_us <= arm.epoch_us {
+        return Err("arm.freeze_us must exceed arm.epoch_us".into());
+    }
+    Ok((arm, hex_encode(&sha256(&raw))))
+}
+
+fn dispatch_outbound(
+    self_id: NodeId,
+    committee_size: usize,
+    endpoint: &mut MoonshotEndpoint,
+    envelopes: &[OutboundEnvelope],
+) -> Result<(), String> {
+    for env in envelopes {
+        let channel = MoonshotChannel::for_message(&env.message);
+        let bytes = bincode::serialize(&env.message).map_err(|e| e.to_string())?;
+        match env.target {
+            OutboundTarget::Broadcast => {
+                for peer in 0..committee_size as NodeId {
+                    if peer != self_id {
+                        endpoint.send(peer, channel, bytes.clone())?;
+                    }
+                }
+            }
+            OutboundTarget::Peer(peer) => {
+                if peer != self_id && (peer as usize) < committee_size {
+                    endpoint.send(peer, channel, bytes)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_committed_events(
+    run_id: &str,
+    committed: Vec<CommittedBlockEvent>,
+    ordinal: &mut u64,
+    seen_requests: &mut HashSet<Digest>,
+    proof_counts: &mut ProofClassCounts,
+    evidence_records: &mut Vec<CommittedEvidenceRecord>,
+    output_writer: &mut BufWriter<File>,
+) -> Result<(), String> {
+    if committed.is_empty() {
+        return Ok(());
+    }
+    let observed_us = monotonic_us();
+    for ev in committed {
+        match &ev.proof {
+            CommitProof::Explicit { .. } => proof_counts.explicit += 1,
+            CommitProof::Chained { .. } => proof_counts.chained += 1,
+            CommitProof::AncestorOfExplicit { .. } => proof_counts.ancestor_of_explicit += 1,
+            CommitProof::AncestorOfChained { .. } => proof_counts.ancestor_of_chained += 1,
+        }
+        let mut req_ids = Vec::with_capacity(ev.block.transactions.len());
+        for tx in &ev.block.transactions {
+            let h = sha256(tx);
+            seen_requests.insert(h);
+            req_ids.push(hex_encode(&h));
+        }
+        let cur_ord = *ordinal;
+        *ordinal += 1;
+        let block_id_hex = hex_encode(&ev.block.id);
+        let row = OutputRow {
+            run_id: run_id.to_owned(),
+            ordinal: cur_ord,
+            view: ev.block.view,
+            block_id: block_id_hex.clone(),
+            request_ids: req_ids,
+            observed_us,
+        };
+        serde_json::to_writer(&mut *output_writer, &row).map_err(|e| e.to_string())?;
+        output_writer.write_all(b"\n").map_err(|e| e.to_string())?;
+        let raw_block_bytes = bincode::serialize(&ev.block).map_err(|e| e.to_string())?;
+        let raw_proof_bytes = bincode::serialize(&ev.proof).map_err(|e| e.to_string())?;
+        evidence_records.push(CommittedEvidenceRecord {
+            ordinal: cur_ord,
+            block_id: block_id_hex,
+            block: ev.block,
+            raw_block_bincode_hex: hex_encode(&raw_block_bytes),
+            proof: ev.proof,
+            raw_proof_bincode_hex: hex_encode(&raw_proof_bytes),
+        });
+    }
+    output_writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_replica_with_endpoint(
+    config: &MoonshotConfig,
+    config_sha256: &str,
+    id: NodeId,
+    committee: Committee,
+    keypair: ValidatorKeypair,
+    mut endpoint: Option<MoonshotEndpoint>,
+) -> Result<SignedFinalReceipt, String> {
+    let node_entry = config
+        .nodes
+        .get(id as usize)
+        .ok_or("replica id out of bounds")?;
+    fs::create_dir_all(&node_entry.observer_dir).map_err(|e| e.to_string())?;
+    let is_active = config.active.contains(&id);
+
+    let ingress_schedule = if is_active {
+        load_ingress(node_entry)?
+    } else {
+        Vec::new()
+    };
+
+    write_atomic_json(
+        &node_entry.observer_dir.join("ready.json"),
+        &json!({
+            "schema": 1,
+            "protocol": "commit-moonshot",
+            "run_id": config.run_id,
+            "id": id,
+            "active": is_active,
+            "pid": std::process::id(),
+            "ready_us": monotonic_us(),
+        }),
+    )?;
+
+    let (arm, arm_sha256) = wait_for_arm(&config.arm_path, &config.run_id)?;
+    let output_path = node_entry.observer_dir.join("output.jsonl");
+    let evidence_path = node_entry.observer_dir.join("evidence.json");
+    let mut output_writer =
+        BufWriter::new(File::create(&output_path).map_err(|e| e.to_string())?);
+
+    let mut ordinal = 0u64;
+    let mut seen_requests = HashSet::<Digest>::new();
+    let mut proof_counts = ProofClassCounts::default();
+    let mut evidence_records = Vec::<CommittedEvidenceRecord>::new();
+    let mut engine = MoonshotEngine::new(id, committee.clone(), keypair.clone(), config.max_block_txs);
+
+    if !is_active {
+        // Inactive / silent node never proposes, votes, or signs protocol messages.
+        sleep_until_us(arm.freeze_us);
+    } else {
+        let ep = endpoint
+            .as_mut()
+            .ok_or("active replica requires initialized transport endpoint")?;
+        sleep_until_us(arm.epoch_us);
+
+        let mut ingress_cursor = 0usize;
+        let now_at_start = monotonic_us();
+        while ingress_cursor < ingress_schedule.len()
+            && arm.epoch_us.saturating_add(ingress_schedule[ingress_cursor].0) <= now_at_start
+        {
+            engine.enqueue_transaction(ingress_schedule[ingress_cursor].1.clone());
+            ingress_cursor += 1;
+        }
+
+        let view_timeout_us = config.view_timeout_us();
+        let mut view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
+        let init_step: StepOutcome = engine.start_view_1();
+        if init_step.reset_view_timer_for.is_some() {
+            view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
+        }
+        record_committed_events(
+            &config.run_id,
+            init_step.committed,
+            &mut ordinal,
+            &mut seen_requests,
+            &mut proof_counts,
+            &mut evidence_records,
+            &mut output_writer,
+        )?;
+        dispatch_outbound(id, committee.n, ep, &init_step.outbound)?;
+
+        while monotonic_us() < arm.freeze_us {
+            let now = monotonic_us();
+            while ingress_cursor < ingress_schedule.len()
+                && arm.epoch_us.saturating_add(ingress_schedule[ingress_cursor].0) <= now
+            {
+                engine.enqueue_transaction(ingress_schedule[ingress_cursor].1.clone());
+                ingress_cursor += 1;
+            }
+            ep.retry_deferred()?;
+
+            if now >= view_deadline_us {
+                let expired_view = engine.current_view;
+                let tstep = engine.on_view_timeout(expired_view);
+                view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
+                record_committed_events(
+                    &config.run_id,
+                    tstep.committed,
+                    &mut ordinal,
+                    &mut seen_requests,
+                    &mut proof_counts,
+                    &mut evidence_records,
+                    &mut output_writer,
+                )?;
+                dispatch_outbound(id, committee.n, ep, &tstep.outbound)?;
+                continue;
+            }
+
+            let next_ingress_us = ingress_schedule
+                .get(ingress_cursor)
+                .map(|(off, _)| arm.epoch_us.saturating_add(*off))
+                .unwrap_or(arm.freeze_us);
+            let wake_us = arm
+                .freeze_us
+                .min(view_deadline_us)
+                .min(next_ingress_us)
+                .min(now.saturating_add(5_000));
+            let wait_dur = Duration::from_micros(wake_us.saturating_sub(now).max(100));
+
+            if let Ok(frame) = ep.recv_timeout(wait_dur) {
+                let mut frames = vec![frame];
+                while frames.len() < 64 {
+                    if let Some(more) = ep.try_recv() {
+                        frames.push(more);
+                    } else {
+                        break;
+                    }
+                }
+                for received in frames {
+                    if monotonic_us() >= arm.freeze_us {
+                        break;
+                    }
+                    if let Ok(wire_msg) = bincode::deserialize::<WireMessage>(&received.payload) {
+                        if let Ok(step) = engine.on_message(received.from, wire_msg) {
+                            if step.reset_view_timer_for.is_some() {
+                                view_deadline_us =
+                                    monotonic_us().saturating_add(view_timeout_us);
+                            }
+                            record_committed_events(
+                                &config.run_id,
+                                step.committed,
+                                &mut ordinal,
+                                &mut seen_requests,
+                                &mut proof_counts,
+                                &mut evidence_records,
+                                &mut output_writer,
+                            )?;
+                            dispatch_outbound(id, committee.n, ep, &step.outbound)?;
+                        }
+                    }
+                }
+            }
+        }
+        ep.shutdown();
+    }
+
+    output_writer.flush().map_err(|e| e.to_string())?;
+    drop(output_writer);
+
+    let retained_tcs = engine.retained_tcs();
+    let tc_summaries: Vec<TcSummary> = retained_tcs
+        .iter()
+        .map(|tc| TcSummary {
+            view: tc.view,
+            signers: tc.timeouts.iter().map(|t| t.voter).collect(),
+            highest_locked_view: tc.highest_qc().view,
+        })
+        .collect();
+
+    let evidence_doc = RetainedEvidenceArchive {
+        schema: "commit-moonshot-evidence-v1".to_owned(),
+        run_id: config.run_id.clone(),
+        observer: id,
+        committee_public_keys: committee
+            .public_keys_bytes
+            .iter()
+            .map(|pk| hex_encode(pk))
+            .collect(),
+        genesis_id: hex_encode(&engine.genesis.id),
+        committed_blocks: evidence_records,
+        retained_prepare_qcs: engine.retained_prepare_qcs(),
+        retained_commit_qcs: engine.retained_commit_qcs(),
+        retained_timeout_certificates: retained_tcs,
+    };
+    write_atomic_json(&evidence_path, &evidence_doc)?;
+
+    let output_bytes = fs::read(&output_path).map_err(|e| e.to_string())?;
+    let evidence_bytes = fs::read(&evidence_path).map_err(|e| e.to_string())?;
+    let body = FinalReceiptBody {
+        schema: "commit-moonshot-final-v1".to_owned(),
+        provenance: MoonshotProvenance::default(),
+        run_id: config.run_id.clone(),
+        observer: id,
+        active: is_active,
+        public_key: hex_encode(&keypair.public_bytes()),
+        config_sha256: config_sha256.to_owned(),
+        arm_sha256,
+        output_sha256: hex_encode(&sha256(&output_bytes)),
+        evidence_sha256: hex_encode(&sha256(&evidence_bytes)),
+        blocks: ordinal,
+        unique_requests: seen_requests.len() as u64,
+        proof_counts,
+        timeout_certificates: tc_summaries,
+        finalized_us: monotonic_us(),
+    };
+    let canonical = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let body_digest = sha256(&canonical);
+    let sig = keypair.sign(&body_digest);
+    let signed = SignedFinalReceipt {
+        body,
+        body_sha256: hex_encode(&body_digest),
+        signature_hex: hex_encode(&sig.0),
+    };
+    write_atomic_json(&node_entry.observer_dir.join("final.json"), &signed)?;
+    Ok(signed)
+}
+
+pub fn run(config_bytes: &[u8], id: NodeId) -> Result<(), String> {
+    let config: MoonshotConfig = serde_json::from_slice(config_bytes)
+        .map_err(|e| format!("invalid Commit Moonshot config JSON: {e}"))?;
+    let config_sha256 = hex_encode(&sha256(config_bytes));
+    let committee = config.build_committee()?;
+    let node_entry = config
+        .nodes
+        .get(id as usize)
+        .ok_or("replica id outside committee")?;
+    let keypair = load_keypair(node_entry)?;
+    let is_active = config.active.contains(&id);
+
+    let endpoint = if is_active {
+        let mut settings = TransportSettings::default();
+        settings.reconnect_delay = Duration::from_millis(10);
+        settings.connect_timeout = Duration::from_millis(250);
+        settings.io_timeout = Duration::from_millis(100);
+        settings = config.transport.apply(settings)?;
+        let auth = MoonshotWireAuth::new(
+            Arc::new(committee.clone()),
+            keypair.clone(),
+            config.max_wire_bytes,
+        );
+        let addresses: Vec<SocketAddr> = config.nodes.iter().map(|n| n.address).collect();
+        let mut bind_addr = node_entry.address;
+        if bind_addr.ip().is_unspecified() {
+            bind_addr.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        let net = shared_network::Transport::bind_at(id, auth, addresses, bind_addr, settings)?;
+        Some(MoonshotEndpoint::Tcp(net))
+    } else {
+        None
+    };
+
+    run_replica_with_endpoint(&config, &config_sha256, id, committee, keypair, endpoint)?;
+    Ok(())
+}
+
+/// Run a multi-threaded 4-validator cluster over `InMemoryAuthenticatedEndpoint` (exercising exact
+/// Ed25519 frame authentication, monotonic `arm_path`, scheduled JSONL ingress, view timers, and
+/// `final.json` / `output.jsonl` / `evidence.json` emission inside sandboxed tests).
+pub fn run_in_memory_cluster(config_bytes: &[u8]) -> Result<Vec<SignedFinalReceipt>, String> {
+    let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
+    let config_sha256 = hex_encode(&sha256(config_bytes));
+    let committee = Arc::new(config.build_committee()?);
+    let mut keypairs = Vec::with_capacity(committee.n);
+    for n in &config.nodes {
+        keypairs.push(load_keypair(n)?);
+    }
+    let mut mesh =
+        InMemoryAuthenticatedEndpoint::build_mesh(committee.clone(), &keypairs, &config.active);
+
+    let mut handles = Vec::with_capacity(committee.n);
+    for i in 0..committee.n as NodeId {
+        let cfg = config.clone();
+        let csha = config_sha256.clone();
+        let comm = (*committee).clone();
+        let kp = keypairs[i as usize].clone();
+        let ep = mesh.remove(&i).map(MoonshotEndpoint::InMemory);
+        handles.push(thread::spawn(move || {
+            run_replica_with_endpoint(&cfg, &csha, i, comm, kp, ep)
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.join().map_err(|_| "replica thread panicked".to_owned())??);
+    }
+    Ok(out)
+}
+
+fn verify_single_observer(
+    config: &MoonshotConfig,
+    committee: &Committee,
+    expected_config_sha256: &str,
+    expected_arm_sha256: Option<&str>,
+    obs_id: NodeId,
+) -> Result<(Value, Vec<String>, Vec<String>), String> {
+    let node_entry = config
+        .nodes
+        .get(obs_id as usize)
+        .ok_or("observer id outside committee")?;
+    let obs_dir = &node_entry.observer_dir;
+    let final_raw = fs::read(obs_dir.join("final.json"))
+        .map_err(|e| format!("read observer {obs_id} final.json: {e}"))?;
+    let signed: SignedFinalReceipt =
+        serde_json::from_slice(&final_raw).map_err(|e| e.to_string())?;
+
+    if signed.body.schema != "commit-moonshot-final-v1"
+        || signed.body.run_id != config.run_id
+        || signed.body.observer != obs_id
+    {
+        return Err(format!("observer {obs_id} final.json identity mismatch"));
+    }
+    if !expected_config_sha256.is_empty() && signed.body.config_sha256 != expected_config_sha256 {
+        return Err(format!("observer {obs_id} config_sha256 mismatch"));
+    }
+    if let Some(arm_sha) = expected_arm_sha256 {
+        if !arm_sha.is_empty() && signed.body.arm_sha256 != arm_sha {
+            return Err(format!("observer {obs_id} arm_sha256 mismatch"));
+        }
+    }
+    if signed.body.public_key != node_entry.public_key {
+        return Err(format!("observer {obs_id} public_key mismatch"));
+    }
+
+    let canonical = serde_json::to_vec(&signed.body).map_err(|e| e.to_string())?;
+    let body_digest = sha256(&canonical);
+    if hex_encode(&body_digest) != signed.body_sha256 {
+        return Err(format!("observer {obs_id} body_sha256 mismatch"));
+    }
+    let sig_vec = hex_decode(&signed.signature_hex)?;
+    let sig_arr: [u8; 64] = sig_vec
+        .try_into()
+        .map_err(|_| "final.json signature must be 64 bytes".to_owned())?;
+    committee.verify_sig(obs_id, &body_digest, &Sig64(sig_arr))?;
+
+    let output_raw = fs::read(obs_dir.join("output.jsonl")).map_err(|e| e.to_string())?;
+    if hex_encode(&sha256(&output_raw)) != signed.body.output_sha256 {
+        return Err(format!("observer {obs_id} output.jsonl SHA-256 mismatch"));
+    }
+    let evidence_raw = fs::read(obs_dir.join("evidence.json")).map_err(|e| e.to_string())?;
+    if hex_encode(&sha256(&evidence_raw)) != signed.body.evidence_sha256 {
+        return Err(format!("observer {obs_id} evidence.json SHA-256 mismatch"));
+    }
+    let evidence: RetainedEvidenceArchive =
+        serde_json::from_slice(&evidence_raw).map_err(|e| e.to_string())?;
+
+    let genesis = Block::genesis();
+    if evidence.genesis_id != hex_encode(&genesis.id) {
+        return Err("evidence genesis_id mismatch".into());
+    }
+    let expected_pks: Vec<String> = committee
+        .public_keys_bytes
+        .iter()
+        .map(|pk| hex_encode(pk))
+        .collect();
+    if evidence.committee_public_keys != expected_pks {
+        return Err("evidence committee_public_keys mismatch against config".into());
+    }
+
+    let active_set: HashSet<NodeId> = config.active.iter().copied().collect();
+
+    // Verify all retained QCs and TCs, and confirm no inactive validator signed!
+    for pqc in &evidence.retained_prepare_qcs {
+        pqc.verify(committee, &genesis.id)?;
+        for &(voter, _) in &pqc.votes {
+            if !active_set.contains(&voter) {
+                return Err(format!("inactive validator {voter} signed PrepareQC"));
+            }
+        }
+    }
+    for cqc in &evidence.retained_commit_qcs {
+        cqc.verify(committee)?;
+        for &(voter, _) in &cqc.votes {
+            if !active_set.contains(&voter) {
+                return Err(format!("inactive validator {voter} signed CommitQC"));
+            }
+        }
+    }
+    for tc in &evidence.retained_timeout_certificates {
+        tc.verify(committee, &genesis.id)?;
+        for t in &tc.timeouts {
+            if !active_set.contains(&t.voter) {
+                return Err(format!("inactive validator {} signed TimeoutMsg", t.voter));
+            }
+        }
+    }
+
+    // Parse output.jsonl and cross-verify 1-to-1 against committed blocks & proofs in evidence.json!
+    let mut output_rows = Vec::new();
+    for line in BufReader::new(&output_raw[..]).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if !line.trim().is_empty() {
+            let row: OutputRow = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            output_rows.push(row);
+        }
+    }
+    if output_rows.len() != evidence.committed_blocks.len()
+        || output_rows.len() as u64 != signed.body.blocks
+    {
+        return Err("output.jsonl block count differs from evidence.json / final.json".into());
+    }
+
+    let mut known_blocks: BTreeMap<Digest, Block> = BTreeMap::new();
+    known_blocks.insert(genesis.id, genesis.clone());
+    let mut prev_block_id = genesis.id;
+    let mut prev_height = 0u64;
+    let mut block_ids_ordered = Vec::with_capacity(output_rows.len());
+    let mut unique_req_ordered = Vec::new();
+    let mut unique_req_set = HashSet::new();
+
+    for (idx, (row, ev)) in output_rows
+        .iter()
+        .zip(evidence.committed_blocks.iter())
+        .enumerate()
+    {
+        if row.ordinal != idx as u64 || ev.ordinal != idx as u64 || row.run_id != config.run_id {
+            return Err("non-contiguous output ordinal or run_id mismatch".into());
+        }
+        ev.block.verify_well_formed(committee)?;
+        let decoded_blk: Block = bincode::deserialize(&hex_decode(&ev.raw_block_bincode_hex)?)
+            .map_err(|e| format!("invalid raw_block_bincode_hex at ordinal {idx}: {e}"))?;
+        if decoded_blk != ev.block {
+            return Err(format!("raw_block_bincode_hex mismatch at ordinal {idx}"));
+        }
+        let decoded_proof: CommitProof =
+            bincode::deserialize(&hex_decode(&ev.raw_proof_bincode_hex)?)
+                .map_err(|e| format!("invalid raw_proof_bincode_hex at ordinal {idx}: {e}"))?;
+        if decoded_proof != ev.proof {
+            return Err(format!("raw_proof_bincode_hex mismatch at ordinal {idx}"));
+        }
+        if !active_set.contains(&ev.block.proposer) {
+            return Err(format!(
+                "inactive validator {} proposed committed block",
+                ev.block.proposer
+            ));
+        }
+        if ev.block.parent_id != prev_block_id || ev.block.height != prev_height + 1 {
+            return Err(format!(
+                "broken ancestor-first chain continuity at ordinal {idx}"
+            ));
+        }
+        let bid_hex = hex_encode(&ev.block.id);
+        if row.block_id != bid_hex || ev.block_id != bid_hex || row.view != ev.block.view {
+            return Err("output.jsonl vs evidence.json block metadata mismatch".into());
+        }
+        let derived_reqs: Vec<String> = ev
+            .block
+            .transactions
+            .iter()
+            .map(|tx| hex_encode(&sha256(tx)))
+            .collect();
+        if row.request_ids != derived_reqs {
+            return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
+        }
+        for rid in &derived_reqs {
+            if unique_req_set.insert(rid.clone()) {
+                unique_req_ordered.push(rid.clone());
+            }
+        }
+        known_blocks.insert(ev.block.id, ev.block.clone());
+        prev_block_id = ev.block.id;
+        prev_height = ev.block.height;
+        block_ids_ordered.push(bid_hex);
+    }
+
+    // Second pass over proofs: verify every retained child & anchor block body, recomputed IDs,
+    // direct parent links, contiguous heights (`height + 1`), certificate quorums/views/subjects,
+    // and active-validator membership.
+    for ev in &evidence.committed_blocks {
+        match &ev.proof {
+            CommitProof::Explicit { commit_qc } => {
+                if commit_qc.block_id != ev.block.id || commit_qc.view != ev.block.view {
+                    return Err("Explicit CommitQC does not match block id or view".into());
+                }
+                verify_commit_qc_active(commit_qc, committee, &active_set)?;
+            }
+            CommitProof::AncestorOfExplicit {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                commit_qc,
+            } => {
+                verify_anchor_chain(
+                    committee,
+                    &active_set,
+                    &ev.block,
+                    anchor_block_id,
+                    anchor_block,
+                    anchor_chain,
+                    &known_blocks,
+                )?;
+                if commit_qc.block_id != anchor_block.id || commit_qc.view != anchor_block.view {
+                    return Err("AncestorOfExplicit CommitQC anchor id or view mismatch".into());
+                }
+                verify_commit_qc_active(commit_qc, committee, &active_set)?;
+            }
+            CommitProof::Chained {
+                parent_qc,
+                child_block,
+                child_qc,
+            } => {
+                verify_chained_pair(
+                    committee,
+                    &genesis.id,
+                    &active_set,
+                    &ev.block,
+                    parent_qc,
+                    child_block,
+                    child_qc,
+                )?;
+            }
+            CommitProof::AncestorOfChained {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                parent_qc,
+                child_block,
+                child_qc,
+            } => {
+                verify_anchor_chain(
+                    committee,
+                    &active_set,
+                    &ev.block,
+                    anchor_block_id,
+                    anchor_block,
+                    anchor_chain,
+                    &known_blocks,
+                )?;
+                verify_chained_pair(
+                    committee,
+                    &genesis.id,
+                    &active_set,
+                    anchor_block,
+                    parent_qc,
+                    child_block,
+                    child_qc,
+                )?;
+            }
+        }
+    }
+
+    if unique_req_set.len() as u64 != signed.body.unique_requests {
+        return Err("unique_requests count mismatch in final.json".into());
+    }
+
+    let obs_json = json!({
+        "output_sha256": signed.body.output_sha256,
+        "evidence_sha256": signed.body.evidence_sha256,
+        "blocks": signed.body.blocks,
+        "unique_requests": signed.body.unique_requests,
+        "active": signed.body.active,
+        "proof_counts": signed.body.proof_counts,
+        "timeout_certificates": signed.body.timeout_certificates,
+    });
+    Ok((obs_json, block_ids_ordered, unique_req_ordered))
+}
+
+fn verify_prepare_qc_active(
+    qc: &PrepareQC,
+    committee: &Committee,
+    genesis_id: &Digest,
+    active_set: &HashSet<NodeId>,
+) -> Result<(), String> {
+    if qc.view == 0 {
+        return Err("commit proof PrepareQC cannot have view 0".into());
+    }
+    qc.verify(committee, genesis_id)?;
+    for &(voter, _) in &qc.votes {
+        if !active_set.contains(&voter) {
+            return Err(format!("inactive validator {voter} signed proof PrepareQC"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_commit_qc_active(
+    cqc: &CommitQC,
+    committee: &Committee,
+    active_set: &HashSet<NodeId>,
+) -> Result<(), String> {
+    cqc.verify(committee)?;
+    for &(voter, _) in &cqc.votes {
+        if !active_set.contains(&voter) {
+            return Err(format!("inactive validator {voter} signed proof CommitQC"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_anchor_chain(
+    committee: &Committee,
+    active_set: &HashSet<NodeId>,
+    start_block: &Block,
+    anchor_block_id: &Digest,
+    anchor_block: &Block,
+    anchor_chain: &[Block],
+    known_blocks: &BTreeMap<Digest, Block>,
+) -> Result<(), String> {
+    if anchor_chain.is_empty() {
+        return Err("ancestor commit proof has empty anchor_chain".into());
+    }
+    anchor_block.verify_well_formed(committee)?;
+    if anchor_block.id != *anchor_block_id {
+        return Err("anchor_block.id does not match anchor_block_id".into());
+    }
+    if anchor_chain.last() != Some(anchor_block) {
+        return Err("anchor_chain does not terminate at anchor_block".into());
+    }
+    let mut prev_id = start_block.id;
+    let mut prev_height = start_block.height;
+    for step_blk in anchor_chain {
+        step_blk.verify_well_formed(committee)?;
+        if !active_set.contains(&step_blk.proposer) {
+            return Err(format!(
+                "inactive validator {} proposed proof anchor_chain block",
+                step_blk.proposer
+            ));
+        }
+        if step_blk.parent_id != prev_id {
+            return Err("anchor_chain broken parent_id link".into());
+        }
+        if step_blk.height != prev_height + 1 {
+            return Err("anchor_chain broken height + 1 progression".into());
+        }
+        if let Some(committed_copy) = known_blocks.get(&step_blk.id) {
+            if committed_copy != step_blk {
+                return Err("anchor_chain block differs from committed ledger block".into());
+            }
+        } else {
+            return Err("anchor_chain block missing from committed observer prefix".into());
+        }
+        prev_id = step_blk.id;
+        prev_height = step_blk.height;
+    }
+    Ok(())
+}
+
+fn verify_chained_pair(
+    committee: &Committee,
+    genesis_id: &Digest,
+    active_set: &HashSet<NodeId>,
+    anchor: &Block,
+    parent_qc: &PrepareQC,
+    child_block: &Block,
+    child_qc: &PrepareQC,
+) -> Result<(), String> {
+    anchor.verify_well_formed(committee)?;
+    if parent_qc.block_id != anchor.id || parent_qc.view != anchor.view {
+        return Err("Chained parent_qc subject or view does not match anchor block".into());
+    }
+    verify_prepare_qc_active(parent_qc, committee, genesis_id, active_set)?;
+
+    // Recomputes `child_block.compute_id() == child_block.id` and checks proposer == leader(view).
+    child_block.verify_well_formed(committee)?;
+    if !active_set.contains(&child_block.proposer) {
+        return Err(format!(
+            "inactive validator {} proposed Chained child_block",
+            child_block.proposer
+        ));
+    }
+    if child_qc.block_id != child_block.id || child_qc.view != child_block.view {
+        return Err("Chained child_qc subject or view does not match child_block".into());
+    }
+    if parent_qc.view + 1 != child_qc.view {
+        return Err("Chained 2-QC views are not consecutive (parent_qc.view + 1 != child_qc.view)".into());
+    }
+    if child_block.parent_id != anchor.id {
+        return Err("Chained child_block.parent_id does not directly extend parent/anchor block".into());
+    }
+    if child_block.height != anchor.height + 1 {
+        return Err("Chained child_block.height != parent/anchor height + 1".into());
+    }
+    verify_prepare_qc_active(child_qc, committee, genesis_id, active_set)?;
+    Ok(())
+}
+
+pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result<Value, String> {
+    let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
+    let actual_config_sha = hex_encode(&sha256(config_bytes));
+    let committee = config.build_committee()?;
+
+    let raw_idx = fs::read(index_path).map_err(|e| e.to_string())?;
+    let index: ArchiveVerifyIndex = serde_json::from_slice(&raw_idx).map_err(|e| e.to_string())?;
+    if index.schema != "commit-moonshot-archive-v1" {
+        return Err(format!("unexpected archive schema {}", index.schema));
+    }
+    if index.run_id != config.run_id {
+        return Err("archive run_id mismatch against config".into());
+    }
+    if !index.config_sha256.is_empty() && index.config_sha256 != actual_config_sha {
+        return Err("archive config_sha256 does not match --config file".into());
+    }
+    if !index.arm_sha256.is_empty() && config.arm_path.is_file() {
+        let arm_raw = fs::read(&config.arm_path).map_err(|e| e.to_string())?;
+        if hex_encode(&sha256(&arm_raw)) != index.arm_sha256 {
+            return Err("archive arm_sha256 does not match arm_path".into());
+        }
+    }
+
+    let mut observers_map = serde_json::Map::new();
+    let mut block_prefixes: Vec<(NodeId, Vec<String>)> = Vec::new();
+    let mut req_prefixes: Vec<(NodeId, Vec<String>)> = Vec::new();
+
+    for &obs_id in &index.observers {
+        let (summary, blks, reqs) = verify_single_observer(
+            &config,
+            &committee,
+            &index.config_sha256,
+            if index.arm_sha256.is_empty() {
+                None
+            } else {
+                Some(index.arm_sha256.as_str())
+            },
+            obs_id,
+        )?;
+        if config.active.contains(&obs_id) {
+            block_prefixes.push((obs_id, blks));
+            req_prefixes.push((obs_id, reqs));
+        }
+        observers_map.insert(obs_id.to_string(), summary);
+    }
+
+    // Cross-observer safety check: every active observer's block & request sequence must be a prefix of the longest!
+    if let Some((_, longest_blks)) = block_prefixes.iter().max_by_key(|(_, b)| b.len()) {
+        for (obs_id, blks) in &block_prefixes {
+            if &longest_blks[..blks.len()] != blks.as_slice() {
+                return Err(format!(
+                    "Commit Moonshot safety violation: observer {obs_id} committed diverging block chain"
+                ));
+            }
+        }
+    }
+    if let Some((_, longest_reqs)) = req_prefixes.iter().max_by_key(|(_, r)| r.len()) {
+        for (obs_id, reqs) in &req_prefixes {
+            if &longest_reqs[..reqs.len()] != reqs.as_slice() {
+                return Err(format!(
+                    "Commit Moonshot safety violation: observer {obs_id} emitted diverging request prefix"
+                ));
+            }
+        }
+    }
+
+    Ok(json!({
+        "run_id": index.run_id,
+        "verified_observers": index.observers,
+        "observers": observers_map,
+    }))
+}
+
+pub fn verify_workload_ledger(config_bytes: &[u8], final_path: &Path) -> Result<Value, String> {
+    let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
+    let committee = config.build_committee()?;
+    let raw = fs::read(final_path).map_err(|e| e.to_string())?;
+    let signed: SignedFinalReceipt = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let (summary, _, _) =
+        verify_single_observer(&config, &committee, "", None, signed.body.observer)?;
+    Ok(summary)
+}
