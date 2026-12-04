@@ -25,7 +25,9 @@ impl ProtocolFactory for MysticetiFactory {
     }
 
     fn verify_archive(&self, configuration: &[u8], path: &Path) -> Result<String, String> {
-        Ok(process::verify_workload_archive(&parse_config(configuration)?, path)?.to_string())
+        let config = parse_config(configuration)?;
+        let digest = crate::wal_replay::sha2_or_blake::sha256_hex(configuration);
+        Ok(process::verify_workload_archive_with_config_digest(&config, path, &digest)?.to_string())
     }
 
     fn verify_ledger(&self, configuration: &[u8], path: &Path) -> Result<String, String> {

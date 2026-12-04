@@ -1,0 +1,12 @@
+{
+  "frozen_cases": [
+    "healthy",
+    "absent",
+    "indirect-skip",
+    "indirect-commit"
+  ],
+  "input_only": true,
+  "unseen_labels_and_shortened_histories": 4,
+  "wrong_signer_in_normal_input_rejected": true,
+  "original_replay_sha256": "30bacb711479fc65c3ce7a463078866be2525e37fb10aca2d65dfca68211a18a"
+}

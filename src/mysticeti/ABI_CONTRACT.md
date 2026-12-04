@@ -45,4 +45,13 @@
    - Writes `observer_dir/ready.json`, optionally waits for `arm_path` (`epoch_us`, `freeze_us` on `CLOCK_MONOTONIC`), runs real `Validator` (`consensus_only = true`), flushes & syncs WAL on stop, and writes `observer_dir/output.jsonl` + signed `observer_dir/final.json` + `observer_dir/ledger.json`.
 
 3. **Archive & Ledger Verification (`--config FILE --verify-workload-archive INDEX` / `--verify-workload-ledger LEDGER`):**
-   - Independently parses each replica's binary `wal` file (CRC32, `MAP_SIZE` framing, `Blake2b-256` + `ed25519-consensus` block signatures, `CommitData` sub-DAG anchors & ancestor retention), verifies signed `final.json` / `ledger.json` (or native `mysticeti-native-receipt-v1` `header.json` + `checkpoints.jsonl`), verifies cross-replica ordered block/transaction prefix agreement, and prints structured verification JSON to stdout.
+   - Independently parses each replica's binary `wal` file (CRC32, `MAP_SIZE` framing, `Blake2b-256` + `ed25519-consensus` block signatures, `CommitData` sub-DAG anchors & ancestor retention), verifies signed `final.json` / `ledger.json`, verifies cross-replica ordered block/transaction prefix agreement, and prints structured verification JSON to stdout.
+
+
+The archive index lists every active observer once. Each signed ledger binds its replica identity,
+the canonical parsed configuration, the bytes of its referenced public committee, node and client parameter files, and the observed output journal digest. A supplied index
+`config_sha256` covers the exact bytes of the JSON config file passed to the common CLI.
+The standalone default observer and the native benchmark observer use separate receipt formats.
+For the benchmark observer, `scripts/baselines/mysticeti.py` checks full journals against
+signature-verified blocks and stored CommitData, and `scripts/check_mysticeti_wal_journals.py`
+independently repeats that check with the Rust WAL reader.

@@ -77,6 +77,38 @@ async fn healthy_four_validator_duplex_cluster_commits_and_verifies_archive() {
     assert!(summary["common_batch_prefix_length"].as_u64().unwrap() > 0);
     assert!(summary["common_request_prefix_length"].as_u64().unwrap() > 0);
 
+    let pristine = fs::read(&archive_path).unwrap();
+    for bad_ids in [vec![0], vec![0, 1, 2, 2, 3], vec![0, 1, 2, 3, 4]] {
+        let mut bad = archive.clone();
+        bad.observers = bad_ids;
+        fs::write(&archive_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(verify_workload_archive(&cfg, &archive_path).is_err());
+    }
+    let mut bad = archive.clone();
+    bad.ledger_paths.insert("3".into(), cfg.observer_dir_for(2).unwrap().join("ledger.json"));
+    fs::write(&archive_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    assert!(verify_workload_archive(&cfg, &archive_path).is_err());
+    let mut bad = archive.clone();
+    bad.config_sha256 = Some("00".repeat(32));
+    fs::write(&archive_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    assert!(MysticetiFactory.verify_archive(&fs::read(&cfg_path).unwrap(), &archive_path).is_err());
+    let mut changed_cfg = cfg.clone();
+    changed_cfg.drain_us += 1;
+    assert!(verify_workload_ledger(&changed_cfg, &ledgers[0]).is_err());
+    let public = cfg.public_config_path.as_ref().unwrap();
+    let original = fs::read(public).unwrap();
+    let mut modified = original.clone();
+    modified.extend_from_slice(b"\n# different archived node parameters\n");
+    fs::write(public, modified).unwrap();
+    assert!(verify_workload_ledger(&cfg, &ledgers[0]).is_err());
+    fs::write(public, original).unwrap();
+    let journal = cfg.observer_dir_for(0).unwrap().join("output.jsonl");
+    let rows = fs::read(&journal).unwrap();
+    fs::write(&journal, b"truncated stream").unwrap();
+    assert!(verify_workload_ledger(&cfg,&ledgers[0]).is_err());
+    fs::write(&journal, rows).unwrap();
+    fs::write(&archive_path, pristine).unwrap();
+
     // Exercise common_node::execute CLI contract (--verify-workload-archive & --verify-workload-ledger)
     common_node::execute(
         [
@@ -220,7 +252,8 @@ fn negative_controls_reject_forged_signatures_corrupted_wal_and_non_mysticeti_c_
     let cfg_bytes = fs::read(tmp.path().join("config.json")).unwrap();
     let fake_ledger = SignedReplicaLedger {
         body: delugi_mysticeti::process::ReplicaLedgerBody {
-            schema: "mysticeti-c-ledger-v1".to_owned(),
+            configuration_sha256: "00".repeat(32),
+            schema: "mysticeti-c-ledger-v2".to_owned(),
             provenance: Default::default(),
             run_id: "00".repeat(32),
             replica: 0,
@@ -243,4 +276,41 @@ fn negative_controls_reject_forged_signatures_corrupted_wal_and_non_mysticeti_c_
     assert!(MysticetiFactory
         .verify_ledger(&cfg_bytes, &fake_path)
         .is_err());
+}
+
+#[test]
+fn evidence_sha256_matches_known_vectors_and_streamed_file_prefix() {
+    use delugi_mysticeti::wal_replay::sha2_or_blake::{sha256_hex, sha256_reader};
+    use std::io::Read;
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let mut known = vec![b'a'; 1_000_000];
+    known.extend_from_slice(b"suffix outside evidence boundary");
+    let bounded = std::io::Cursor::new(known).take(1_000_000);
+    assert_eq!(sha256_reader(bounded).unwrap(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+#[cfg(unix)]
+#[test]
+fn benchmark_process_requires_installed_regular_sibling() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, other) = (tmp.path().join("bin"), tmp.path().join("other"));
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&other).unwrap();
+    let executable = bin.join("mysticeti-node");
+    fs::hard_link(env!("CARGO_BIN_EXE_mysticeti-node"), &executable).unwrap();
+    let unrelated = other.join("mysticeti-c-native");
+    fs::write(&unrelated, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o700)).unwrap();
+    keygen(tmp.path(), 4).unwrap();
+    let config_path = tmp.path().join("config.json");
+    let mut config: MysticetiConfig = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config.benchmark_process = true;
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let output = Command::new(executable).env("PATH", &other)
+        .args(["--protocol","mysticeti-c","--config",config_path.to_str().unwrap(),"--id","0"])
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected installed native sibling"));
 }

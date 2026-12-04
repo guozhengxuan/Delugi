@@ -108,6 +108,48 @@ def build(output, manifest):
         "abi": {"platform":platform.platform(),"machine":platform.machine(),"libc":list(platform.libc_ver())}})
 
 
+def select_runtime(args, output, manifest):
+    if args.source_build_receipt:
+        from build_mysticeti_counterpart import verify
+        path = args.source_build_receipt.resolve(strict=True)
+        artifacts, receipt = verify(path)
+        manifest["baseline"] = "mysticeti-c"
+        manifest["implementation"] = "in-tree-native"
+        manifest["build_provenance"] = receipt
+        manifest["source_build_receipt"] = {"path": str(path), "sha256": sha256(path)}
+        manifest["binary"] = {"path": str(artifacts["node"]), "sha256": sha256(artifacts["node"]),
+                              "bytes": artifacts["node"].stat().st_size}
+        manifest["cli"] = {"path": str(artifacts["cli"]), "sha256": sha256(artifacts["cli"])}
+        manifest["cargo_lock_sha256"] = receipt["sources"]["src/mysticeti/Cargo.lock"]["sha256"]
+        return artifacts["node"], artifacts["cli"]
+    if args.build or args.build_only or not BINARY.exists():
+        build(output, manifest)
+    if not BINARY.exists():
+        raise RuntimeError(f"Missing binary {BINARY}")
+    actual = subprocess.check_output(["git", "-C", str(SOURCE), "rev-parse", "HEAD"], text=True).strip()
+    if actual != COMMIT:
+        raise RuntimeError(f"Unexpected source commit {actual}")
+    ensure_patch()
+    manifest["instrumentation_patch"] = {"path": str(PATCH.relative_to(ROOT)), "sha256": sha256(PATCH)}
+    diff = subprocess.check_output(["git", "-C", str(SOURCE), "diff", "HEAD"], text=True)
+    (output / "source.patch").write_text(diff)
+    manifest["source_diff_sha256"] = sha256(output / "source.patch")
+    if diff:
+        manifest["patches"].append({"path": "source.patch", "sha256": manifest["source_diff_sha256"]})
+    manifest["binary"] = {"path": str(BINARY), "sha256": sha256(BINARY), "bytes": BINARY.stat().st_size}
+    provenance_path = TARGET / "build-provenance.json"
+    if not provenance_path.exists():
+        raise RuntimeError("Missing build provenance; run with --build to establish binary/source binding")
+    provenance = json.loads(provenance_path.read_text())
+    expected = {"source_commit": COMMIT, "binary_sha256": manifest["binary"]["sha256"],
+                "cargo_lock_sha256": sha256(SOURCE / "Cargo.lock"), "source_diff_sha256": manifest["source_diff_sha256"]}
+    if any(provenance.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("Recorded build provenance disagrees with binary/source/lock; rebuild required")
+    manifest["build_provenance"] = provenance
+    manifest["cargo_lock_sha256"] = sha256(SOURCE / "Cargo.lock")
+    return BINARY, None
+
+
 def parse_metrics(raw):
     values = {}
     for line in raw.splitlines():
@@ -284,7 +326,8 @@ def comparison_summary(metrics, own_origin_metrics, instrumentation, args):
     generated = sum(node["enqueued_transactions"] for node in instrumentation)
     written = sum(node["replica_tcp_written_bytes"] for node in instrumentation)
     return {
-        "protocol": "mysticeti", "replicas": getattr(args, "nodes", 4), "offered_tx_s": args.rate,
+        "protocol": "mysticeti-c" if getattr(args, "source_build_receipt", None) else "mysticeti",
+        "replicas": getattr(args, "nodes", 4), "offered_tx_s": args.rate,
         "bound_ms": args.bound_ms, "leader_timeout_ms": args.bound_ms,
         "bound_mapping": "Experiment mapping: native leader-readiness timeout T = 1 * Delta; quorum-clock gating remains unchanged.",
         "transaction_bytes": args.transaction_size, "ingress_batch_ms": args.ingress_batch_ms, "warmup_seconds": args.warmup,
@@ -419,18 +462,44 @@ def check_output_prefixes(ledgers):
             "scope": "Exact native linearized transaction order and complete block reference (including digest); zero output remains an accounted outcome."}
 
 
-def node_parameters_text(bound_ms):
+def node_parameters_text(bound_ms, *, in_tree=False, native_synchronizer_setting=False):
     if not 1 <= bound_ms <= 60_000:
         raise ValueError("bound-ms must be between1 and60000")
     seconds, milliseconds = divmod(bound_ms, 1000)
-    return (f"leader_timeout:\n  secs: {seconds}\n  nanos: {milliseconds * 1_000_000}\n"
-            "consensus_only: true\nenable_pipelining: true\nnumber_of_leaders: 2\n")
+    common = (f"leader_timeout:\n  secs: {seconds}\n  nanos: {milliseconds * 1_000_000}\n"
+              "consensus_only: true\nenable_pipelining: true\nnumber_of_leaders: 2\n")
+    if not in_tree:
+        return common + ("enable_synchronizer: true\n" if native_synchronizer_setting else "")
+    fetch = "true" if native_synchronizer_setting else "false"
+    return common + ("wave_length: 3\npreserve_upstream_fixed_wave_length: true\n"
+                     f"port_mode: native_port10x\nenable_synchronizer: {fetch}\n"
+                     "enable_metrics_server: true\nwal_fsync: false\n")
+
+
+def write_source_process_config(output, genesis, client_paths):
+    """Select the original native benchmark process through the integrated public CLI."""
+    conf = output / "source-process-config.json"
+    nodes = len(client_paths)
+    write_json(conf, {
+        "schema": "mysticeti-c-local-v1", "protocol": "mysticeti-c", "run_id": uuid.uuid4().hex,
+        "benchmark_process": True, "committee_path": str(genesis / "committee.yaml"),
+        "public_config_path": str(genesis / "public-config.yaml"),
+        "private_config_paths": [str(genesis / f"private-config-{i}.yaml") for i in range(nodes)],
+        "client_parameters_path": str(client_paths[0]),
+        "client_parameter_paths": [str(path) for path in client_paths],
+        "observer_dirs": [str(output / f"receipt-{i}") for i in range(nodes)],
+    })
+    return conf
 
 
 def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source-build-receipt", type=Path,
+                        help="Use an independently built, source-bound in-tree Mysticeti-C bundle")
     parser.add_argument("--build", action="store_true", help="Build the pinned artifact even if the binary exists")
     parser.add_argument("--build-only", action="store_true", help="Build and record provenance without starting validators")
+    parser.add_argument("--native-synchronizer-setting", choices=("false", "true"), default="false",
+                        help="Raw upstream enable_synchronizer; false runs periodic missing-block fetch")
     parser.add_argument("--nodes", type=int, default=4, help="Committee size n=3f+1; native port profile currently n<=31")
     parser.add_argument('--population-profile',choices=('compact-n10-n50-v1',))
     parser.add_argument("--faulty-replica", type=int, action="append", default=[], help="Excluded honest-ingress identity; no client workload is assigned to this replica")
@@ -457,6 +526,8 @@ def argument_parser():
 def main():
     parser = argument_parser()
     args = parser.parse_args()
+    if args.source_build_receipt and (args.build or args.build_only):
+        parser.error("--source-build-receipt selects an already built in-tree bundle")
     try:
         native_faults.validate(args, protocol="mysticeti")
     except ValueError as error:
@@ -519,31 +590,7 @@ def main():
     shaping_configured = False
     exit_status = 0
     try:
-        if args.build or args.build_only or not BINARY.exists():
-            build(output, manifest)
-        if not BINARY.exists():
-            raise RuntimeError(f"Missing binary {BINARY}")
-        actual = subprocess.check_output(["git", "-C", str(SOURCE), "rev-parse", "HEAD"], text=True).strip()
-        if actual != COMMIT:
-            raise RuntimeError(f"Unexpected source commit {actual}")
-        ensure_patch()
-        manifest["instrumentation_patch"] = {"path": str(PATCH.relative_to(ROOT)), "sha256": sha256(PATCH)}
-        diff = subprocess.check_output(["git", "-C", str(SOURCE), "diff", "HEAD"], text=True)
-        (output / "source.patch").write_text(diff)
-        manifest["source_diff_sha256"] = sha256(output / "source.patch")
-        if diff:
-            manifest["patches"].append({"path": "source.patch", "sha256": manifest["source_diff_sha256"]})
-        manifest["binary"] = {"path": str(BINARY), "sha256": sha256(BINARY), "bytes": BINARY.stat().st_size}
-        provenance_path = TARGET / "build-provenance.json"
-        if not provenance_path.exists():
-            raise RuntimeError("Missing build provenance; run with --build to establish binary/source binding")
-        provenance = json.loads(provenance_path.read_text())
-        expected = {"source_commit": COMMIT, "binary_sha256": manifest["binary"]["sha256"],
-                    "cargo_lock_sha256": sha256(SOURCE / "Cargo.lock"), "source_diff_sha256": manifest["source_diff_sha256"]}
-        if any(provenance.get(key) != value for key, value in expected.items()):
-            raise RuntimeError("Recorded build provenance disagrees with binary/source/lock; rebuild required")
-        manifest["build_provenance"] = provenance
-        manifest["cargo_lock_sha256"] = sha256(SOURCE / "Cargo.lock")
+        binary, cli = select_runtime(args, output, manifest)
         manifest["runner_sha256"] = sha256(Path(__file__))
         shutil.copy2(__file__, output / "runner.py")
         if args.build_only:
@@ -551,10 +598,11 @@ def main():
             return 0
         genesis = output / "genesis"
         node_parameters = output / "node-parameters.yaml"
-        node_parameters.write_text(node_parameters_text(args.bound_ms))
+        node_parameters.write_text(node_parameters_text(args.bound_ms, in_tree=cli is not None,
+                                                      native_synchronizer_setting=args.native_synchronizer_setting == "true"))
         client_parameters = output / "client-parameters.yaml"
         client_parameters.write_text(f"load: {args.rate // len(correct)}\ntransaction_size: {args.transaction_size - TRANSACTION_ENCODING_OVERHEAD}\ninitial_delay:\n  secs: 1\n  nanos: 0\n")
-        run_logged([str(BINARY), "benchmark-genesis", "--ips", *(["127.0.0.1"] * args.nodes), "--working-directory", str(genesis), "--node-parameters-path", str(node_parameters)], output / "genesis.log", manifest)
+        run_logged([str(binary), "benchmark-genesis", "--ips", *(["127.0.0.1"] * args.nodes), "--working-directory", str(genesis), "--node-parameters-path", str(node_parameters)], output / "genesis.log", manifest)
         ports = allocate_ports(args.nodes * 2)
         public_path = genesis / "public-config.yaml"
         public = public_path.read_text()
@@ -562,10 +610,23 @@ def main():
             public = public.replace(f"127.0.0.1:{1500+index}\n", f"127.0.0.1:{ports[index]}\n")
             public = public.replace(f"127.0.0.1:{1500+args.nodes+index}\n", f"127.0.0.1:{ports[args.nodes+index]}\n")
         public_path.write_text(public)
+        manifest["settings"]["native_enable_synchronizer"] = args.native_synchronizer_setting == "true"
+        manifest["settings"]["periodic_missing_block_fetch_enabled"] = args.native_synchronizer_setting == "false"
+        if cli is not None:
+            _, separator, effective = public.partition("\nparameters:\n")
+            if not separator:
+                raise ValueError("Native benchmark genesis did not serialize its effective node parameters")
+            manifest["settings"]["effective_native_parameters_yaml"] = effective
+            manifest["settings"]["public_config_sha256"] = sha256(public_path)
+            manifest["settings"]["configured_per_authority_rate"] = rates
         manifest["settings"]["network_ports"] = ports[:args.nodes]
         manifest["settings"]["metrics_ports"] = ports[args.nodes:]
         env = os.environ.copy()
         env.update(RUST_LOG="info,mysticeti_core::syncer=debug", CONSENSUS_ONLY="1", TOKIO_WORKER_THREADS=str(args.tokio_workers), RUST_BACKTRACE="1")
+        if cli is not None:
+            client_paths = [client_parameters if args.legacy_window else output / f"client-parameters-{i}.yaml"
+                            for i in range(args.nodes)]
+            role_config = write_source_process_config(output, genesis, client_paths)
         if compact:
             env.update(BENCHMARK_POPULATION_PROFILE=args.population_profile,BENCHMARK_GLOBAL_RATE=str(args.rate),
                 BENCHMARK_HONEST_ORIGINS=','.join(map(str,correct)),BENCHMARK_MEMBER_COUNT=str(args.nodes))
@@ -582,7 +643,10 @@ def main():
             private = genesis / f"private-config-{index}.yaml"
             private.chmod(0o600)
             log = output / f"validator-{index}.log"
-            command = [str(BINARY), "run", "--authority", str(index), "--committee-path", str(genesis / "committee.yaml"), "--public-config-path", str(public_path), "--private-config-path", str(private), "--client-parameters-path", str(client_parameters)]
+            if cli is not None:
+                command = [str(cli), "--protocol", "mysticeti-c", "--config", str(role_config), "--id", str(index)]
+            else:
+                command = [str(binary), "run", "--authority", str(index), "--committee-path", str(genesis / "committee.yaml"), "--public-config-path", str(public_path), "--private-config-path", str(private), "--client-parameters-path", str(client_parameters)]
             manifest["commands"].append({"argv": command, "cwd": str(output), "env": {name: env[name] for name in ("RUST_LOG", "CONSENSUS_ONLY", "TOKIO_WORKER_THREADS", "RUST_BACKTRACE")}, "log": log.name})
             stream = open(log, "wb")
             streams.append(stream)

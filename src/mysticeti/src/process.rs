@@ -329,6 +329,7 @@ pub struct OutputRow {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplicaLedgerBody {
+    pub configuration_sha256: String,
     pub schema: String,
     pub provenance: ProvenanceReceipt,
     pub run_id: String,
@@ -734,8 +735,22 @@ pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
     }))
 }
 
+fn evidence_configuration_sha256(config: &MysticetiConfig) -> Result<String, String> {
+    let mut artifact_hashes = Vec::new();
+    let files = config.committee_path.iter()
+        .chain(config.public_config_path.iter())
+        .chain(config.client_parameters_path.iter())
+        .chain(config.client_parameter_paths.iter());
+    for path in files {
+        let file = File::open(path).map_err(|e| format!("read public configuration {}: {e}", path.display()))?;
+        artifact_hashes.push(sha256_reader(file)?);
+    }
+    let encoded = serde_json::to_vec(&(config, artifact_hashes)).map_err(|e| e.to_string())?;
+    Ok(sha256_hex(&encoded))
+}
+
 fn finalize_replica_receipt(
-    run_id: &str,
+    config: &MysticetiConfig,
     id: u32,
     signer: &Signer,
     pubkeys: &[[u8; 32]],
@@ -752,9 +767,10 @@ fn finalize_replica_receipt(
         sha256_hex(b"")
     };
     let body = ReplicaLedgerBody {
-        schema: "mysticeti-c-ledger-v1".to_owned(),
+        configuration_sha256: evidence_configuration_sha256(config)?,
+        schema: "mysticeti-c-ledger-v2".to_owned(),
         provenance: ProvenanceReceipt::default(),
-        run_id: run_id.to_owned(),
+        run_id: config.run_id.clone(),
         replica: id,
         public_key: hex::encode(signer.public_key().to_bytes()),
         wal_path: wal_path.to_string_lossy().into_owned(),
@@ -845,7 +861,7 @@ pub fn run(config: MysticetiConfig, id: u32) -> Result<(), String> {
         File::create(&wal_path).map_err(|e| e.to_string())?;
         wait_until_us(freeze_us);
         finalize_replica_receipt(
-            &config.run_id,
+            &config,
             id,
             &receipt_signer,
             &pubkeys,
@@ -904,7 +920,7 @@ pub fn run(config: MysticetiConfig, id: u32) -> Result<(), String> {
     })?;
 
     finalize_replica_receipt(
-        &config.run_id,
+        &config,
         id,
         &receipt_signer,
         &pubkeys,
@@ -1001,7 +1017,7 @@ pub async fn run_duplex_framed_cluster(
     for (id, signer, wal_path, obs_dir, _) in signers_and_dirs {
         let (w, r) = byte_stats.get(&id).copied().unwrap_or((0, 0));
         let signed = finalize_replica_receipt(
-            &config.run_id,
+            &config,
             id,
             &signer,
             &pubkeys,
@@ -1035,11 +1051,13 @@ fn exec_native_benchmark_process(config: &MysticetiConfig, id: u32) -> Result<()
         .or(config.client_parameters_path.as_ref())
         .ok_or("benchmark_process requires client_parameter_paths[id] or client_parameters_path")?;
 
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("mysticeti-c-native")))
-        .filter(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("mysticeti-c-native"));
+    let exe = std::env::current_exe().map_err(|e| format!("locate Mysticeti-C CLI: {e}"))?;
+    let sibling = exe.parent().ok_or("missing CLI parent directory")?.join("mysticeti-c-native");
+    let metadata = fs::symlink_metadata(&sibling)
+        .map_err(|e| format!("expected installed native sibling {}: {e}", sibling.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("native sibling is not a regular file: {}", sibling.display()));
+    }
 
     let mut cmd = std::process::Command::new(&sibling);
     cmd.arg("run")
@@ -1075,7 +1093,7 @@ pub fn verify_workload_ledger(
     config: &MysticetiConfig,
     ledger: &SignedReplicaLedger,
 ) -> Result<Value, String> {
-    if ledger.body.schema != "mysticeti-c-ledger-v1" {
+    if ledger.body.schema != "mysticeti-c-ledger-v2" {
         return Err(format!("unexpected ledger schema {}", ledger.body.schema));
     }
     if ledger.body.run_id != config.run_id {
@@ -1085,6 +1103,9 @@ pub fn verify_workload_ledger(
     let id = ledger.body.replica;
     if (id as usize) >= committee.len() {
         return Err("ledger replica outside committee".into());
+    }
+    if ledger.body.configuration_sha256 != evidence_configuration_sha256(config)? {
+        return Err("signed ledger configuration digest mismatch".into());
     }
     let expected_pk = pubkeys[id as usize];
     if ledger.body.public_key != hex::encode(expected_pk) {
@@ -1103,6 +1124,12 @@ pub fn verify_workload_ledger(
     let pk = PublicKey::try_from_bytes(expected_pk).map_err(|e| e.to_string())?;
     pk.verify_message(&body_digest, &sig_bytes)
         .map_err(|e| format!("invalid replica ledger signature: {e}"))?;
+
+    let journal = config.observer_dir_for(id)?.join("output.jsonl");
+    let actual = sha256_reader(File::open(&journal).map_err(|e| format!("read {}: {e}", journal.display()))?)?;
+    if actual != ledger.body.output_jsonl_sha256 {
+        return Err("output journal differs from signed ledger digest".into());
+    }
 
     // Independently replay the referenced binary native WAL!
     let wal_path = Path::new(&ledger.body.wal_path);
@@ -1137,19 +1164,40 @@ pub fn verify_workload_ledger(
 }
 
 pub fn verify_workload_archive(config: &MysticetiConfig, index_path: &Path) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+    verify_workload_archive_with_config_digest(config, index_path, &sha256_hex(&bytes))
+}
+
+pub(crate) fn verify_workload_archive_with_config_digest(
+    config: &MysticetiConfig,
+    index_path: &Path,
+    configuration_digest: &str,
+) -> Result<Value, String> {
     let raw = fs::read(index_path).map_err(|e| e.to_string())?;
     if raw.len() > 4 * 1024 * 1024 {
         return Err("archive index exceeds 4 MiB".into());
     }
     let index: ArchiveIndex = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if let Some(expected) = &index.config_sha256 {
+        if expected != configuration_digest {
+            return Err("archive index configuration byte hash mismatch".into());
+        }
+    }
     if index.schema != "mysticeti-c-archive-v1" {
         return Err(format!("unexpected archive schema {}", index.schema));
     }
     if index.run_id != config.run_id {
         return Err("archive run_id mismatch".into());
     }
-    if index.observers.is_empty() {
-        return Err("archive observers list cannot be empty".into());
+    let (committee, _) = config.committee_and_pubkeys()?;
+    let n = committee.len() as u32;
+    let active: Vec<u32> = config.active.clone().unwrap_or_else(|| (0..n).collect());
+    let observed: HashSet<u32> = index.observers.iter().copied().collect();
+    if active.is_empty() || active.iter().any(|id| *id >= n || !observed.contains(id))
+        || active.iter().collect::<HashSet<_>>().len() != active.len()
+        || observed.len() != index.observers.len() || observed.iter().any(|id| *id >= n)
+    {
+        return Err("archive must include each active observer once and only valid committee ids".into());
     }
 
     let mut observer_summaries = serde_json::Map::new();
@@ -1166,6 +1214,9 @@ pub fn verify_workload_archive(config: &MysticetiConfig, index_path: &Path) -> R
             &fs::read(&ledger_path).map_err(|e| format!("read {}: {e}", ledger_path.display()))?,
         )
         .map_err(|e| e.to_string())?;
+        if signed.body.replica != obs_id {
+            return Err(format!("index observer {obs_id} does not match signed authority {}", signed.body.replica));
+        }
         let summary = verify_workload_ledger(config, &signed)?;
         let is_active = config
             .active
