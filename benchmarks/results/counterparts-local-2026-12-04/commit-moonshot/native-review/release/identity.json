@@ -1,0 +1,37 @@
+{
+  "receipt_sha256": "6fa32984f675be7af1ac8404b2245099761ee28d9e9b4385cd8992e7fc326e38",
+  "artifacts": {
+    "node": "64a41ab522d4133b7635520dd522c825c6e57f8fb44d3756724cdc5a42638d8b",
+    "cli": "64a41ab522d4133b7635520dd522c825c6e57f8fb44d3756724cdc5a42638d8b",
+    "replay": "10b2acff249fdabc4d6bc01b6e309c324af6dc90b92ba032c8d15084236629cb"
+  },
+  "native_source_count": 26,
+  "frozen_vectors_sha256": "449f1aa933948ba455365556f7d037cad7a83f0e1d0dc584dd28c031672f634d",
+  "process_cells": {
+    "healthy": {
+      "run": "5863b76bf9cfe19fd82ca2e00d0a656da15e072643b033a234c587e2e4e96094",
+      "public_config_sha256": "ad7d02828c256625af9bbfc8545d9ce99dfd90fd87423ca65a15e7e31300f513",
+      "output_sha256": "3be81b18f6a3d41c96ad6e39fd55315673ff4f7830a5664a1f2d402609231d9a",
+      "manifest_sha256": "f1dbae939ec995c91ee5f0761f2074c517a73e9fb733da507d094210c3133bef",
+      "common_requests": 300,
+      "offline_reduction": {
+        "original_manifest_sha256": "1227796a42d362e899ff2d61da5cb530fdcba18f2fbbde5a2411fca3d9ba7ce5",
+        "original_error": "ValueError: invalid signed materialization clock",
+        "reducer_sha256": "9ba73587eceb912cd15dabda0e1b1137fefa5c163691e14933ea5242ef6edcf5",
+        "unchanged_input_files": 22
+      },
+      "signed_tail_blocks": 1
+    },
+    "silent-first-leader": {
+      "run": "3389dcfb5fe0715eb568d0d3f00b8c08df833c2690a73ddf5fc7a67b15954be5",
+      "public_config_sha256": "881098ba31713b6d4a89a0f5c5b7f972a2eda00def35d9ab84414427b7c1df72",
+      "output_sha256": "0216b76a103493c260103d72b4483009d3a1323d9725569bae29405afc5e17d4",
+      "manifest_sha256": "e057af6bdb9207f4c13a3342b16a3a2b9ce109fa6da6600c19b1779c6e799cb8",
+      "common_requests": 300,
+      "offline_reduction": null,
+      "signed_tail_blocks": 0
+    }
+  },
+  "proofs_sha256": "cd0eaa049bd0efeaee40aeccd82dd6196ba7417a9993a09fbefbe08656f18f8d",
+  "report_sha256": "7148c088df109998c5c1ff58ad69aaa242c400c2a1d4dc726442aa37ee5db708"
+}

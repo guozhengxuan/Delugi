@@ -1,0 +1,1054 @@
+{
+  "schema": "commit-moonshot/candidate-results-v1",
+  "candidate_public_keys_ed25519": [
+    "00809c176e4092594e3567df10b53bc06697a53d4b60cabfb06c673f7ddc51eb",
+    "2682ef5a2edbd78768f6aa67f08b6fec9ae15c3d303ae4a129d113219ac4a6db",
+    "5c23b9d0464c1b498322daadb104f52f34d674e89f3b16e2f38a8d3b526d3a4f",
+    "c8cee662f2893360ef78e9f4e051b054aacd256e81b220e2043a460297d43d7f"
+  ],
+  "signing_domains": {
+    "block_id": "SHA256(b\"CM-BLOCK-V1\\0\" || view_be64 || height_be64 || parent_id[32] || proposer_be32 || tx_count_be64 || concat(len_be64 || tx))",
+    "commit_vote": "Ed25519(b\"CM-COMMIT-VOTE-V1\\0\" || view_be64 || block_id[32] || voter_be32)",
+    "prepare_vote": "Ed25519(b\"CM-PREPARE-VOTE-V1\\0\" || kind_u8(1=opt,2=norm,3=fb) || view_be64 || block_id[32] || voter_be32)",
+    "timeout": "Ed25519(b\"CM-TIMEOUT-V1\\0\" || view_be64 || high_qc.kind_u8 || high_qc.view_be64 || high_qc.block_id[32] || voter_be32)"
+  },
+  "cases": [
+    {
+      "case": "healthy",
+      "observer": 0,
+      "native_blocks": {
+        "G": {
+          "label": "G",
+          "view": 0,
+          "height": 0,
+          "proposer": 4294967295,
+          "parent_id_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "block_id_hex": "915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6",
+          "transactions_hex": [],
+          "application_tx_ids": [],
+          "raw_bincode_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff0000000000000000915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6"
+        },
+        "H1": {
+          "label": "H1",
+          "view": 1,
+          "height": 1,
+          "proposer": 0,
+          "parent_id_hex": "915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6",
+          "block_id_hex": "83722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b0",
+          "transactions_hex": [
+            "4d6f6f6e73686f742f68312f6f72616e6765",
+            "4d6f6f6e73686f742f68312f626c7565"
+          ],
+          "application_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86"
+          ],
+          "raw_bincode_hex": "01000000000000000100000000000000915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa600000000020000000000000012000000000000004d6f6f6e73686f742f68312f6f72616e676510000000000000004d6f6f6e73686f742f68312f626c756583722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b0"
+        },
+        "H2": {
+          "label": "H2",
+          "view": 2,
+          "height": 2,
+          "proposer": 1,
+          "parent_id_hex": "83722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b0",
+          "block_id_hex": "69bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b",
+          "transactions_hex": [
+            "4d6f6f6e73686f742f68322f677265656e"
+          ],
+          "application_tx_ids": [
+            "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a"
+          ],
+          "raw_bincode_hex": "0200000000000000020000000000000083722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b001000000010000000000000011000000000000004d6f6f6e73686f742f68322f677265656e69bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b"
+        }
+      },
+      "steps": [
+        {
+          "name": "normal-proposal",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-normal-proposal",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 0,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 1,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 1,
+              "kind": "send-optimistic-proposal",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 3,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "H1"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-first",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 1,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 1,
+              "kind": "send-normal-proposal",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 1,
+              "kind": "send-normal-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "H1"
+            },
+            {
+              "node": 3,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "H1"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "prepare-child",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-optimistic-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-optimistic-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-optimistic-proposal",
+              "view": 3
+            },
+            {
+              "node": 3,
+              "kind": "send-optimistic-vote",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-child",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 1,
+              "kind": "send-commit-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-commit-vote",
+              "view": 2,
+              "block_label": "H2"
+            },
+            {
+              "node": 2,
+              "kind": "send-normal-proposal",
+              "view": 3
+            },
+            {
+              "node": 2,
+              "kind": "send-normal-vote",
+              "view": 3
+            },
+            {
+              "node": 3,
+              "kind": "send-commit-vote",
+              "view": 2,
+              "block_label": "H2"
+            }
+          ],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86"
+          ]
+        },
+        {
+          "name": "incomplete-explicit",
+          "effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86"
+          ]
+        },
+        {
+          "name": "explicit-child",
+          "effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86",
+            "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a"
+          ]
+        },
+        {
+          "name": "replay",
+          "effects": [],
+          "output_tx_ids": [
+            "975c4fc2b75f3d0bacb70517ccdd9bf3d48bc9d287416e4a1318397cfd772173",
+            "2233a62ecdc2c15a7d0eac57cb7ef8a3bd6637a9bf78ffc6abbb3367544c9d86",
+            "ac301b369eac311af7cc047a06bd1e72ed42bb24c5f1b77aa5b7a1728acdff2a"
+          ]
+        }
+      ],
+      "certificates": [
+        {
+          "name": "H-Q1",
+          "kind": "normal",
+          "view": 1,
+          "block_label": "H1",
+          "block_id_hex": "83722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b0",
+          "signers": [
+            0,
+            1,
+            2
+          ],
+          "raw_evidence_sha256": "b954356086896ade4cf1af9dc50c75df56d0d99c709483a3e6aaae5df3d02b40",
+          "raw_evidence_bincode_hex": "01000000010000000000000083722195cb206d838dbca43ae410ae1177209e080873563ddea34688bb5109b00300000000000000000000004000000000000000fdf8a5e93d31d61e3bc5b79b3528856fd0cefd78ff657609ed4daddea5d786d4e539468add86d451c454f3c45242ea6b4953c9422c967ba1832059ba7b93720d0100000040000000000000003df9a0f0c4b11fe6dfab774c5e5ba70ccad054d3d0847152138806645a01dd66c777946dd31f7a042b32376fe1480dd2cf9f740402deacfe1c6f5a67ea1e500c0200000040000000000000003340f7ef14a9618237efae992a92de03b5221db34e0812780681f52aa7b93c4933f9c781905cad666d918fe2e055b23753ac3f08b10644c5ab98bd2ccc1d620c",
+          "native_certificate": {
+            "block_id": [
+              131,
+              114,
+              33,
+              149,
+              203,
+              32,
+              109,
+              131,
+              141,
+              188,
+              164,
+              58,
+              228,
+              16,
+              174,
+              17,
+              119,
+              32,
+              158,
+              8,
+              8,
+              115,
+              86,
+              61,
+              222,
+              163,
+              70,
+              136,
+              187,
+              81,
+              9,
+              176
+            ],
+            "kind": "normal",
+            "view": 1,
+            "votes": [
+              [
+                0,
+                "fdf8a5e93d31d61e3bc5b79b3528856fd0cefd78ff657609ed4daddea5d786d4e539468add86d451c454f3c45242ea6b4953c9422c967ba1832059ba7b93720d"
+              ],
+              [
+                1,
+                "3df9a0f0c4b11fe6dfab774c5e5ba70ccad054d3d0847152138806645a01dd66c777946dd31f7a042b32376fe1480dd2cf9f740402deacfe1c6f5a67ea1e500c"
+              ],
+              [
+                2,
+                "3340f7ef14a9618237efae992a92de03b5221db34e0812780681f52aa7b93c4933f9c781905cad666d918fe2e055b23753ac3f08b10644c5ab98bd2ccc1d620c"
+              ]
+            ]
+          }
+        },
+        {
+          "name": "H-Q2",
+          "kind": "optimistic",
+          "view": 2,
+          "block_label": "H2",
+          "block_id_hex": "69bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b",
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "63044b2547ac71a54adffc8422d8bbebc7321f5117f1090b3e078620da24049e",
+          "raw_evidence_bincode_hex": "00000000020000000000000069bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b03000000000000000000000040000000000000003f3b3c59d057535cab4cdd041e7732fdb3405b72712d2364bfdda464c7e04e87c756266f9d477045baf1c7313e9fa913fc8fc5c8b8e0f368d5d681bb56aa250d020000004000000000000000d4eb20ac9496e1ba588ca67284146b993b93ce3961c0bf16bcab4ce80b1f1cc371708fe2658d10478fb039f9066c44ab48429fe941e1d24782edf0cebd0c020b0300000040000000000000002077999656c23c6811b5064a4c50f56d8b9dcf68c15ff759b63bf3282cb4f4c2313a7c2ece00c8a9d2d974e6e13d9f9d3c44a8f7d8297757e02b3d5cb2450d0e",
+          "native_certificate": {
+            "block_id": [
+              105,
+              187,
+              193,
+              165,
+              221,
+              124,
+              172,
+              187,
+              194,
+              167,
+              188,
+              85,
+              14,
+              33,
+              2,
+              159,
+              34,
+              122,
+              251,
+              11,
+              35,
+              151,
+              10,
+              88,
+              81,
+              78,
+              176,
+              241,
+              52,
+              22,
+              34,
+              11
+            ],
+            "kind": "optimistic",
+            "view": 2,
+            "votes": [
+              [
+                0,
+                "3f3b3c59d057535cab4cdd041e7732fdb3405b72712d2364bfdda464c7e04e87c756266f9d477045baf1c7313e9fa913fc8fc5c8b8e0f368d5d681bb56aa250d"
+              ],
+              [
+                2,
+                "d4eb20ac9496e1ba588ca67284146b993b93ce3961c0bf16bcab4ce80b1f1cc371708fe2658d10478fb039f9066c44ab48429fe941e1d24782edf0cebd0c020b"
+              ],
+              [
+                3,
+                "2077999656c23c6811b5064a4c50f56d8b9dcf68c15ff759b63bf3282cb4f4c2313a7c2ece00c8a9d2d974e6e13d9f9d3c44a8f7d8297757e02b3d5cb2450d0e"
+              ]
+            ]
+          }
+        },
+        {
+          "name": "H-C2",
+          "kind": "commit",
+          "view": 2,
+          "block_label": "H2",
+          "block_id_hex": "69bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b",
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "a8f85adf65f93c09f1352a11724a781b4e65176595faf702395455be6d36dc16",
+          "raw_evidence_bincode_hex": "020000000000000069bbc1a5dd7cacbbc2a7bc550e21029f227afb0b23970a58514eb0f13416220b0300000000000000000000004000000000000000e551d6693a4764788ff3b750c4c7c2682bb2e21b4a57c0f60595cc82a2294c7cbc68a028445229b373cfbfe155b8dc5f2777a2a86a8929dfaf4687569028e8000200000040000000000000008c46fa572e72476b8e997ecf86a5d24444bd2a3f1bf86433965c7dd7be2145607074fe7c509637ba0218554d8e7858bdb3e6fda388419e7b8b3503e09fb4e20e030000004000000000000000e025065c623ff2a331a253def268422c9f1e29fa77b0427b3f5dee61237b2774b7ee896077c75c0a9c5728944e8ba6ddffb6372b942e4c9c5f88d1948411050b",
+          "native_certificate": {
+            "block_id": [
+              105,
+              187,
+              193,
+              165,
+              221,
+              124,
+              172,
+              187,
+              194,
+              167,
+              188,
+              85,
+              14,
+              33,
+              2,
+              159,
+              34,
+              122,
+              251,
+              11,
+              35,
+              151,
+              10,
+              88,
+              81,
+              78,
+              176,
+              241,
+              52,
+              22,
+              34,
+              11
+            ],
+            "view": 2,
+            "votes": [
+              [
+                0,
+                "e551d6693a4764788ff3b750c4c7c2682bb2e21b4a57c0f60595cc82a2294c7cbc68a028445229b373cfbfe155b8dc5f2777a2a86a8929dfaf4687569028e800"
+              ],
+              [
+                2,
+                "8c46fa572e72476b8e997ecf86a5d24444bd2a3f1bf86433965c7dd7be2145607074fe7c509637ba0218554d8e7858bdb3e6fda388419e7b8b3503e09fb4e20e"
+              ],
+              [
+                3,
+                "e025065c623ff2a331a253def268422c9f1e29fa77b0427b3f5dee61237b2774b7ee896077c75c0a9c5728944e8ba6ddffb6372b942e4c9c5f88d1948411050b"
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case": "silent-second-leader",
+      "observer": 0,
+      "native_blocks": {
+        "G": {
+          "label": "G",
+          "view": 0,
+          "height": 0,
+          "proposer": 4294967295,
+          "parent_id_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "block_id_hex": "915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6",
+          "transactions_hex": [],
+          "application_tx_ids": [],
+          "raw_bincode_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff0000000000000000915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6"
+        },
+        "R1": {
+          "label": "R1",
+          "view": 1,
+          "height": 1,
+          "proposer": 0,
+          "parent_id_hex": "915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa6",
+          "block_id_hex": "9151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a",
+          "transactions_hex": [
+            "4d6f6f6e73686f742f72312f79656c6c6f77",
+            "4d6f6f6e73686f742f72312f726564"
+          ],
+          "application_tx_ids": [
+            "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+            "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186"
+          ],
+          "raw_bincode_hex": "01000000000000000100000000000000915399686be017cc95285c9d462d5c37cd0d34d9d0e07b62fe2ad6f5a3717aa600000000020000000000000012000000000000004d6f6f6e73686f742f72312f79656c6c6f770f000000000000004d6f6f6e73686f742f72312f7265649151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a"
+        },
+        "R3": {
+          "label": "R3",
+          "view": 3,
+          "height": 2,
+          "proposer": 2,
+          "parent_id_hex": "9151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a",
+          "block_id_hex": "d9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d26",
+          "transactions_hex": [
+            "4d6f6f6e73686f742f72332f73696c766572",
+            "4d6f6f6e73686f742f72332f626c61636b"
+          ],
+          "application_tx_ids": [
+            "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+            "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c"
+          ],
+          "raw_bincode_hex": "030000000000000002000000000000009151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a02000000020000000000000012000000000000004d6f6f6e73686f742f72332f73696c76657211000000000000004d6f6f6e73686f742f72332f626c61636bd9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d26"
+        }
+      },
+      "steps": [
+        {
+          "name": "before-silence",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-normal-proposal",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 0,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 2,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 3,
+              "kind": "send-normal-vote",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 2,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "R1"
+            },
+            {
+              "node": 3,
+              "kind": "send-commit-vote",
+              "view": 1,
+              "block_label": "R1"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "timeout-amplification",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-timeout",
+              "view": 2
+            },
+            {
+              "node": 2,
+              "kind": "send-timeout",
+              "view": 2
+            },
+            {
+              "node": 3,
+              "kind": "send-timeout",
+              "view": 2
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "timeout-certificate",
+          "effects": [
+            {
+              "node": 2,
+              "kind": "send-fallback-proposal",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 2,
+              "kind": "send-fallback-vote",
+              "view": 3,
+              "block_label": "R3"
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "certify-across-gap",
+          "effects": [
+            {
+              "node": 0,
+              "kind": "send-fallback-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 3,
+              "kind": "send-fallback-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 3,
+              "kind": "send-optimistic-proposal",
+              "view": 4
+            },
+            {
+              "node": 0,
+              "kind": "send-commit-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 2,
+              "kind": "send-commit-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 3,
+              "kind": "send-commit-vote",
+              "view": 3,
+              "block_label": "R3"
+            },
+            {
+              "node": 3,
+              "kind": "send-normal-proposal",
+              "view": 4
+            },
+            {
+              "node": 3,
+              "kind": "send-normal-vote",
+              "view": 4
+            }
+          ],
+          "output_tx_ids": []
+        },
+        {
+          "name": "incomplete-explicit",
+          "effects": [],
+          "output_tx_ids": []
+        },
+        {
+          "name": "explicit-plus-ancestry",
+          "effects": [],
+          "output_tx_ids": [
+            "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+            "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186",
+            "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+            "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c"
+          ]
+        },
+        {
+          "name": "replay",
+          "effects": [],
+          "output_tx_ids": [
+            "9ffdc175dc64db494a6fd013cf97c3775a4cb9767fa9bd98e9d785ce47189ae5",
+            "9341863e2a57438f0a3eecbf34797e89c924047cf1b8a75d8c90824b90b64186",
+            "a1e39d7e04738587dc8c9d649e4bae24976173e12f8d1c6351f3ed5c853d8312",
+            "0fe532023f632d6904f92bfcac1c837aed5c2579b26c7a3c665aa490a636787c"
+          ]
+        }
+      ],
+      "certificates": [
+        {
+          "name": "R-Q1",
+          "kind": "normal",
+          "view": 1,
+          "block_label": "R1",
+          "block_id_hex": "9151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a",
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "83671e834fa87d6514c1a836875e2451495d56f0241739d6f94162eb9ed0aa6d",
+          "raw_evidence_bincode_hex": "0100000001000000000000009151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a0300000000000000000000004000000000000000ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f060200000040000000000000004ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901030000004000000000000000f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c",
+          "native_certificate": {
+            "block_id": [
+              145,
+              81,
+              254,
+              76,
+              19,
+              144,
+              146,
+              221,
+              144,
+              102,
+              183,
+              201,
+              56,
+              232,
+              177,
+              2,
+              98,
+              65,
+              107,
+              60,
+              108,
+              130,
+              209,
+              43,
+              56,
+              129,
+              216,
+              205,
+              168,
+              79,
+              129,
+              154
+            ],
+            "kind": "normal",
+            "view": 1,
+            "votes": [
+              [
+                0,
+                "ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f06"
+              ],
+              [
+                2,
+                "4ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901"
+              ],
+              [
+                3,
+                "f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c"
+              ]
+            ]
+          }
+        },
+        {
+          "name": "R-T2",
+          "kind": "timeout",
+          "view": 2,
+          "block_label": null,
+          "block_id_hex": null,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "828f3f81e0c6535032668b49105625bdd7baf2cbf19b411214718c952f053d5b",
+          "raw_evidence_bincode_hex": "0200000000000000030000000000000002000000000000000100000001000000000000009151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a0300000000000000000000004000000000000000ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f060200000040000000000000004ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901030000004000000000000000f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c0000000040000000000000009c3df19e86eb6402c22080fd5ec66eac436c89c198a3800916b130532152a6a88837e3a2d1be35cf6f2047b5693c67661822793d1b68afdf0e985184f8c0310702000000000000000100000001000000000000009151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a0300000000000000000000004000000000000000ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f060200000040000000000000004ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901030000004000000000000000f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c02000000400000000000000066ed47b938c1baecc794802bec5e1dc27a6d4f9f507b6a258063141f6dd809c50dec08a088a084f133ac2e8f89b07402fb4fe6825614eb032025bb73016f180502000000000000000100000001000000000000009151fe4c139092dd9066b7c938e8b10262416b3c6c82d12b3881d8cda84f819a0300000000000000000000004000000000000000ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f060200000040000000000000004ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901030000004000000000000000f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c03000000400000000000000006bf883f3ae2bff8dfdb7208442c96ae4a712b085755e3af576af4217c56adb1e1221a4b0e2c4dc9ea9e721e5c4090be4c6773f57f0281f3760b48f3a5a13205",
+          "native_certificate": {
+            "timeouts": [
+              {
+                "high_qc": {
+                  "block_id": [
+                    145,
+                    81,
+                    254,
+                    76,
+                    19,
+                    144,
+                    146,
+                    221,
+                    144,
+                    102,
+                    183,
+                    201,
+                    56,
+                    232,
+                    177,
+                    2,
+                    98,
+                    65,
+                    107,
+                    60,
+                    108,
+                    130,
+                    209,
+                    43,
+                    56,
+                    129,
+                    216,
+                    205,
+                    168,
+                    79,
+                    129,
+                    154
+                  ],
+                  "kind": "normal",
+                  "view": 1,
+                  "votes": [
+                    [
+                      0,
+                      "ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f06"
+                    ],
+                    [
+                      2,
+                      "4ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901"
+                    ],
+                    [
+                      3,
+                      "f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c"
+                    ]
+                  ]
+                },
+                "signature": "9c3df19e86eb6402c22080fd5ec66eac436c89c198a3800916b130532152a6a88837e3a2d1be35cf6f2047b5693c67661822793d1b68afdf0e985184f8c03107",
+                "view": 2,
+                "voter": 0
+              },
+              {
+                "high_qc": {
+                  "block_id": [
+                    145,
+                    81,
+                    254,
+                    76,
+                    19,
+                    144,
+                    146,
+                    221,
+                    144,
+                    102,
+                    183,
+                    201,
+                    56,
+                    232,
+                    177,
+                    2,
+                    98,
+                    65,
+                    107,
+                    60,
+                    108,
+                    130,
+                    209,
+                    43,
+                    56,
+                    129,
+                    216,
+                    205,
+                    168,
+                    79,
+                    129,
+                    154
+                  ],
+                  "kind": "normal",
+                  "view": 1,
+                  "votes": [
+                    [
+                      0,
+                      "ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f06"
+                    ],
+                    [
+                      2,
+                      "4ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901"
+                    ],
+                    [
+                      3,
+                      "f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c"
+                    ]
+                  ]
+                },
+                "signature": "66ed47b938c1baecc794802bec5e1dc27a6d4f9f507b6a258063141f6dd809c50dec08a088a084f133ac2e8f89b07402fb4fe6825614eb032025bb73016f1805",
+                "view": 2,
+                "voter": 2
+              },
+              {
+                "high_qc": {
+                  "block_id": [
+                    145,
+                    81,
+                    254,
+                    76,
+                    19,
+                    144,
+                    146,
+                    221,
+                    144,
+                    102,
+                    183,
+                    201,
+                    56,
+                    232,
+                    177,
+                    2,
+                    98,
+                    65,
+                    107,
+                    60,
+                    108,
+                    130,
+                    209,
+                    43,
+                    56,
+                    129,
+                    216,
+                    205,
+                    168,
+                    79,
+                    129,
+                    154
+                  ],
+                  "kind": "normal",
+                  "view": 1,
+                  "votes": [
+                    [
+                      0,
+                      "ac6b0f5e3a01eff50d64d7edeaedb8a7fca94e435ec70f0b082010745908839534eb712df00db9b1a2b85504b0c1e931540dd806b6a16b1bc33abe8465551f06"
+                    ],
+                    [
+                      2,
+                      "4ad47585af7d20c14b5715f85ff0e7e2fc4900b4bc4a725be93f8cbf450484f9a8c759236fec1c2719ad0b8fe599a192d716c9dd0e19af718517d08cfa9b5901"
+                    ],
+                    [
+                      3,
+                      "f4a94742c60f8355b432d6cab84d74adcfb86016cee817f0ceafc7b5bae3659f311072e73fc3dc772c2ce65e03c3e616d84c3f63cbf1d0868e691db30b3bb40c"
+                    ]
+                  ]
+                },
+                "signature": "06bf883f3ae2bff8dfdb7208442c96ae4a712b085755e3af576af4217c56adb1e1221a4b0e2c4dc9ea9e721e5c4090be4c6773f57f0281f3760b48f3a5a13205",
+                "view": 2,
+                "voter": 3
+              }
+            ],
+            "view": 2
+          }
+        },
+        {
+          "name": "R-Q3",
+          "kind": "fallback",
+          "view": 3,
+          "block_label": "R3",
+          "block_id_hex": "d9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d26",
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "9e80b9d70bf3525cccd21f235d70d99e7e1b30dccbefbd9e3fd2401dd5d9c196",
+          "raw_evidence_bincode_hex": "020000000300000000000000d9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d260300000000000000000000004000000000000000b4f7052cfa00d73b4a92dbf175789cb85a202f3c6de30c8e6ea79ecfe1e22495d812d2f550e1a96d0c26a93447c1545bb48773b00ec2402f2512feea020d4208020000004000000000000000f113eac7f91a899038beafd0d0c690d8b0e57fef1c7276f1ecd3e06a74a4bab64fb1ccfce056f3dcf96dbbd61ca5953bc906ef31751438112af12e41a036a70a030000004000000000000000f2d76fa3dfc5607cae767f04080ce78d6295d6dae39b22fc6d84e710d0eba1b9a47885ed5063e9fd5b394649f0acbad53bf046b1d05256b59bd9cbda8b532001",
+          "native_certificate": {
+            "block_id": [
+              217,
+              167,
+              24,
+              212,
+              167,
+              162,
+              180,
+              46,
+              47,
+              149,
+              163,
+              214,
+              85,
+              137,
+              134,
+              208,
+              40,
+              127,
+              12,
+              120,
+              203,
+              40,
+              147,
+              108,
+              154,
+              181,
+              61,
+              22,
+              64,
+              52,
+              61,
+              38
+            ],
+            "kind": "fallback",
+            "view": 3,
+            "votes": [
+              [
+                0,
+                "b4f7052cfa00d73b4a92dbf175789cb85a202f3c6de30c8e6ea79ecfe1e22495d812d2f550e1a96d0c26a93447c1545bb48773b00ec2402f2512feea020d4208"
+              ],
+              [
+                2,
+                "f113eac7f91a899038beafd0d0c690d8b0e57fef1c7276f1ecd3e06a74a4bab64fb1ccfce056f3dcf96dbbd61ca5953bc906ef31751438112af12e41a036a70a"
+              ],
+              [
+                3,
+                "f2d76fa3dfc5607cae767f04080ce78d6295d6dae39b22fc6d84e710d0eba1b9a47885ed5063e9fd5b394649f0acbad53bf046b1d05256b59bd9cbda8b532001"
+              ]
+            ]
+          }
+        },
+        {
+          "name": "R-C3",
+          "kind": "commit",
+          "view": 3,
+          "block_label": "R3",
+          "block_id_hex": "d9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d26",
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "raw_evidence_sha256": "e038d01f44fc19c9f7e43653660d09466afd919c8d08c379521d2169101954a1",
+          "raw_evidence_bincode_hex": "0300000000000000d9a718d4a7a2b42e2f95a3d6558986d0287f0c78cb28936c9ab53d1640343d2603000000000000000000000040000000000000002dcc442e9ccbaba17fefbe94293f25d3fb020cf2cbc36cd9a33be95d416517392ce2572b5ca5f1bd831b898e953522c944c4ad5d4e85611f07f80fbfd81e560e0200000040000000000000007c7e60777c23ce03cbf3529570e7fb740a2def960e280bf6862e3e7df6d7125eff3f0a290cc498dd3331ff5ee04f690cd2b8dca32b9bf1600a23ce4de22b250603000000400000000000000031427b890f08f607dfa67a5e6644d96b238933803675089c573bbe19c834048d7582262b085574227e85ea6040c93c7b0d655b923ce2112317bf912798d8b30c",
+          "native_certificate": {
+            "block_id": [
+              217,
+              167,
+              24,
+              212,
+              167,
+              162,
+              180,
+              46,
+              47,
+              149,
+              163,
+              214,
+              85,
+              137,
+              134,
+              208,
+              40,
+              127,
+              12,
+              120,
+              203,
+              40,
+              147,
+              108,
+              154,
+              181,
+              61,
+              22,
+              64,
+              52,
+              61,
+              38
+            ],
+            "view": 3,
+            "votes": [
+              [
+                0,
+                "2dcc442e9ccbaba17fefbe94293f25d3fb020cf2cbc36cd9a33be95d416517392ce2572b5ca5f1bd831b898e953522c944c4ad5d4e85611f07f80fbfd81e560e"
+              ],
+              [
+                2,
+                "7c7e60777c23ce03cbf3529570e7fb740a2def960e280bf6862e3e7df6d7125eff3f0a290cc498dd3331ff5ee04f690cd2b8dca32b9bf1600a23ce4de22b2506"
+              ],
+              [
+                3,
+                "31427b890f08f607dfa67a5e6644d96b238933803675089c573bbe19c834048d7582262b085574227e85ea6040c93c7b0d655b923ce2112317bf912798d8b30c"
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

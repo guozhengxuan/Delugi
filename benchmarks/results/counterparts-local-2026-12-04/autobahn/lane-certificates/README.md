@@ -63,3 +63,12 @@ python3 -B "$here/replay_oracle.py" "$fixtures/v3/autobahn_blips_oracle_v3.json"
 ```
 
 The fixture adapter encodes the frozen signed fields into native fixed-int bincode. Empty parent vote lists represent fields absent from the frozen fixtures. It calls the compiled native commit verifier, independent lane auditor and public application archive verifier. The configuration rejection check safely places a harmless marker executable beside a temporary copy of the public CLI. No server, validator or worker starts. The saved expected status includes the original fixture failures, so a successful reproduction confirms those failures occurred at the documented boundary.
+
+
+### Final six-profile matrix
+
+The four Autobahn cells in the final common matrix contributed 7,728 signed slot observations across 14 correct observers. The independent lane reader checked 31,957 non-genesis header occurrences, including the actual preceding author, the exactly successive height, and both distinct parent-certificate signatures. Every non-genesis lane certificate had two voters. The 50 genesis occurrences used the native genesis rule. Counts include repeated observation at different replicas. [Frozen per-observer counts and input hashes](six-profile-matrix.json)
+
+```sh
+python3 -B "$here/audit.py" --tools "$scratch/auditors" --matrix results/local/dec4-six-profile-matrix --output "$scratch/six-profile-matrix.json" --expect "$here/six-profile-matrix.json"
+```

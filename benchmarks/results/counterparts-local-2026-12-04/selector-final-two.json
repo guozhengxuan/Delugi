@@ -1,0 +1,64 @@
+{
+  "commit-moonshot": {
+    "receipt_sha256": "6fa32984f675be7af1ac8404b2245099761ee28d9e9b4385cd8992e7fc326e38",
+    "cli_sha256": "64a41ab522d4133b7635520dd522c825c6e57f8fb44d3756724cdc5a42638d8b",
+    "checks": {
+      "help": {
+        "arguments": [
+          "--protocol",
+          "commit-moonshot",
+          "--help"
+        ],
+        "stdout_sha256": "0f266bed697ddccd6a15fbcab97e83be674264e0a975c06cd4a557b3e25ad142",
+        "bytes": 273,
+        "stderr_bytes": 0,
+        "code": 0
+      },
+      "archive": {
+        "arguments": [
+          "--protocol",
+          "commit-moonshot",
+          "--config",
+          "/Users/zhengxuanguo/gitrepo/Delugi/results/local/counterpart-codex-worktree-dec4/results/local/dec4-six-profile-matrix/commit-moonshot-healthy-n4-r100-1/trial/public-config.json",
+          "--verify-workload-archive",
+          "/Users/zhengxuanguo/gitrepo/Delugi/results/local/counterpart-codex-worktree-dec4/results/local/dec4-six-profile-matrix/commit-moonshot-healthy-n4-r100-1/trial/public-archive-index.json"
+        ],
+        "stdout_sha256": "7dfd3bdb69d99f0e1478ea22d26322290206cf807c17f1f677d22853ab0670dd",
+        "bytes": 1499,
+        "stderr_bytes": 0,
+        "code": 0
+      }
+    }
+  },
+  "mysticeti-c": {
+    "receipt_sha256": "3b00acf185b23d0ad9538c02d7d0679037861977c5bb5844ea0282518931445a",
+    "cli_sha256": "1cef29442cd8a13c0a903b72da4dfaf48c1b0fe61c1652fa7490b14c60afc695",
+    "checks": {
+      "help": {
+        "arguments": [
+          "--protocol",
+          "mysticeti-c",
+          "--help"
+        ],
+        "stdout_sha256": "538635e862242e96a2e580951ea9dd34e0d92f2ebc22c937f92fadf039a7a11c",
+        "bytes": 270,
+        "stderr_bytes": 0,
+        "code": 0
+      },
+      "archive": {
+        "arguments": [
+          "--protocol",
+          "mysticeti-c",
+          "--config",
+          "/Users/zhengxuanguo/gitrepo/Delugi/results/local/counterpart-codex-worktree-dec4/results/local/dec4-mysticeti-process-contract/final/config.json",
+          "--verify-workload-archive",
+          "/Users/zhengxuanguo/gitrepo/Delugi/results/local/counterpart-codex-worktree-dec4/results/local/dec4-mysticeti-process-contract/final/archive.json"
+        ],
+        "stdout_sha256": "c82c65192e1c6953e4a11bbdf21b8f457b946d8325bc8283af8de157364cbfdb",
+        "bytes": 1569,
+        "stderr_bytes": 0,
+        "code": 0
+      }
+    }
+  }
+}

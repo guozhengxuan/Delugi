@@ -1,0 +1,119 @@
+{
+  "public_keys": [
+    "00809c176e4092594e3567df10b53bc06697a53d4b60cabfb06c673f7ddc51eb",
+    "2682ef5a2edbd78768f6aa67f08b6fec9ae15c3d303ae4a129d113219ac4a6db",
+    "5c23b9d0464c1b498322daadb104f52f34d674e89f3b16e2f38a8d3b526d3a4f",
+    "c8cee662f2893360ef78e9f4e051b054aacd256e81b220e2043a460297d43d7f"
+  ],
+  "cases": {
+    "healthy": {
+      "native_records": [
+        {
+          "name": "H-Q1",
+          "view": 1,
+          "signers": [
+            0,
+            1,
+            2
+          ],
+          "evidence_sha256": "b954356086896ade4cf1af9dc50c75df56d0d99c709483a3e6aaae5df3d02b40"
+        },
+        {
+          "name": "H-Q2",
+          "view": 2,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "63044b2547ac71a54adffc8422d8bbebc7321f5117f1090b3e078620da24049e"
+        },
+        {
+          "name": "H-C2",
+          "view": 2,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "a8f85adf65f93c09f1352a11724a781b4e65176595faf702395455be6d36dc16"
+        }
+      ],
+      "verification_counts": {
+        "blocks": 3,
+        "prepare_certificates": 2,
+        "prepare_signatures": 6,
+        "commit_certificates": 1,
+        "commit_signatures": 3
+      }
+    },
+    "silent-second-leader": {
+      "native_records": [
+        {
+          "name": "R-Q1",
+          "view": 1,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "83671e834fa87d6514c1a836875e2451495d56f0241739d6f94162eb9ed0aa6d"
+        },
+        {
+          "name": "R-T2",
+          "view": 2,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "828f3f81e0c6535032668b49105625bdd7baf2cbf19b411214718c952f053d5b"
+        },
+        {
+          "name": "R-Q3",
+          "view": 3,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "9e80b9d70bf3525cccd21f235d70d99e7e1b30dccbefbd9e3fd2401dd5d9c196"
+        },
+        {
+          "name": "R-C3",
+          "view": 3,
+          "signers": [
+            0,
+            2,
+            3
+          ],
+          "evidence_sha256": "e038d01f44fc19c9f7e43653660d09466afd919c8d08c379521d2169101954a1"
+        }
+      ],
+      "verification_counts": {
+        "blocks": 3,
+        "prepare_certificates": 5,
+        "prepare_signatures": 15,
+        "TCs": 1,
+        "timeout_signatures": 3,
+        "commit_certificates": 1,
+        "commit_signatures": 3
+      }
+    }
+  },
+  "adjacent_qc_edge_control": {
+    "valid_pair": [
+      "H-Q1",
+      "H-Q2"
+    ],
+    "individually_authentic_but_unrelated": [
+      "R-Q1",
+      "H-Q2"
+    ],
+    "both_views": [
+      1,
+      2
+    ],
+    "rejection": "native chained QCs do not certify a direct parent and child in consecutive views"
+  }
+}

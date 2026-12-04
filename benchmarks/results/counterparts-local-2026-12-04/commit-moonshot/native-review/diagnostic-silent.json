@@ -1,0 +1,421 @@
+{
+  "config_sha256": "a2dd5cc62bf263d10e0af1ef2eb9206a3c18d823b62b95c32756a6c37dc3e267",
+  "arm_sha256": "cbf3fbb44b62f6031d81043b0144af12606d1bcde1ce6489fa197b13c6fb6fab",
+  "run": "d0a2cf400ad8c357727eac2f89ca73b29c6d5da7e028f87a38d470c89313142d",
+  "replicas": [
+    {
+      "origin": 1,
+      "output_blocks": 27,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "12b4e852d94ccedaefb38281fd2c85e2295844b3fbd85b38618ad954103237c1",
+      "proof_types": {
+        "explicit": 27
+      },
+      "first_committed_view": 2,
+      "first_request_view": 2,
+      "nonempty_blocks": 12,
+      "signature_checks": {
+        "blocks": 27,
+        "commit_certificates": 54,
+        "commit_signatures": 162,
+        "prepare_certificates": 51,
+        "prepare_signatures": 153,
+        "TCs": 9,
+        "timeout_signatures": 27
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 2,
+          "block_id": "3916bf5b8f8d1ff97a09f5569e150adbd7dd708a61b8f9f6def43c4e6fc4fb7f",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 3,
+          "block_id": "03f6c3ef7590803a33d49975fa2453d15e10d0207132b0c323576693bc5a39b5",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-fallback": {
+          "view": 10,
+          "block_id": "abe686714a00ee85d8e57c3f7d486eb67114de7ea3d9555f001bc181509fb417",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [
+        {
+          "view": 1,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 0
+        },
+        {
+          "view": 9,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 8
+        },
+        {
+          "view": 5,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 4
+        },
+        {
+          "view": 25,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 24
+        },
+        {
+          "view": 17,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 16
+        },
+        {
+          "view": 29,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 28
+        },
+        {
+          "view": 13,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 12
+        },
+        {
+          "view": 33,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 32
+        },
+        {
+          "view": 21,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 20
+        }
+      ],
+      "observer_signed_output_file_sha256": "c46c3ee132b2be444e1a3588c0115033e28f5b40741744ed59d366a4b98cb0f4",
+      "observer_signed_evidence_file_sha256": "86d1865ba9ccb6c7af90c6e13ea96a6f1dafa5611e532517f093ac0c6a44cbfb"
+    },
+    {
+      "origin": 2,
+      "output_blocks": 27,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "12b4e852d94ccedaefb38281fd2c85e2295844b3fbd85b38618ad954103237c1",
+      "proof_types": {
+        "explicit": 27
+      },
+      "first_committed_view": 2,
+      "first_request_view": 2,
+      "nonempty_blocks": 12,
+      "signature_checks": {
+        "blocks": 27,
+        "commit_certificates": 54,
+        "commit_signatures": 162,
+        "prepare_certificates": 51,
+        "prepare_signatures": 153,
+        "TCs": 9,
+        "timeout_signatures": 27
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 2,
+          "block_id": "3916bf5b8f8d1ff97a09f5569e150adbd7dd708a61b8f9f6def43c4e6fc4fb7f",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 3,
+          "block_id": "03f6c3ef7590803a33d49975fa2453d15e10d0207132b0c323576693bc5a39b5",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-fallback": {
+          "view": 14,
+          "block_id": "ff7e2a74ae72b620f27baee9c533c764cc17d5979dd1b801a9d39802ca436c0e",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [
+        {
+          "view": 29,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 28
+        },
+        {
+          "view": 17,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 16
+        },
+        {
+          "view": 33,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 32
+        },
+        {
+          "view": 25,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 24
+        },
+        {
+          "view": 1,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 0
+        },
+        {
+          "view": 13,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 12
+        },
+        {
+          "view": 5,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 4
+        },
+        {
+          "view": 21,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 20
+        },
+        {
+          "view": 9,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 8
+        }
+      ],
+      "observer_signed_output_file_sha256": "bc6333e10ba419deefaaef2d7d00e878b28b004dbab21cd6d9699c5dacb1c76b",
+      "observer_signed_evidence_file_sha256": "538a696a5b209afe5f6fe669ba3a704d91ddcce701e6d208faf24667935e3d14"
+    },
+    {
+      "origin": 3,
+      "output_blocks": 27,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "12b4e852d94ccedaefb38281fd2c85e2295844b3fbd85b38618ad954103237c1",
+      "proof_types": {
+        "explicit": 27
+      },
+      "first_committed_view": 2,
+      "first_request_view": 2,
+      "nonempty_blocks": 12,
+      "signature_checks": {
+        "blocks": 27,
+        "commit_certificates": 54,
+        "commit_signatures": 162,
+        "prepare_certificates": 51,
+        "prepare_signatures": 153,
+        "TCs": 9,
+        "timeout_signatures": 27
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 2,
+          "block_id": "3916bf5b8f8d1ff97a09f5569e150adbd7dd708a61b8f9f6def43c4e6fc4fb7f",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-fallback": {
+          "view": 14,
+          "block_id": "ff7e2a74ae72b620f27baee9c533c764cc17d5979dd1b801a9d39802ca436c0e",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 4,
+          "block_id": "73d2dee93b689762237df401ac14a9bc5725d2b853b27fdd9dcd444509183e19",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [
+        {
+          "view": 13,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 12
+        },
+        {
+          "view": 5,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 4
+        },
+        {
+          "view": 25,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 24
+        },
+        {
+          "view": 9,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 8
+        },
+        {
+          "view": 17,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 16
+        },
+        {
+          "view": 33,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 32
+        },
+        {
+          "view": 1,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 0
+        },
+        {
+          "view": 21,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 20
+        },
+        {
+          "view": 29,
+          "signers": [
+            1,
+            2,
+            3
+          ],
+          "max_lock": 28
+        }
+      ],
+      "observer_signed_output_file_sha256": "05cf8793a1e315533c1e05033d86625a2042f5d11cd451975a193c9bf5d2b989",
+      "observer_signed_evidence_file_sha256": "f9686b1596d10618b22417106da9f9433af024d1a1bdbbb583038f493de8797b"
+    }
+  ],
+  "common_ordered_request_prefix": 30,
+  "evidence_of_ordered_progress_at_every_correct_observer": true,
+  "all_chained_edges_reconstructible": null
+}

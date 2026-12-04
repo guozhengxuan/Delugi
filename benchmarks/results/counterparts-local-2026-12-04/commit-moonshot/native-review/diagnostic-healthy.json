@@ -1,0 +1,222 @@
+{
+  "config_sha256": "38afd6c0dbb5927e25e52b9ea36d0be062c84eef34e63678e0a0b31d1bd6630d",
+  "arm_sha256": "f3ec5bca467320a8b1385b8fc820e64c47b2e7b05158c973217fce65fced25d1",
+  "run": "043558c39a41f5f52dba7b01b384376f2ad567b3f2ce0b481a33ca906d646faf",
+  "replicas": [
+    {
+      "origin": 0,
+      "output_blocks": 1506,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "7b16b46f13601535cbd51d34bbc329291b46f0da95558f4526b1759b40e7dc4d",
+      "proof_types": {
+        "explicit": 1506
+      },
+      "first_committed_view": 1,
+      "first_request_view": 1,
+      "nonempty_blocks": 30,
+      "signature_checks": {
+        "blocks": 1506,
+        "commit_certificates": 3012,
+        "commit_signatures": 9036,
+        "prepare_certificates": 1507,
+        "prepare_signatures": 4521
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 1,
+          "block_id": "272ac0721dc7096ba36ac8a4a37f60b1b6ef2d86594d01ed334558b7bdb144f8",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        },
+        "prepare-optimistic": {
+          "view": 1339,
+          "block_id": "37687525e8eccbe9ca33d7ba531d8ae2cf7b338c8579aca9415653f1870d4919",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 723,
+          "block_id": "718778d222473986031e392a21d55914f01945c0dbe924ec6e8e0ee6accbb211",
+          "signers": [
+            0,
+            2,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "f3054e9d84dab06d7d669ed4386a027bb0eebcf62fd1910c52718152e6f64db2",
+      "observer_signed_evidence_file_sha256": "13d164cf6efb0db5d083373b6f046e9b67af175c4a25c0e3e62adfbeb459823a"
+    },
+    {
+      "origin": 1,
+      "output_blocks": 1506,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "7b16b46f13601535cbd51d34bbc329291b46f0da95558f4526b1759b40e7dc4d",
+      "proof_types": {
+        "explicit": 1506
+      },
+      "first_committed_view": 1,
+      "first_request_view": 1,
+      "nonempty_blocks": 30,
+      "signature_checks": {
+        "blocks": 1506,
+        "commit_certificates": 3012,
+        "commit_signatures": 9036,
+        "prepare_certificates": 1507,
+        "prepare_signatures": 4521
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 1,
+          "block_id": "272ac0721dc7096ba36ac8a4a37f60b1b6ef2d86594d01ed334558b7bdb144f8",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        },
+        "prepare-optimistic": {
+          "view": 142,
+          "block_id": "3c07cf058aef395579f68b992c8188bdd948b4a201e8e13a7ccb62774371cc23",
+          "signers": [
+            0,
+            2,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 689,
+          "block_id": "ef68b0f0658e911810568250f8c97bbe060c96c0c8eb487b5a1ef24a5ca08b1d",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "8fcba81186918266761bf8a9992090dab722bf0ade582af599ae6f180241b8ea",
+      "observer_signed_evidence_file_sha256": "34f5b270f82789f5d7b47c62b70cb4192a073c0593806f7fb6521763ac6cd0e9"
+    },
+    {
+      "origin": 2,
+      "output_blocks": 1506,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "7b16b46f13601535cbd51d34bbc329291b46f0da95558f4526b1759b40e7dc4d",
+      "proof_types": {
+        "explicit": 1506
+      },
+      "first_committed_view": 1,
+      "first_request_view": 1,
+      "nonempty_blocks": 30,
+      "signature_checks": {
+        "blocks": 1506,
+        "commit_certificates": 3012,
+        "commit_signatures": 9036,
+        "prepare_certificates": 1507,
+        "prepare_signatures": 4521
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 1,
+          "block_id": "272ac0721dc7096ba36ac8a4a37f60b1b6ef2d86594d01ed334558b7bdb144f8",
+          "signers": [
+            1,
+            2,
+            3
+          ]
+        },
+        "prepare-optimistic": {
+          "view": 1020,
+          "block_id": "2b1bfae83f6dc6723a91b9a82ca1e5d7a6b6ea1cdf80c28fd1f185fd5e9d75df",
+          "signers": [
+            0,
+            1,
+            2
+          ]
+        },
+        "prepare-normal": {
+          "view": 1462,
+          "block_id": "e9bca263aa8fa530b5f6947ec9643514e844f69f9a7a3929a074ec95207b1834",
+          "signers": [
+            0,
+            1,
+            2
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "cdd69c72b990ec384a3df0857ae78b893bf96d4dfe413690f04353fe83f2c6f4",
+      "observer_signed_evidence_file_sha256": "e906a08b6fd688a4fdfd7bbc2ae79f441fb8d56ff822da9c22416eec6d37a9ba"
+    },
+    {
+      "origin": 3,
+      "output_blocks": 1506,
+      "requests": 30,
+      "eligible_requests": 30,
+      "request_ids_sha256": "7b16b46f13601535cbd51d34bbc329291b46f0da95558f4526b1759b40e7dc4d",
+      "proof_types": {
+        "explicit": 1506
+      },
+      "first_committed_view": 1,
+      "first_request_view": 1,
+      "nonempty_blocks": 30,
+      "signature_checks": {
+        "blocks": 1506,
+        "commit_certificates": 3012,
+        "commit_signatures": 9036,
+        "prepare_certificates": 1507,
+        "prepare_signatures": 4521
+      },
+      "first_authentic_signer_set_by_phase": {
+        "commit": {
+          "view": 1,
+          "block_id": "272ac0721dc7096ba36ac8a4a37f60b1b6ef2d86594d01ed334558b7bdb144f8",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        },
+        "prepare-optimistic": {
+          "view": 367,
+          "block_id": "16dfde3ea582a6f5eab7f37c406587023b80bc43c1051b0d45845d7a082f3035",
+          "signers": [
+            0,
+            1,
+            3
+          ]
+        },
+        "prepare-normal": {
+          "view": 119,
+          "block_id": "2a83fe9f9a7064bf6fad21aa46fdbfdbe39529bb2c1824c8acc26aea6f16bd98",
+          "signers": [
+            0,
+            2,
+            3
+          ]
+        }
+      },
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "e997fa106e4bdeec5108f5b5b6c43e419fdfb666a53892308e53edbc7d5d7444",
+      "observer_signed_evidence_file_sha256": "be453dd9ac87e48e3be12cdd754c721c8ce1dc400fa5f880a4f4639cb9571bb8"
+    }
+  ],
+  "common_ordered_request_prefix": 30,
+  "evidence_of_ordered_progress_at_every_correct_observer": true,
+  "all_chained_edges_reconstructible": null
+}

@@ -1,0 +1,61 @@
+{
+  "config_sha256": "562ce24e06d890ecb226efd77ba95d6ffb53c428443b942180f498e2f44ff496",
+  "arm_sha256": "76cb974aad4d056cbbe85c2a698c9e4584d579cfad8cc4df7133a759fa50dc88",
+  "run": "33e03814681c283e399ec1df6bcd415caa417ff8201ec374a5e3a851a135e0d8",
+  "replicas": [
+    {
+      "origin": 1,
+      "output_blocks": 0,
+      "requests": 0,
+      "eligible_requests": 30,
+      "request_ids_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "proof_types": {},
+      "first_committed_view": null,
+      "first_request_view": null,
+      "nonempty_blocks": 0,
+      "signature_checks": {},
+      "first_authentic_signer_set_by_phase": {},
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observer_signed_evidence_file_sha256": "8e677e7e1c15f7257778914907da379c9aeb0fa8ea68513545bebd551a747673"
+    },
+    {
+      "origin": 2,
+      "output_blocks": 0,
+      "requests": 0,
+      "eligible_requests": 30,
+      "request_ids_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "proof_types": {},
+      "first_committed_view": null,
+      "first_request_view": null,
+      "nonempty_blocks": 0,
+      "signature_checks": {},
+      "first_authentic_signer_set_by_phase": {},
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observer_signed_evidence_file_sha256": "03b6f9a85705b9d1d36fb8a3c95b690549ca3ef6b41a4e21009b286802503ac7"
+    },
+    {
+      "origin": 3,
+      "output_blocks": 0,
+      "requests": 0,
+      "eligible_requests": 30,
+      "request_ids_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "proof_types": {},
+      "first_committed_view": null,
+      "first_request_view": null,
+      "nonempty_blocks": 0,
+      "signature_checks": {},
+      "first_authentic_signer_set_by_phase": {},
+      "unavailable_chained_child_witnesses": [],
+      "timeout_certs": [],
+      "observer_signed_output_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observer_signed_evidence_file_sha256": "7dab592eaafb72a97eb87220d69ec0d7e828d93d6c0f73419abc80bb197017b7"
+    }
+  ],
+  "common_ordered_request_prefix": 0,
+  "evidence_of_ordered_progress_at_every_correct_observer": false,
+  "all_chained_edges_reconstructible": null
+}
