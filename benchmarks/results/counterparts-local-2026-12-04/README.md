@@ -24,7 +24,7 @@ The lightweight workspace compiled offline and passed 205 Rust and 40 Python reg
 
 ## Reproduce
 
-From the integration worktree, use the [common node and matrix guide](../../../benchmark/COUNTERPART_NODE.md). The historical [four-profile manifest](../../fixtures/counterparts/certified-four-manifest.json) names the four locally retained build receipts and their hashes. A fresh checkout must build its bundles and create its own manifest.
+From the integration worktree, use the [common node and matrix guide](../../../benchmark/COUNTERPART_NODE.md). Select the [frozen four-profile workload](../../fixtures/counterparts/four-profile-campaign.json) to reproduce the ten cells in this table. The historical [four-profile manifest](../../fixtures/counterparts/certified-four-manifest.json) names the four locally retained build receipts and their hashes. A fresh checkout must build its bundles and create its own manifest.
 
 The ten trial directories, each with its resolved configuration, controller log, raw observations, and native manifest, are under `results/local/dec4-certified-matrix`. Rebuild the tracked summary from those files with the following command.
 

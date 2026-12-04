@@ -1,5 +1,18 @@
 # Run an installed counterpart through the common node CLI
 
+## Build the six opt-in profiles
+
+| Source package | Profiles to install | Build instructions |
+|---|---|---|
+| `src/simple-it/` | `simpleit-mempool`, `simpleit-dispersed` | Follow the [Simple-IT instructions](../src/simple-it/README.md) for the two pinned native workspaces. The dispersed variant requires the pinned local Git objects. |
+| `src/autobahn/` | `autobahn`, `autobahn-blips` | Build each revision separately with the [Autobahn builder](../src/autobahn/README.md). |
+| `src/mysticeti/` | `mysticeti-c` | Build with Rust 1.78 and a populated offline registry as described in the [Mysticeti-C reproduction](../benchmarks/results/counterparts-local-2026-12-04/mysticeti-c/README.md). |
+| `src/moonshot/` | `commit-moonshot` | Run `python3 -B scripts/build_moonshot_counterpart.py --output results/local/moonshot-build` with a populated local stable Cargo cache. This builds the paper-derived validator and certificate replayer with the committed dependency lock. |
+
+The root workspace keeps its Delugi and Raptr entry points. Each counterpart bundle has a separately verified source inventory and can use the toolchain and dependencies of its reference. Build receipts record compiler versions, flags, executable hashes and source hashes. Receipt paths and build products belong to the local machine. Supply all six receipts to the manifest command below to run all six profiles from one configuration.
+
+## Select an installed node
+
 Run these commands from the Delugi worktree that supplied the bundles' source. Create a local manifest once from trusted build receipts. Paths are relative to the manifest. The destination must be a fresh filename.
 
 ```sh
@@ -49,7 +62,13 @@ python3 -B scripts/run_counterpart_matrix.py \
   --config benchmarks/configs/counterparts-local.example.json \
   --manifest "$DELUGI_COUNTERPART_MANIFEST" \
   --output results/local/counterpart-matrix-1 \
-  --case healthy --case silent-first-leader \
+  --case healthy \
+  --extra-case simpleit-mempool silent-first-leader \
+  --extra-case simpleit-dispersed silent-first-leader \
+  --extra-case autobahn silent-first-leader \
+  --extra-case autobahn-blips silent-first-leader \
+  --extra-case commit-moonshot silent-first-leader \
+  --extra-case mysticeti-c finite-missing-data \
   --extra-case autobahn pause-first-leader \
   --extra-case autobahn-blips pause-first-leader \
   --unshaped-loopback

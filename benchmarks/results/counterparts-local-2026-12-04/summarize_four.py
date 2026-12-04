@@ -1,4 +1,4 @@
-"""Reconstruct the December four-profile report from the local matrix's native manifests."""
+"""Reconstruct a local counterpart matrix report from the native trial manifests."""
 import argparse
 import hashlib
 import json
@@ -19,8 +19,25 @@ def summarize(matrix):
         m = json.loads(path.read_bytes())
         config = json.loads((trial/'resolved.json').read_bytes())
         profile = config['protocol']
-        if status != 'finished' or m['status'] != 'completed':
+        expected_status = 'verified' if profile == 'commit-moonshot' else 'completed'
+        if status != 'finished' or m['status'] != expected_status:
             raise ValueError(f'incomplete native run {name}')
+        if profile == 'commit-moonshot':
+            proof = m['reduction']
+            coverage = {int(i) for i in proof['observers']}
+            if coverage != set(m['controls']['active']) or not m['archive_sha256']:
+                raise ValueError(f'incomplete signed observer set in {name}')
+            trials[name] = {
+                'profile': profile, 'case': config['case'], 'manifest_sha256': sha(path),
+                'effective': config['effective'], 'scheduled': proof['planned_requests'],
+                'origin_completed': proof['origin_local_delivered'], 'unfinished': proof['missing_at_origins_by_freeze'],
+                'all_planned_at_all_observers': proof['all_planned_materialized_at_every_observer'],
+                'completed_only_origin_scheduled_to_output_us': proof['latency_us'],
+                'observers': proof['observers'], 'view_one_timeout_observers': m['view_one_timeout_observers'],
+                'archive_sha256': m['archive_sha256'], 'native_verifier_stdout_sha256': m['verified_native_output_sha256'],
+                'separately_recorded_admission_time': False,
+            }
+            continue
         if profile.startswith('simpleit'):
             public = m['public_archive']
             if not (public['verified'] and public['exact_header_prefix_agreement'] and m['reduction']['prefix_agreement']):
@@ -41,6 +58,14 @@ def summarize(matrix):
                                    'fast_slots': r['fast_slots'], 'slow_slots': r['slow_slots']} for r in proof['replicas']}
             metrics = m['cohort']
             written, boundary = m['comparison']['replica_tcp_written_bytes'], m['comparison']['traffic_boundary']
+        elif profile == 'mysticeti-c':
+            proof = m['native_wal_prefix_fidelity']
+            if proof['status'] != 'verified' or not m['compact_output_agreement']['replicas_agree_on_common_prefix']:
+                raise ValueError(f'unverified native WAL prefix in {name}')
+            observers = {key: {'transactions_including_attacker': row['native_output_count'], 'output_hash': row['output_hash'],
+                               'wal_sha256': row['wal_sha256']} for key, row in proof['per_replica'].items()}
+            metrics = m['cohort']
+            written, boundary = m['comparison']['replica_tcp_written_bytes'], m['comparison']['traffic_boundary']
         else:
             raise ValueError(f'unexpected profile {profile}')
         trials[name] = {'profile': profile, 'case': config['case'], 'manifest_sha256': sha(path),
@@ -49,6 +74,8 @@ def summarize(matrix):
                         'admission_to_output_p50': metrics['admission_to_output']['p50'],
                         'scheduled_to_output_p50': metrics['scheduled_to_output']['p50'],
                         'written_bytes': written, 'traffic_boundary': boundary, 'observers': observers}
+        if profile == 'mysticeti-c':
+            trials[name]['all_correct_honest'] = metrics['all_correct_collection']['completed']
     return {'schema': 1, 'config_sha256': index['config_sha256'], 'bundle_manifest_sha256': index['manifest_sha256'],
             'matrix_index_sha256': sha(matrix/'index.json'), 'trials': trials}
 

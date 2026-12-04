@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Drive independent Commit Moonshot validators through their local, receipt-verified CLI."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import shutil
+import struct
+import sqlite3
+import subprocess
+import time
+
+from baselines import raptr_artifacts
+from compact_campaign import arrival_offset_us, integer, origin_plan
+from counterpart_artifacts import digest, verify_receipt
+from run_raptr_shared_local import atomic_json, clock_us, unused_addresses
+
+
+PROFILE = "commit-moonshot"
+CASES = ("healthy", "silent-first-leader")
+
+
+def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs, case, view_timeout_multiplier=3):
+    if case not in CASES:
+        raise ValueError("unsupported Moonshot qualification case")
+    integer(nodes, 4, 50, "committee size")
+    if nodes % 3 != 1:
+        raise ValueError("Moonshot requires a committee of 3f+1")
+    integer(duration_ms, 1, 60000, "measurement ms")
+    integer(drain_ms, 0, 15000, "drain ms")
+    integer(useful_bytes, 1, 4096, "useful transaction bytes")
+    integer(delta_ms, 1, 60000, "Delta ms")
+    integer(max_block_txs, 1, 1_000_000, "maximum transactions per block")
+    integer(view_timeout_multiplier, 1, 60000, "view timeout multiplier")
+    active = list(range(nodes)) if case == "healthy" else list(range(1, nodes))
+    return {
+        "profile": PROFILE,
+        "case": case,
+        "nodes": nodes,
+        "f": (nodes - 1) // 3,
+        "quorum": nodes - (nodes - 1) // 3,
+        "active": active,
+        "withheld_leader": 0 if case == "silent-first-leader" else None,
+        "delta_ms": delta_ms,
+        "view_timeout_multiplier": view_timeout_multiplier,
+        "view_timeout_ms": delta_ms * view_timeout_multiplier,
+        "max_block_txs": max_block_txs,
+        "useful_bytes": useful_bytes,
+        "workload_payload_bytes": 52 + useful_bytes,
+        "drain_ms": drain_ms,
+        "allocation": origin_plan(rate, duration_ms * 1000, nodes, active),
+        "network": {"bind": "127.0.0.1", "added_one_way_ms": 0, "egress_mbps": None},
+    }
+
+
+def scheduled_request(run_id, origin, sequence, useful_bytes, offset_us):
+    # Bind each request to one run, origin and sequence, even with a one-byte body.
+    identity = b"DLG-MS01" + bytes.fromhex(run_id) + struct.pack("<IQ", origin, sequence)
+    seed = hashlib.sha256(identity).digest()
+    payload = (seed * ((useful_bytes + len(seed) - 1) // len(seed)))[:useful_bytes]
+    native_payload = identity + payload
+    return {
+        "origin": origin,
+        "sequence": sequence,
+        "offset_us": offset_us,
+        "request_id": hashlib.sha256(native_payload).hexdigest(),
+        "payload_hex": native_payload.hex(),
+    }
+
+
+def write_ingress(directory, run_id, settings):
+    if len(bytes.fromhex(run_id)) != 32:
+        raise ValueError("expected a 32-byte run ID")
+    plan = settings["allocation"]
+    estimate = plan["total_requests"] * (2 * settings["useful_bytes"] + 296)
+    if estimate > shutil.disk_usage(directory).free:
+        raise ValueError("insufficient local storage for the selected ingress files")
+    destination = directory / "ingress"
+    destination.mkdir()
+    result = []
+    for origin, count in enumerate(plan["counts"]):
+        path = destination / f"{origin}.jsonl"
+        with path.open("xb") as stream:
+            for sequence in range(count):
+                offset = arrival_offset_us(plan, origin, sequence)
+                row = scheduled_request(run_id, origin, sequence, settings["useful_bytes"], offset)
+                stream.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+        result.append({"origin": origin, "path": str(path), "sha256": digest(path), "count": count})
+    return result
+
+
+def launch(cli, config_path, replica, directory, processes):
+    command = [str(cli), "--protocol", PROFILE, "--config", str(config_path), "--id", str(replica)]
+    entry = {"id": replica, "argv": command}
+    log = (directory / f"node-{replica}.log").open("xb")
+    try:
+        process = subprocess.Popen(
+            command, cwd=directory, stdin=subprocess.DEVNULL, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    finally:
+        log.close()
+    group = raptr_artifacts.OwnedGroup(process)
+    processes[replica] = (process, group)
+    group.verify_start()
+    entry["pid"] = process.pid
+    return entry
+
+
+def wait_for_files(files, processes, deadline, *, allow_clean_exit=False):
+    pending = set(files)
+    while pending:
+        pending = {path for path in pending if not path.is_file()}
+        for replica, (process, _) in processes.items():
+            status = process.poll()
+            if status is not None and (status != 0 or not allow_clean_exit):
+                raise RuntimeError(f"replica {replica} exited with status {status}")
+        if not pending:
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError("missing native evidence: " + ", ".join(str(p) for p in sorted(pending)))
+        time.sleep(0.025)
+
+
+def run_json_cli(arguments, directory, name, timeout):
+    stdout = directory / f"{name}.stdout"
+    stderr = directory / f"{name}.stderr"
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        subprocess.run(arguments, stdout=out, stderr=err, check=True, timeout=timeout, cwd=directory)
+    return json.loads(stdout.read_bytes())
+
+
+def native_configuration(settings, directory, run_id, members, addresses, ingress):
+    nodes = []
+    for i, (key, address, source) in enumerate(zip(members, addresses, ingress, strict=True)):
+        observer = directory / f"observer-{i}"
+        observer.mkdir()
+        nodes.append({
+            "id": i,
+            "address": address,
+            "public_key": key,
+            "key_path": str(directory / "keys" / f"node-{i}.json"),
+            "ingress_path": source["path"],
+            "ingress_sha256": source["sha256"],
+            "observer_dir": str(observer),
+        })
+    return {
+        "schema": "commit-moonshot-local-v1",
+        "protocol": PROFILE,
+        "run_id": run_id,
+        "nodes": nodes,
+        "active": settings["active"],
+        "arm_path": str(directory / "arm.json"),
+        "delta_ms": settings["delta_ms"],
+        "view_timeout_multiplier": settings["view_timeout_multiplier"],
+        "max_block_txs": settings["max_block_txs"],
+        "useful_bytes": settings["useful_bytes"],
+        "duration_us": settings["allocation"]["duration_us"],
+        "drain_us": settings["drain_ms"] * 1000,
+        "total_rate": settings["allocation"]["rate_tps"],
+    }
+
+
+def check_native_proof_counts(directory, run_id, settings, verified):
+    """Bind the reducer's proof/fault labels to the native-verified evidence bytes."""
+    active = set(settings["active"])
+    routes = ("explicit", "chained", "ancestor_of_explicit", "ancestor_of_chained")
+    witness = []
+    for replica in sorted(active):
+        bound = verified[str(replica)]
+        path = directory / f"observer-{replica}" / "evidence.json"
+        if digest(path) != bound["evidence_sha256"]:
+            raise ValueError("native evidence changed after replay")
+        evidence = json.loads(path.read_bytes())
+        if (evidence["schema"], evidence["run_id"], evidence["observer"]) != (
+            "commit-moonshot-evidence-v1", run_id, replica
+        ):
+            raise ValueError("native evidence observer identity mismatch")
+        counts = dict.fromkeys(routes, 0)
+        for record in evidence["committed_blocks"]:
+            counts[record["proof"]["proof_kind"]] += 1
+        if counts != bound["proof_counts"] or sum(counts.values()) != bound["blocks"]:
+            raise ValueError("signed proof counts disagree with native committed records")
+        timeouts = []
+        for tc in evidence["retained_timeout_certificates"]:
+            signers = [msg["voter"] for msg in tc["timeouts"]]
+            if (len(set(signers)) != len(signers) or len(signers) < settings["quorum"]
+                    or not set(signers) <= active or any(msg["view"] != tc["view"] for msg in tc["timeouts"])):
+                raise ValueError("native timeout has an invalid signer or view")
+            timeouts.append({
+                "view": tc["view"], "signers": signers,
+                "highest_locked_view": max(msg["high_qc"]["view"] for msg in tc["timeouts"]),
+            })
+        if timeouts != bound["timeout_certificates"]:
+            raise ValueError("signed timeout summaries disagree with native certificates")
+        if any(tc["view"] == 1 for tc in timeouts):
+            witness.append(replica)
+    if settings["case"] == "silent-first-leader" and not witness:
+        raise ValueError("no verified timeout certificate for the omitted first leader")
+    return witness
+
+
+def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified):
+    """Reduce materialization only after native signed replay has bound each output file."""
+    active = settings["active"]
+    if set(verified) != {str(i) for i in active}:
+        raise ValueError("native replay returned an unexpected observer cohort")
+    with sqlite3.connect(directory / "qualified-output.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE expected (id TEXT PRIMARY KEY, origin INTEGER, planned_us INTEGER);
+            CREATE TABLE canonical (ordinal INTEGER PRIMARY KEY, digest TEXT);
+            CREATE TABLE seen (observer INTEGER, id TEXT, PRIMARY KEY(observer,id));
+            CREATE TABLE local_latency (observer INTEGER, sample_us INTEGER, in_window INTEGER);
+        """)
+        for source in ingress:
+            if digest(source["path"]) != source["sha256"]:
+                raise ValueError("controller ingress changed after arming")
+            with Path(source["path"]).open("rb") as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    planned_us = arm["epoch_us"] + row["offset_us"]
+                    db.execute("INSERT INTO expected VALUES (?,?,?)", (row["request_id"], row["origin"], planned_us))
+        counts = {}
+        for replica in active:
+            receipt = verified[str(replica)]
+            ledger = directory / f"observer-{replica}" / "output.jsonl"
+            if digest(ledger) != receipt["output_sha256"]:
+                raise ValueError("native verified output changed before reduction")
+            blocks, requests = 0, 0
+            last_observation = arm["epoch_us"]
+            with ledger.open("rb") as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if row["ordinal"] != blocks or row["run_id"] != run_id:
+                        raise ValueError("non-contiguous or cross-run block output")
+                    if row["observed_us"] < last_observation or row["observed_us"] > arm["freeze_us"]:
+                        raise ValueError("invalid signed materialization clock")
+                    last_observation = row["observed_us"]
+                    body = json.dumps([row["view"], row["block_id"], row["request_ids"]], separators=(",", ":")).encode()
+                    block_digest = hashlib.sha256(body).hexdigest()
+                    db.execute("INSERT OR IGNORE INTO canonical VALUES (?,?)", (blocks, block_digest))
+                    if db.execute("SELECT digest FROM canonical WHERE ordinal=?", (blocks,)).fetchone()[0] != block_digest:
+                        raise ValueError(f"observer {replica} disagrees on ordered block {blocks}")
+                    blocks += 1
+                    for rid in row["request_ids"]:
+                        planned = db.execute("SELECT origin,planned_us FROM expected WHERE id=?", (rid,)).fetchone()
+                        if planned is None or last_observation < planned[1]:
+                            raise ValueError("unexpected or prematurely delivered workload request")
+                        if db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (replica, rid)).rowcount:
+                            requests += 1
+                            if planned[0] == replica:
+                                db.execute("INSERT INTO local_latency VALUES (?,?,?)",
+                                           (replica, last_observation - planned[1], int(last_observation < arm["measurement_end_us"])))
+            if blocks != receipt["blocks"] or requests != receipt["unique_requests"]:
+                raise ValueError("native verifier counts disagree with signed output")
+            counts[str(replica)] = {"ordered_blocks": blocks, "first_seen_requests": requests}
+        count, mean, window = db.execute(
+            "SELECT count(*),avg(sample_us),coalesce(sum(in_window),0) FROM local_latency"
+        ).fetchone()
+        if not all(x["ordered_blocks"] for x in counts.values()) or (settings["allocation"]["total_requests"] and not count):
+            raise ValueError("campaign did not demonstrate materialized progress on every correct replica")
+        db.execute("CREATE INDEX latency_order ON local_latency(sample_us)")
+        percentile = {}
+        for pct in (50, 95, 99):
+            rank = (count * pct + 99) // 100
+            sample = db.execute("SELECT sample_us FROM local_latency ORDER BY sample_us LIMIT 1 OFFSET ?",
+                                (max(0, rank - 1),)).fetchone()
+            percentile[f"p{pct}"] = sample[0] if sample else None
+        planned = settings["allocation"]["total_requests"]
+        return {"observers": counts, "planned_requests": planned,
+                "missing_at_origins_by_freeze": planned - count,
+                "all_planned_materialized_at_every_observer": all(
+                    row["first_seen_requests"] == planned for row in counts.values()),
+                "origin_local_delivered": count, "window_origin_local_delivered": window,
+                "window_goodput_tps": window * 1_000_000 / settings["allocation"]["duration_us"],
+                "mean_origin_local_scheduled_to_output_us": mean, "latency_us": percentile,
+                "deadline_us": arm["freeze_us"]}
+
+
+def run(receipt, directory, settings):
+    directory = Path(directory).resolve()
+    receipt = Path(receipt).resolve(strict=True)
+    artifacts, _ = verify_receipt(receipt, PROFILE)
+    cli = artifacts["cli"]
+    directory.mkdir(parents=True, exist_ok=False)
+    run_id = secrets.token_hex(32)
+    manifest = {
+        "status": "preparing", "run_id": run_id, "controls": settings,
+        "source_build_receipt": str(receipt), "source_build_receipt_sha256": digest(receipt),
+        "artifacts": {key: digest(file) for key, file in artifacts.items()},
+        "controller_sha256": digest(Path(__file__)), "processes": [], "cleanup": {},
+    }
+    status_file = directory / "manifest.json"
+    atomic_json(status_file, manifest)
+    processes = {}
+    try:
+        prefix = [str(cli), "--protocol", PROFILE]
+        keys = directory / "keys"
+        public = run_json_cli([*prefix, "--keygen", str(keys), "--nodes", str(settings["nodes"])],
+                              directory, "keygen-public", 90)
+        members = public["public_keys"]
+        if (not isinstance(members, list) or len(members) != settings["nodes"]
+                or len(set(members)) != len(members) or any(len(bytes.fromhex(key)) != 32 for key in members)):
+            raise ValueError("native key generation returned the wrong committee")
+        for i in range(len(members)):
+            secret = keys / f"node-{i}.json"
+            if not secret.is_file() or secret.stat().st_mode & 0o077:
+                raise ValueError(f"missing or non-private native key for validator {i}")
+        ingress = write_ingress(directory, run_id, settings)
+        manifest["ingress"] = ingress
+        cfg = native_configuration(settings, directory, run_id, members, unused_addresses(len(members)), ingress)
+        cfg_path = directory / "public-config.json"
+        atomic_json(cfg_path, cfg)
+        manifest["configuration_sha256"] = digest(cfg_path)
+        active = settings["active"]
+        for i in active:
+            manifest["processes"].append(launch(cli, cfg_path, i, directory, processes))
+        manifest["status"] = "starting"
+        atomic_json(status_file, manifest)
+        observers = [Path(cfg["nodes"][i]["observer_dir"]) for i in active]
+        wait_for_files([d / "ready.json" for d in observers], processes, time.monotonic() + 60)
+        epoch = clock_us() + 250_000
+        end = epoch + settings["allocation"]["duration_us"]
+        arm = {"run_id": run_id, "epoch_us": epoch, "measurement_end_us": end,
+               "freeze_us": end + settings["drain_ms"] * 1000}
+        atomic_json(directory / "arm.json", arm)
+        manifest["arm"] = arm
+        manifest["status"] = "running"
+        atomic_json(status_file, manifest)
+        deadline = time.monotonic() + (arm["freeze_us"] - clock_us()) / 1_000_000 + 45
+        wait_for_files([d / "final.json" for d in observers], processes, deadline, allow_clean_exit=True)
+        archive = {"schema": "commit-moonshot-archive-v1", "run_id": run_id,
+                   "config_sha256": digest(cfg_path), "arm_sha256": digest(directory / "arm.json"), "observers": active}
+        archive_path = directory / "public-archive-index.json"
+        atomic_json(archive_path, archive)
+        native = run_json_cli([*prefix, "--config", str(cfg_path), "--verify-workload-archive", str(archive_path)],
+                              directory, "verified-native-archive", 300)
+        if sorted(native["verified_observers"]) != active or native["run_id"] != run_id:
+            raise ValueError("verified native archive does not bind the expected observer set and run")
+        manifest["view_one_timeout_observers"] = check_native_proof_counts(
+            directory, run_id, settings, native["observers"]
+        )
+        manifest["reduction"] = reduce_verified_ledgers(directory, run_id, settings, arm, ingress, native["observers"])
+        manifest["archive_sha256"] = digest(archive_path)
+        manifest["verified_native_output_sha256"] = digest(directory / "verified-native-archive.stdout")
+        manifest["status"] = "verified"
+    except BaseException as exc:
+        manifest["status"] = "failed"
+        manifest["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        failures = []
+        for i, (_, group) in processes.items():
+            try:
+                cleanup = group.cleanup(timeout=2)
+                manifest["cleanup"][str(i)] = cleanup
+                if cleanup["status"] != "completed":
+                    failures.append(i)
+            except Exception as exc:
+                failures.append(i)
+                manifest["cleanup"][str(i)] = {"status": "failed", "error": str(exc)}
+        if failures:
+            manifest["status"] = "cleanup-failed"
+        atomic_json(status_file, manifest)
+        if failures:
+            raise RuntimeError(f"could not confirm cleanup of validators {failures}")
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-build-receipt", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--nodes", required=True, type=int)
+    parser.add_argument("--rate", required=True, type=int)
+    parser.add_argument("--duration-ms", required=True, type=int)
+    parser.add_argument("--drain-ms", required=True, type=int)
+    parser.add_argument("--useful-bytes", required=True, type=int)
+    parser.add_argument("--delta-ms", required=True, type=int)
+    parser.add_argument("--max-block-txs", required=True, type=int)
+    parser.add_argument("--view-timeout-multiplier", default=3, type=int)
+    parser.add_argument("--case", required=True, choices=CASES)
+    args = parser.parse_args()
+    settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
+                        args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier)
+    run(args.source_build_receipt, args.output, settings)
+
+
+if __name__ == "__main__":
+    main()

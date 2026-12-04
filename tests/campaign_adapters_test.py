@@ -35,6 +35,50 @@ class Adapters(unittest.TestCase):
             self.assertIn('--source-build-receipt',command)
         self.assertEqual(resolved['source'][1], '9e8ab2f79ab1c4509620347bcd122c878981168d')
 
+    def test_local_moonshot_uses_paper_committee_and_leader_zero(self):
+        conf=copy.deepcopy(self.config)
+        conf['protocols']=['commit-moonshot']
+        conf['protocol_options']={'commit-moonshot':{'max_block_txs':64}}
+        receipt={'source_build_receipt':'/bundle/build-receipt.json'}
+        with self.assertRaises(ValueError):
+            adapters.resolve(conf,'commit-moonshot',4,100)
+        run=adapters.resolve(conf,'commit-moonshot',4,100,'silent-first-leader',local_ports=True)
+        self.assertEqual(run['effective']['committee'],{'nodes':4,'f':1,'quorum':3})
+        self.assertEqual(run['effective']['timing']['view_timeout_ms'],300)
+        self.assertEqual(run['allocation']['honest_origins'],[1,2,3])
+        cmd=adapters.local_command(run,receipt,'/tmp/out',nodes=4,seconds=3)
+        self.assertEqual(cmd[cmd.index('--max-block-txs')+1],'64')
+        self.assertEqual(cmd[cmd.index('--case')+1],'silent-first-leader')
+        with self.assertRaisesRegex(ValueError,'3f'):
+            adapters.resolve(conf,'commit-moonshot',50,100,local_ports=True)
+        with self.assertRaisesRegex(ValueError,'case'):
+            adapters.resolve(conf,'commit-moonshot',4,100,'missing-data',local_ports=True)
+        conf['proposal_budget']['max_payload_refs']=10
+        with self.assertRaisesRegex(ValueError,'proposal reference cap'):
+            adapters.resolve(conf,'commit-moonshot',4,100,local_ports=True)
+
+    def test_source_owned_mysticeti_faults_match_native_omission_semantics(self):
+        opts = {'source_build_receipt': '/bundles/mysticeti/build-receipt.json'}
+        run = adapters.resolve(self.config, 'mysticeti-c', 4, 100, 'missing-data', local_ports=True)
+        cmd = adapters.local_command(run, opts, '/tmp/out', seconds=3, drain=2)
+        self.assertIn('--source-build-receipt', cmd)
+        self.assertIn('--omit-replica', cmd)
+        self.assertEqual(cmd.count('--publish-to-replica'), 2)
+        local = copy.deepcopy(self.config)
+        local['fault_cases'].append('finite-missing-data')
+        local['protocol_options']['mysticeti-c'].update(data_omission={'after_ms':200,'duration_ms':1000},enable_synchronizer=True)
+        finite=adapters.resolve(local,'mysticeti-c',4,100,'finite-missing-data',local_ports=True)
+        args=adapters.local_command(finite,opts,'/tmp/out',seconds=60)
+        self.assertEqual(finite['allocation']['honest_origins'], [1,2,3])
+        self.assertEqual(finite['effective']['native_block_fetch'], {'enable_synchronizer':True,'paper_default':False,'periodic_fetch_strategy_runs':False})
+        self.assertEqual(args[args.index('--native-synchronizer-setting')+1], 'true')
+        self.assertEqual(args[args.index('--omission-after')+1],'0.2')
+        self.assertEqual(args[args.index('--omission-seconds')+1],'1.0')
+        with self.assertRaises(ValueError):
+            adapters.resolve(local,'mysticeti-c',4,100,'finite-missing-data')
+        silence = adapters.resolve(self.config,'mysticeti-c',4,100,'silent-first-leader',local_ports=True)
+        with self.assertRaises(ValueError):
+            adapters.local_command(silence, opts, '/tmp/out')
     def setUp(self):self.config=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
     def test_all_native_profiles_have_identical_honest_population_and_windows(self):
         for n in (10,50):

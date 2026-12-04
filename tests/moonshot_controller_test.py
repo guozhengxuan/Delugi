@@ -1,0 +1,81 @@
+"""Pure controller tests. These produce no native campaign evidence."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from run_moonshot_local import check_native_proof_counts, controls, reduce_verified_ledgers, scheduled_request, write_ingress
+
+
+class MoonshotControllerTests(unittest.TestCase):
+    def settings(self, case, nodes=4):
+        return controls(nodes, 37, 2000, 1000, 3, 100, 32, case)
+
+    def test_paper_committee_thresholds(self):
+        for n in (4, 10):
+            settings = self.settings("healthy", n)
+            self.assertEqual(settings["quorum"], 2 * settings["f"] + 1)
+        for n in (5, 50):
+            with self.assertRaisesRegex(ValueError, "committee of 3f"):
+                self.settings("healthy", n)
+
+    def test_exact_interleaved_offered_arrivals(self):
+        for case, counts in [("healthy", [19, 19, 18, 18]), ("silent-first-leader", [0, 25, 25, 24])]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                settings = self.settings(case)
+                run = "df" * 32
+                inputs = write_ingress(Path(temp), run, settings)
+                self.assertEqual([entry["count"] for entry in inputs], counts)
+                rows = []
+                for file in inputs:
+                    content = Path(file["path"]).read_bytes()
+                    self.assertEqual(hashlib.sha256(content).hexdigest(), file["sha256"])
+                    rows.extend(map(json.loads, content.splitlines()))
+                ordered = sorted(rows, key=lambda row: row["offset_us"])
+                self.assertEqual([row["offset_us"] for row in ordered], [i * 1_000_000 // 37 for i in range(74)])
+                self.assertEqual(len({row["request_id"] for row in ordered}), 74)
+                for row in ordered:
+                    payload = bytes.fromhex(row["payload_hex"])
+                    self.assertEqual(len(payload), 52 + settings["useful_bytes"])
+                    self.assertEqual(hashlib.sha256(payload).hexdigest(), row["request_id"])
+
+    def test_request_binding_across_runs_and_origins(self):
+        fields = [("ab" * 32, 0, 0, 1), ("ab" * 32, 1, 0, 1), ("ab" * 32, 0, 1, 1),
+                  ("bc" * 32, 0, 0, 1), ("ab" * 32, 0, 0, 2)]
+        self.assertEqual(len({scheduled_request(*f, 0)["request_id"] for f in fields}), len(fields))
+
+    def test_unsupported_or_missing_silent_leader_evidence_is_rejected(self):
+        settings = self.settings("silent-first-leader")
+        run_id = "ab" * 32
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            verified = {}
+            for replica in settings["active"]:
+                observer = root / f"observer-{replica}"
+                observer.mkdir()
+                data = json.dumps({"schema": "commit-moonshot-evidence-v1", "run_id": run_id, "observer": replica,
+                                   "committed_blocks": [], "retained_timeout_certificates": []}).encode()
+                (observer / "evidence.json").write_bytes(data)
+                verified[str(replica)] = {
+                    "evidence_sha256": hashlib.sha256(data).hexdigest(), "blocks": 0,
+                    "proof_counts": dict.fromkeys(("explicit", "chained", "ancestor_of_explicit", "ancestor_of_chained"), 0),
+                    "timeout_certificates": [],
+                }
+            with self.assertRaisesRegex(ValueError, "no verified timeout certificate"):
+                check_native_proof_counts(root, run_id, settings, verified)
+            verified["1"]["timeout_certificates"] = [{"view": 1, "signers": [1, 2, 3], "highest_locked_view": 0}]
+            with self.assertRaisesRegex(ValueError, "timeout summaries disagree"):
+                check_native_proof_counts(root, run_id, settings, verified)
+
+    def test_reject_archive_without_expected_replica_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ValueError, "unexpected observer cohort"):
+                reduce_verified_ledgers(Path(temp), "ab" * 32, self.settings("healthy"), {}, [], {})
+            self.assertFalse((Path(temp) / "qualified-output.sqlite").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

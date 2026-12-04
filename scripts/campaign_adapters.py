@@ -15,6 +15,8 @@ NATIVE='compact-n10-n50-v1'
 # These profiles are registered for opt-in, source-owned local campaigns.
 # Remote plans keep their existing protocol inventory.
 LOCAL_SOURCES = {
+    'commit-moonshot': ('https://doi.org/10.1109/DSN58291.2024.00052',
+                       'sha256:40c25d4f716344dd0a2d49a13d4443785437b101f0c49f79a88e6cc1c51ef1a3'),
     'autobahn-blips':('https://github.com/neilgiri/autobahn-artifact.git',
                       '9e8ab2f79ab1c4509620347bcd122c878981168d'),
 }
@@ -22,7 +24,7 @@ LOCAL_SOURCES = {
 
 def capabilities(protocol):
     if protocol not in (*contract.PROTOCOLS, *LOCAL_SOURCES):raise ValueError('unknown principal adapter')
-    return {'protocol':protocol,'committee_sizes':[4,10,50],
+    return {'protocol':protocol,'committee_sizes':[4,10] if protocol=='commit-moonshot' else [4,10,50],
         'independent_global_arrivals':True,'measurement_admission_cutoff':True,
         'useful_transaction_bytes':True,'native_timer_mapping':True,
         'batch_byte_target':protocol in ('delugi','simpleit-mempool','simpleit-dispersed','autobahn','autobahn-blips'),
@@ -30,12 +32,13 @@ def capabilities(protocol):
         'proposal_useful_byte_cap':False,'proposal_reference_cap':False,
         'local_runner':{'delugi':'scripts/run_sustained.py','raptr':'scripts/run_raptr_sustained.py',
             'simpleit-mempool':'scripts/run_simpleit_local.py','simpleit-dispersed':'scripts/run_simpleit_local.py',
-            'autobahn':'scripts/baselines/autobahn.py','autobahn-blips':'scripts/baselines/autobahn.py','mysticeti-c':'scripts/baselines/mysticeti.py'}[protocol]}
+            'autobahn':'scripts/baselines/autobahn.py','autobahn-blips':'scripts/baselines/autobahn.py','mysticeti-c':'scripts/baselines/mysticeti.py',
+            'commit-moonshot':'scripts/run_moonshot_local.py'}[protocol]}
 
 
 def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.validate(config,local_only_protocols=tuple(LOCAL_SOURCES) if local_ports else (),
-                      local_only_cases=('pause-first-leader',) if local_ports else ())
+                      local_only_cases=('pause-first-leader','finite-missing-data') if local_ports else ())
     if protocol not in config['protocols'] or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
     if case not in ('healthy',*config['fault_cases']):raise ValueError('case is outside the campaign')
@@ -43,8 +46,16 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
     allowed={'transport','arrival_queue_capacity','resource_profile','report_schedule','causal_trace'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
+    if protocol=='commit-moonshot':
+        if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
+            raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
+        allowed={'max_block_txs','view_timeout_multiplier'}
     if local_ports and protocol in ('autobahn','autobahn-blips'):
         allowed=allowed | {'leader_pause'}
+    if local_ports and protocol=='mysticeti-c':
+        allowed=allowed | {'data_omission','enable_synchronizer'}
+    if case=='finite-missing-data' and (protocol!='mysticeti-c' or 'data_omission' not in options):
+        raise ValueError('finite missing-data requires an explicit Mysticeti-C omission schedule')
     if case=='pause-first-leader' and (protocol not in ('autobahn','autobahn-blips') or 'leader_pause' not in options):
         raise ValueError('finite leader pause requires explicit Autobahn pause timing')
     if set(options)-allowed:raise ValueError('unreviewed or unsupported protocol option: '+str(sorted(set(options)-allowed)))
@@ -64,7 +75,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     selected_transport=transport(dict(config.get('shared_transport',{}),**transport(options.get('transport',{})))) if protocol in ('delugi','raptr') else None
     useful=config['useful_transaction_bytes'];delta=config['timing']['Delta_ms']
     # A missing-data sender and a stopped leader contribute no honest arrivals.
-    faulty=None if case=='healthy' else (0 if case=='missing-data' or protocol=='delugi' else 1)
+    faulty=None if case=='healthy' else (0 if case in ('missing-data','finite-missing-data') or protocol in ('delugi','commit-moonshot') else 1)
     origins=[i for i in range(nodes) if i!=faulty or case=='pause-first-leader']
     effective={'useful_transaction_bytes':useful,'total_honest_input_tps':rate,
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
@@ -78,6 +89,16 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         length=contract.integer(pause['duration_ms'],1,end-after,'leader pause duration')
         effective['leader_pause']={'id':1,'after_ms':after,'duration_ms':length,
                                    'honest_origins':'all validators; stopped leader resumes'}
+    if protocol=='mysticeti-c' and case in ('missing-data','finite-missing-data'):
+        end=config['duration']['measure_s']*1000
+        after,length=0,end
+        if case=='finite-missing-data':
+            omission=options['data_omission']
+            contract.fields(omission,('after_ms','duration_ms'),'data_omission')
+            after=contract.integer(omission['after_ms'],0,end-2,'omission start')
+            length=contract.integer(omission['duration_ms'],1,end-after-1,'finite omission duration')
+        effective['data_omission']={'origin':0,'after_ms':after,'duration_ms':length,
+                                    'publish_to_replicas':list(range(2,nodes)),'withheld_from':[1]}
     if selected_transport is not None:effective['transport']=selected_transport
     if protocol=='delugi':
         effective['report_schedule']=options.get('report_schedule','pipeline')
@@ -124,10 +145,24 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['batching']={'native_batch_bytes':count*(useful+40) if count else 500000,
             'useful_bytes_target':count*useful if count else None,'max_wait_ms':batch['max_wait_ms'] or 10}
         effective['timing'].update(timeout_ms=delta,fast_path_ms=delta,car_ms=delta,repair_retry_ms=delta)
+    elif protocol=='commit-moonshot':
+        maximum=contract.integer(options.get('max_block_txs'),1,1_000_000,'Moonshot max_block_txs')
+        f=(nodes-1)//3
+        effective.update(implementation='paper-derived Rust', committee={'nodes':nodes,'f':f,'quorum':2*f+1})
+        effective['storage']='fresh in-memory consensus state; local signed observer files'
+        effective['batching']={'policy':'transactions included directly in leader block'}
+        effective['proposal_budget']={'max_transactions':maximum, 'unit':'transactions per proposed block'}
+        multiplier=contract.integer(options.get('view_timeout_multiplier',3),1,60_000,'Moonshot view timer multiplier')
+        effective['timing'].update(view_timeout_multiplier=multiplier,view_timeout_ms=multiplier*delta)
     else:
         effective['storage']='native WAL; fresh directory'
         effective['batching']={'policy':'native blocks with two leaders; ingress wakeup5ms','ingress_wakeup_ms':5}
         effective['timing']['leader_timeout_ms']=delta
+        setting=options.get('enable_synchronizer',False)
+        if type(setting) is not bool:
+            raise ValueError('enable_synchronizer must be boolean')
+        effective['native_block_fetch']={'enable_synchronizer':setting,'paper_default':False,
+                                         'periodic_fetch_strategy_runs':not setting}
     if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,300,'native startup seconds')
     return {'schema':1,'protocol':protocol,'nodes':nodes,'case':case,'requested':copy.deepcopy(config),
         'effective':effective,'allocation':contract.origin_plan(rate,config['duration']['measure_s']*1_000_000,nodes,origins),
@@ -177,13 +212,22 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         elif case=='missing-data':args+=['--fault-replica','0','--fault-after','0','--fault-duration',str(seconds),
             '--fault-peers','1','--fault-batches','3','--fault-payload-bytes',str(u)]
         return args
+    if p=='commit-moonshot':
+        if set(artifacts)!={'source_build_receipt'}:
+            raise ValueError('Commit Moonshot requires a verified in-tree source build')
+        if n not in capabilities(p)['committee_sizes']:
+            raise ValueError('unsupported committee size for the paper-derived profile')
+        return base+['--source-build-receipt',artifacts['source_build_receipt'],'--output',out,
+            '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
+            '--useful-bytes',str(u),'--delta-ms',str(d),'--max-block-txs',str(e['proposal_budget']['max_transactions']),
+            '--view-timeout-multiplier',str(e['timing']['view_timeout_multiplier']),'--case',case]
     if p.startswith('simpleit'):
         if set(artifacts) not in ({'build_receipt'}, {'source_build_receipt'}):raise ValueError('exact Simple-IT build receipt required')
         key=next(iter(artifacts))
         return base+['--variant',p,'--'+key.replace('_','-'),artifacts[key],'--output',out,'--case',case,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d)]
-    integrated = p in ('autobahn','autobahn-blips') and set(artifacts)=={'source_build_receipt'}
+    integrated = p in ('autobahn','autobahn-blips','mysticeti-c') and set(artifacts)=={'source_build_receipt'}
     if artifacts and not integrated:
         raise ValueError('native runner verifies its pinned cache build provenance; no artifact overrides')
     if p=='autobahn-blips' and not integrated:
@@ -194,17 +238,24 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         args+=['--source-build-receipt',artifacts['source_build_receipt']]
         if p=='autobahn-blips': args+=['--disruption-artifact']
     if p in ('autobahn','autobahn-blips'):args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms'])]
-    else:args+=['--ingress-batch-ms','5']
+    else:
+        args+=['--ingress-batch-ms','5']
+        if e['native_block_fetch']['enable_synchronizer']:
+            args+=['--native-synchronizer-setting','true']
     if case=='pause-first-leader':
         if not integrated: raise ValueError('finite native leader mapping requires an in-tree Autobahn build receipt')
         pause=e['leader_pause']
         args+=['--pause-replica',str(pause['id']),'--pause-after',str(pause['after_ms']/1000),
                '--pause-seconds',str(pause['duration_ms']/1000)]
-    elif case=='silent-first-leader' and integrated:
+    elif case=='silent-first-leader' and integrated and p in ('autobahn','autobahn-blips'):
         args+=['--silent-first-leader']
     elif case=='silent-first-leader':
         raise ValueError(p+' currently exposes a timed process pause, not an authenticated first-leader startup gate')
-    elif case=='missing-data':
-        args+=['--faulty-replica','0','--omit-replica','0','--omission-after','0','--omission-seconds',str(seconds)]
+    elif case in ('missing-data','finite-missing-data'):
+        after, duration = '0', str(seconds)
+        if case=='finite-missing-data':
+            omission = e['data_omission']
+            after, duration = str(omission['after_ms']/1000), str(omission['duration_ms']/1000)
+        args+=['--faulty-replica','0','--omit-replica','0','--omission-after',after,'--omission-seconds',duration]
         for i in range(2,n):args+=['--publish-to-replica',str(i)]
     return args

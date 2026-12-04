@@ -5,7 +5,9 @@
     "simpleit-mempool",
     "simpleit-dispersed",
     "autobahn",
-    "autobahn-blips"
+    "autobahn-blips",
+    "mysticeti-c",
+    "commit-moonshot"
   ],
   "committees": [
     4
@@ -41,7 +43,8 @@
   "fault_cases": [
     "missing-data",
     "silent-first-leader",
-    "pause-first-leader"
+    "pause-first-leader",
+    "finite-missing-data"
   ],
   "specification": {
     "manifest": "provenance/spec-2026-10-19.json",
@@ -61,6 +64,17 @@
         "after_ms": 750,
         "duration_ms": 750
       }
+    },
+    "mysticeti-c": {
+      "data_omission": {
+        "after_ms": 1000,
+        "duration_ms": 1000
+      },
+      "enable_synchronizer": false
+    },
+    "commit-moonshot": {
+      "max_block_txs": 128,
+      "view_timeout_multiplier": 3
     }
   }
 }

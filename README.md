@@ -23,6 +23,8 @@ tests and the recommended framework for formal evaluation.
 
 ## Shared workspace
 
+The opt-in counterpart packages under `src/` use the shared node CLI and a single local campaign configuration. Simple-IT and Autobahn each retain two distinct author revisions. Mysticeti-C uses the paper branch. Commit Moonshot is a paper-derived Rust implementation. See the [local build and run guide](benchmark/COUNTERPART_NODE.md) and [verified outputs and recovery cases](benchmarks/results/counterparts-local-2026-12-04/README.md).
+
 The [code structure and consensus interface diagrams](output/pdf/delugi-code-structure-2026-10-22.pdf)
 map the current Delugi/Raptr implementation and distinguish CLI parameters,
 node configuration, fixed limits and work needed for cloud evaluation.
