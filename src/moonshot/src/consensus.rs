@@ -57,6 +57,129 @@ pub enum CommitProof {
     },
 }
 
+/// Externally-tagged native binary mirror of `CommitProof` for canonical `bincode` encoding/decoding
+/// (`bincode` rejects `#[serde(tag = "proof_kind")]` because internally-tagged enums invoke `deserialize_any`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RawCommitProof {
+    Explicit {
+        commit_qc: CommitQC,
+    },
+    Chained {
+        parent_qc: PrepareQC,
+        child_block: Block,
+        child_qc: PrepareQC,
+    },
+    AncestorOfExplicit {
+        anchor_block_id: Digest,
+        anchor_block: Block,
+        anchor_chain: Vec<Block>,
+        commit_qc: CommitQC,
+    },
+    AncestorOfChained {
+        anchor_block_id: Digest,
+        anchor_block: Block,
+        anchor_chain: Vec<Block>,
+        parent_qc: PrepareQC,
+        child_block: Block,
+        child_qc: PrepareQC,
+    },
+}
+
+impl CommitProof {
+    pub fn to_raw(&self) -> RawCommitProof {
+        match self {
+            Self::Explicit { commit_qc } => RawCommitProof::Explicit {
+                commit_qc: commit_qc.clone(),
+            },
+            Self::Chained {
+                parent_qc,
+                child_block,
+                child_qc,
+            } => RawCommitProof::Chained {
+                parent_qc: parent_qc.clone(),
+                child_block: child_block.clone(),
+                child_qc: child_qc.clone(),
+            },
+            Self::AncestorOfExplicit {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                commit_qc,
+            } => RawCommitProof::AncestorOfExplicit {
+                anchor_block_id: *anchor_block_id,
+                anchor_block: anchor_block.clone(),
+                anchor_chain: anchor_chain.clone(),
+                commit_qc: commit_qc.clone(),
+            },
+            Self::AncestorOfChained {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                parent_qc,
+                child_block,
+                child_qc,
+            } => RawCommitProof::AncestorOfChained {
+                anchor_block_id: *anchor_block_id,
+                anchor_block: anchor_block.clone(),
+                anchor_chain: anchor_chain.clone(),
+                parent_qc: parent_qc.clone(),
+                child_block: child_block.clone(),
+                child_qc: child_qc.clone(),
+            },
+        }
+    }
+
+    pub fn from_raw(raw: RawCommitProof) -> Self {
+        match raw {
+            RawCommitProof::Explicit { commit_qc } => Self::Explicit { commit_qc },
+            RawCommitProof::Chained {
+                parent_qc,
+                child_block,
+                child_qc,
+            } => Self::Chained {
+                parent_qc,
+                child_block,
+                child_qc,
+            },
+            RawCommitProof::AncestorOfExplicit {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                commit_qc,
+            } => Self::AncestorOfExplicit {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                commit_qc,
+            },
+            RawCommitProof::AncestorOfChained {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                parent_qc,
+                child_block,
+                child_qc,
+            } => Self::AncestorOfChained {
+                anchor_block_id,
+                anchor_block,
+                anchor_chain,
+                parent_qc,
+                child_block,
+                child_qc,
+            },
+        }
+    }
+
+    pub fn encode_bincode(&self) -> Result<Vec<u8>, String> {
+        bincode::serialize(&self.to_raw()).map_err(|e| e.to_string())
+    }
+
+    pub fn decode_bincode(bytes: &[u8]) -> Result<Self, String> {
+        let raw: RawCommitProof = bincode::deserialize(bytes).map_err(|e| e.to_string())?;
+        Ok(Self::from_raw(raw))
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct StepOutcome {
     pub outbound: Vec<OutboundEnvelope>,

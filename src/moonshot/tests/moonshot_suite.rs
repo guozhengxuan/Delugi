@@ -4,22 +4,33 @@
 
 use core_api::ProtocolFactory;
 use delugi_moonshot::{
-    consensus::MoonshotEngine,
+    consensus::{CommitProof, MoonshotEngine},
     process::{
-        keygen, monotonic_us, run_in_memory_cluster, verify_workload_archive, ArchiveVerifyIndex,
-        ArmFile, IngressRow, MoonshotConfig, MoonshotNodeEntry,
+        keygen, monotonic_us, run, run_in_memory_cluster, verify_workload_archive,
+        verify_workload_ledger, ArchiveVerifyIndex, ArmFile, CommittedEvidenceRecord,
+        FinalReceiptBody, IngressRow, MoonshotConfig, MoonshotNodeEntry, OutputRow,
+        ProofClassCounts, RetainedEvidenceArchive, SignedFinalReceipt,
     },
+    provenance::MoonshotProvenance,
+    transport::{MoonshotChannel, MoonshotWireAuth},
     types::{
-        hex_encode, sha256, Block, CommitVote, Committee, NodeId, PrepareQC, PrepareVote,
-        Proposal, TimeoutCertificate, TimeoutMsg, ValidatorKeypair, VoteKind, WireMessage,
+        hex_decode_32, hex_encode, sha256, Block, CommitVote, Committee, NodeId, PrepareQC,
+        PrepareVote, Proposal, TimeoutCertificate, TimeoutMsg, ValidatorKeypair, VoteKind,
+        WireMessage,
     },
     MoonshotAliasFactory, MoonshotFactory,
 };
-use shared_network::TransportConfig;
+use shared_network::{Transport, TransportConfig, TransportSettings};
 use std::{
     fs,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 struct TempDirGuard(PathBuf);
@@ -464,4 +475,442 @@ fn negative_controls_reject_non_3f_plus_1_and_mixed_or_forged_certificates() {
         ],
     };
     assert!(dup_qc.verify(&committee, &genesis.id).is_err());
+}
+
+fn reserve_loopback_ports(count: usize) -> Vec<SocketAddr> {
+    let listeners: Vec<TcpListener> = (0..count)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port"))
+        .collect();
+    let addrs: Vec<SocketAddr> = listeners
+        .iter()
+        .map(|l| l.local_addr().expect("local_addr"))
+        .collect();
+    drop(listeners);
+    addrs
+}
+
+#[test]
+fn real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1() {
+    // 1. Direct 2-peer `shared_network::Transport` frame + ACK little-endian wire check.
+    let (committee4, kps4) = test_committee(4);
+    let comm_arc = Arc::new(committee4);
+    let addrs4 = reserve_loopback_ports(4);
+    let mut settings = TransportSettings::default();
+    settings.reconnect_delay = Duration::from_millis(10);
+    settings.connect_timeout = Duration::from_millis(250);
+    settings.io_timeout = Duration::from_millis(100);
+
+    let auth0 = MoonshotWireAuth::new(comm_arc.clone(), kps4[0].clone(), 1024 * 1024);
+    let auth1 = MoonshotWireAuth::new(comm_arc, kps4[1].clone(), 1024 * 1024);
+    let mut net0 = Transport::bind_at(0, auth0, addrs4.clone(), addrs4[0], settings.clone())
+        .expect("bind Transport 0");
+    let mut net1 =
+        Transport::bind_at(1, auth1, addrs4, addrs4[1], settings).expect("bind Transport 1");
+
+    let sample_payload = b"moonshot-real-tcp-frame-payload".to_vec();
+    net0.send_or_defer(1, MoonshotChannel::ConsensusControl, sample_payload.clone())
+        .expect("send_or_defer over real TCP");
+    let received = net1
+        .recv_timeout(Duration::from_secs(3))
+        .expect("receive authenticated frame over real TCP");
+    assert_eq!(received.from, 0);
+    assert_eq!(received.layer, MoonshotChannel::ConsensusControl);
+    assert_eq!(received.payload, sample_payload);
+
+    // Wait briefly for the signed little-endian ACK to retire on `net0`.
+    let ack_deadline = Instant::now() + Duration::from_secs(2);
+    let mut acked = false;
+    while Instant::now() < ack_deadline {
+        let snap = net0.snapshot();
+        let peer1 = &snap.peers[&1];
+        if peer1
+            .layers
+            .get(&MoonshotChannel::ConsensusControl)
+            .map_or(0, |l| l.acknowledged_frames)
+            >= 1
+            && peer1.ack_failures == 0
+        {
+            acked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(acked, "signed ACK with little-endian outer length must retire cleanly");
+    net0.shutdown();
+    net1.shutdown();
+
+    // 2. Full 4-replica `process::run` over real `shared_network::Transport` TCP for BOTH
+    //    `healthy` ([0,1,2,3]) and `silent-l1` ([1,2,3] with L(1)=0 absent from startup).
+    for (case_name, active_nodes) in [
+        ("tcp-healthy", vec![0u32, 1, 2, 3]),
+        ("tcp-silent-l1", vec![1u32, 2, 3]),
+    ] {
+        let tmp = TempDirGuard::new(case_name);
+        let kg = keygen(tmp.path(), 4).unwrap();
+        let pks: Vec<String> = serde_json::from_value(kg["public_keys"].clone()).unwrap();
+        let ports = reserve_loopback_ports(4);
+        let run_id = if case_name == "tcp-healthy" {
+            "cc".repeat(32)
+        } else {
+            "dd".repeat(32)
+        };
+
+        let mut nodes = Vec::with_capacity(4);
+        for i in 0..4u32 {
+            let ingress_path = tmp.path().join(format!("ingress-{i}.jsonl"));
+            let mut lines = String::new();
+            if active_nodes.contains(&i) {
+                for seq in 0..4u64 {
+                    let mut payload = b"DLG-TCP\0".to_vec();
+                    payload.extend_from_slice(&[0x33; 44]);
+                    payload.extend_from_slice(format!("{case_name}-{i}-{seq:02}").as_bytes());
+                    let rid = hex_encode(&sha256(&payload));
+                    let row = IngressRow {
+                        origin: i,
+                        sequence: seq,
+                        offset_us: seq * 15_000,
+                        request_id: rid,
+                        payload_hex: hex_encode(&payload),
+                    };
+                    lines.push_str(&serde_json::to_string(&row).unwrap());
+                    lines.push('\n');
+                }
+            }
+            fs::write(&ingress_path, lines.as_bytes()).unwrap();
+            let in_sha = hex_encode(&sha256(lines.as_bytes()));
+            nodes.push(MoonshotNodeEntry {
+                id: i,
+                address: ports[i as usize],
+                public_key: pks[i as usize].clone(),
+                key_path: tmp.path().join(format!("node-{i}.json")),
+                ingress_path,
+                ingress_sha256: in_sha,
+                observer_dir: tmp.path().join(format!("observer-{i}")),
+            });
+        }
+
+        let arm_path = tmp.path().join("arm.json");
+        let now = monotonic_us();
+        let arm = ArmFile {
+            run_id: run_id.clone(),
+            epoch_us: now + 60_000,
+            measurement_end_us: now + 560_000,
+            freeze_us: now + 950_000,
+        };
+        let arm_bytes = serde_json::to_vec_pretty(&arm).unwrap();
+        fs::write(&arm_path, &arm_bytes).unwrap();
+        let arm_sha = hex_encode(&sha256(&arm_bytes));
+
+        let cfg = MoonshotConfig {
+            schema: "commit-moonshot-local-v1".to_owned(),
+            protocol: "commit-moonshot".to_owned(),
+            run_id: run_id.clone(),
+            nodes,
+            active: active_nodes.clone(),
+            arm_path,
+            delta_ms: 45,
+            view_timeout_multiplier: 3,
+            max_block_txs: 16,
+            useful_bytes: 32,
+            duration_us: 500_000,
+            drain_us: 390_000,
+            total_rate: 100,
+            transport: TransportConfig::default(),
+            max_wire_bytes: 4 * 1024 * 1024,
+        };
+        let cfg_bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        let cfg_sha = hex_encode(&sha256(&cfg_bytes));
+
+        // Spawn real `process::run` TCP threads for every active validator (plus inactive 0 to emit empty receipt).
+        let mut handles = Vec::new();
+        for id in 0..4u32 {
+            let cb = cfg_bytes.clone();
+            handles.push(thread::spawn(move || run(&cb, id)));
+        }
+        for h in handles {
+            h.join().expect("TCP replica thread panicked").expect("TCP replica succeeded");
+        }
+
+        let archive = ArchiveVerifyIndex {
+            schema: "commit-moonshot-archive-v1".to_owned(),
+            run_id: run_id.clone(),
+            config_sha256: cfg_sha,
+            arm_sha256: arm_sha,
+            observers: vec![0, 1, 2, 3],
+        };
+        let archive_path = tmp.path().join("archive.json");
+        fs::write(&archive_path, serde_json::to_vec_pretty(&archive).unwrap()).unwrap();
+
+        let summary =
+            verify_workload_archive(&cfg_bytes, &archive_path).expect("real TCP archive verifies");
+        let expected_reqs = (active_nodes.len() * 4) as u64;
+        for &aid in &active_nodes {
+            let obs = &summary["observers"][aid.to_string()];
+            assert!(
+                obs["blocks"].as_u64().unwrap() > 0,
+                "{case_name}: active node {aid} committed 0 blocks over TCP"
+            );
+            assert!(
+                obs["unique_requests"].as_u64().unwrap() >= expected_reqs,
+                "{case_name}: active node {aid} committed {} < {expected_reqs} requests over TCP",
+                obs["unique_requests"]
+            );
+            if case_name == "tcp-silent-l1" {
+                assert!(
+                    !obs["timeout_certificates"].as_array().unwrap().is_empty(),
+                    "tcp-silent-l1 must record view-1 TimeoutCertificate on node {aid}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered_proofs() {
+    let tmp = TempDirGuard::new("unrelated-qcs");
+    let kg = keygen(tmp.path(), 4).unwrap();
+    let pks_hex: Vec<String> = serde_json::from_value(kg["public_keys"].clone()).unwrap();
+    let mut kps = Vec::with_capacity(4);
+    for i in 0..4u32 {
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(tmp.path().join(format!("node-{i}.json"))).unwrap())
+                .unwrap();
+        let seed = hex_decode_32(doc["secret_key"].as_str().unwrap()).unwrap();
+        kps.push(ValidatorKeypair::from_seed(i, seed).unwrap());
+    }
+
+    let run_id = "ee".repeat(32);
+    let mut nodes = Vec::with_capacity(4);
+    for i in 0..4u32 {
+        let ingress_path = tmp.path().join(format!("ingress-{i}.jsonl"));
+        fs::write(&ingress_path, b"").unwrap();
+        nodes.push(MoonshotNodeEntry {
+            id: i,
+            address: format!("127.0.0.1:{}", 23000 + i).parse().unwrap(),
+            public_key: pks_hex[i as usize].clone(),
+            key_path: tmp.path().join(format!("node-{i}.json")),
+            ingress_path,
+            ingress_sha256: hex_encode(&sha256(b"")),
+            observer_dir: tmp.path().join(format!("observer-{i}")),
+        });
+    }
+    let arm_path = tmp.path().join("arm.json");
+    let arm = ArmFile {
+        run_id: run_id.clone(),
+        epoch_us: 100,
+        measurement_end_us: 200,
+        freeze_us: 300,
+    };
+    let arm_bytes = serde_json::to_vec_pretty(&arm).unwrap();
+    fs::write(&arm_path, &arm_bytes).unwrap();
+    let arm_sha = hex_encode(&sha256(&arm_bytes));
+
+    let cfg = MoonshotConfig {
+        schema: "commit-moonshot-local-v1".to_owned(),
+        protocol: "commit-moonshot".to_owned(),
+        run_id: run_id.clone(),
+        nodes,
+        active: vec![0, 1, 2, 3],
+        arm_path,
+        delta_ms: 50,
+        view_timeout_multiplier: 3,
+        max_block_txs: 16,
+        useful_bytes: 32,
+        duration_us: 100_000,
+        drain_us: 100_000,
+        total_rate: 10,
+        transport: TransportConfig::default(),
+        max_wire_bytes: 1024 * 1024,
+    };
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+    let cfg_sha = hex_encode(&sha256(&cfg_bytes));
+
+    let genesis = Block::genesis();
+    let tx1 = b"tx-parent-b1".to_vec();
+    let b1 = Block::new(1, 1, genesis.id, 0, vec![tx1.clone()]);
+    let qc1 = make_qc(VoteKind::Normal, 1, b1.id, &[0, 1, 2], &kps);
+
+    // Helper to write a fully signed observer-0 archive (`output.jsonl`, `evidence.json`, `final.json`)
+    // so only the semantic proof condition is under test.
+    let write_signed_observer0 = |committed_blocks: Vec<(Block, CommitProof)>| -> PathBuf {
+        let obs_dir = tmp.path().join("observer-0");
+        fs::create_dir_all(&obs_dir).unwrap();
+        let mut out_lines = Vec::new();
+        let mut ev_records = Vec::new();
+        let mut uniq = std::collections::HashSet::new();
+        for (ord, (blk, proof)) in committed_blocks.into_iter().enumerate() {
+            let rids: Vec<String> = blk
+                .transactions
+                .iter()
+                .map(|t| {
+                    let h = hex_encode(&sha256(t));
+                    uniq.insert(h.clone());
+                    h
+                })
+                .collect();
+            let row = OutputRow {
+                run_id: run_id.clone(),
+                ordinal: ord as u64,
+                view: blk.view,
+                block_id: hex_encode(&blk.id),
+                request_ids: rids,
+                observed_us: 150 + ord as u64,
+            };
+            out_lines.push(serde_json::to_string(&row).unwrap());
+            let raw_blk = bincode::serialize(&blk).unwrap();
+            let raw_prf = proof.encode_bincode().unwrap();
+            ev_records.push(CommittedEvidenceRecord {
+                ordinal: ord as u64,
+                block_id: hex_encode(&blk.id),
+                block: blk,
+                raw_block_bincode_hex: hex_encode(&raw_blk),
+                proof,
+                raw_proof_bincode_hex: hex_encode(&raw_prf),
+            });
+        }
+        let out_str = if out_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", out_lines.join("\n"))
+        };
+        let out_path = obs_dir.join("output.jsonl");
+        fs::write(&out_path, out_str.as_bytes()).unwrap();
+
+        let ev_doc = RetainedEvidenceArchive {
+            schema: "commit-moonshot-evidence-v1".to_owned(),
+            run_id: run_id.clone(),
+            observer: 0,
+            committee_public_keys: pks_hex.clone(),
+            genesis_id: hex_encode(&genesis.id),
+            committed_blocks: ev_records.clone(),
+            retained_prepare_qcs: Vec::new(),
+            retained_commit_qcs: Vec::new(),
+            retained_timeout_certificates: Vec::new(),
+        };
+        let ev_path = obs_dir.join("evidence.json");
+        let ev_bytes = serde_json::to_vec_pretty(&ev_doc).unwrap();
+        fs::write(&ev_path, &ev_bytes).unwrap();
+
+        let body = FinalReceiptBody {
+            schema: "commit-moonshot-final-v1".to_owned(),
+            provenance: MoonshotProvenance::default(),
+            run_id: run_id.clone(),
+            observer: 0,
+            active: true,
+            public_key: pks_hex[0].clone(),
+            config_sha256: cfg_sha.clone(),
+            arm_sha256: arm_sha.clone(),
+            output_sha256: hex_encode(&sha256(out_str.as_bytes())),
+            evidence_sha256: hex_encode(&sha256(&ev_bytes)),
+            blocks: ev_records.len() as u64,
+            unique_requests: uniq.len() as u64,
+            proof_counts: ProofClassCounts {
+                chained: ev_records.len() as u64,
+                ..Default::default()
+            },
+            timeout_certificates: Vec::new(),
+            finalized_us: 250,
+        };
+        let canonical = serde_json::to_vec(&body).unwrap();
+        let digest = sha256(&canonical);
+        let sig = kps[0].sign(&digest);
+        let signed = SignedFinalReceipt {
+            body,
+            body_sha256: hex_encode(&digest),
+            signature_hex: hex_encode(&sig.0),
+        };
+        let final_path = obs_dir.join("final.json");
+        fs::write(&final_path, serde_json::to_vec_pretty(&signed).unwrap()).unwrap();
+        final_path
+    };
+
+    let archive_path = tmp.path().join("archive.json");
+    let archive_idx = ArchiveVerifyIndex {
+        schema: "commit-moonshot-archive-v1".to_owned(),
+        run_id: run_id.clone(),
+        config_sha256: cfg_sha.clone(),
+        arm_sha256: arm_sha.clone(),
+        observers: vec![0],
+    };
+    fs::write(&archive_path, serde_json::to_vec_pretty(&archive_idx).unwrap()).unwrap();
+
+    // Positive sanity check first: valid B2 directly extending B1 at height 2 with valid QC2 passes!
+    let b2_valid_child = Block::new(2, 2, b1.id, 1, vec![b"tx-child".to_vec()]);
+    let qc2_valid_child = make_qc(VoteKind::Optimistic, 2, b2_valid_child.id, &[0, 2, 3], &kps);
+    let final_ok = write_signed_observer0(vec![(
+        b1.clone(),
+        CommitProof::Chained {
+            parent_qc: qc1.clone(),
+            child_block: b2_valid_child.clone(),
+            child_qc: qc2_valid_child.clone(),
+        },
+    )]);
+    verify_workload_ledger(&cfg_bytes, &final_ok).expect("genuine direct-child 2-QC proof passes");
+    verify_workload_archive(&cfg_bytes, &archive_path)
+        .expect("genuine direct-child 2-QC archive passes");
+
+    // Negative 1 (core reviewer case): Valid adjacent QCs (view 1 and view 2) for UNRELATED blocks!
+    // `b2_unrelated` is a completely valid view-2 block extending `genesis.id` (e.g. after view-1 TC),
+    // NOT `b1.id`, and `qc2_unrelated` has 3 genuine Ed25519 signatures at view 2!
+    let b2_unrelated = Block::new(2, 1, genesis.id, 1, vec![b"tx-unrelated".to_vec()]);
+    let qc2_unrelated = make_qc(VoteKind::Fallback, 2, b2_unrelated.id, &[1, 2, 3], &kps);
+    let final_unrelated = write_signed_observer0(vec![(
+        b1.clone(),
+        CommitProof::Chained {
+            parent_qc: qc1.clone(),
+            child_block: b2_unrelated.clone(),
+            child_qc: qc2_unrelated.clone(),
+        },
+    )]);
+    let err_ledger = verify_workload_ledger(&cfg_bytes, &final_unrelated)
+        .expect_err("unrelated adjacent QCs MUST be rejected by ledger verifier");
+    assert!(
+        err_ledger.contains("does not directly extend"),
+        "unexpected error: {err_ledger}"
+    );
+    let err_archive = verify_workload_archive(&cfg_bytes, &archive_path)
+        .expect_err("unrelated adjacent QCs MUST be rejected by archive verifier");
+    assert!(
+        err_archive.contains("does not directly extend"),
+        "unexpected error: {err_archive}"
+    );
+
+    // Negative 2: Forged child_block claiming `parent_id = b1.id` & `height = 2`, while keeping
+    // `id = b2_unrelated.id` so `qc2_unrelated` still matches `child_block.id`.
+    // Recomputed `child_block.compute_id()` catches the forgery!
+    let mut forged_child = b2_unrelated;
+    forged_child.parent_id = b1.id;
+    forged_child.height = 2;
+    let final_forged_id = write_signed_observer0(vec![(
+        b1.clone(),
+        CommitProof::Chained {
+            parent_qc: qc1.clone(),
+            child_block: forged_child,
+            child_qc: qc2_unrelated,
+        },
+    )]);
+    let err_forged = verify_workload_ledger(&cfg_bytes, &final_forged_id)
+        .expect_err("forged child_block body must fail recomputed ID check");
+    assert!(
+        err_forged.contains("canonical SHA-256 preimage"),
+        "unexpected error: {err_forged}"
+    );
+
+    // Negative 3: Validly hashed & quorum-certified child extending `b1.id`, but with wrong `height` (3 != 1 + 1)!
+    let b2_bad_height = Block::new(2, 3, b1.id, 1, vec![]);
+    let qc2_bad_height = make_qc(VoteKind::Normal, 2, b2_bad_height.id, &[0, 1, 2], &kps);
+    let final_bad_height = write_signed_observer0(vec![(
+        b1.clone(),
+        CommitProof::Chained {
+            parent_qc: qc1,
+            child_block: b2_bad_height,
+            child_qc: qc2_bad_height,
+        },
+    )]);
+    let err_height = verify_workload_ledger(&cfg_bytes, &final_bad_height)
+        .expect_err("non-height+1 child must fail verification");
+    assert!(
+        err_height.contains("height + 1"),
+        "unexpected error: {err_height}"
+    );
 }
