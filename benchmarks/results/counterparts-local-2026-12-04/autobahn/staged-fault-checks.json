@@ -1,0 +1,347 @@
+{
+  "negative_checks": [
+    {
+      "profile": "autobahn-blips",
+      "case": "truncated native commit evidence",
+      "rejected": true
+    },
+    {
+      "profile": "autobahn-blips",
+      "case": "bit-corrupted original QC signature in decodable retained native commit",
+      "rejected": true
+    },
+    {
+      "profile": "autobahn-blips",
+      "case": "wrong materialized application identity",
+      "rejected": true
+    },
+    {
+      "profile": "autobahn",
+      "case": "truncated native commit evidence",
+      "rejected": true
+    },
+    {
+      "profile": "autobahn",
+      "case": "bit-corrupted original QC signature in decodable retained native commit",
+      "rejected": true
+    },
+    {
+      "profile": "autobahn",
+      "case": "wrong materialized application identity",
+      "rejected": true
+    }
+  ],
+  "build_receipt_sha256s": {
+    "autobahn-blips": "fc9b4597b6bb3d4b64043906f43aacf31b5f00efb710791757f45c12129bae2a",
+    "autobahn": "ad92f18969e0f1fb126f154278a89ac4d2367be7eb8c32f9b1b67e74e2eda368"
+  },
+  "recovery": {
+    "autobahn-blips-pause": {
+      "profile": "autobahn-blips",
+      "paused_id": 1,
+      "start_us": 1602189,
+      "end_us": 2609275,
+      "replicas": [
+        {
+          "id": 0,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2626949,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2626949
+            }
+          ],
+          "postresume_slots": 584,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "0:25:f4d359bb8cf6229b4510e90deb511a59a40f8dee0f220917bca8684f46942819",
+            "admitted_us": 1666883,
+            "materialized_us": 2627326
+          }
+        },
+        {
+          "id": 1,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2645811,
+              "recorded_timeout_views": [
+                1,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 420,
+              "view": 1,
+              "phase": "fast",
+              "completed_us": 2611112
+            }
+          ],
+          "postresume_slots": 585,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "1:25:334080b83bba8e07c9151571b04249eb6a2f60c3ed85e508bb8a244fd1d2bac2",
+            "admitted_us": 1666858,
+            "materialized_us": 2663290
+          }
+        },
+        {
+          "id": 2,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2626585,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2626585
+            }
+          ],
+          "postresume_slots": 584,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "2:25:7077513ff81f5da56cdd4a2c403845ea66f8346121ccd45fbf1024bbe90435c0",
+            "admitted_us": 1666855,
+            "materialized_us": 2627701
+          }
+        },
+        {
+          "id": 3,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2627176,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 421,
+              "view": 2,
+              "phase": "slow",
+              "completed_us": 2627176
+            }
+          ],
+          "postresume_slots": 584,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "3:25:7d9ddc62752d1215c6ce57c473a69fa5476118ad795022d0cf49cef455a26780",
+            "admitted_us": 1666857,
+            "materialized_us": 2628323
+          }
+        }
+      ]
+    },
+    "autobahn-pause": {
+      "profile": "autobahn",
+      "paused_id": 1,
+      "start_us": 1610965,
+      "end_us": 2605860,
+      "replicas": [
+        {
+          "id": 0,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620475,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620475
+            }
+          ],
+          "postresume_slots": 541,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "0:25:f4d359bb8cf6229b4510e90deb511a59a40f8dee0f220917bca8684f46942819",
+            "admitted_us": 1666759,
+            "materialized_us": 2621022
+          }
+        },
+        {
+          "id": 1,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2631601,
+              "recorded_timeout_views": [
+                1,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 396,
+              "view": 1,
+              "phase": "fast",
+              "completed_us": 2606213
+            }
+          ],
+          "postresume_slots": 542,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "1:25:334080b83bba8e07c9151571b04249eb6a2f60c3ed85e508bb8a244fd1d2bac2",
+            "admitted_us": 1666821,
+            "materialized_us": 2648558
+          }
+        },
+        {
+          "id": 2,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620173,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620173
+            }
+          ],
+          "postresume_slots": 541,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "2:25:7077513ff81f5da56cdd4a2c403845ea66f8346121ccd45fbf1024bbe90435c0",
+            "admitted_us": 1666760,
+            "materialized_us": 2620630
+          }
+        },
+        {
+          "id": 3,
+          "first_view_change_without_paused_initial_leader": [],
+          "first_postresume_qc_for_timed_out_paused_leader_slot": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620006,
+              "recorded_timeout_views": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "signed_by_resumed_node": true
+            }
+          ],
+          "first_verified_slow_qc_during_pause_without_paused_signer": [],
+          "first_postresume_qc_with_paused_signer": [
+            {
+              "slot": 397,
+              "view": 4,
+              "phase": "fast",
+              "completed_us": 2620006
+            }
+          ],
+          "postresume_slots": 541,
+          "local_requests_admitted_during_pause": 15,
+          "pause_requests_delivered_after_resume": 15,
+          "example": {
+            "request_id": "3:25:7d9ddc62752d1215c6ce57c473a69fa5476118ad795022d0cf49cef455a26780",
+            "admitted_us": 1666817,
+            "materialized_us": 2620805
+          }
+        }
+      ]
+    }
+  },
+  "scope": "Retained staging cases. Observer joins with the signer and original committee. Times in microseconds since run epoch."
+}

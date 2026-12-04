@@ -20,3 +20,12 @@ done
 ```
 
 Run the commands from the integration worktree. The scripts require Python with PyNaCl and a readable local October corpus. `replay.py` supplies the separate native-byte decoder and the signed archive checker. Build receipts are separate historical artifacts. Use the source verifier on corresponding build inputs when installing the binaries. `gemini-summary.json` pins report and artifact hashes, gives per-profile counts, and identifies the checked missing-data cases.
+
+## Certified bundles
+
+A second replay using `results/local/dec4-certified/{simpleit-mempool,simpleit-dispersed}/build-receipt.json` reproduced all fields above, including the final native executable hashes. Only the build receipt hashes changed. Each new report sits beside the corresponding build receipt as `gemini-historical-acceptance.json`.
+
+| Profile | Certified build receipt SHA-256 | Certified historical replay SHA-256 |
+| --- | --- | --- |
+| simpleit-mempool | `d5a0309922fc15a6b57538bf710b99d79c63453caf4210546dc1275b0ef5bf48` | `4de231c47d94b968d490622982752ba3ee0e3258c1d9e2ba43def2e1de0c62e9` |
+| simpleit-dispersed | `e32a3265651d02e0f8a5c04d4a63c97eecfeabcb96df7c57d429e39a31052360` | `cd3b8f21edd172d6baa92c90b788aeb1f3192c75fcd67263e7c6a6a21e22c2c9` |

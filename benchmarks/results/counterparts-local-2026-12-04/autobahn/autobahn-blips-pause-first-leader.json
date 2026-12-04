@@ -1,0 +1,189 @@
+{
+  "profile": "autobahn-blips",
+  "paused_id": 1,
+  "start_us": 758127,
+  "end_us": 1506536,
+  "replicas": [
+    {
+      "id": 0,
+      "first_view_change_without_paused_initial_leader": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964295
+        }
+      ],
+      "first_postresume_qc_for_timed_out_paused_leader_slot": [
+        {
+          "slot": 313,
+          "view": 3,
+          "phase": "slow",
+          "completed_us": 1530543,
+          "recorded_timeout_views": [
+            1,
+            2,
+            3
+          ],
+          "signed_by_resumed_node": false
+        }
+      ],
+      "first_verified_slow_qc_during_pause_without_paused_signer": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964295
+        }
+      ],
+      "first_postresume_qc_with_paused_signer": [
+        {
+          "slot": 310,
+          "view": 3,
+          "phase": "fast",
+          "completed_us": 1522073
+        }
+      ],
+      "postresume_slots": 560,
+      "local_requests_admitted_during_pause": 19,
+      "pause_requests_delivered_after_resume": 16,
+      "example": {
+        "request_id": "0:22:4740cf99f00de600afbffdca484b022befc761b85c9ace0bfd10ed3aad481b19",
+        "admitted_us": 880152,
+        "materialized_us": 1531117
+      }
+    },
+    {
+      "id": 1,
+      "first_view_change_without_paused_initial_leader": [],
+      "first_postresume_qc_for_timed_out_paused_leader_slot": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 1531266,
+          "recorded_timeout_views": [
+            1,
+            2
+          ],
+          "signed_by_resumed_node": false
+        }
+      ],
+      "first_verified_slow_qc_during_pause_without_paused_signer": [],
+      "first_postresume_qc_with_paused_signer": [
+        {
+          "slot": 308,
+          "view": 1,
+          "phase": "fast",
+          "completed_us": 1506817
+        }
+      ],
+      "postresume_slots": 562,
+      "local_requests_admitted_during_pause": 19,
+      "pause_requests_delivered_after_resume": 19,
+      "example": {
+        "request_id": "1:19:b5c85bb6a62ad69f41d8893a6939990a6d35f0f39ddbd7a7d45774bf45b7dfb1",
+        "admitted_us": 770160,
+        "materialized_us": 1558964
+      }
+    },
+    {
+      "id": 2,
+      "first_view_change_without_paused_initial_leader": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964196
+        }
+      ],
+      "first_postresume_qc_for_timed_out_paused_leader_slot": [
+        {
+          "slot": 313,
+          "view": 3,
+          "phase": "slow",
+          "completed_us": 1532031,
+          "recorded_timeout_views": [
+            1,
+            2,
+            3
+          ],
+          "signed_by_resumed_node": false
+        }
+      ],
+      "first_verified_slow_qc_during_pause_without_paused_signer": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964196
+        }
+      ],
+      "first_postresume_qc_with_paused_signer": [
+        {
+          "slot": 310,
+          "view": 3,
+          "phase": "fast",
+          "completed_us": 1521949
+        }
+      ],
+      "postresume_slots": 560,
+      "local_requests_admitted_during_pause": 19,
+      "pause_requests_delivered_after_resume": 17,
+      "example": {
+        "request_id": "2:21:860fc0480a8ba384a2659b2ec7abcaead74d4aae3fb715109dc28eeae90b9fee",
+        "admitted_us": 860091,
+        "materialized_us": 1524140
+      }
+    },
+    {
+      "id": 3,
+      "first_view_change_without_paused_initial_leader": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964256
+        }
+      ],
+      "first_postresume_qc_for_timed_out_paused_leader_slot": [
+        {
+          "slot": 313,
+          "view": 3,
+          "phase": "slow",
+          "completed_us": 1531560,
+          "recorded_timeout_views": [
+            1,
+            2,
+            3
+          ],
+          "signed_by_resumed_node": false
+        }
+      ],
+      "first_verified_slow_qc_during_pause_without_paused_signer": [
+        {
+          "slot": 309,
+          "view": 2,
+          "phase": "slow",
+          "completed_us": 964256
+        }
+      ],
+      "first_postresume_qc_with_paused_signer": [
+        {
+          "slot": 310,
+          "view": 3,
+          "phase": "fast",
+          "completed_us": 1522105
+        }
+      ],
+      "postresume_slots": 560,
+      "local_requests_admitted_during_pause": 18,
+      "pause_requests_delivered_after_resume": 16,
+      "example": {
+        "request_id": "3:21:ca0d6decdb9f2e1f4b0834cde1e9d4eab8a17ec2c1ab4174a47cdb7a4e51a020",
+        "admitted_us": 870157,
+        "materialized_us": 1524509
+      }
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "comparison": "Selected and direct native CLI exited successfully with byte-identical stdout and stderr. Offline archive replay used the saved per-profile trial configurations.",
+  "manifest": "benchmarks/fixtures/counterparts/certified-four-manifest.json",
+  "manifest_sha256": "8a06047d156ed9d96df22076857bf40a2a86ca18ccb1a9a681b7317f50e15adf",
+  "profiles": {
+    "autobahn": {
+      "cli_sha256": "69350c7c05e3fb0ab002a4a5c780ee64bafa7b207082856d7aafb04b8c1bb4b4",
+      "help_stdout_sha256": "8fd87556b059782c01441d248c52dcfbcfb2c2fdf5c846f931e3d438f6de3fe5",
+      "keygen_authorities": 4,
+      "receipt_sha256": "9b23b4af1f79417979c490463c110ca952fc89f723bdca50ad69611c7c30ca61",
+      "signed_archive_replays": {
+        "healthy": {
+          "trial": "results/local/dec4-candidate-runs/autobahn-healthy/trial",
+          "verified_output_bytes": 2473,
+          "verified_output_sha256": "eee3056ed6f8eb55c9d7c4c04eac8dbb579435a42748a76f18511323a9659544"
+        },
+        "silent-first-leader": {
+          "trial": "results/local/dec4-candidate-runs/autobahn-silent-first-leader/trial",
+          "verified_output_bytes": 1729,
+          "verified_output_sha256": "82cf597e8d0bdad8bb01dc50298e13142efe58f0b15cc7c18f7b2e82560cf87e"
+        }
+      }
+    },
+    "autobahn-blips": {
+      "cli_sha256": "69350c7c05e3fb0ab002a4a5c780ee64bafa7b207082856d7aafb04b8c1bb4b4",
+      "help_stdout_sha256": "dc1785eba30c6882ae01c58c281503b851d62ce0dbf69d0dd58c4f641365aadb",
+      "keygen_authorities": 4,
+      "receipt_sha256": "32f65e916875c91a582f8e86cd3e665bf960b1c5a5a40ca26a1316dca116f98b",
+      "signed_archive_replays": {
+        "healthy": {
+          "trial": "results/local/dec4-candidate-runs/autobahn-blips-healthy/trial",
+          "verified_output_bytes": 2487,
+          "verified_output_sha256": "123b9115168fb388a385e63a9700d945ddb82e2ecbaf8bf3e3452d91c7664882"
+        },
+        "silent-first-leader": {
+          "trial": "results/local/dec4-candidate-runs/autobahn-blips-silent-first-leader/trial",
+          "verified_output_bytes": 1752,
+          "verified_output_sha256": "29b99b00bc685dc3c15744315c7bc7e84bb36562f6ef8c6556b69ff1d98e724b"
+        }
+      }
+    },
+    "simpleit-dispersed": {
+      "cli_sha256": "a73267b136ed00a12d33769125ffb37925792e40b5733dd69e156caead2abe4b",
+      "help_stdout_sha256": "759186795b77db5492cd4394dc4796917d9a5995e403b085b260c263a8ae6991",
+      "keygen_authorities": 4,
+      "receipt_sha256": "e32a3265651d02e0f8a5c04d4a63c97eecfeabcb96df7c57d429e39a31052360",
+      "signed_archive_replays": {
+        "healthy": {
+          "trial": "results/local/dec4-candidate-runs/simpleit-dispersed-healthy/trial",
+          "verified_output_bytes": 2853,
+          "verified_output_sha256": "41755fd9fae82df578261e494f48b39561c2313748e924f4a702de30cc4564bd"
+        },
+        "silent-first-leader": {
+          "trial": "results/local/dec4-candidate-runs/simpleit-dispersed-silent-first-leader/trial",
+          "verified_output_bytes": 2620,
+          "verified_output_sha256": "c44dd50ce5763a8fe15629d9c70638ee4759485473d95f899f6576e1947e10ef"
+        }
+      }
+    },
+    "simpleit-mempool": {
+      "cli_sha256": "a73267b136ed00a12d33769125ffb37925792e40b5733dd69e156caead2abe4b",
+      "help_stdout_sha256": "759186795b77db5492cd4394dc4796917d9a5995e403b085b260c263a8ae6991",
+      "keygen_authorities": 4,
+      "receipt_sha256": "d5a0309922fc15a6b57538bf710b99d79c63453caf4210546dc1275b0ef5bf48",
+      "signed_archive_replays": {
+        "healthy": {
+          "trial": "results/local/dec4-candidate-runs/simpleit-mempool-healthy/trial",
+          "verified_output_bytes": 2888,
+          "verified_output_sha256": "a7763686a7c91c94dbf2179963291d8568006e6518d3b762fcaf4c40291f2daf"
+        },
+        "silent-first-leader": {
+          "trial": "results/local/dec4-candidate-runs/simpleit-mempool-silent-first-leader/trial",
+          "verified_output_bytes": 2650,
+          "verified_output_sha256": "3c30f94ef01e063b841335c31c5810b75ed8a5bbf9a01eeaac3ebb1e21c77925"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,348 @@
+{
+  "autobahn-healthy": {
+    "native_pin": "6d77e0307e9dc09cc8def2c846a20523646ab4de",
+    "manifest_sha256": "a4434a1c9fdff490671b146a4d49c958f13b9172713c15df8af6ec4704a8173d",
+    "native_output_sha256": "eee3056ed6f8eb55c9d7c4c04eac8dbb579435a42748a76f18511323a9659544",
+    "correct": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 300,
+    "batch_prefix": 300,
+    "request_prefix": 300,
+    "first_slot_view": 1,
+    "first_slot_phase": "fast",
+    "per_replica": {
+      "0": {
+        "fast_slots": 930,
+        "slow_slots": 0,
+        "materialized_headers": 2743,
+        "transactions": 300,
+        "output_sha256": "7f52e308ccafe42393be18487ebb05229d552f0ce3de6f1105e613f30033fc7d"
+      },
+      "1": {
+        "fast_slots": 930,
+        "slow_slots": 0,
+        "materialized_headers": 2743,
+        "transactions": 300,
+        "output_sha256": "7f52e308ccafe42393be18487ebb05229d552f0ce3de6f1105e613f30033fc7d"
+      },
+      "2": {
+        "fast_slots": 930,
+        "slow_slots": 0,
+        "materialized_headers": 2743,
+        "transactions": 300,
+        "output_sha256": "7f52e308ccafe42393be18487ebb05229d552f0ce3de6f1105e613f30033fc7d"
+      },
+      "3": {
+        "fast_slots": 930,
+        "slow_slots": 0,
+        "materialized_headers": 2743,
+        "transactions": 300,
+        "output_sha256": "7f52e308ccafe42393be18487ebb05229d552f0ce3de6f1105e613f30033fc7d"
+      }
+    }
+  },
+  "autobahn-silent": {
+    "native_pin": "6d77e0307e9dc09cc8def2c846a20523646ab4de",
+    "manifest_sha256": "2f8d0c5575134730d7dc5ae033fc4648459d2902d560ebdb516ded9b1183d066",
+    "native_output_sha256": "82cf597e8d0bdad8bb01dc50298e13142efe58f0b15cc7c18f7b2e82560cf87e",
+    "correct": [
+      0,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 0,
+    "batch_prefix": 0,
+    "request_prefix": 0,
+    "first_slot_view": 12,
+    "first_slot_phase": "slow",
+    "per_replica": {
+      "0": {
+        "fast_slots": 0,
+        "slow_slots": 4,
+        "materialized_headers": 39,
+        "transactions": 0,
+        "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "2": {
+        "fast_slots": 0,
+        "slow_slots": 4,
+        "materialized_headers": 39,
+        "transactions": 0,
+        "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "3": {
+        "fast_slots": 0,
+        "slow_slots": 4,
+        "materialized_headers": 39,
+        "transactions": 0,
+        "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "stall": {
+      "0": {
+        "slot5_wakeups": [],
+        "native_enqueued": 100,
+        "worker_distinct_batch_digests": 300,
+        "worker_batch_set_sha256": "558a596c1fb20b122806725daad81f18fbd0d70a66a5556fb1cacf6a1f059ce0",
+        "headers_by_slot": {
+          "1": 27,
+          "2": 3,
+          "3": 5,
+          "4": 4
+        },
+        "ordered_batch_references": 0,
+        "payload_blocked_headers": 0,
+        "first_payload_digest_utc": "2026-12-04T08:04:28.748Z",
+        "last_header_commit_utc": "2026-12-04T08:04:27.973Z"
+      },
+      "2": {
+        "slot5_wakeups": [
+          1
+        ],
+        "native_enqueued": 100,
+        "worker_distinct_batch_digests": 300,
+        "worker_batch_set_sha256": "558a596c1fb20b122806725daad81f18fbd0d70a66a5556fb1cacf6a1f059ce0",
+        "headers_by_slot": {
+          "1": 27,
+          "2": 3,
+          "3": 5,
+          "4": 4
+        },
+        "ordered_batch_references": 0,
+        "payload_blocked_headers": 0,
+        "first_payload_digest_utc": "2026-12-04T08:04:28.754Z",
+        "last_header_commit_utc": "2026-12-04T08:04:27.974Z"
+      },
+      "3": {
+        "slot5_wakeups": [
+          1
+        ],
+        "native_enqueued": 100,
+        "worker_distinct_batch_digests": 300,
+        "worker_batch_set_sha256": "558a596c1fb20b122806725daad81f18fbd0d70a66a5556fb1cacf6a1f059ce0",
+        "headers_by_slot": {
+          "1": 27,
+          "2": 3,
+          "3": 5,
+          "4": 4
+        },
+        "ordered_batch_references": 0,
+        "payload_blocked_headers": 0,
+        "first_payload_digest_utc": "2026-12-04T08:04:28.765Z",
+        "last_header_commit_utc": "2026-12-04T08:04:27.974Z"
+      }
+    }
+  },
+  "autobahn-pause": {
+    "native_pin": "6d77e0307e9dc09cc8def2c846a20523646ab4de",
+    "manifest_sha256": "d8b051363288eda8195898752808066ff8c1085700ec799288f5a83afb9198b3",
+    "native_output_sha256": "5e50a2b4249ec5fd9484e3e71962aefbbea3aa6a383c9d06f3f7c2d9ded5b3d7",
+    "correct": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 300,
+    "batch_prefix": 282,
+    "request_prefix": 300,
+    "first_slot_view": 1,
+    "first_slot_phase": "fast",
+    "per_replica": {
+      "0": {
+        "fast_slots": 825,
+        "slow_slots": 4,
+        "materialized_headers": 2652,
+        "transactions": 300,
+        "output_sha256": "6c68040f0771415eeb39ee3fe17c6cde6a73e7acd75d6ec8bf691e629b709421"
+      },
+      "1": {
+        "fast_slots": 825,
+        "slow_slots": 4,
+        "materialized_headers": 2652,
+        "transactions": 300,
+        "output_sha256": "6c68040f0771415eeb39ee3fe17c6cde6a73e7acd75d6ec8bf691e629b709421"
+      },
+      "2": {
+        "fast_slots": 825,
+        "slow_slots": 4,
+        "materialized_headers": 2652,
+        "transactions": 300,
+        "output_sha256": "6c68040f0771415eeb39ee3fe17c6cde6a73e7acd75d6ec8bf691e629b709421"
+      },
+      "3": {
+        "fast_slots": 825,
+        "slow_slots": 4,
+        "materialized_headers": 2652,
+        "transactions": 300,
+        "output_sha256": "6c68040f0771415eeb39ee3fe17c6cde6a73e7acd75d6ec8bf691e629b709421"
+      }
+    },
+    "pause": {
+      "interval_us": [
+        760934,
+        1507769
+      ],
+      "during_admissions": 74,
+      "during_admissions_completed_everywhere_after_resume": 74,
+      "scheduled_after_resume": 149,
+      "later_arrivals_completed_everywhere": 149
+    }
+  },
+  "autobahn-blips-healthy": {
+    "native_pin": "9e8ab2f79ab1c4509620347bcd122c878981168d",
+    "manifest_sha256": "d1bdead294d82f05aa9b65930f87f298e39caccc3ab141cc52551d9042148958",
+    "native_output_sha256": "123b9115168fb388a385e63a9700d945ddb82e2ecbaf8bf3e3452d91c7664882",
+    "correct": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 300,
+    "batch_prefix": 300,
+    "request_prefix": 300,
+    "first_slot_view": 1,
+    "first_slot_phase": "fast",
+    "per_replica": {
+      "0": {
+        "fast_slots": 1001,
+        "slow_slots": 0,
+        "materialized_headers": 2746,
+        "transactions": 300,
+        "output_sha256": "c0ba5f851c5163e6e73dad7cf46d09bed3d75b96aaa3e3dce04b45fd579fecfd"
+      },
+      "1": {
+        "fast_slots": 1001,
+        "slow_slots": 0,
+        "materialized_headers": 2746,
+        "transactions": 300,
+        "output_sha256": "c0ba5f851c5163e6e73dad7cf46d09bed3d75b96aaa3e3dce04b45fd579fecfd"
+      },
+      "2": {
+        "fast_slots": 1001,
+        "slow_slots": 0,
+        "materialized_headers": 2746,
+        "transactions": 300,
+        "output_sha256": "c0ba5f851c5163e6e73dad7cf46d09bed3d75b96aaa3e3dce04b45fd579fecfd"
+      },
+      "3": {
+        "fast_slots": 1001,
+        "slow_slots": 0,
+        "materialized_headers": 2746,
+        "transactions": 300,
+        "output_sha256": "c0ba5f851c5163e6e73dad7cf46d09bed3d75b96aaa3e3dce04b45fd579fecfd"
+      }
+    }
+  },
+  "autobahn-blips-silent": {
+    "native_pin": "9e8ab2f79ab1c4509620347bcd122c878981168d",
+    "manifest_sha256": "a788ed25aef6286e33789bb90ceafa22e384c14be58ffa058ec1d9b293076dea",
+    "native_output_sha256": "29b99b00bc685dc3c15744315c7bc7e84bb36562f6ef8c6556b69ff1d98e724b",
+    "correct": [
+      0,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 300,
+    "batch_prefix": 300,
+    "request_prefix": 300,
+    "first_slot_view": 8,
+    "first_slot_phase": "slow",
+    "per_replica": {
+      "0": {
+        "fast_slots": 0,
+        "slow_slots": 36,
+        "materialized_headers": 1676,
+        "transactions": 300,
+        "output_sha256": "a93d0d4b21407c4e4b07c37767ac2ccaafc727b00311ec92acab4930840326a6"
+      },
+      "2": {
+        "fast_slots": 0,
+        "slow_slots": 35,
+        "materialized_headers": 1676,
+        "transactions": 300,
+        "output_sha256": "a93d0d4b21407c4e4b07c37767ac2ccaafc727b00311ec92acab4930840326a6"
+      },
+      "3": {
+        "fast_slots": 0,
+        "slow_slots": 35,
+        "materialized_headers": 1676,
+        "transactions": 300,
+        "output_sha256": "a93d0d4b21407c4e4b07c37767ac2ccaafc727b00311ec92acab4930840326a6"
+      }
+    }
+  },
+  "autobahn-blips-pause": {
+    "native_pin": "9e8ab2f79ab1c4509620347bcd122c878981168d",
+    "manifest_sha256": "45d1f3012363ac56666c7c54feab9e9e8e478ecc0f1618c2e21884d1ca8fbbef",
+    "native_output_sha256": "d1f74fa63732212a268959baa3d98d2f827d5be554e7a226698b54b8f706f05f",
+    "correct": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "planned": 300,
+    "admitted": 300,
+    "delivered_at_all_correct": 300,
+    "batch_prefix": 282,
+    "request_prefix": 300,
+    "first_slot_view": 1,
+    "first_slot_phase": "fast",
+    "per_replica": {
+      "0": {
+        "fast_slots": 866,
+        "slow_slots": 3,
+        "materialized_headers": 2645,
+        "transactions": 300,
+        "output_sha256": "dfc65e28cdba668b755d49ba021ebc76aa7de1e9197559a590fc95a1dcd3a5aa"
+      },
+      "1": {
+        "fast_slots": 866,
+        "slow_slots": 3,
+        "materialized_headers": 2645,
+        "transactions": 300,
+        "output_sha256": "dfc65e28cdba668b755d49ba021ebc76aa7de1e9197559a590fc95a1dcd3a5aa"
+      },
+      "2": {
+        "fast_slots": 866,
+        "slow_slots": 3,
+        "materialized_headers": 2642,
+        "transactions": 300,
+        "output_sha256": "dfc65e28cdba668b755d49ba021ebc76aa7de1e9197559a590fc95a1dcd3a5aa"
+      },
+      "3": {
+        "fast_slots": 866,
+        "slow_slots": 3,
+        "materialized_headers": 2645,
+        "transactions": 300,
+        "output_sha256": "dfc65e28cdba668b755d49ba021ebc76aa7de1e9197559a590fc95a1dcd3a5aa"
+      }
+    },
+    "pause": {
+      "interval_us": [
+        758127,
+        1506536
+      ],
+      "during_admissions": 75,
+      "during_admissions_completed_everywhere_after_resume": 68,
+      "scheduled_after_resume": 149,
+      "later_arrivals_completed_everywhere": 149
+    }
+  }
+}

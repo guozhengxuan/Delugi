@@ -1,0 +1,285 @@
+{
+  "native_reference_sha256": "5b0a4d400c2bf99b67d060b21f3871ea89935d2c0aa50571460e97c7e0640d5b",
+  "summary": {
+    "binary_sha256": "5b0a4d400c2bf99b67d060b21f3871ea89935d2c0aa50571460e97c7e0640d5b",
+    "native_roles": [
+      0,
+      2,
+      3
+    ],
+    "absent_replica": 1,
+    "wall_seconds": 5,
+    "workload": "control-only, no client",
+    "replicas": {
+      "0": {
+        "committed_slots": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "timeout_wakeups": [
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            4
+          ],
+          [
+            1,
+            5
+          ],
+          [
+            1,
+            6
+          ],
+          [
+            1,
+            7
+          ],
+          [
+            5,
+            1
+          ]
+        ],
+        "selected_lines": 87
+      },
+      "2": {
+        "committed_slots": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "timeout_wakeups": [
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            4
+          ],
+          [
+            1,
+            5
+          ],
+          [
+            1,
+            6
+          ],
+          [
+            1,
+            7
+          ]
+        ],
+        "selected_lines": 82
+      },
+      "3": {
+        "committed_slots": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "timeout_wakeups": [
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            4
+          ],
+          [
+            1,
+            5
+          ],
+          [
+            1,
+            6
+          ],
+          [
+            1,
+            7
+          ],
+          [
+            5,
+            1
+          ]
+        ],
+        "selected_lines": 87
+      }
+    }
+  },
+  "observations": [
+    {
+      "replica": 0,
+      "source_log_sha256": "99e79881989929486a52c7d0c6a85d266e2e9a9c7c0702dd763f65799834681d",
+      "selected": [
+        [
+          1087,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          1091,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          2073,
+          "[2026-12-04T08:11:04.035Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          2078,
+          "[2026-12-04T08:11:04.036Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          5775,
+          "[2026-12-04T08:11:05.011Z DEBUG primary::core] Try to commit slot 1"
+        ],
+        [
+          5776,
+          "[2026-12-04T08:11:05.011Z DEBUG primary::core] start timer for slot 2"
+        ],
+        [
+          6722,
+          "[2026-12-04T08:11:05.262Z WARN  primary::core] Timeout reached for slot 5, view 1"
+        ],
+        [
+          6726,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(+MtdmX0iSI84OgT1, None)"
+        ],
+        [
+          6739,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(cUFrgf7SEmp/82zm, None)"
+        ],
+        [
+          6747,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Try to commit slot 1"
+        ]
+      ]
+    },
+    {
+      "replica": 2,
+      "source_log_sha256": "afca4c4bb82e3088fe5b8fa5478eb497ca50075f07ea6f61f37e231d4f98cf23",
+      "selected": [
+        [
+          1041,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] Send req for Consensus message T4)"
+        ],
+        [
+          1043,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          1046,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          1998,
+          "[2026-12-04T08:11:04.035Z DEBUG primary::core] Send req for Consensus message T4)"
+        ],
+        [
+          2000,
+          "[2026-12-04T08:11:04.035Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          2003,
+          "[2026-12-04T08:11:04.035Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          2024,
+          "[2026-12-04T08:11:04.036Z DEBUG primary::core] Send req for Consensus message T4)"
+        ],
+        [
+          5631,
+          "[2026-12-04T08:11:05.011Z DEBUG primary::core] Try to commit slot 1"
+        ],
+        [
+          6552,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(cUFrgf7SEmp/82zm, None)"
+        ],
+        [
+          6554,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(+MtdmX0iSI84OgT1, None)"
+        ],
+        [
+          6562,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Try to commit slot 1"
+        ]
+      ]
+    },
+    {
+      "replica": 3,
+      "source_log_sha256": "de52e414640b6eff82cbc000194b43c1c5576c206a1afca25fcbdcbc1c6db03e",
+      "selected": [
+        [
+          1029,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          1033,
+          "[2026-12-04T08:11:03.783Z DEBUG primary::core] processing prepare in slot 4"
+        ],
+        [
+          1983,
+          "[2026-12-04T08:11:04.036Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          1988,
+          "[2026-12-04T08:11:04.036Z DEBUG primary::core] processing confirm in slot 4"
+        ],
+        [
+          5507,
+          "[2026-12-04T08:11:05.011Z DEBUG primary::core] Try to commit slot 1"
+        ],
+        [
+          5508,
+          "[2026-12-04T08:11:05.011Z DEBUG primary::core] start timer for slot 2"
+        ],
+        [
+          6415,
+          "[2026-12-04T08:11:05.262Z WARN  primary::core] Timeout reached for slot 5, view 1"
+        ],
+        [
+          6419,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(cUFrgf7SEmp/82zm, None)"
+        ],
+        [
+          6422,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Processing timeout TV(+MtdmX0iSI84OgT1, None)"
+        ],
+        [
+          6435,
+          "[2026-12-04T08:11:05.262Z DEBUG primary::core] Try to commit slot 1"
+        ]
+      ]
+    }
+  ]
+}

@@ -37,3 +37,24 @@ python3 -B tests/counterpart_node_installed.py --manifest "$DELUGI_COUNTERPART_M
       results/local/autobahn-healthy/trial/typed-archive.json \
   --output results/local/counterpart-selector-check.json
 ```
+
+The local four-profile example is [certified-four-manifest.json](../benchmarks/fixtures/counterparts/certified-four-manifest.json). It binds the two Simple-IT and two Autobahn profiles to the December 4 certified builds. Its receipt paths assume those builds reside under `results/local/dec4-certified/` in this worktree. Generate a fresh manifest with the first command for another set of build receipts.
+
+## Run one local campaign
+
+Set the protocol list, committee sizes, aggregate input rates, useful transaction bytes, measurement and drain windows, native delay bound, and per-protocol options in `benchmarks/configs/counterparts-local.example.json`. Each cell uses a fresh store and its own local processes. The controller checks all selected receipts and settings before launching the first cell. Use the benchmark Python environment with the dependencies required by the selected runners.
+
+```sh
+python3 -B scripts/run_counterpart_matrix.py \
+  --config benchmarks/configs/counterparts-local.example.json \
+  --manifest "$DELUGI_COUNTERPART_MANIFEST" \
+  --output results/local/counterpart-matrix-1 \
+  --case healthy --case silent-first-leader \
+  --extra-case autobahn pause-first-leader \
+  --extra-case autobahn-blips pause-first-leader \
+  --unshaped-loopback
+```
+
+A repeated `--case` applies to every profile. An `--extra-case PROFILE CASE` adds one cell for a named profile. Each output directory includes the requested and effective configuration in `resolved.json`, the executed command, a controller log and the native trial manifest. The top-level `index.json` records controller completion. Read each trial’s verified output counts and prefix agreement to determine what the replicas delivered. A validator can survive an observation window with zero delivered transactions.
+
+The loopback override uses zero injected one-way delay and uncapped egress. It clears inherited delay-helper settings from the child process. The request and its effective override are saved separately. The delay bound Δ still configures each native pacemaker according to its own mapping.

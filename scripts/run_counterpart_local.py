@@ -2,13 +2,14 @@
 """Run one local profile through the shared campaign adapter and save its effective controls."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 
 import campaign_adapters
 
 
-def run(config, profile, case, nodes, rate, receipt, output):
+def prepare(config, profile, case, nodes, rate, receipt, output):
     output = Path(output).resolve()
     artifact = Path(receipt).resolve(strict=True)
     resolved = campaign_adapters.resolve(config, profile, nodes, rate, case, local_ports=True)
@@ -16,14 +17,27 @@ def run(config, profile, case, nodes, rate, receipt, output):
     command = campaign_adapters.local_command(
         resolved, {'source_build_receipt': str(artifact)}, output/'trial',
         nodes=nodes, rate=rate, seconds=measurement['measure_s'], drain=measurement['drain_s'])
-    output.mkdir(parents=True, exist_ok=False)
     resolved['effective']['network'] = {
         'topology':'loopback', 'added_one_way_delay_ms':0, 'validator_egress_mbps':None,
         'source':'explicit unshaped local qualification override'}
     resolved['command'] = command
+    return resolved
+
+
+def execute(resolved, output):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    # The explicit loopback override applies to the child as well as the receipt.
+    env = dict(os.environ)
+    for key in ('DELUGI_SHAPER_CONTROL', 'DELUGI_SHAPER_TOKEN_FILE', 'DELUGI_NETWORK_DELAY_MS'):
+        env.pop(key, None)
     (output/'resolved.json').write_text(json.dumps(resolved,indent=2)+'\n')
     with (output/'controller.log').open('xb') as log:
-        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(resolved['command'], stdout=log, stderr=subprocess.STDOUT, check=True, env=env)
+
+
+def run(config, profile, case, nodes, rate, receipt, output):
+    execute(prepare(config, profile, case, nodes, rate, receipt, output), output)
 
 
 if __name__ == '__main__':
