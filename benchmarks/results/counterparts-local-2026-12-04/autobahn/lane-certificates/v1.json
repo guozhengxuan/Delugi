@@ -1,0 +1,58 @@
+{
+  "oracle_sha256": "8b63b790acf9affda99ef39e0e0b00ca1505c7c5b9f335d66cb567fa02bb774a",
+  "native_verifier_sha256": "aea502fd6b46144fd3150a99694b1744034fe083240571b87ab62481133ea7f3",
+  "schedules": {
+    "healthy": {
+      "exit": 1,
+      "error": "Error: incomplete lane ancestry or duplicate header",
+      "native_parent_admission": {
+        "exit": 1,
+        "error": "Error: slot 1 height 1: predecessor identity/height/digest mismatch",
+        "counts": ""
+      }
+    },
+    "blip": {
+      "exit": 1,
+      "error": "Error: incomplete lane ancestry or duplicate header",
+      "native_parent_admission": {
+        "exit": 1,
+        "error": "Error: slot 1 height 1: predecessor identity/height/digest mismatch",
+        "counts": ""
+      }
+    }
+  },
+  "public_signature_checks": {
+    "header_count": 8,
+    "voters_by_phase": {
+      "fast-prepare-slot-1": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "fast-prepare-slot-2": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "8fc810a198c1702c8d331a41494fe4f490423bb4b18a991c04a44ebb625cf2f2",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "slow-prepare": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ],
+      "slow-confirm": [
+        "44b446fa19ccb80a2e17a2abf60e1e2bfdf036e75f5617f3d6f30fcb4e194edd",
+        "8ab0721ebc01266a4a10f20419cbd1e5cb24b66e8c55677d7ca3850b7a5910aa",
+        "eb89dc182d93a9832d1ba4abf4ee88ea759263ae4d28306b019130e4ec692c01"
+      ]
+    }
+  },
+  "negative_controls": {
+    "NC-ABB-2 insufficient Prepare fast path": "Error: commit phase or QC digest mismatch",
+    "NC-ABB-3 damaged Confirm QC": "Error: invalid native QC: Invalid signature",
+    "NC-ABB-3 damaged header": "Error: invalid native header: Invalid signature",
+    "NC-ABB-1 public CLI out-of-range tag 5": "rejected before native exec",
+    "NC-ABB-1 public CLI out-of-range tag 255": "rejected before native exec"
+  }
+}

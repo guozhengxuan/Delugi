@@ -1,0 +1,5 @@
+# Commit Moonshot committee convention
+
+Page 3 of the published DSN paper prints the general quorum formula as ⌊n/2⌋ + f + 1. The immediately following sentence specializes the algorithms to n = 3f + 1 and a quorum of 2f + 1. For n = 4 and f = 1 the general expression gives 4, while the stated algorithm uses 3. The paper-derived local profile follows its explicit specialization. Four validators require three distinct matching votes. Ten validators would require seven.
+
+A 50-validator committee has no integer f with 3f + 1 = 50. With f = 16 the candidate operational convention q = n − f would give 34, while carrying over 2f + 1 would give 33 and permit an intersection of only 16 validators. The four-member qualification uses the paper’s threshold. A 50-member extension needs its own declared quorum rule and checks before inclusion in a comparison. [Published paper](https://doi.org/10.1109/DSN58291.2024.00052) · [Pinned paper identity and acceptance histories](../../fixtures/counterparts/commit-moonshot/README.md)

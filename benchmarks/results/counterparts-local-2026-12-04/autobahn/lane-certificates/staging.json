@@ -1,0 +1,452 @@
+{
+  "schema": 1,
+  "signed_slot_file_hash": "SHA-256 of concatenated little-endian u64 slot and SHA-256(raw bincode), numeric slot order",
+  "rows": [
+    {
+      "case": "autobahn-blips-healthy",
+      "replica": 0,
+      "profile": "autobahn-blips",
+      "committee_sha256": "1574c5472ce5a0260e4198b0621e7f914e950d9353b76fdcf30833609ef1c441",
+      "ordered_slot_files_sha256": "672a27d03380f8a8bbdf8a286a45fd86e40e618719608c0d61d75ef8899edad3",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3626
+        }
+      ],
+      "slots": 1129,
+      "genesis": 4,
+      "non_genesis": 3626,
+      "signed_votes": 7252,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-healthy",
+      "replica": 1,
+      "profile": "autobahn-blips",
+      "committee_sha256": "1574c5472ce5a0260e4198b0621e7f914e950d9353b76fdcf30833609ef1c441",
+      "ordered_slot_files_sha256": "53e58da61cac4921a7a51b5f595fa077b3b00429d7bc7f04a4166dca23ba972b",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3626
+        }
+      ],
+      "slots": 1129,
+      "genesis": 4,
+      "non_genesis": 3626,
+      "signed_votes": 7252,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-healthy",
+      "replica": 2,
+      "profile": "autobahn-blips",
+      "committee_sha256": "1574c5472ce5a0260e4198b0621e7f914e950d9353b76fdcf30833609ef1c441",
+      "ordered_slot_files_sha256": "abc970fd5e0518b1bfce597134ff7f437fa58e5f562cd26234f0d1086021210e",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3626
+        }
+      ],
+      "slots": 1129,
+      "genesis": 4,
+      "non_genesis": 3626,
+      "signed_votes": 7252,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-healthy",
+      "replica": 3,
+      "profile": "autobahn-blips",
+      "committee_sha256": "1574c5472ce5a0260e4198b0621e7f914e950d9353b76fdcf30833609ef1c441",
+      "ordered_slot_files_sha256": "e724881ef7bb856fe247db1fe9f6d6601ebabb1ecea6ef0d8837fde4f2efbdd1",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3626
+        }
+      ],
+      "slots": 1129,
+      "genesis": 4,
+      "non_genesis": 3626,
+      "signed_votes": 7252,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-pause",
+      "replica": 0,
+      "profile": "autobahn-blips",
+      "committee_sha256": "388a5330db744b52facacc94a49120e607a19aa8edcec5452733fd502d86cd64",
+      "ordered_slot_files_sha256": "86db886d37209ba82a1b21bb6aa0ba98d54db645ec541cb4086f9ed617c026c6",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3506
+        }
+      ],
+      "slots": 1004,
+      "genesis": 4,
+      "non_genesis": 3506,
+      "signed_votes": 7012,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-pause",
+      "replica": 1,
+      "profile": "autobahn-blips",
+      "committee_sha256": "388a5330db744b52facacc94a49120e607a19aa8edcec5452733fd502d86cd64",
+      "ordered_slot_files_sha256": "71681b3e34376fbf00a76bdc83e1ab5d5b8927835e64537ce485a6a97e0f2375",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3506
+        }
+      ],
+      "slots": 1004,
+      "genesis": 4,
+      "non_genesis": 3506,
+      "signed_votes": 7012,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-pause",
+      "replica": 2,
+      "profile": "autobahn-blips",
+      "committee_sha256": "388a5330db744b52facacc94a49120e607a19aa8edcec5452733fd502d86cd64",
+      "ordered_slot_files_sha256": "288c4e6282cb9fc6362fd76b140a3899863a1165c26bb520c365ae169d45bb17",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3506
+        }
+      ],
+      "slots": 1004,
+      "genesis": 4,
+      "non_genesis": 3506,
+      "signed_votes": 7012,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-pause",
+      "replica": 3,
+      "profile": "autobahn-blips",
+      "committee_sha256": "388a5330db744b52facacc94a49120e607a19aa8edcec5452733fd502d86cd64",
+      "ordered_slot_files_sha256": "5081f0f1df60253eb5020340341707549d15bae45d07c1236ef7cde9ac29ac6c",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3506
+        }
+      ],
+      "slots": 1004,
+      "genesis": 4,
+      "non_genesis": 3506,
+      "signed_votes": 7012,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-silent",
+      "replica": 0,
+      "profile": "autobahn-blips",
+      "committee_sha256": "d7a0e389b5850d68fd364fc4f5aa9761a2c8956967f80aebc9195bc9bcaaeb11",
+      "ordered_slot_files_sha256": "bebd2036897751eb576954c0defaf1493ad7687ae007de02d2de5fa703f698ec",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 1984
+        }
+      ],
+      "slots": 14,
+      "genesis": 3,
+      "non_genesis": 1984,
+      "signed_votes": 3968,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-silent",
+      "replica": 2,
+      "profile": "autobahn-blips",
+      "committee_sha256": "d7a0e389b5850d68fd364fc4f5aa9761a2c8956967f80aebc9195bc9bcaaeb11",
+      "ordered_slot_files_sha256": "7b24a3b1af29ddc13939a884f8d9e01823ff91e5352a29468d0ff6ffbca0e0c8",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 1984
+        }
+      ],
+      "slots": 14,
+      "genesis": 3,
+      "non_genesis": 1984,
+      "signed_votes": 3968,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-blips-silent",
+      "replica": 3,
+      "profile": "autobahn-blips",
+      "committee_sha256": "d7a0e389b5850d68fd364fc4f5aa9761a2c8956967f80aebc9195bc9bcaaeb11",
+      "ordered_slot_files_sha256": "2ae8cc09daf47e803daa79625f84427aeb7c7bc0d378a6df6b7a2b6d6915ee01",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 1984
+        }
+      ],
+      "slots": 14,
+      "genesis": 3,
+      "non_genesis": 1984,
+      "signed_votes": 3968,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-healthy",
+      "replica": 0,
+      "profile": "autobahn",
+      "committee_sha256": "e717e26817e22d8a13af986b5538d6ed7418c7023f2a871db5342ddf60f86e53",
+      "ordered_slot_files_sha256": "36ba95dacf384ec531cffc1dcdaeb723606f36450efdabb0ffaf979e0adf976b",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3577
+        }
+      ],
+      "slots": 1022,
+      "genesis": 4,
+      "non_genesis": 3577,
+      "signed_votes": 7154,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-healthy",
+      "replica": 1,
+      "profile": "autobahn",
+      "committee_sha256": "e717e26817e22d8a13af986b5538d6ed7418c7023f2a871db5342ddf60f86e53",
+      "ordered_slot_files_sha256": "deda1c2b941c690b03032cc9df012e1953dcb8aebd7dc04167c3c2484c76eb4a",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3577
+        }
+      ],
+      "slots": 1022,
+      "genesis": 4,
+      "non_genesis": 3577,
+      "signed_votes": 7154,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-healthy",
+      "replica": 2,
+      "profile": "autobahn",
+      "committee_sha256": "e717e26817e22d8a13af986b5538d6ed7418c7023f2a871db5342ddf60f86e53",
+      "ordered_slot_files_sha256": "db29e02164adc1007a9686b3cf7673a48eaf9bf6f3e8b8d0159aaa076754d641",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3577
+        }
+      ],
+      "slots": 1022,
+      "genesis": 4,
+      "non_genesis": 3577,
+      "signed_votes": 7154,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-healthy",
+      "replica": 3,
+      "profile": "autobahn",
+      "committee_sha256": "e717e26817e22d8a13af986b5538d6ed7418c7023f2a871db5342ddf60f86e53",
+      "ordered_slot_files_sha256": "9abd2f90f0463536a9dc5bf0e669a19012d37ff70558ebc6ef827f69981cbf37",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3577
+        }
+      ],
+      "slots": 1022,
+      "genesis": 4,
+      "non_genesis": 3577,
+      "signed_votes": 7154,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-pause",
+      "replica": 0,
+      "profile": "autobahn",
+      "committee_sha256": "e0f3ca72f246ca45ed772011ca524f6fc6a57c71181d64302269d4aaf14b46b6",
+      "ordered_slot_files_sha256": "ed8d4e6ef66d4c18e04484d5e85bb2eb79777eda690e2527655683de19a0aba0",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3481
+        }
+      ],
+      "slots": 937,
+      "genesis": 4,
+      "non_genesis": 3481,
+      "signed_votes": 6962,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-pause",
+      "replica": 1,
+      "profile": "autobahn",
+      "committee_sha256": "e0f3ca72f246ca45ed772011ca524f6fc6a57c71181d64302269d4aaf14b46b6",
+      "ordered_slot_files_sha256": "1ec8fbbf809eec2910604cf99ae7ac3ea8f36cb5477181aa47d833efb6de9f00",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3481
+        }
+      ],
+      "slots": 937,
+      "genesis": 4,
+      "non_genesis": 3481,
+      "signed_votes": 6962,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-pause",
+      "replica": 2,
+      "profile": "autobahn",
+      "committee_sha256": "e0f3ca72f246ca45ed772011ca524f6fc6a57c71181d64302269d4aaf14b46b6",
+      "ordered_slot_files_sha256": "451b4dc5ce21973d950a1ddbe5808b810d493922d3d901be540e21e74616bdaf",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3481
+        }
+      ],
+      "slots": 937,
+      "genesis": 4,
+      "non_genesis": 3481,
+      "signed_votes": 6962,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-pause",
+      "replica": 3,
+      "profile": "autobahn",
+      "committee_sha256": "e0f3ca72f246ca45ed772011ca524f6fc6a57c71181d64302269d4aaf14b46b6",
+      "ordered_slot_files_sha256": "641041b8a4b60496cc135b98329423e2b8baa28230db1a84e30c1a654b6202d7",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 3481
+        }
+      ],
+      "slots": 937,
+      "genesis": 4,
+      "non_genesis": 3481,
+      "signed_votes": 6962,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-silent",
+      "replica": 0,
+      "profile": "autobahn",
+      "committee_sha256": "82d25048b85179f672925170ad455364af83ad40708693ec889b22966d03c4ca",
+      "ordered_slot_files_sha256": "a7c23fd811b69ae7a0c1d4ccb4e0962670934bfe8b72ce5ec4f0be3a5f140359",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 72
+        }
+      ],
+      "slots": 4,
+      "genesis": 3,
+      "non_genesis": 72,
+      "signed_votes": 144,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-silent",
+      "replica": 2,
+      "profile": "autobahn",
+      "committee_sha256": "82d25048b85179f672925170ad455364af83ad40708693ec889b22966d03c4ca",
+      "ordered_slot_files_sha256": "251fd994154a2ab9b3ebe60d96ba326320605e263e89fa4eed69d2aa242d779d",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 72
+        }
+      ],
+      "slots": 4,
+      "genesis": 3,
+      "non_genesis": 72,
+      "signed_votes": 144,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    },
+    {
+      "case": "autobahn-silent",
+      "replica": 3,
+      "profile": "autobahn",
+      "committee_sha256": "82d25048b85179f672925170ad455364af83ad40708693ec889b22966d03c4ca",
+      "ordered_slot_files_sha256": "c6dbd5335835e68af3e40eaaabe5db894967cacea3094ede53764dbb2d5d5ce9",
+      "lane_certificate_histogram": [
+        {
+          "distinct_signers": 2,
+          "weight": 2,
+          "certificates": 72
+        }
+      ],
+      "slots": 4,
+      "genesis": 3,
+      "non_genesis": 72,
+      "signed_votes": 144,
+      "validity_threshold": 2,
+      "consensus_threshold": 3
+    }
+  ],
+  "counts": {
+    "slots": 16422,
+    "genesis": 82,
+    "non_genesis": 62928,
+    "signed_votes": 125856
+  }
+}
