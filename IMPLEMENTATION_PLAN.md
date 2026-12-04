@@ -336,7 +336,7 @@ was repeated. The larger matrix below is future work, outside this verification.
 
 | Setting | Planned main campaign |
 | --- | --- |
-| Main committees | Exactly 10 and 50; n=4 remains a qualification fixture |
+| Main committees | 10 and 50 for profiles qualified at those sizes. The paper-derived Commit Moonshot profile is eligible at 10. Its 50-validator evaluation is deferred. Four validators remain the local qualification fixture. |
 | Offered load | 1k, 4k, 8k, 16k, 32k, 64k total honest tx/s |
 | Duration | One 60-second measurement; zero offered warmup; at most 15-second drain |
 | Repetition | One; allowance of at most two additional points/reruns per curve, not automatically scheduled |
