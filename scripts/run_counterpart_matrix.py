@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run local source-built protocol profiles under one finite-workload configuration."""
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -33,13 +34,69 @@ def plan(config, manifest, output, cases, additional):
     return cells
 
 
-def run(config_path, manifest, output, cases, additional):
+def resume_after_reduction(initial, cells, output):
+    """Continue an interrupted matrix after offline verification of a retained Moonshot cell."""
+    index = output / 'index.json'
+    original = index.read_bytes()
+    record = json.loads(original)
+    if any(record.get(key) != initial[key] for key in ('schema', 'config_sha256', 'manifest_sha256', 'network')):
+        raise ValueError('continue with the original verified configuration and bundle manifest')
+    if list(record['trials']) != list(initial['trials']):
+        raise ValueError('selected cells differ from the saved matrix')
+    recovered = {}
+    for name, resolved in cells:
+        cell = output / name
+        status = record['trials'][name]
+        if status == 'pending':
+            if cell.exists():
+                raise ValueError(f'pending cell already has output: {name}')
+            continue
+        if json.loads((cell/'resolved.json').read_bytes()) != json.loads(json.dumps(resolved)):
+            raise ValueError(f'effective configuration changed for {name}')
+        trial = cell/'trial'
+        outcome = trial/'manifest.json'
+        native = json.loads(outcome.read_bytes())
+        expect_status = 'verified' if resolved['protocol'] == 'commit-moonshot' else 'completed'
+        if native.get('status') != expect_status:
+            raise ValueError(f'cell still needs verification: {name}')
+        if status == 'finished':
+            continue
+        if status != 'interrupted-or-failed' or resolved['protocol'] != 'commit-moonshot':
+            raise ValueError(f'unsupported continuation state for {name}')
+        original_failure = trial/'manifest.failed-before-offline-reduction.json'
+        previous = json.loads(original_failure.read_bytes())
+        if (previous.get('status') != 'failed' or previous.get('run_id') != native['run_id'] or
+                native.get('offline_reduction', {}).get('original_manifest_sha256') != digest(original_failure) or
+                native['archive_sha256'] != digest(trial/'public-archive-index.json') or
+                native['configuration_sha256'] != digest(trial/'public-config.json')):
+            raise ValueError(f'offline verification did not bind original run and failure for {name}')
+        recovered[name] = digest(outcome)
+    if not recovered:
+        raise ValueError('expected an interrupted cell with newly verified offline reduction')
+    backup = output/'index.before-continuation.json'
+    try:
+        with backup.open('xb') as saved:
+            saved.write(original)
+    except FileExistsError:
+        if backup.read_bytes() != original:
+            raise ValueError('a different historical matrix index is already retained') from None
+    record['continuation'] = {'original_index_sha256': hashlib.sha256(original).hexdigest(),
+                              'offline_verified_trial_manifests': recovered}
+    for name in recovered:
+        record['trials'][name] = 'finished'
+    return record
+
+
+def run(config_path, manifest, output, cases, additional, *, continue_verified=False):
     config_path, manifest = config_path.resolve(strict=True), manifest.resolve(strict=True)
     output = output.resolve()
     cells = plan(json.loads(config_path.read_bytes()), manifest, output, cases, additional)
-    output.mkdir(parents=True, exist_ok=False)
     record = {'schema': 1, 'config_sha256': digest(config_path), 'manifest_sha256': digest(manifest),
               'network': 'unshaped loopback', 'trials': {name: 'pending' for name, _ in cells}}
+    if continue_verified:
+        record = resume_after_reduction(record, cells, output)
+    else:
+        output.mkdir(parents=True, exist_ok=False)
     index = output / 'index.json'
 
     def save():
@@ -49,6 +106,8 @@ def run(config_path, manifest, output, cases, additional):
 
     save()
     for name, resolved in cells:
+        if record['trials'][name] == 'finished':
+            continue
         record['trials'][name] = 'running'
         save()
         try:
@@ -69,5 +128,8 @@ if __name__ == '__main__':
     parser.add_argument('--case', action='append', help='common case (default: healthy); repeatable')
     parser.add_argument('--extra-case', nargs=2, metavar=('PROFILE', 'CASE'), action='append', default=[])
     parser.add_argument('--unshaped-loopback', required=True, action='store_true')
+    parser.add_argument('--continue-after-verified-reduction', action='store_true',
+                        help='continue pending cells after offline verification of a retained Moonshot trial')
     args = parser.parse_args()
-    run(args.config, args.manifest, args.output, args.case or ['healthy'], args.extra_case)
+    run(args.config, args.manifest, args.output, args.case or ['healthy'], args.extra_case,
+        continue_verified=args.continue_after_verified_reduction)

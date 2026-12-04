@@ -37,6 +37,10 @@ def summarize(matrix):
                 'archive_sha256': m['archive_sha256'], 'native_verifier_stdout_sha256': m['verified_native_output_sha256'],
                 'separately_recorded_admission_time': False,
             }
+            if 'offline_reduction' in m:
+                recovery = m['offline_reduction']
+                trials[name]['original_failed_manifest_sha256'] = recovery['original_manifest_sha256']
+                trials[name]['offline_reducer_sha256'] = recovery['reducer_sha256']
             continue
         if profile.startswith('simpleit'):
             public = m['public_archive']

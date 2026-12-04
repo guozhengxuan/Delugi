@@ -234,5 +234,17 @@
         "native_authentication_result_sha256": "f53fb7537f76918cfbca793ff182fc7bf3a3b7f7748613210652d999e10c7df1"
       }
     }
+  },
+  "post_six_profile_source_check": {
+    "commit": "00f958e26c0543a61238a6501ce692ce6e54a60e",
+    "counterpart_manifests_present": {
+      "simple-it": true,
+      "moonshot": true,
+      "autobahn": true,
+      "mysticeti": true
+    },
+    "previously_verified_source_maps_still_match": true,
+    "lightweight_files": 65,
+    "native_source_files": 172
   }
 }

@@ -63,6 +63,35 @@ class Matrix(unittest.TestCase):
         index = json.loads((self.base / 'new/index.json').read_bytes())
         self.assertEqual(list(index['trials'].values()), ['interrupted-or-failed'] + ['pending']*(len(self.config['protocols'])-1))
 
+    def test_verified_offline_reduction_preserves_failure_and_pending_cell(self):
+        states = {'done': 'finished', 'moon': 'interrupted-or-failed', 'next': 'pending'}
+        record = {'schema': 1, 'config_sha256': 'a', 'manifest_sha256': 'b',
+                  'network': 'unshaped loopback', 'trials': states}
+        raw_index = json.dumps(record).encode()
+        (self.base/'index.json').write_bytes(raw_index)
+        cells = [(name, {'protocol': 'commit-moonshot'}) for name in states]
+        for name, config in cells[:2]:
+            trial = self.base/name/'trial'
+            trial.mkdir(parents=True)
+            (trial.parent/'resolved.json').write_text(json.dumps(config))
+            (trial/'manifest.json').write_text(json.dumps({'status':'verified'}))
+        trial = self.base/'moon/trial'
+        history = trial/'manifest.failed-before-offline-reduction.json'
+        history.write_text(json.dumps({'status':'failed','run_id':'one'}))
+        for filename in ('public-archive-index.json','public-config.json'):
+            (trial/filename).write_text('{}')
+        original = matrix.digest(history)
+        result = {'status':'verified', 'run_id':'one', 'offline_reduction':{'original_manifest_sha256': original},
+                  'archive_sha256':matrix.digest(trial/'public-archive-index.json'),
+                  'configuration_sha256':matrix.digest(trial/'public-config.json')}
+        (trial/'manifest.json').write_text(json.dumps(result))
+        resumed = matrix.resume_after_reduction(record, cells, self.base)
+        self.assertEqual(list(resumed['trials'].values()), ['finished','finished','pending'])
+        self.assertEqual((self.base/'index.before-continuation.json').read_bytes(),raw_index)
+        history.write_text(json.dumps({'status':'failed','run_id':'other'}))
+        with self.assertRaisesRegex(ValueError,'original run'):
+            matrix.resume_after_reduction(record,cells,self.base)
+
 
 if __name__ == '__main__':
     unittest.main()

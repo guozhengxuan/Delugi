@@ -1,0 +1,97 @@
+{
+  "manifest_sha256": "053b488c2068eb5c45b6e49b5fc7fbc1018e4ab2415953cb279afa08f0d47074",
+  "rust_replay_sha256": "84be371462a39ea01b978f78a6da20e2d562dd051ca2585e0f920df9a5cf78ae",
+  "independent_wal_readers": [
+    "scripts/baselines/mysticeti_wal.py",
+    "src/mysticeti/src/wal_replay.rs"
+  ],
+  "observer_wal_and_full_journal_checks": {
+    "0": {
+      "verified_native_blocks": 19832,
+      "committed_batches": 19824,
+      "materialized_transactions": 534,
+      "wal_boundary_bytes": 10376088,
+      "wal_prefix_sha256": "67f112ebfbe9b61d65f38179354a60cfeaf56629de9a3e7a947317f7011f5137",
+      "ordered_transactions_sha256": "ca90e3f512ae98e5a4367f902f0868a38ad82c90779b78f55f4d869362200109",
+      "authenticated_non_genesis_committed_blocks_by_author": {
+        "0": 4973,
+        "1": 4900,
+        "2": 4974,
+        "3": 4973
+      }
+    },
+    "1": {
+      "verified_native_blocks": 19599,
+      "committed_batches": 19589,
+      "materialized_transactions": 198,
+      "wal_boundary_bytes": 9926411,
+      "wal_prefix_sha256": "47cad464df8fb7e45796cae510fc36df320252b58f3e44752d322508795b97ed",
+      "ordered_transactions_sha256": "1f091d889f2e8d60283ff2e00671963805dd4d6d334b3ee4779c93581139e0ac",
+      "authenticated_non_genesis_committed_blocks_by_author": {
+        "0": 4896,
+        "1": 4897,
+        "2": 4897,
+        "3": 4895
+      }
+    },
+    "2": {
+      "verified_native_blocks": 19832,
+      "committed_batches": 19824,
+      "materialized_transactions": 534,
+      "wal_boundary_bytes": 10263288,
+      "wal_prefix_sha256": "c30e42b09e3e6ba071d83837d8ac2e3cf3023df314c46daec8196b72f7ce02f4",
+      "ordered_transactions_sha256": "ca90e3f512ae98e5a4367f902f0868a38ad82c90779b78f55f4d869362200109",
+      "authenticated_non_genesis_committed_blocks_by_author": {
+        "0": 4973,
+        "1": 4900,
+        "2": 4974,
+        "3": 4973
+      }
+    },
+    "3": {
+      "verified_native_blocks": 19832,
+      "committed_batches": 19824,
+      "materialized_transactions": 534,
+      "wal_boundary_bytes": 10263240,
+      "wal_prefix_sha256": "acdffe934687086afebab1cf704f2a47bd4e2e6070a3bbd579b98ade59e76a70",
+      "ordered_transactions_sha256": "ca90e3f512ae98e5a4367f902f0868a38ad82c90779b78f55f4d869362200109",
+      "authenticated_non_genesis_committed_blocks_by_author": {
+        "0": 4973,
+        "1": 4900,
+        "2": 4974,
+        "3": 4973
+      }
+    }
+  },
+  "native_manifest": "results/local/dec4-six-profile-matrix/mysticeti-c-finite-missing-data-n4-r100-1/trial/manifest.json",
+  "all_correct_terminal_completed": 99,
+  "scheduled_honest_requests": 300,
+  "omitted_publications": 19,
+  "omitted_bytes": 53459,
+  "actual_omission_schedule": {
+    "allowed_recipients": [
+      2,
+      3
+    ],
+    "attacker_rate": 100,
+    "attacker_useful_credit": 0,
+    "end_monotonic_ns": 705672665331000,
+    "faulty_source": 0,
+    "honest_offered_rate": 100,
+    "omit_repair": false,
+    "start_monotonic_ns": 705671665331000
+  },
+  "settings": {
+    "measurement_seconds": 3.0,
+    "drain_seconds": 2.0,
+    "configured_total_offered_tx_s": 100,
+    "native_enable_synchronizer": false,
+    "periodic_missing_block_fetch_enabled": true
+  },
+  "correct_authorities": [
+    1,
+    2,
+    3
+  ],
+  "attestation_scope": "Accounted and authenticated signed native blocks in each complete frozen committed journal. The benchmark observer emits WAL-bound journals; separately signed observer ledgers are verified in the four-key contract exercise."
+}

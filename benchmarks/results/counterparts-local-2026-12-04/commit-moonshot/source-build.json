@@ -1,0 +1,58 @@
+{
+  "implementation": "paper-derived Commit Moonshot, DSN 2024, Figures 3 and 4",
+  "integration_source": "00f958e26c0543a61238a6501ce692ce6e54a60e",
+  "gemini_source": "6b9603dd6d6840e2ddbf697bebad17235aaa723f",
+  "build_receipt": "results/local/dec4-moonshot-final-bundle/build-receipt.json",
+  "build_receipt_sha256": "6fa32984f675be7af1ac8404b2245099761ee28d9e9b4385cd8992e7fc326e38",
+  "source_files": 26,
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: aarch64-apple-darwin\nrelease: 1.92.0\nLLVM version: 21.1.3\n",
+  "command": [
+    "cargo",
+    "+stable",
+    "build",
+    "--release",
+    "--locked",
+    "--offline",
+    "--jobs",
+    "2",
+    "--target-dir",
+    "/var/folders/cr/f2ftvgdn6tvfjl_chskj42j00000gn/T/delugi-commit-moonshot-build-bkw105_s",
+    "-p",
+    "delugi-moonshot",
+    "--bin",
+    "moonshot-node",
+    "--bin",
+    "moonshot-replay"
+  ],
+  "artifacts": {
+    "node": {
+      "file": "commit-moonshot-native",
+      "sha256": "64a41ab522d4133b7635520dd522c825c6e57f8fb44d3756724cdc5a42638d8b",
+      "bytes": 1804400
+    },
+    "cli": {
+      "file": "moonshot-node",
+      "sha256": "64a41ab522d4133b7635520dd522c825c6e57f8fb44d3756724cdc5a42638d8b",
+      "bytes": 1804400
+    },
+    "replay": {
+      "file": "moonshot-replay",
+      "sha256": "10b2acff249fdabc4d6bc01b6e309c324af6dc90b92ba032c8d15084236629cb",
+      "bytes": 1164992
+    }
+  },
+  "native_suite": {
+    "command": "cargo +stable test --release --locked --offline --manifest-path src/moonshot/Cargo.toml -- --test-threads=1",
+    "configuration": "host with loopback TCP available",
+    "result": [
+      "test archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered_proofs ... ok",
+      "test dsn_figure_3_and_4_four_local_state_rule_probes_hold ... ok",
+      "test live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end ... ok",
+      "test missing_parent_block_triggers_fetch_repair_and_commits_in_order ... ok",
+      "test negative_controls_reject_non_3f_plus_1_and_mixed_or_forged_certificates ... ok",
+      "test real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1 ... ok"
+    ],
+    "log": "results/local/dec4-moonshot-native-unit/final.log",
+    "log_sha256": "7af7f0a9f1d127cbe29f4f9adf5a6ab21fef7191bdd6d70cee9bf672f4c2b781"
+  }
+}

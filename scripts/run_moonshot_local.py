@@ -3,12 +3,15 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
 import struct
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import time
 
 from baselines import raptr_artifacts
@@ -209,12 +212,15 @@ def check_native_proof_counts(directory, run_id, settings, verified):
     return witness
 
 
-def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified):
+def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified, *, sqlite_path=None):
     """Reduce materialization only after native signed replay has bound each output file."""
     active = settings["active"]
     if set(verified) != {str(i) for i in active}:
         raise ValueError("native replay returned an unexpected observer cohort")
-    with sqlite3.connect(directory / "qualified-output.sqlite") as db:
+    sqlite_path = Path(sqlite_path or (directory / "qualified-output.sqlite"))
+    with sqlite_path.open("xb"):
+        pass
+    with sqlite3.connect(sqlite_path) as db:
         db.executescript("""
             CREATE TABLE expected (id TEXT PRIMARY KEY, origin INTEGER, planned_us INTEGER);
             CREATE TABLE canonical (ordinal INTEGER PRIMARY KEY, digest TEXT);
@@ -235,34 +241,43 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified)
             ledger = directory / f"observer-{replica}" / "output.jsonl"
             if digest(ledger) != receipt["output_sha256"]:
                 raise ValueError("native verified output changed before reduction")
-            blocks, requests = 0, 0
+            blocks = requests = by_freeze_blocks = by_freeze_requests = 0
             last_observation = arm["epoch_us"]
             with ledger.open("rb") as stream:
                 for line in stream:
                     row = json.loads(line)
                     if row["ordinal"] != blocks or row["run_id"] != run_id:
                         raise ValueError("non-contiguous or cross-run block output")
-                    if row["observed_us"] < last_observation or row["observed_us"] > arm["freeze_us"]:
+                    if row["observed_us"] < last_observation:
                         raise ValueError("invalid signed materialization clock")
                     last_observation = row["observed_us"]
+                    within_freeze = last_observation <= arm["freeze_us"]
                     body = json.dumps([row["view"], row["block_id"], row["request_ids"]], separators=(",", ":")).encode()
                     block_digest = hashlib.sha256(body).hexdigest()
                     db.execute("INSERT OR IGNORE INTO canonical VALUES (?,?)", (blocks, block_digest))
                     if db.execute("SELECT digest FROM canonical WHERE ordinal=?", (blocks,)).fetchone()[0] != block_digest:
                         raise ValueError(f"observer {replica} disagrees on ordered block {blocks}")
                     blocks += 1
+                    by_freeze_blocks += int(within_freeze)
                     for rid in row["request_ids"]:
                         planned = db.execute("SELECT origin,planned_us FROM expected WHERE id=?", (rid,)).fetchone()
                         if planned is None or last_observation < planned[1]:
                             raise ValueError("unexpected or prematurely delivered workload request")
                         if db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (replica, rid)).rowcount:
                             requests += 1
-                            if planned[0] == replica:
+                            by_freeze_requests += int(within_freeze)
+                            if within_freeze and planned[0] == replica:
                                 db.execute("INSERT INTO local_latency VALUES (?,?,?)",
                                            (replica, last_observation - planned[1], int(last_observation < arm["measurement_end_us"])))
             if blocks != receipt["blocks"] or requests != receipt["unique_requests"]:
                 raise ValueError("native verifier counts disagree with signed output")
-            counts[str(replica)] = {"ordered_blocks": blocks, "first_seen_requests": requests}
+            counts[str(replica)] = {
+                "ordered_blocks": by_freeze_blocks, "first_seen_requests": by_freeze_requests,
+                "signed_ordered_blocks": blocks, "signed_first_seen_requests": requests,
+                "late_ordered_blocks": blocks - by_freeze_blocks,
+                "late_first_seen_requests": requests - by_freeze_requests,
+                "last_signed_observed_us": last_observation if blocks else None,
+            }
         count, mean, window = db.execute(
             "SELECT count(*),avg(sample_us),coalesce(sum(in_window),0) FROM local_latency"
         ).fetchone()
@@ -376,7 +391,120 @@ def run(receipt, directory, settings):
     return manifest
 
 
+def finalize(directory):
+    """Requalify an archived cutoff failure without starting any node or replacing evidence."""
+    directory = Path(directory).resolve(strict=True)
+    manifest_path = directory / "manifest.json"
+    original = manifest_path.read_bytes()
+    original_hash = hashlib.sha256(original).hexdigest()
+    record = json.loads(original)
+    if (record["status"], record.get("error")) != ("failed", "ValueError: invalid signed materialization clock"):
+        raise ValueError("offline reduction requires the archived clock-cutoff failure")
+
+    config_path = directory / "public-config.json"
+    arm_path = directory / "arm.json"
+    index_path = directory / "public-archive-index.json"
+    config = json.loads(config_path.read_bytes())
+    arm = json.loads(arm_path.read_bytes())
+    run_id = record["run_id"]
+    if arm != record["arm"] or arm["run_id"] != run_id or config["run_id"] != run_id:
+        raise ValueError("original config and arming do not identify the failed run")
+    if config["protocol"] != PROFILE or config["arm_path"] != str(arm_path):
+        raise ValueError("unexpected native campaign configuration")
+    if digest(config_path) != record["configuration_sha256"]:
+        raise ValueError("original public configuration changed")
+    settings = controls(
+        len(config["nodes"]), config["total_rate"], config["duration_us"] // 1000, config["drain_us"] // 1000,
+        config["useful_bytes"], config["delta_ms"], config["max_block_txs"], record["controls"]["case"],
+        config["view_timeout_multiplier"], config["transport"], config["max_wire_bytes"],
+    )
+    if (settings != record["controls"] or config["active"] != settings["active"]
+            or arm["epoch_us"] + config["duration_us"] != arm["measurement_end_us"]
+            or arm["measurement_end_us"] + config["drain_us"] != arm["freeze_us"]):
+        raise ValueError("original controls or deadline changed")
+    active = settings["active"]
+    if sorted(map(int, record["cleanup"])) != active or any(
+        node["status"] != "completed" or node["remaining"] for node in record["cleanup"].values()
+    ):
+        raise ValueError("prior node cleanup is incomplete")
+    archive = json.loads(index_path.read_bytes())
+    if archive != {"schema": "commit-moonshot-archive-v1", "run_id": run_id,
+                   "config_sha256": digest(config_path), "arm_sha256": digest(arm_path), "observers": active}:
+        raise ValueError("original archive index does not bind the active cohort, config and arm")
+
+    receipt = Path(record["source_build_receipt"]).resolve(strict=True)
+    artifacts, _ = verify_receipt(receipt, PROFILE)
+    if digest(receipt) != record["source_build_receipt_sha256"] or {
+        name: digest(path) for name, path in artifacts.items()
+    } != record["artifacts"]:
+        raise ValueError("original native receipt or executable bytes changed")
+
+    inputs = [config_path, index_path, arm_path, directory / "qualified-output.sqlite",
+              directory / "verified-native-archive.stdout", directory / "verified-native-archive.stderr"]
+    for i, (node, source) in enumerate(zip(config["nodes"], record["ingress"], strict=True)):
+        path = Path(source["path"]).resolve(strict=True)
+        if (source["origin"] != i or source["count"] != settings["allocation"]["counts"][i]
+                or node["id"] != i or node["ingress_path"] != str(path)
+                or node["ingress_sha256"] != source["sha256"] or digest(path) != source["sha256"]):
+            raise ValueError("original deterministic ingress differs from the campaign")
+        inputs.append(path)
+        if i in active:
+            observer = directory / f"observer-{i}"
+            if node["observer_dir"] != str(observer):
+                raise ValueError("original observer path differs from the campaign")
+            inputs.extend(observer / name for name in ("final.json", "evidence.json", "output.jsonl"))
+
+    inputs_before = {path.relative_to(directory).as_posix(): digest(path) for path in inputs}
+    output = Path(tempfile.mkdtemp(prefix="offline-reduction-", dir=directory))
+    verified = run_json_cli(
+        [str(artifacts["cli"]), "--protocol", PROFILE, "--config", str(config_path),
+         "--verify-workload-archive", str(index_path)], output, "verified-native-archive", 300,
+    )
+    stdout = output / "verified-native-archive.stdout"
+    stderr = output / "verified-native-archive.stderr"
+    if (verified["verified_observers"] != active or verified["run_id"] != run_id
+            or digest(stdout) != inputs_before["verified-native-archive.stdout"]
+            or digest(stderr) != inputs_before["verified-native-archive.stderr"]):
+        raise ValueError("offline native replay differs from the original verified transcript")
+    witnesses = check_native_proof_counts(directory, run_id, settings, verified["observers"])
+    database = output / "qualified-output.sqlite"
+    reduction = reduce_verified_ledgers(directory, run_id, settings, arm, record["ingress"],
+                                        verified["observers"], sqlite_path=database)
+    if not any(row["late_ordered_blocks"] for row in reduction["observers"].values()):
+        raise ValueError("archived run lacks the post-freeze output covered by this recovery")
+    if inputs_before != {path.relative_to(directory).as_posix(): digest(path) for path in inputs}:
+        raise ValueError("original inputs changed during offline reduction")
+    if manifest_path.read_bytes() != original:
+        raise ValueError("failed manifest changed during offline reduction")
+
+    preserved = directory / "manifest.failed-before-offline-reduction.json"
+    if preserved.exists():
+        if preserved.read_bytes() != original:
+            raise ValueError("existing archived failure belongs to another manifest")
+    else:
+        os.link(manifest_path, preserved)
+    reducer_sha = digest(Path(__file__))
+    record.pop("error")
+    record.update(status="verified", reduction=reduction, archive_sha256=digest(index_path),
+                  verified_native_output_sha256=digest(stdout), view_one_timeout_observers=witnesses,
+                  offline_reduction={
+                      "original_manifest": preserved.name, "original_manifest_sha256": original_hash,
+                      "original_partial_sqlite_sha256": inputs_before["qualified-output.sqlite"],
+                      "inputs_sha256": inputs_before, "reducer_sha256": reducer_sha,
+                      "sqlite": str(database.relative_to(directory)), "sqlite_sha256": digest(database),
+                      "verifier_stdout": str(stdout.relative_to(directory)), "verifier_stdout_sha256": digest(stdout),
+                      "verifier_stderr": str(stderr.relative_to(directory)), "verifier_stderr_sha256": digest(stderr),
+                  })
+    atomic_json(manifest_path, record)
+    return record
+
+
 def main():
+    if sys.argv[1:2] == ["finalize"]:
+        parser = argparse.ArgumentParser(description="Offline recovery of a completed signed trial with a post-freeze tail")
+        parser.add_argument("--trial", type=Path, required=True)
+        finalize(parser.parse_args(sys.argv[2:]).trial)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-build-receipt", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)

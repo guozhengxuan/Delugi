@@ -89,6 +89,44 @@ class MoonshotControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "timeout summaries disagree"):
                 check_native_proof_counts(root, run_id, settings, verified)
 
+    def test_signed_tail_checked_while_metrics_stop_at_freeze(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run_id = "ab" * 32
+            settings = controls(4, 2, 1000, 100, 3, 100, 32, "healthy")
+            ingress = write_ingress(root, run_id, settings)
+            arm = {"epoch_us": 100, "measurement_end_us": 1000100, "freeze_us": 1100100}
+            rows = []
+            for i, at in enumerate([arm["freeze_us"], arm["freeze_us"] + 100]):
+                rid = json.loads(Path(ingress[i]["path"]).read_bytes())["request_id"]
+                rows.append({"run_id": run_id, "ordinal": i, "view": i + 1, "block_id": str(i),
+                             "request_ids": [rid], "observed_us": at})
+            verified = {}
+            def write_observer(i, events):
+                path = root / f"observer-{i}" / "output.jsonl"
+                path.parent.mkdir(exist_ok=True)
+                content = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+                path.write_bytes(content)
+                verified[str(i)] = {"blocks": 2, "unique_requests": 2,
+                                    "output_sha256": hashlib.sha256(content).hexdigest()}
+            for replica in range(4):
+                write_observer(replica, rows)
+            result = reduce_verified_ledgers(root, run_id, settings, arm, ingress, verified)
+            self.assertEqual(result["origin_local_delivered"], 1)
+            self.assertEqual(result["missing_at_origins_by_freeze"], 1)
+            self.assertEqual(result["window_origin_local_delivered"], 0)
+            for observer in result["observers"].values():
+                self.assertEqual((observer["ordered_blocks"], observer["signed_ordered_blocks"],
+                                  observer["late_ordered_blocks"], observer["first_seen_requests"],
+                                  observer["late_first_seen_requests"]), (1, 2, 1, 1, 1))
+
+            write_observer(3, [rows[0], dict(rows[1], block_id="different")])
+            with self.assertRaisesRegex(ValueError, "disagrees on ordered block"):
+                reduce_verified_ledgers(root, run_id, settings, arm, ingress, verified, sqlite_path=root / "fork.sqlite")
+            write_observer(3, [rows[0], dict(rows[1], observed_us=arm["epoch_us"])])
+            with self.assertRaisesRegex(ValueError, "materialization clock"):
+                reduce_verified_ledgers(root, run_id, settings, arm, ingress, verified, sqlite_path=root / "clock.sqlite")
+
     def test_reject_archive_without_expected_replica_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaisesRegex(ValueError, "unexpected observer cohort"):
