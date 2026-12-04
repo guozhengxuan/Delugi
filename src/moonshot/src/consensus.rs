@@ -1,0 +1,1082 @@
+//! Pure deterministic Commit Moonshot consensus state machine (Doidge et al., DSN 2024, Figs. 3 & 4).
+//!
+//! Owns all view transitions, homogeneous prepare quorums (`opt-vote`, `vote`, `fb-vote`),
+//! continuous lock updates, Bracha `f+1` and `TC` timeout amplification, Direct & Indirect
+//! Pre-commit (`CommitVote`), Chained consecutive-view 2-QC commits, Alternative Direct
+//! `2f+1` `CommitVote` commits, missing-ancestor block buffering/repair, and idempotent
+//! ancestor-first block delivery.
+
+use crate::types::{
+    Block, CommitQC, CommitVote, Committee, Digest, NodeId, PrepareQC, PrepareVote, Proposal,
+    Sig64, TimeoutCertificate, TimeoutMsg, ValidatorKeypair, View, VoteKind, WireMessage,
+};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboundTarget {
+    Broadcast,
+    Peer(NodeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundEnvelope {
+    pub target: OutboundTarget,
+    pub message: WireMessage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedBlockEvent {
+    pub block: Block,
+    pub proof: CommitProof,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "proof_kind", rename_all = "snake_case")]
+pub enum CommitProof {
+    Explicit {
+        commit_qc: CommitQC,
+    },
+    Chained {
+        parent_qc: PrepareQC,
+        child_block: Block,
+        child_qc: PrepareQC,
+    },
+    AncestorOfExplicit {
+        anchor_block_id: Digest,
+        anchor_block: Block,
+        anchor_chain: Vec<Block>,
+        commit_qc: CommitQC,
+    },
+    AncestorOfChained {
+        anchor_block_id: Digest,
+        anchor_block: Block,
+        anchor_chain: Vec<Block>,
+        parent_qc: PrepareQC,
+        child_block: Block,
+        child_qc: PrepareQC,
+    },
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct StepOutcome {
+    pub outbound: Vec<OutboundEnvelope>,
+    pub committed: Vec<CommittedBlockEvent>,
+    pub reset_view_timer_for: Option<View>,
+}
+
+impl StepOutcome {
+    fn merge(&mut self, other: Self) {
+        self.outbound.extend(other.outbound);
+        self.committed.extend(other.committed);
+        if other.reset_view_timer_for.is_some() {
+            self.reset_view_timer_for = other.reset_view_timer_for;
+        }
+    }
+}
+
+pub struct MoonshotEngine {
+    pub id: NodeId,
+    pub committee: Committee,
+    keypair: ValidatorKeypair,
+    pub genesis: Block,
+    pub current_view: View,
+    pub timeout_view: View,
+    pub lock_qc: PrepareQC,
+    pub max_block_txs: usize,
+
+    pub blocks: HashMap<Digest, Block>,
+    children_index: HashMap<Digest, HashSet<Digest>>,
+    pending_txs: VecDeque<Vec<u8>>,
+    committed_tx_hashes: HashSet<Digest>,
+
+    /// Blocks proposed by `self` per `(view, parent_id)` so optimistic + normal proposals reuse the same block.
+    own_blocks_by_view_parent: HashMap<(View, Digest), Block>,
+    sent_opt_proposal_views: HashSet<View>,
+    sent_norm_or_fb_proposal_views: HashSet<View>,
+
+    /// Vote guards per view (Fig. 3 Rule 2).
+    voted_opt_in_view: HashMap<View, Digest>,
+    voted_non_opt_in_view: HashSet<View>,
+    sent_timeout_views: HashSet<View>,
+    multicasted_qcs: HashSet<(VoteKind, View, Digest)>,
+    unicasted_tcs: HashSet<View>,
+
+    /// Pre-commit tracking (Fig. 4 Rules 1 & 2): `(view, block_id)` pairs for which `self` sent `CommitVote`.
+    commit_voted: HashSet<(View, Digest)>,
+    commit_voted_blocks: HashSet<Digest>,
+
+    /// Vote & timeout aggregators.
+    prepare_votes: HashMap<(VoteKind, View, Digest), BTreeMap<NodeId, Sig64>>,
+    formed_prepare_qcs: HashMap<(VoteKind, View, Digest), PrepareQC>,
+    qcs_by_view_block: HashMap<(View, Digest), PrepareQC>,
+
+    commit_votes: HashMap<(View, Digest), BTreeMap<NodeId, Sig64>>,
+    formed_commit_qcs: HashMap<(View, Digest), CommitQC>,
+
+    timeouts_by_view: HashMap<View, BTreeMap<NodeId, TimeoutMsg>>,
+    formed_tcs: HashMap<View, TimeoutCertificate>,
+
+    /// Buffered future optimistic proposals (`view >= current_view`).
+    buffered_opt_proposals: HashMap<View, Proposal>,
+    /// Pending proposals/QCs waiting for missing ancestor blocks (`missing_block_id -> queued WireMessages`).
+    waiting_on_block: HashMap<Digest, Vec<(NodeId, WireMessage)>>,
+    requested_blocks: HashSet<Digest>,
+
+    /// Committed block set (`id`) to guarantee single-delivery idempotence across replays.
+    committed_blocks: HashSet<Digest>,
+    pending_commit_anchors: VecDeque<(Digest, CommitProof)>,
+}
+
+impl MoonshotEngine {
+    pub fn new(
+        id: NodeId,
+        committee: Committee,
+        keypair: ValidatorKeypair,
+        max_block_txs: usize,
+    ) -> Self {
+        assert_eq!(id, keypair.id);
+        let genesis = Block::genesis();
+        let genesis_id = genesis.id;
+        let genesis_qc = PrepareQC::genesis(genesis_id);
+        let mut blocks = HashMap::new();
+        blocks.insert(genesis_id, genesis.clone());
+        let mut committed_blocks = HashSet::new();
+        committed_blocks.insert(genesis_id);
+        let mut qcs_by_view_block = HashMap::new();
+        qcs_by_view_block.insert((0, genesis_id), genesis_qc.clone());
+
+        Self {
+            id,
+            committee,
+            keypair,
+            genesis,
+            current_view: 1,
+            timeout_view: 0,
+            lock_qc: genesis_qc,
+            max_block_txs: max_block_txs.max(1),
+            blocks,
+            children_index: HashMap::new(),
+            pending_txs: VecDeque::new(),
+            committed_tx_hashes: HashSet::new(),
+            own_blocks_by_view_parent: HashMap::new(),
+            sent_opt_proposal_views: HashSet::new(),
+            sent_norm_or_fb_proposal_views: HashSet::new(),
+            voted_opt_in_view: HashMap::new(),
+            voted_non_opt_in_view: HashSet::new(),
+            sent_timeout_views: HashSet::new(),
+            multicasted_qcs: HashSet::new(),
+            unicasted_tcs: HashSet::new(),
+            commit_voted: HashSet::new(),
+            commit_voted_blocks: HashSet::new(),
+            prepare_votes: HashMap::new(),
+            formed_prepare_qcs: HashMap::new(),
+            qcs_by_view_block,
+            commit_votes: HashMap::new(),
+            formed_commit_qcs: HashMap::new(),
+            timeouts_by_view: HashMap::new(),
+            formed_tcs: HashMap::new(),
+            buffered_opt_proposals: HashMap::new(),
+            waiting_on_block: HashMap::new(),
+            requested_blocks: HashSet::new(),
+            committed_blocks,
+            pending_commit_anchors: VecDeque::new(),
+        }
+    }
+
+    pub fn enqueue_transaction(&mut self, tx_bytes: Vec<u8>) {
+        let h = crate::types::sha256(&tx_bytes);
+        if !self.committed_tx_hashes.contains(&h) {
+            self.pending_txs.push_back(tx_bytes);
+        }
+    }
+
+    /// Supply an externally fixed payload for `(view, parent_id)` (used by deterministic fixture schedules).
+    pub fn preset_block_for_view_parent(
+        &mut self,
+        view: View,
+        parent_id: Digest,
+        transactions: Vec<Vec<u8>>,
+    ) -> Block {
+        let parent_height = self
+            .blocks
+            .get(&parent_id)
+            .map(|b| b.height)
+            .unwrap_or(0);
+        let blk = Block::new(view, parent_height + 1, parent_id, self.id, transactions);
+        self.store_block(blk.clone());
+        self.own_blocks_by_view_parent
+            .insert((view, parent_id), blk.clone());
+        blk
+    }
+
+    pub fn store_block(&mut self, block: Block) {
+        if block.view > 0 {
+            self.children_index
+                .entry(block.parent_id)
+                .or_default()
+                .insert(block.id);
+        }
+        self.blocks.insert(block.id, block);
+    }
+
+    pub fn has_complete_ancestry(&self, mut block_id: Digest) -> bool {
+        loop {
+            if block_id == self.genesis.id {
+                return true;
+            }
+            let Some(b) = self.blocks.get(&block_id) else {
+                return false;
+            };
+            block_id = b.parent_id;
+        }
+    }
+
+    pub fn first_missing_ancestor(&self, mut block_id: Digest) -> Option<Digest> {
+        loop {
+            if block_id == self.genesis.id {
+                return None;
+            }
+            let Some(b) = self.blocks.get(&block_id) else {
+                return Some(block_id);
+            };
+            block_id = b.parent_id;
+        }
+    }
+
+    /// Boot view 1: reset timer for view 1, and if `self == L(1) == 0`, send initial NormalProposal(1).
+    pub fn start_view_1(&mut self) -> StepOutcome {
+        let mut out = StepOutcome {
+            reset_view_timer_for: Some(1),
+            ..Default::default()
+        };
+        if self.id == self.committee.leader(1) && !self.sent_norm_or_fb_proposal_views.contains(&1)
+        {
+            self.sent_norm_or_fb_proposal_views.insert(1);
+            let g_qc = PrepareQC::genesis(self.genesis.id);
+            let blk = self.build_or_reuse_own_block(1, self.genesis.id);
+            let prop = Proposal::new_normal(1, blk, g_qc, &self.keypair);
+            let self_msg = WireMessage::Proposal(prop.clone());
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: self_msg.clone(),
+            });
+            let self_step = self.on_message(self.id, self_msg).unwrap_or_default();
+            out.merge(self_step);
+        }
+        out
+    }
+
+    /// If `self` is leader of `current_view == 1` and hasn't proposed yet (or if ingress arrived),
+    /// note: in LCO Moonshot, view 1 proposes immediately on start; if `pending_txs` is non-empty
+    /// before `start_view_1`, `build_or_reuse_own_block` packs up to `max_block_txs`.
+    fn build_or_reuse_own_block(&mut self, view: View, parent_id: Digest) -> Block {
+        if let Some(existing) = self.own_blocks_by_view_parent.get(&(view, parent_id)) {
+            return existing.clone();
+        }
+        let parent_height = self
+            .blocks
+            .get(&parent_id)
+            .expect("parent block must exist locally when building own block")
+            .height;
+        let mut txs = Vec::new();
+        while txs.len() < self.max_block_txs {
+            let Some(cand) = self.pending_txs.pop_front() else {
+                break;
+            };
+            let h = crate::types::sha256(&cand);
+            if !self.committed_tx_hashes.contains(&h) {
+                txs.push(cand);
+            }
+        }
+        let blk = Block::new(view, parent_height + 1, parent_id, self.id, txs);
+        self.store_block(blk.clone());
+        self.own_blocks_by_view_parent
+            .insert((view, parent_id), blk.clone());
+        blk
+    }
+
+    /// Check if `self` has already sent a `CommitVote` for any strict descendant of `ancestor_id`
+    /// (DSN 2024 Fig. 4 Rule 2: Indirect Pre-commit).
+    fn has_commit_voted_descendant_of(&self, ancestor_id: Digest) -> bool {
+        let mut stack: Vec<Digest> = self
+            .children_index
+            .get(&ancestor_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut visited = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if self.commit_voted_blocks.contains(&cur) {
+                return true;
+            }
+            if let Some(kids) = self.children_index.get(&cur) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        false
+    }
+
+    pub fn on_view_timeout(&mut self, view: View) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        if view != self.current_view {
+            return out;
+        }
+        if !self.sent_timeout_views.contains(&view) {
+            self.sent_timeout_views.insert(view);
+            self.timeout_view = self.timeout_view.max(view);
+            let tmsg = TimeoutMsg::new_signed(view, self.lock_qc.clone(), &self.keypair);
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: WireMessage::Timeout(tmsg.clone()),
+            });
+            let inner = self.handle_verified_timeout(tmsg);
+            out.merge(inner);
+        }
+        out
+    }
+
+    pub fn on_message(&mut self, from: NodeId, msg: WireMessage) -> Result<StepOutcome, String> {
+        let mut out = StepOutcome::default();
+        match msg {
+            WireMessage::FetchBlock(bid) => {
+                if let Some(blk) = self.blocks.get(&bid).cloned() {
+                    out.outbound.push(OutboundEnvelope {
+                        target: OutboundTarget::Peer(from),
+                        message: WireMessage::BlockData(blk),
+                    });
+                }
+            }
+            WireMessage::BlockData(blk) => {
+                blk.verify_well_formed(&self.committee)?;
+                let bid = blk.id;
+                let parent_id = blk.parent_id;
+                self.store_block(blk);
+                if let Some(missing) = self.first_missing_ancestor(parent_id) {
+                    self.request_missing_block(from, missing, &mut out);
+                }
+                let ready_msgs = self.waiting_on_block.remove(&bid).unwrap_or_default();
+                for (orig_from, queued) in ready_msgs {
+                    let sub = self.on_message(orig_from, queued)?;
+                    out.merge(sub);
+                }
+                self.try_drain_pending_commits(&mut out);
+            }
+            WireMessage::Proposal(prop) => {
+                prop.verify(&self.committee, &self.genesis.id)?;
+                let blk = prop.block().clone();
+                let parent_id = blk.parent_id;
+                self.store_block(blk);
+                if let Some(missing) = self.first_missing_ancestor(parent_id) {
+                    self.waiting_on_block
+                        .entry(missing)
+                        .or_default()
+                        .push((from, WireMessage::Proposal(prop)));
+                    self.request_missing_block(from, missing, &mut out);
+                    return Ok(out);
+                }
+                let sub = self.handle_verified_proposal(prop);
+                out.merge(sub);
+            }
+            WireMessage::PrepareVote(vote) => {
+                vote.verify(&self.committee)?;
+                let sub = self.handle_verified_prepare_vote(vote);
+                out.merge(sub);
+            }
+            WireMessage::PrepareQC(qc) => {
+                qc.verify(&self.committee, &self.genesis.id)?;
+                if let Some(missing) = self.first_missing_ancestor(qc.block_id) {
+                    self.waiting_on_block
+                        .entry(missing)
+                        .or_default()
+                        .push((from, WireMessage::PrepareQC(qc)));
+                    self.request_missing_block(from, missing, &mut out);
+                    return Ok(out);
+                }
+                let sub = self.handle_verified_prepare_qc(qc);
+                out.merge(sub);
+            }
+            WireMessage::CommitVote(cv) => {
+                cv.verify(&self.committee)?;
+                let sub = self.handle_verified_commit_vote(from, cv);
+                out.merge(sub);
+            }
+            WireMessage::CommitQC(cqc) => {
+                cqc.verify(&self.committee)?;
+                if let Some(missing) = self.first_missing_ancestor(cqc.block_id) {
+                    self.waiting_on_block
+                        .entry(missing)
+                        .or_default()
+                        .push((from, WireMessage::CommitQC(cqc)));
+                    self.request_missing_block(from, missing, &mut out);
+                    return Ok(out);
+                }
+                let sub = self.handle_verified_commit_qc(cqc);
+                out.merge(sub);
+            }
+            WireMessage::Timeout(tmsg) => {
+                tmsg.verify(&self.committee, &self.genesis.id)?;
+                if let Some(missing) = self.first_missing_ancestor(tmsg.high_qc.block_id) {
+                    self.waiting_on_block
+                        .entry(missing)
+                        .or_default()
+                        .push((from, WireMessage::Timeout(tmsg)));
+                    self.request_missing_block(from, missing, &mut out);
+                    return Ok(out);
+                }
+                let sub = self.handle_verified_timeout(tmsg);
+                out.merge(sub);
+            }
+            WireMessage::TimeoutCert(tc) => {
+                tc.verify(&self.committee, &self.genesis.id)?;
+                for t in &tc.timeouts {
+                    if let Some(missing) = self.first_missing_ancestor(t.high_qc.block_id) {
+                        self.waiting_on_block
+                            .entry(missing)
+                            .or_default()
+                            .push((from, WireMessage::TimeoutCert(tc)));
+                        self.request_missing_block(from, missing, &mut out);
+                        return Ok(out);
+                    }
+                }
+                let sub = self.handle_verified_tc(tc);
+                out.merge(sub);
+            }
+        }
+        Ok(out)
+    }
+
+    fn request_missing_block(&mut self, peer: NodeId, missing: Digest, out: &mut StepOutcome) {
+        if self.requested_blocks.insert(missing) || peer != self.id {
+            let target = if peer != self.id {
+                OutboundTarget::Peer(peer)
+            } else {
+                OutboundTarget::Broadcast
+            };
+            out.outbound.push(OutboundEnvelope {
+                target,
+                message: WireMessage::FetchBlock(missing),
+            });
+        }
+    }
+
+    fn handle_verified_proposal(&mut self, prop: Proposal) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        match prop {
+            Proposal::Optimistic { view, block, .. } => {
+                let Some(parent_blk) = self.blocks.get(&block.parent_id) else {
+                    return out;
+                };
+                if block.height != parent_blk.height + 1 {
+                    return out;
+                }
+                if view > self.current_view {
+                    self.buffered_opt_proposals
+                        .entry(view)
+                        .or_insert(Proposal::Optimistic {
+                            view,
+                            block,
+                            proposer: self.committee.leader(view),
+                            signature: Sig64::default(),
+                        });
+                    return out;
+                }
+                if view == self.current_view {
+                    self.try_cast_optimistic_vote(view, &block, &mut out);
+                }
+            }
+            Proposal::Normal {
+                view,
+                block,
+                justify_qc,
+                ..
+            } => {
+                let Some(parent_blk) = self.blocks.get(&block.parent_id) else {
+                    return out;
+                };
+                if block.height != parent_blk.height + 1 || parent_blk.view != justify_qc.view {
+                    return out;
+                }
+                // Fig. 3 Rule 2b: "After executing Advance View and Lock with all embedded certificates"
+                let qc_step = self.handle_verified_prepare_qc(justify_qc.clone());
+                out.merge(qc_step);
+
+                if self.current_view == view
+                    && self.timeout_view < view
+                    && block.parent_id == justify_qc.block_id
+                    && !self.voted_non_opt_in_view.contains(&view)
+                {
+                    let no_equivocating_opt = self
+                        .voted_opt_in_view
+                        .get(&view)
+                        .map_or(true, |opt_id| *opt_id == block.id);
+                    if no_equivocating_opt {
+                        self.voted_non_opt_in_view.insert(view);
+                        let vote =
+                            PrepareVote::new_signed(VoteKind::Normal, view, block.id, &self.keypair);
+                        out.outbound.push(OutboundEnvelope {
+                            target: OutboundTarget::Broadcast,
+                            message: WireMessage::PrepareVote(vote.clone()),
+                        });
+                        self.maybe_optimistic_propose(view, &block, &mut out);
+                        let v_step = self.handle_verified_prepare_vote(vote);
+                        out.merge(v_step);
+                    }
+                }
+            }
+            Proposal::Fallback {
+                view,
+                block,
+                lock_qc,
+                tc,
+                ..
+            } => {
+                let Some(parent_blk) = self.blocks.get(&block.parent_id) else {
+                    return out;
+                };
+                if block.height != parent_blk.height + 1 || parent_blk.view != lock_qc.view {
+                    return out;
+                }
+                let highest_in_tc = tc.highest_qc().view;
+                if lock_qc.view < highest_in_tc {
+                    return out;
+                }
+                // Process embedded lock_qc and tc (Advance View and Lock)
+                let qc_step = self.handle_verified_prepare_qc(lock_qc.clone());
+                out.merge(qc_step);
+                let tc_step = self.handle_verified_tc(tc);
+                out.merge(tc_step);
+
+                if self.current_view == view
+                    && self.timeout_view < view
+                    && block.parent_id == lock_qc.block_id
+                    && lock_qc.view >= highest_in_tc
+                    && !self.voted_non_opt_in_view.contains(&view)
+                {
+                    self.voted_non_opt_in_view.insert(view);
+                    let vote =
+                        PrepareVote::new_signed(VoteKind::Fallback, view, block.id, &self.keypair);
+                    out.outbound.push(OutboundEnvelope {
+                        target: OutboundTarget::Broadcast,
+                        message: WireMessage::PrepareVote(vote.clone()),
+                    });
+                    self.maybe_optimistic_propose(view, &block, &mut out);
+                    let v_step = self.handle_verified_prepare_vote(vote);
+                    out.merge(v_step);
+                }
+            }
+        }
+        out
+    }
+
+    fn try_cast_optimistic_vote(&mut self, view: View, block: &Block, out: &mut StepOutcome) {
+        // Fig. 3 Rule 2a:
+        // (i) timeout_view_i < v - 1
+        // (ii) lock_i = C_{v-1}(B_{k-1})
+        // (iii) P_i has not voted in v
+        if self.current_view == view
+            && view >= 1
+            && self.timeout_view < view - 1
+            && self.lock_qc.view == view - 1
+            && self.lock_qc.block_id == block.parent_id
+            && !self.voted_opt_in_view.contains_key(&view)
+            && !self.voted_non_opt_in_view.contains(&view)
+        {
+            self.voted_opt_in_view.insert(view, block.id);
+            let vote =
+                PrepareVote::new_signed(VoteKind::Optimistic, view, block.id, &self.keypair);
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: WireMessage::PrepareVote(vote.clone()),
+            });
+            self.maybe_optimistic_propose(view, block, out);
+            let v_step = self.handle_verified_prepare_vote(vote);
+            out.merge(v_step);
+        }
+    }
+
+    fn maybe_optimistic_propose(&mut self, voted_view: View, voted_block: &Block, out: &mut StepOutcome) {
+        // Fig. 3 Rule 3: Upon voting for B_k in view v, if P_i is L_{v+1}, multicast <opt-propose, B_{k+1}, v+1>
+        let next_view = voted_view + 1;
+        if self.id == self.committee.leader(next_view)
+            && !self.sent_opt_proposal_views.contains(&next_view)
+        {
+            self.sent_opt_proposal_views.insert(next_view);
+            let child = self.build_or_reuse_own_block(next_view, voted_block.id);
+            let opt_prop = Proposal::new_optimistic(next_view, child.clone(), &self.keypair);
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: WireMessage::Proposal(opt_prop.clone()),
+            });
+            if self.current_view == next_view {
+                self.try_cast_optimistic_vote(next_view, &child, out);
+            } else if next_view > self.current_view {
+                self.buffered_opt_proposals.insert(next_view, opt_prop);
+            }
+        }
+    }
+
+    fn handle_verified_prepare_vote(&mut self, vote: PrepareVote) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        let key = (vote.kind, vote.view, vote.block_id);
+        if self.formed_prepare_qcs.contains_key(&key) {
+            return out;
+        }
+        let pool = self.prepare_votes.entry(key).or_default();
+        pool.entry(vote.voter).or_insert(vote.signature);
+        if pool.len() >= self.committee.quorum {
+            let votes: Vec<(NodeId, Sig64)> = pool
+                .iter()
+                .take(self.committee.quorum)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            let qc = PrepareQC {
+                kind: vote.kind,
+                view: vote.view,
+                block_id: vote.block_id,
+                votes,
+            };
+            self.formed_prepare_qcs.insert(key, qc.clone());
+            if self.has_complete_ancestry(qc.block_id) {
+                let sub = self.handle_verified_prepare_qc(qc);
+                out.merge(sub);
+            } else {
+                let missing = self.first_missing_ancestor(qc.block_id).unwrap();
+                self.waiting_on_block
+                    .entry(missing)
+                    .or_default()
+                    .push((vote.voter, WireMessage::PrepareQC(qc)));
+                self.request_missing_block(vote.voter, missing, &mut out);
+            }
+        }
+        out
+    }
+
+    fn handle_verified_prepare_qc(&mut self, qc: PrepareQC) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        if qc.view == 0 {
+            return out;
+        }
+        let v = qc.view;
+        let blk_id = qc.block_id;
+        if let Some(existing_blk) = self.blocks.get(&blk_id) {
+            if existing_blk.view != v {
+                return out;
+            }
+        }
+
+        // 1. Evaluate Fig. 4 Pre-commit Rules BEFORE Advance View mutates `self.current_view`!
+        if self.timeout_view < v && !self.commit_voted.contains(&(v, blk_id)) {
+            let direct_ok = self.current_view <= v;
+            let indirect_ok = !direct_ok && self.has_commit_voted_descendant_of(blk_id);
+            if direct_ok || indirect_ok {
+                self.commit_voted.insert((v, blk_id));
+                self.commit_voted_blocks.insert(blk_id);
+                let cv = CommitVote::new_signed(v, blk_id, &self.keypair);
+                out.outbound.push(OutboundEnvelope {
+                    target: OutboundTarget::Broadcast,
+                    message: WireMessage::CommitVote(cv.clone()),
+                });
+                let cv_step = self.handle_verified_commit_vote(self.id, cv);
+                out.merge(cv_step);
+
+                // Also check if newly pre-committing `blk_id` enables Indirect Pre-commit on any
+                // already-observed ancestor QCs!
+                self.check_indirect_precommit_ancestors(blk_id, &mut out);
+            }
+        }
+
+        // 2. Store QC & check Chained 2-QC Commit (consecutive views `v-1` and `v`, or `v` and `v+1`).
+        self.qcs_by_view_block
+            .entry((v, blk_id))
+            .or_insert_with(|| qc.clone());
+        if let Some(blk) = self.blocks.get(&blk_id).cloned() {
+            if v >= 2 {
+                if let (Some(parent_qc), Some(parent_blk)) = (
+                    self.qcs_by_view_block
+                        .get(&(v - 1, blk.parent_id))
+                        .cloned(),
+                    self.blocks.get(&blk.parent_id),
+                ) {
+                    if parent_qc.view > 0
+                        && parent_blk.view == parent_qc.view
+                        && blk.view == qc.view
+                        && blk.height == parent_blk.height + 1
+                    {
+                        self.commit_block_and_ancestors(
+                            blk.parent_id,
+                            CommitProof::Chained {
+                                parent_qc,
+                                child_block: blk.clone(),
+                                child_qc: qc.clone(),
+                            },
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            // Check if any already-stored `v + 1` QC directly extends `blk_id`.
+            let next_children: Vec<PrepareQC> = self
+                .qcs_by_view_block
+                .iter()
+                .filter(|&(&(cv_view, _), _)| cv_view == v + 1)
+                .map(|(_, cqc)| cqc.clone())
+                .collect();
+            for child_qc in next_children {
+                if let Some(child_blk) = self.blocks.get(&child_qc.block_id).cloned() {
+                    if child_blk.parent_id == blk_id
+                        && child_blk.height == blk.height + 1
+                        && child_blk.view == child_qc.view
+                        && blk.view == qc.view
+                    {
+                        self.commit_block_and_ancestors(
+                            blk_id,
+                            CommitProof::Chained {
+                                parent_qc: qc.clone(),
+                                child_block: child_blk,
+                                child_qc,
+                            },
+                            &mut out,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Fig. 3 Lock Rule: update `lock_qc` whenever `qc.view > lock_qc.view`.
+        if v > self.lock_qc.view {
+            self.lock_qc = qc.clone();
+        }
+
+        // 4. Fig. 3 Advance View via `C_{v'-1}` (`v' = v + 1 > current_view`).
+        let target_view = v + 1;
+        if target_view > self.current_view {
+            if self.multicasted_qcs.insert((qc.kind, qc.view, qc.block_id)) {
+                out.outbound.push(OutboundEnvelope {
+                    target: OutboundTarget::Broadcast,
+                    message: WireMessage::PrepareQC(qc.clone()),
+                });
+            }
+            self.current_view = target_view;
+            out.reset_view_timer_for = Some(target_view);
+
+            // Fig. 3 Rule 1a (Normal Propose): If `self == L(v')` and entered `v'` via `C_{v'-1}`,
+            // multicast `NormalProposal(v', B_k, C_{v'-1})`.
+            if self.id == self.committee.leader(target_view)
+                && !self.sent_norm_or_fb_proposal_views.contains(&target_view)
+            {
+                self.sent_norm_or_fb_proposal_views.insert(target_view);
+                let blk = self.build_or_reuse_own_block(target_view, qc.block_id);
+                let prop = Proposal::new_normal(target_view, blk, qc, &self.keypair);
+                out.outbound.push(OutboundEnvelope {
+                    target: OutboundTarget::Broadcast,
+                    message: WireMessage::Proposal(prop.clone()),
+                });
+                let self_prop = self.handle_verified_proposal(prop);
+                out.merge(self_prop);
+            }
+
+            // Re-check any buffered OptimisticProposal for `target_view`.
+            if let Some(opt_prop) = self.buffered_opt_proposals.remove(&target_view) {
+                let blk = opt_prop.block().clone();
+                self.try_cast_optimistic_vote(target_view, &blk, &mut out);
+            }
+        }
+
+        out
+    }
+
+    fn check_indirect_precommit_ancestors(&mut self, mut cur_id: Digest, out: &mut StepOutcome) {
+        while let Some(cur_blk) = self.blocks.get(&cur_id).cloned() {
+            let parent_id = cur_blk.parent_id;
+            if parent_id == self.genesis.id {
+                break;
+            }
+            let matching_qcs: Vec<View> = self
+                .qcs_by_view_block
+                .keys()
+                .filter(|&&(_, bid)| bid == parent_id)
+                .map(|&(v, _)| v)
+                .collect();
+            for anc_v in matching_qcs {
+                if anc_v > 0
+                    && self.timeout_view < anc_v
+                    && !self.commit_voted.contains(&(anc_v, parent_id))
+                {
+                    self.commit_voted.insert((anc_v, parent_id));
+                    self.commit_voted_blocks.insert(parent_id);
+                    let cv = CommitVote::new_signed(anc_v, parent_id, &self.keypair);
+                    out.outbound.push(OutboundEnvelope {
+                        target: OutboundTarget::Broadcast,
+                        message: WireMessage::CommitVote(cv.clone()),
+                    });
+                    let cv_step = self.handle_verified_commit_vote(self.id, cv);
+                    out.merge(cv_step);
+                }
+            }
+            cur_id = parent_id;
+        }
+    }
+
+    fn handle_verified_commit_vote(&mut self, from: NodeId, cv: CommitVote) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        let key = (cv.view, cv.block_id);
+        if self.formed_commit_qcs.contains_key(&key) {
+            return out;
+        }
+        let pool = self.commit_votes.entry(key).or_default();
+        pool.entry(cv.voter).or_insert(cv.signature);
+        if pool.len() >= self.committee.quorum {
+            let votes: Vec<(NodeId, Sig64)> = pool
+                .iter()
+                .take(self.committee.quorum)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            let cqc = CommitQC {
+                view: cv.view,
+                block_id: cv.block_id,
+                votes,
+            };
+            self.formed_commit_qcs.insert(key, cqc.clone());
+            if self.has_complete_ancestry(cqc.block_id) {
+                let sub = self.handle_verified_commit_qc(cqc);
+                out.merge(sub);
+            } else {
+                let missing = self.first_missing_ancestor(cqc.block_id).unwrap();
+                self.waiting_on_block
+                    .entry(missing)
+                    .or_default()
+                    .push((from, WireMessage::CommitQC(cqc)));
+                self.request_missing_block(from, missing, &mut out);
+            }
+        }
+        out
+    }
+
+    fn handle_verified_commit_qc(&mut self, cqc: CommitQC) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        if let Some(blk) = self.blocks.get(&cqc.block_id) {
+            if blk.view != cqc.view {
+                return out;
+            }
+        }
+        let key = (cqc.view, cqc.block_id);
+        self.formed_commit_qcs
+            .entry(key)
+            .or_insert_with(|| cqc.clone());
+        self.commit_block_and_ancestors(
+            cqc.block_id,
+            CommitProof::Explicit { commit_qc: cqc },
+            &mut out,
+        );
+        out
+    }
+
+    fn handle_verified_timeout(&mut self, tmsg: TimeoutMsg) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        // Process embedded high_qc first (Lock / Pre-commit / Advance View if high_qc advances us).
+        let qc_step = self.handle_verified_prepare_qc(tmsg.high_qc.clone());
+        out.merge(qc_step);
+
+        let v = tmsg.view;
+        let pool = self.timeouts_by_view.entry(v).or_default();
+        pool.entry(tmsg.voter).or_insert(tmsg);
+        let distinct_count = pool.len();
+
+        // Fig. 3 Rule 4 (Bracha f+1 amplification):
+        // "upon receiving f+1 distinct <timeout, v', *> messages ... such that v' >= v and not having sent T_{v'}"
+        if distinct_count >= self.committee.amplification
+            && v >= self.current_view
+            && !self.sent_timeout_views.contains(&v)
+        {
+            self.sent_timeout_views.insert(v);
+            self.timeout_view = self.timeout_view.max(v);
+            let own_t = TimeoutMsg::new_signed(v, self.lock_qc.clone(), &self.keypair);
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: WireMessage::Timeout(own_t.clone()),
+            });
+            let pool = self.timeouts_by_view.entry(v).or_default();
+            pool.entry(own_t.voter).or_insert(own_t);
+        }
+
+        let pool_len = self.timeouts_by_view.get(&v).map_or(0, BTreeMap::len);
+        if pool_len >= self.committee.quorum && !self.formed_tcs.contains_key(&v) {
+            let timeouts: Vec<TimeoutMsg> = self
+                .timeouts_by_view
+                .get(&v)
+                .unwrap()
+                .values()
+                .take(self.committee.quorum)
+                .cloned()
+                .collect();
+            let tc = TimeoutCertificate { view: v, timeouts };
+            self.formed_tcs.insert(v, tc.clone());
+            let tc_step = self.handle_verified_tc(tc);
+            out.merge(tc_step);
+        }
+
+        out
+    }
+
+    fn handle_verified_tc(&mut self, tc: TimeoutCertificate) -> StepOutcome {
+        let mut out = StepOutcome::default();
+        let v = tc.view;
+        self.formed_tcs.entry(v).or_insert_with(|| tc.clone());
+
+        // Process all embedded high_qcs first so `self.lock_qc >= tc.highest_qc()`.
+        for t in &tc.timeouts {
+            let qc_step = self.handle_verified_prepare_qc(t.high_qc.clone());
+            out.merge(qc_step);
+        }
+
+        // Fig. 3 Rule 4: upon receiving TC_{v'} with v' >= v and not having sent T_{v'}, amplify!
+        if v >= self.current_view && !self.sent_timeout_views.contains(&v) {
+            self.sent_timeout_views.insert(v);
+            self.timeout_view = self.timeout_view.max(v);
+            let own_t = TimeoutMsg::new_signed(v, self.lock_qc.clone(), &self.keypair);
+            out.outbound.push(OutboundEnvelope {
+                target: OutboundTarget::Broadcast,
+                message: WireMessage::Timeout(own_t),
+            });
+        }
+
+        // Fig. 3 Rule 5 (Advance View via TC_{v'-1}):
+        let target_view = v + 1;
+        if target_view > self.current_view {
+            let next_leader = self.committee.leader(target_view);
+            if next_leader != self.id && self.unicasted_tcs.insert(v) {
+                out.outbound.push(OutboundEnvelope {
+                    target: OutboundTarget::Peer(next_leader),
+                    message: WireMessage::TimeoutCert(tc.clone()),
+                });
+            }
+            self.current_view = target_view;
+            out.reset_view_timer_for = Some(target_view);
+
+            // Fig. 3 Rule 1b (Fallback Propose):
+            if self.id == next_leader && !self.sent_norm_or_fb_proposal_views.contains(&target_view)
+            {
+                self.sent_norm_or_fb_proposal_views.insert(target_view);
+                let lock_qc = self.lock_qc.clone();
+                let blk = self.build_or_reuse_own_block(target_view, lock_qc.block_id);
+                let fb_prop =
+                    Proposal::new_fallback(target_view, blk, lock_qc, tc, &self.keypair);
+                out.outbound.push(OutboundEnvelope {
+                    target: OutboundTarget::Broadcast,
+                    message: WireMessage::Proposal(fb_prop.clone()),
+                });
+                let self_prop = self.handle_verified_proposal(fb_prop);
+                out.merge(self_prop);
+            }
+        }
+
+        out
+    }
+
+    fn commit_block_and_ancestors(
+        &mut self,
+        anchor_id: Digest,
+        anchor_proof: CommitProof,
+        out: &mut StepOutcome,
+    ) {
+        if self.committed_blocks.contains(&anchor_id) {
+            return;
+        }
+        if !self.has_complete_ancestry(anchor_id) {
+            self.pending_commit_anchors
+                .push_back((anchor_id, anchor_proof));
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut cur = anchor_id;
+        while !self.committed_blocks.contains(&cur) {
+            let blk = self
+                .blocks
+                .get(&cur)
+                .expect("complete ancestry checked")
+                .clone();
+            cur = blk.parent_id;
+            chain.push(blk);
+        }
+        chain.reverse();
+
+        let anchor_block = chain
+            .last()
+            .expect("uncommitted anchor chain is non-empty")
+            .clone();
+        for (idx, blk) in chain.iter().enumerate() {
+            self.committed_blocks.insert(blk.id);
+            for tx in &blk.transactions {
+                self.committed_tx_hashes.insert(crate::types::sha256(tx));
+            }
+            let proof = if blk.id == anchor_id {
+                anchor_proof.clone()
+            } else {
+                let anchor_chain = chain[idx + 1..].to_vec();
+                match &anchor_proof {
+                    CommitProof::Explicit { commit_qc }
+                    | CommitProof::AncestorOfExplicit { commit_qc, .. } => {
+                        CommitProof::AncestorOfExplicit {
+                            anchor_block_id: anchor_id,
+                            anchor_block: anchor_block.clone(),
+                            anchor_chain,
+                            commit_qc: commit_qc.clone(),
+                        }
+                    }
+                    CommitProof::Chained {
+                        parent_qc,
+                        child_block,
+                        child_qc,
+                    }
+                    | CommitProof::AncestorOfChained {
+                        parent_qc,
+                        child_block,
+                        child_qc,
+                        ..
+                    } => CommitProof::AncestorOfChained {
+                        anchor_block_id: anchor_id,
+                        anchor_block: anchor_block.clone(),
+                        anchor_chain,
+                        parent_qc: parent_qc.clone(),
+                        child_block: child_block.clone(),
+                        child_qc: child_qc.clone(),
+                    },
+                }
+            };
+            out.committed.push(CommittedBlockEvent {
+                block: blk.clone(),
+                proof,
+            });
+        }
+    }
+
+    fn try_drain_pending_commits(&mut self, out: &mut StepOutcome) {
+        let mut remaining = VecDeque::new();
+        while let Some((aid, proof)) = self.pending_commit_anchors.pop_front() {
+            if self.has_complete_ancestry(aid) {
+                self.commit_block_and_ancestors(aid, proof, out);
+            } else {
+                remaining.push_back((aid, proof));
+            }
+        }
+        self.pending_commit_anchors = remaining;
+    }
+
+    pub fn retained_prepare_qcs(&self) -> Vec<PrepareQC> {
+        self.qcs_by_view_block
+            .values()
+            .filter(|q| q.view > 0)
+            .cloned()
+            .collect()
+    }
+
+    pub fn retained_commit_qcs(&self) -> Vec<CommitQC> {
+        self.formed_commit_qcs.values().cloned().collect()
+    }
+
+    pub fn retained_tcs(&self) -> Vec<TimeoutCertificate> {
+        self.formed_tcs.values().cloned().collect()
+    }
+}
