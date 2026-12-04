@@ -44,17 +44,22 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms):
 
 
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
-            useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None):
+            useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None):
     directory=Path(directory).resolve()
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
     params=parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms)
-    keys=directory/'private-keys';keys.mkdir(mode=0o700)
+    keys=directory/'private-keys'
+    if public_cli:
+        subprocess.run([str(public_cli),'--protocol',variant,'--keygen',str(keys),'--nodes',str(nodes)],
+                       check=True,capture_output=True,timeout=90)
+    else:
+        keys.mkdir(mode=0o700)
     members=[]
     for i in range(nodes):
         path=keys/f'node-{i}.json'
-        subprocess.run([str(binary),'generate_keys','--filename',str(path)],check=True,capture_output=True,timeout=30)
+        if not public_cli: subprocess.run([str(binary),'generate_keys','--filename',str(path)],check=True,capture_output=True,timeout=30)
         path.chmod(0o600);members.append((json.loads(path.read_text())['name'],path))
     # Native Dispersed leader selection sorts keys; the configured IDs follow
     # exactly that same order, including the selected first-round leader (1).
@@ -64,7 +69,7 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
     if len(addresses)!=nodes*6 or len(set(addresses))!=nodes*6:raise ValueError('six distinct role addresses per validator required')
     bls=[]
     if variant=='simpleit-dispersed':
-        subprocess.run([str(binary),'generate_bls_keys','--nodes',str(nodes),'--threshold',str((nodes-1)//3),'--path','bls-x.json'],cwd=keys,check=True,capture_output=True,timeout=60)
+        if not public_cli: subprocess.run([str(binary),'generate_bls_keys','--nodes',str(nodes),'--threshold',str((nodes-1)//3),'--path','bls-x.json'],cwd=keys,check=True,capture_output=True,timeout=60)
         for path in sorted(keys.glob('bls-*')):path.chmod(0o600)
         for i in range(nodes):bls.append(json.loads((keys/f'bls-{i}.json').read_text())['nameg2'])
     authorities={};destinations={}
@@ -165,13 +170,38 @@ def verify_and_reduce(binary,run,directory):
     atomic_json(directory/'reduction.json',result);return result
 
 
-def execute(receipt,variant,directory,**options):
-    binary,build=simpleit.verify_build(receipt,variant)
+def public_configuration(run, directory):
+    replicas = []
+    for i in range(run['nodes']):
+        workload = Path(run['configurations'][i])
+        replicas.append({'workload': str(workload), 'workload_sha256': owned.sha256(workload),
+                         'tls': run['tls_configurations'][str(i)], 'key': run['native_keys'][i],
+                         'store': str(directory/f'store-{i}'), 'output': str(directory/f'observer-{i}')})
+    observers = run['correct'] if run['case']=='silent-first-leader' else list(range(run['nodes']))
+    index = {'schema':1, 'protocol':run['variant'], 'run_id':run['run_id'], 'observers':observers}
+    config = directory/'public-config.json'
+    archive = directory/'public-archive-index.json'
+    atomic_json(config,dict(index,committee=str(directory/'committee.json'),
+                            parameters=str(directory/'parameters.json'),replicas=replicas))
+    atomic_json(archive,index)
+    return config,archive
+
+
+def execute(receipt,variant,directory,*,source_build=False,**options):
+    public_cli = None
+    if source_build:
+        from counterpart_artifacts import verify_receipt
+        artifacts,build=verify_receipt(receipt,variant)
+        binary,public_cli=artifacts['node'],artifacts['cli']
+    else:
+        binary,build=simpleit.verify_build(receipt,variant)
     directory=Path(directory).resolve();directory.mkdir(parents=True,exist_ok=False)
     record={'schema':1,'status':'preparing','build':build,'cleanup':[],'comparison_eligible':False}
     children=[];started=time.monotonic()
     try:
-        run=prepare(binary,variant,directory,**options);record['run']=run
+        run=prepare(binary,variant,directory,public_cli=public_cli,**options);record['run']=run
+        if public_cli:
+            config,archive=public_configuration(run,directory)
         atomic_json(directory/'resolved.json',run)
         for i in range(run['nodes']):
             env={k:v for k,v in os.environ.items() if k in owned.ENV_KEYS}
@@ -179,6 +209,8 @@ def execute(receipt,variant,directory,**options):
             log=(directory/f'node-{i}.log').open('xb')
             command=[str(binary),'-vv','run','--edkeys',run['native_keys'][i],'--committee',str(directory/'committee.json'),
                      '--parameters',str(directory/'parameters.json'),'--store',str(directory/f'store-{i}'),'primary']
+            if public_cli:
+                command=[str(public_cli),'--protocol',variant,'--config',str(config),'--id',str(i)]
             process=subprocess.Popen(command,cwd=directory,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             group=owned.OwnedGroup(process);children.append((i,process,group,log));group.verify_start()
         def check():
@@ -219,7 +251,16 @@ def execute(receipt,variant,directory,**options):
     try:
         if record['status']=='frozen':
             record['reduction']=verify_and_reduce(binary,record['run'],directory)
-            simpleit.verify_build(receipt,variant);record['status']='completed'
+            if public_cli:
+                args=[str(public_cli),'--protocol',variant,'--config',str(config),'--verify-workload-archive',str(archive)]
+                result=subprocess.run(args,check=True,capture_output=True,text=True,timeout=300)
+                record['public_archive']=json.loads(result.stdout)
+                if not record['public_archive'].get('verified'):
+                    raise ValueError('public archive verification failed')
+                verify_receipt(receipt,variant)
+            else:
+                simpleit.verify_build(receipt,variant)
+            record['status']='completed'
     except BaseException as error:record.update(status='failed',error=f'{type(error).__name__}: {error}')
     record['elapsed_seconds']=time.monotonic()-started;atomic_json(directory/'manifest.json',record)
     return record
@@ -228,13 +269,16 @@ def execute(receipt,variant,directory,**options):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--variant',required=True,choices=('simpleit-mempool','simpleit-dispersed'))
-    p.add_argument('--build-receipt',required=True,type=Path);p.add_argument('--output',required=True,type=Path)
+    receipt_group=p.add_mutually_exclusive_group(required=True)
+    receipt_group.add_argument('--build-receipt',type=Path)
+    receipt_group.add_argument('--source-build-receipt',type=Path)
+    p.add_argument('--output',required=True,type=Path)
     p.add_argument('--nodes',type=int,choices=(4,10,50),default=4);p.add_argument('--rate',type=int,default=1000)
     p.add_argument('--duration-ms',type=int,default=2000);p.add_argument('--drain-ms',type=int,default=2000)
     p.add_argument('--useful-bytes',type=int,default=128);p.add_argument('--batch-bytes',type=int,default=65536)
     p.add_argument('--delta-ms',type=int,default=100);p.add_argument('--case',choices=('healthy','empty','silent-first-leader','missing-data'),default='healthy')
-    a=vars(p.parse_args());receipt=a.pop('build_receipt');variant=a.pop('variant');directory=a.pop('output')
-    result=execute(receipt,variant,directory,**a)
+    a=vars(p.parse_args());source=a.pop('source_build_receipt');receipt=a.pop('build_receipt') or source;variant=a.pop('variant');directory=a.pop('output')
+    result=execute(receipt,variant,directory,source_build=bool(source),**a)
     print(json.dumps({'status':result['status'],'error':result.get('error'),'manifest':str(directory/'manifest.json')}))
     return 0 if result['status']=='completed' else 1
 

@@ -1,0 +1,119 @@
+--- a/primary/src/lib.rs
++++ b/primary/src/lib.rs
+@@ -20,3 +20,4 @@
+ pub use crate::primary::{ConsensusMessage, Primary, Round};
+ 
+ pub mod evaluation;
++mod decision_journal;
+--- a/primary/src/evaluation.rs
++++ b/primary/src/evaluation.rs
+@@ -63,6 +63,7 @@
+     queue: VecDeque<Vec<u8>>,
+     seen: Vec<bool>,
+     output: BufWriter<File>,
++    decisions: crate::decision_journal::Journal,
+     output_bytes: u64,
+     output_rows: u64,
+     frozen: bool,
+@@ -76,6 +77,14 @@
+ pub fn enabled() -> bool {
+     std::env::var_os("DELUGI_SIMPLEIT_WORKLOAD").is_some()
+ }
++pub fn decision_event(make_event: impl FnOnce() -> Value) {
++    if !enabled() { return; }
++    let mut s = STATE.get().expect("observer started").lock().unwrap();
++    if s.frozen || now() >= s.deadline { return; }
++    let limit = s.cfg.journal_limit_bytes;
++    s.decisions.record(limit, make_event());
++}
++
+ pub fn now() -> u64 {
+     let mut t = libc::timespec {
+         tv_sec: 0,
+@@ -248,6 +257,7 @@
+         seen: vec![false; counts.iter().sum::<u64>() as usize],
+         counts,
+         output,
++        decisions: crate::decision_journal::Journal::new(new_file(&cfg.directory.join("decisions.jsonl"))),
+         output_bytes: 0,
+         output_rows: 0,
+         frozen: false,
+@@ -298,6 +308,7 @@
+         let mut s = state.lock().unwrap();
+         s.frozen = true;
+         let freeze = now();
++        s.decisions.finish();
+         s.output.flush().unwrap();
+         s.output.get_ref().sync_all().unwrap();
+         let mut requests = BufWriter::new(new_file(&cfg.directory.join("requests.jsonl")));
+@@ -332,6 +343,7 @@
+             "populations":{"planned":s.rows.len(),"offered":offered,"admitted":admitted,"rejected":rejected,
+                 "cancelled":cancelled,"completed":completed,"unfinished":admitted-completed,"unoffered":s.rows.len() as u64-offered},
+             "output_rows":s.output_rows,"traffic":network::eval_tls::traffic(),
++            "decision_evidence":s.decisions.descriptor(file_record(cfg.directory.join("decisions.jsonl")), "simpleit-dispersed"),
+             "payload_fault":{"configuration":cfg.payload_fault,"events":s.fault_events},
+             "files":[file_record(cfg.directory.join("requests.jsonl")),file_record(cfg.directory.join("output.jsonl"))]});
+         let bytes = serde_json::to_vec(&body).unwrap();
+@@ -684,6 +696,13 @@
+             !path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes
+         );
+         assert_eq!(*descriptor, file_record(path));
++    }
++    if let Some(evidence) = body.get("decision_evidence") {
++        let path = directory.join("decisions.jsonl");
++        assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
++        assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
++        assert_eq!(evidence["variant"], "simpleit-dispersed");
++        assert_eq!(evidence["file"], file_record(path));
+     }
+     let counts: Vec<u64> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
+     let mut rows = Vec::new();
+--- a/primary/src/primary.rs
++++ b/primary/src/primary.rs
+@@ -87,6 +87,10 @@
+ 
+         // Write the parameters to the logs.
+         crate::evaluation::start(keypair.name);
++        crate::evaluation::decision_event(|| serde_json::json!({
++            "event":"committee", "f":committee.f_num, "threshold":committee.quorum_threshold(),
++            "stakes":committee.authorities.iter().map(|(k,a)|(k,a.stake)).collect::<std::collections::BTreeMap<_,_>>()
++        }));
+         parameters.log();
+ 
+         // Parse the public and secret key of this authority.
+--- a/primary/src/core.rs
++++ b/primary/src/core.rs
+@@ -345,6 +345,7 @@
+ 
+         if let Some(timeout_cert) = timeout_cert {
+             timeout_cert.verify(&self.committee)?;
++            crate::evaluation::decision_event(|| serde_json::json!({"event":"timeout","certificate":timeout_cert}));
+             if self
+                 .certified_timed_out
+                 .insert(round, timeout_cert.clone())
+@@ -1279,6 +1280,9 @@
+             // Call append() while holding a mutable borrow, capture the result and drop the borrow
+             let decide_quorum = decide_aggregator.append(&decide, &self.committee)?;
+ 
++            crate::evaluation::decision_event(|| serde_json::json!({
++                "event":"decide", "message":decide, "crossed":decide_quorum.is_some()
++            }));
+             if decide_quorum.is_some() {
+                 self.commit(decide.round).await?;
+             }
+@@ -1352,6 +1356,15 @@
+             cur = parent_digest;
+         }
+ 
++        crate::evaluation::decision_event(|| serde_json::json!({
++            "event":"apply", "round":round, "anchor":certificate.header_id,
++            "previous":self.last_committed_round,
++            "headers":to_commit.iter().map(|id| {
++                let (r,parent) = &self.parent_info[id];
++                serde_json::json!({"id":id,"round":r,"parent":parent,
++                    "certificate":self.certificates.get(r)})
++            }).collect::<Vec<_>>()
++        }));
+         self.last_committed_round = round;
+         while let Some(header_id) = to_commit.pop_front() {
+             crate::evaluation::decide(self.parent_info[&header_id].0,header_id.clone());

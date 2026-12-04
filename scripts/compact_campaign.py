@@ -44,7 +44,7 @@ def integer(value, low, high, label):
     return value
 
 
-def validate(config):
+def validate(config, *, local_only_protocols=(), local_only_cases=()):
     if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
     from evaluation_parameters import transport
@@ -53,7 +53,7 @@ def validate(config):
         raise ValueError('unsupported compact campaign schema/kind')
     protocols = config['protocols']
     if (not isinstance(protocols, list) or not protocols or
-            any(not isinstance(p, str) or p not in PROTOCOLS for p in protocols) or
+            any(not isinstance(p, str) or p not in (*PROTOCOLS, *local_only_protocols) for p in protocols) or
             len(set(protocols)) != len(protocols)):
         raise ValueError('choose distinct principal protocol implementations')
     committees = config['committees']
@@ -98,7 +98,7 @@ def validate(config):
         integer(config['proposal_budget']['max_payload_refs'], 1, 4096, 'proposal references')
     faults = config['fault_cases']
     if (not isinstance(faults, list) or any(not isinstance(f, str) or f not in
-            ('missing-data', 'silent-first-leader') for f in faults) or len(set(faults)) != len(faults)):
+            ('missing-data', 'silent-first-leader', *local_only_cases) for f in faults) or len(set(faults)) != len(faults)):
         raise ValueError('compact campaign permits the two selected fault cases')
     fields(config['specification'], ('manifest', 'paper_repository'), 'specification')
     if any(not isinstance(v, str) or not v for v in config['specification'].values()):

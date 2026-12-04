@@ -12,21 +12,30 @@ ROOT=Path(__file__).resolve().parents[1]
 NATIVE='compact-n10-n50-v1'
 
 
+# These profiles are registered for opt-in, source-owned local campaigns.
+# Remote plans keep their existing protocol inventory.
+LOCAL_SOURCES = {
+    'autobahn-blips':('https://github.com/neilgiri/autobahn-artifact.git',
+                      '9e8ab2f79ab1c4509620347bcd122c878981168d'),
+}
+
+
 def capabilities(protocol):
-    if protocol not in contract.PROTOCOLS:raise ValueError('unknown principal adapter')
+    if protocol not in (*contract.PROTOCOLS, *LOCAL_SOURCES):raise ValueError('unknown principal adapter')
     return {'protocol':protocol,'committee_sizes':[4,10,50],
         'independent_global_arrivals':True,'measurement_admission_cutoff':True,
         'useful_transaction_bytes':True,'native_timer_mapping':True,
-        'batch_byte_target':protocol in ('delugi','simpleit-mempool','simpleit-dispersed','autobahn'),
-        'batch_wait':protocol in ('delugi','autobahn'),
+        'batch_byte_target':protocol in ('delugi','simpleit-mempool','simpleit-dispersed','autobahn','autobahn-blips'),
+        'batch_wait':protocol in ('delugi','autobahn','autobahn-blips'),
         'proposal_useful_byte_cap':False,'proposal_reference_cap':False,
         'local_runner':{'delugi':'scripts/run_sustained.py','raptr':'scripts/run_raptr_sustained.py',
             'simpleit-mempool':'scripts/run_simpleit_local.py','simpleit-dispersed':'scripts/run_simpleit_local.py',
-            'autobahn':'scripts/baselines/autobahn.py','mysticeti-c':'scripts/baselines/mysticeti.py'}[protocol]}
+            'autobahn':'scripts/baselines/autobahn.py','autobahn-blips':'scripts/baselines/autobahn.py','mysticeti-c':'scripts/baselines/mysticeti.py'}[protocol]}
 
 
-def resolve(config,protocol,nodes,rate,case='healthy'):
-    contract.validate(config)
+def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
+    contract.validate(config,local_only_protocols=tuple(LOCAL_SOURCES) if local_ports else (),
+                      local_only_cases=('pause-first-leader',) if local_ports else ())
     if protocol not in config['protocols'] or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
     if case not in ('healthy',*config['fault_cases']):raise ValueError('case is outside the campaign')
@@ -34,6 +43,10 @@ def resolve(config,protocol,nodes,rate,case='healthy'):
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
     allowed={'transport','arrival_queue_capacity','resource_profile','report_schedule','causal_trace'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
+    if local_ports and protocol in ('autobahn','autobahn-blips'):
+        allowed=allowed | {'leader_pause'}
+    if case=='pause-first-leader' and (protocol not in ('autobahn','autobahn-blips') or 'leader_pause' not in options):
+        raise ValueError('finite leader pause requires explicit Autobahn pause timing')
     if set(options)-allowed:raise ValueError('unreviewed or unsupported protocol option: '+str(sorted(set(options)-allowed)))
     from evaluation_parameters import transport
     if 'batching' in options:
@@ -52,11 +65,19 @@ def resolve(config,protocol,nodes,rate,case='healthy'):
     useful=config['useful_transaction_bytes'];delta=config['timing']['Delta_ms']
     # A missing-data sender and a stopped leader contribute no honest arrivals.
     faulty=None if case=='healthy' else (0 if case=='missing-data' or protocol=='delugi' else 1)
-    origins=[i for i in range(nodes) if i!=faulty]
+    origins=[i for i in range(nodes) if i!=faulty or case=='pause-first-leader']
     effective={'useful_transaction_bytes':useful,'total_honest_input_tps':rate,
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
         'timing':{'Delta_ms':delta},'faulty_identities':[] if faulty is None else [faulty]}
+    if case=='pause-first-leader':
+        pause=options['leader_pause']
+        contract.fields(pause,('after_ms','duration_ms'),'leader_pause')
+        end=config['duration']['measure_s']*1000
+        after=contract.integer(pause['after_ms'],0,end-1,'leader pause start')
+        length=contract.integer(pause['duration_ms'],1,end-after,'leader pause duration')
+        effective['leader_pause']={'id':1,'after_ms':after,'duration_ms':length,
+                                   'honest_origins':'all validators; stopped leader resumes'}
     if selected_transport is not None:effective['transport']=selected_transport
     if protocol=='delugi':
         effective['report_schedule']=options.get('report_schedule','pipeline')
@@ -95,7 +116,7 @@ def resolve(config,protocol,nodes,rate,case='healthy'):
         effective['native_parameters']=native
         effective['timing'].update(round_timeout_ms=delta,repair_retry_ms=delta)
         if protocol=='simpleit-mempool':effective['timing'].update(fast_path_ms=max(1,delta//2),car_ms=2*delta)
-    elif protocol=='autobahn':
+    elif protocol in ('autobahn','autobahn-blips'):
         effective['storage']='native primary and worker RocksDB; fresh databases'
         # Native worker counts serialized transaction bytes, including ID metadata.
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else None)
@@ -110,7 +131,7 @@ def resolve(config,protocol,nodes,rate,case='healthy'):
     if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,300,'native startup seconds')
     return {'schema':1,'protocol':protocol,'nodes':nodes,'case':case,'requested':copy.deepcopy(config),
         'effective':effective,'allocation':contract.origin_plan(rate,config['duration']['measure_s']*1_000_000,nodes,origins),
-        'source':contract.UPSTREAMS[protocol],'comparison_eligible':False}
+        'source':LOCAL_SOURCES.get(protocol,contract.UPSTREAMS.get(protocol)),'comparison_eligible':False}
 
 
 def resolve_plan(plan):
@@ -157,16 +178,31 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--fault-peers','1','--fault-batches','3','--fault-payload-bytes',str(u)]
         return args
     if p.startswith('simpleit'):
-        if set(artifacts)!= {'build_receipt'}:raise ValueError('exact Simple-IT build receipt required')
-        return base+['--variant',p,'--build-receipt',artifacts['build_receipt'],'--output',out,'--case',case,
+        if set(artifacts) not in ({'build_receipt'}, {'source_build_receipt'}):raise ValueError('exact Simple-IT build receipt required')
+        key=next(iter(artifacts))
+        return base+['--variant',p,'--'+key.replace('_','-'),artifacts[key],'--output',out,'--case',case,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d)]
-    if artifacts:raise ValueError('native runner verifies its pinned cache build provenance; no artifact overrides')
+    integrated = p in ('autobahn','autobahn-blips') and set(artifacts)=={'source_build_receipt'}
+    if artifacts and not integrated:
+        raise ValueError('native runner verifies its pinned cache build provenance; no artifact overrides')
+    if p=='autobahn-blips' and not integrated:
+        raise ValueError('in-tree Autobahn disruption profile requires a source build receipt')
     args=base+['--population-profile',NATIVE,'--nodes',str(n),'--rate',str(r),'--warmup','0','--duration',str(seconds),
         '--drain',str(drain),'--useful-bytes',str(u),'--bound-ms',str(d),'--output',out]
-    if p=='autobahn':args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms'])]
+    if integrated:
+        args+=['--source-build-receipt',artifacts['source_build_receipt']]
+        if p=='autobahn-blips': args+=['--disruption-artifact']
+    if p in ('autobahn','autobahn-blips'):args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms'])]
     else:args+=['--ingress-batch-ms','5']
-    if case=='silent-first-leader':
+    if case=='pause-first-leader':
+        if not integrated: raise ValueError('finite native leader mapping requires an in-tree Autobahn build receipt')
+        pause=e['leader_pause']
+        args+=['--pause-replica',str(pause['id']),'--pause-after',str(pause['after_ms']/1000),
+               '--pause-seconds',str(pause['duration_ms']/1000)]
+    elif case=='silent-first-leader' and integrated:
+        args+=['--silent-first-leader']
+    elif case=='silent-first-leader':
         raise ValueError(p+' currently exposes a timed process pause, not an authenticated first-leader startup gate')
     elif case=='missing-data':
         args+=['--faulty-replica','0','--omit-replica','0','--omission-after','0','--omission-seconds',str(seconds)]

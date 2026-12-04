@@ -7,6 +7,7 @@ joins ordered primary headers with verified locally retained worker payloads.
 """
 from __future__ import annotations
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -60,6 +61,8 @@ def argument_parser():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build",action="store_true");p.add_argument("--build-only",action="store_true")
     p.add_argument("--disruption-artifact",action="store_true")
+    p.add_argument("--counterpart-receipt","--source-build-receipt",type=Path,help="Use the in-tree profile build and common node CLI")
+    p.add_argument("--silent-first-leader",action="store_true",help="Leave the native slot-1/view-1 leader offline for the run")
     p.add_argument("--warmup",type=float,default=1);p.add_argument("--duration",type=float,default=5)
     p.add_argument("--drain",type=float,default=2);p.add_argument("--deadline-ms",type=float,default=1000)
     p.add_argument("--rate",type=int,default=400);p.add_argument("--useful-bytes",type=int,default=472)
@@ -79,6 +82,13 @@ def argument_parser():
 
 def main():
     p=argument_parser();args=p.parse_args()
+    if args.silent_first_leader:
+        if args.counterpart_receipt is None or args.omit_replica is not None or args.pause_replica is not None:
+            p.error("silent-first-leader requires the in-tree receipt and its own fault scenario")
+        if args.faulty_replica not in ([],[1]): p.error("silent first leader occupies configured validator 1")
+        args.faulty_replica=[1]
+    if args.counterpart_receipt and (args.build or args.build_only):
+        p.error("build the selected in-tree bundle with scripts/build_autobahn_counterpart.py")
     try:native_faults.validate(args,protocol="autobahn")
     except ValueError as error:p.error(str(error))
     compact=args.population_profile=='compact-n10-n50-v1'
@@ -88,34 +98,87 @@ def main():
         p.error("invalid positive settings or Byzantine budget (n4 f1)")
     correct=[i for i in range(args.nodes) if i not in args.faulty_replica]
     if args.pause_replica is not None and not (0<=args.pause_after<args.duration and 0<args.pause_seconds<=args.duration-args.pause_after):p.error("finite disruption must fit measurement window")
-    source,pin=artifact.prepare("autobahn",args.disruption_artifact)
+    profile="autobahn-blips" if args.disruption_artifact else "autobahn"
+    bundle = None
+    if args.counterpart_receipt:
+        from counterpart_artifacts import verify_receipt
+        bundle,stamp=verify_receipt(args.counterpart_receipt,profile)
+        if set(bundle)!={"cli","node","verifier"}: raise ValueError("incomplete Autobahn in-tree bundle")
+        source=artifact.ROOT/"src/autobahn/profiles"/("blips" if args.disruption_artifact else "normal")
+        pin=artifact.selection("autobahn",args.disruption_artifact)
+    else:
+        source,pin=artifact.prepare("autobahn",args.disruption_artifact)
+    silent={1} if args.silent_first_leader else set()
+    running=[index for index in range(args.nodes) if index not in silent]
     target=artifact.ROOT/"benchmarks/.cache"/("autobahn-blips-target" if args.disruption_artifact else "autobahn-target")
     output=(args.output or artifact.ROOT/"results/local"/("autobahn-native-"+uuid.uuid4().hex)).resolve();output.mkdir(parents=True,exist_ok=False)
-    manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
+    manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"counterpart_receipt":str(args.counterpart_receipt) if bundle else None,"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
     processes=[];streams=[];native_by_replica={i:[] for i in range(args.nodes)};shaped=False;usage_before=None
     try:
-        if args.build or args.build_only:artifact.build("autobahn",disruption=args.disruption_artifact,output=output/"build",toolchain="stable")
-        stamp=json.loads((target/"build-provenance.json").read_text())
-        if stamp["source_commit"]!=pin["commit"]:raise RuntimeError("Native build/source pin mismatch")
-        diff=subprocess.check_output(["git","-C",str(source),"diff","HEAD"])
-        import hashlib
-        if hashlib.sha256(diff).hexdigest()!=stamp["source_diff_sha256"]:raise RuntimeError("Native source changed since binary build")
-        for entry in stamp["binaries"]:
-            if artifact.sha256(entry["path"])!=entry["sha256"]:raise RuntimeError("Native binary hash mismatch")
-        manifest.update(build_provenance=stamp,source_diff_sha256=stamp["source_diff_sha256"],cargo_lock_sha256=stamp["cargo_lock_sha256"])
-        (output/"source.patch").write_bytes(diff)
-        if args.build_only:manifest["status"]="built";return 0
+        if bundle is not None:
+            manifest.update(baseline=profile,implementation="in-tree native artifact",build_receipt_sha256=artifact.sha256(args.counterpart_receipt),
+                            cargo_lock_sha256=artifact.sha256(source/"Cargo.lock"),
+                            executable_sha256={key:artifact.sha256(path) for key,path in bundle.items()})
+        else:
+            if args.build or args.build_only:artifact.build("autobahn",disruption=args.disruption_artifact,output=output/"build",toolchain="stable")
+            stamp=json.loads((target/"build-provenance.json").read_text())
+            if stamp["source_commit"]!=pin["commit"]:raise RuntimeError("Native build/source pin mismatch")
+            diff=subprocess.check_output(["git","-C",str(source),"diff","HEAD"])
+            import hashlib
+            if hashlib.sha256(diff).hexdigest()!=stamp["source_diff_sha256"]:raise RuntimeError("Native source changed since binary build")
+            for entry in stamp["binaries"]:
+                if artifact.sha256(entry["path"])!=entry["sha256"]:raise RuntimeError("Native binary hash mismatch")
+            manifest.update(build_provenance=stamp,source_diff_sha256=stamp["source_diff_sha256"],cargo_lock_sha256=stamp["cargo_lock_sha256"])
+            (output/"source.patch").write_bytes(diff)
+            if args.build_only:manifest["status"]="built";return 0
         spec=importlib.util.spec_from_file_location("native_autobahn_config",source/"benchmark/benchmark/config.py")
         config=importlib.util.module_from_spec(spec);spec.loader.exec_module(config)
-        binary=target/"release/node";keys=[]
-        for index in range(args.nodes):
-            path=output/f"key-{index}.json";subprocess.run([str(binary),"generate_keys","--filename",str(path)],check=True,capture_output=True);path.chmod(0o600);keys.append(config.Key.from_file(str(path)))
+        binary=bundle["node"] if bundle else target/"release/node"
+        keys=[]
+        if bundle:
+            keys_dir=output/"keys"
+            command=[str(bundle["cli"]),"--protocol",profile,"--keygen",str(keys_dir),"--nodes",str(args.nodes)]
+            subprocess.run(command,check=True,capture_output=True)
+            manifest["commands"].append({"argv":command,"role":"native-keygen"})
+            keys=[config.Key.from_file(str(keys_dir/f"key-{i}.json")) for i in range(args.nodes)]
+            # Native SemiParallelRRLeaderElector uses the BTreeMap rank (slot+view)%n.
+            first=sorted(range(args.nodes),key=lambda i:base64.b64decode(keys[i].name,validate=True))[2]
+            if first!=1:
+                replacement=keys_dir/"key-swap.tmp"
+                (keys_dir/f"key-{first}.json").rename(replacement)
+                (keys_dir/"key-1.json").rename(keys_dir/f"key-{first}.json")
+                replacement.rename(keys_dir/"key-1.json")
+                keys[1],keys[first]=keys[first],keys[1]
+            manifest["first_leader"]={"id":1,"author":keys[1].name,"slot":1,"view":1,
+                                      "native_rank":2,"offline":1 in silent}
+        else:
+            for index in range(args.nodes):
+                path=output/f"key-{index}.json"
+                subprocess.run([str(binary),"generate_keys","--filename",str(path)],check=True,capture_output=True)
+                path.chmod(0o600);keys.append(config.Key.from_file(str(path)))
         base_port=allocate_base(6*args.nodes);committee=config.LocalCommittee([key.name for key in keys],base_port,1)
         committee.print(str(output/"committee.json"))
         parameters={"timeout_delay":args.bound_ms,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":args.bound_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if args.disruption_artifact:
             parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         config.NodeParameters(parameters).print(str(output/"parameters.json"))
+        if bundle:
+            common={"schema":"autobahn-roles-v1","profile":profile,"directory":str(output),"nodes":args.nodes,"correct":correct,
+                    "committee_sha256":artifact.sha256(output/"committee.json")}
+            for role in ("primary","worker"):
+                (output/f"{role}-config.json").write_text(json.dumps(dict(common,role=role),indent=2)+"\n")
+            (output/"typed-archive.json").write_text(json.dumps({"schema":"autobahn-native-output-v1","profile":profile,
+                   "correct":correct,"committee_sha256":common["committee_sha256"]},indent=2)+"\n")
+            manifest["effective_parameters"]={"aggregate_offered_tx_s":args.rate,"useful_transaction_bytes":args.useful_bytes,
+                "encoded_transaction_bytes":args.useful_bytes+40,"batch_size_bytes":args.batch_bytes,
+                "max_batch_delay_ms":args.ingress_batch_ms,"header_size_bytes":parameters["header_size"],
+                "max_header_delay_ms":parameters["max_header_delay"],"consensus_timeout_ms":parameters["timeout_delay"],
+                "fast_path_timeout_ms":parameters["fast_path_timeout"],"car_timeout_ms":parameters["car_timeout"],
+                "sync_retry_delay_ms":parameters["sync_retry_delay"],"max_open_parallel_slots":parameters["k"],
+                "max_payloads_per_proposal":None,"max_payloads_support":"native cut refers to lane tips; no matching count cap",
+                "fault_budget":(args.nodes-1)//3,"declared_faulty_ids":args.faulty_replica,"offline_validators":sorted(silent),
+                "requested_added_one_way_delay_ms":int(os.environ.get("DELUGI_NETWORK_DELAY_MS","0")),
+                "configured_added_one_way_delay_ms":0,"delay_scope":"host shaper configuration; actual one-way transit is unmeasured; bound_ms is a protocol timer"}
         # Explicit common host CLOCK_MONOTONIC epoch. Remote collectors must use
         # the shared deployment adapter's origin-local clock contract instead.
         epoch=time.clock_gettime_ns(time.CLOCK_MONOTONIC)+2_000_000_000
@@ -128,16 +191,22 @@ def main():
             manifest["commands"].append({"argv":command,"log":name+".log"})
             process=subprocess.Popen(command,cwd=output,env=environment,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True);processes.append(process);return process
         usage_before=resource.getrusage(resource.RUSAGE_CHILDREN)
-        for index in range(args.nodes):
+        for index in running:
             base=[str(binary),"-vv","run","--keys",str(output/f"key-{index}.json"),"--committee",str(output/"committee.json"),"--parameters",str(output/"parameters.json")]
             for role,tail in (("primary",["primary"]),("worker-0",["worker","--id","0"])):
                 local=env|{"BENCHMARK_OBSERVER_DIR":str(output/f"observer-{index}"/role)}
                 local.update(native_faults.environment(args,output,index,worker_peers,role=role))
                 if role=="primary":
                     local={key:value for key,value in local.items() if not key.startswith("BENCHMARK_FAULT_")}
-                native_by_replica[index].append(launch(base+["--store",str(output/f"store-{index}-{role}"),*tail],f"{role}-{index}",local))
+                command=base+["--store",str(output/f"store-{index}-{role}"),*tail]
+                if bundle:
+                    role_config="primary-config.json" if role=="primary" else "worker-config.json"
+                    command=[str(bundle["cli"]),"--protocol",profile,"--config",str(output/role_config),"--id",str(index)]
+                native_by_replica[index].append(launch(command,f"{role}-{index}",local))
         shaping=network_delay.configure_from_environment("autobahn",list(range(base_port,base_port+6*args.nodes)))
-        if shaping is not None:shaped=True;manifest["network_shaping"]=shaping
+        if shaping is not None:
+            shaped=True;manifest["network_shaping"]=shaping
+            if bundle:manifest["effective_parameters"]["configured_added_one_way_delay_ms"]=int(os.environ["DELUGI_NETWORK_DELAY_MS"])
         applications=[]
         rates=[0 if index not in correct else args.rate//len(correct)+(correct.index(index)<args.rate%len(correct)) for index in range(args.nodes)]
         if args.omit_replica is not None:rates[args.omit_replica]=args.attacker_rate
@@ -162,9 +231,17 @@ def main():
             if args.pause_replica is not None:
                 if not paused and now>=args.warmup+args.pause_after:
                     for process in native_by_replica[args.pause_replica]:os.kill(process.pid,signal.SIGSTOP)
+                    if bundle:
+                        for process in native_by_replica[args.pause_replica]:
+                            stopped_pid,status=os.waitpid(process.pid,os.WUNTRACED)
+                            if stopped_pid!=process.pid or not os.WIFSTOPPED(status):
+                                raise RuntimeError("native process did not enter the requested pause")
+                        manifest["pause_signals"]={"paused_us":(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-epoch)//1000,
+                                                  "pids":[child.pid for child in native_by_replica[args.pause_replica]]}
                     paused=True
                 if paused and not resumed and now>=args.warmup+args.pause_after+args.pause_seconds:
                     for process in native_by_replica[args.pause_replica]:os.kill(process.pid,signal.SIGCONT)
+                    if bundle:manifest["pause_signals"]["resumed_us"]=(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-epoch)//1000
                     resumed=True
             if any(process.poll() is not None for row in native_by_replica.values() for process in row):raise RuntimeError("Native primary/worker exited prematurely")
             if any(process.poll() not in (None,0) for process in applications):raise RuntimeError("Native application observer failed; inspect log")
@@ -184,28 +261,28 @@ def main():
             manifest["compact_output_agreement"]=native_receipts.compare(receipts,correct)
             manifest["finite_output_receipt"]=native_receipts.summarize(receipts,{i:ledgers[i]["admitted_bits"] for i in correct},correct)
             manifest["agreement"]=manifest["compact_output_agreement"]
-            io=[json.loads((output/f"observer-{i}"/role/"io.json").read_text()) for i in range(args.nodes) for role in ("primary","worker-0")]
+            io=[json.loads((output/f"observer-{i}"/role/"io.json").read_text()) for i in running for role in ("primary","worker-0")]
             manifest["traffic_ledger"]={"per_process":io,"measurement_written_bytes":sum(row["window_written_bytes"] for row in io),"whole_run_written_bytes":sum(row["written_bytes"] for row in io),"counter_boundary":"successful_replica_tcp_stream_writes"}
             manifest["status"]="completed"
-            return 0
-        staging=native_cohort_store.NativeStore(output/"native-cohort-stage.sqlite",population_profile=args.population_profile)
-        try:
-            for i in range(args.nodes):staging.legacy(output/f"ledger-{i}.json",i)
-            archive=staging.archive(output/"cohorts")
-        finally:staging.close()
-        reduced=native_cohort_store.reduce_archive(archive,output/"cohort-reduction.sqlite",correct,args.deadline_ms)
-        manifest.update({key:reduced[key] for key in ("cohort","agreement","cohort_archive","output_exclusions","finite_output_receipt")})
-        manifest["compact_output_agreement"]={**reduced["agreement"],"receipt_check":"native final rolling receipt fingerprint checked against streamed exact output; checkpoint/bitmap diagnostics retained in raw ledgers"}
-        io=[json.loads((output/f"observer-{i}"/role/"io.json").read_text()) for i in range(args.nodes) for role in ("primary","worker-0")]
-        written=sum(row["window_written_bytes"] for row in io);total=sum(row["written_bytes"] for row in io)
-        manifest["traffic_ledger"]={"per_process":io,"measurement_written_bytes":written,"whole_run_written_bytes":total,"counter_boundary":"successful_replica_tcp_stream_writes","includes":"native primary and worker sockets including intra-validator traffic; external client sends excluded"}
-        window=manifest["cohort"]["window"]
-        manifest["comparison"]={"protocol":"autobahn","replicas":args.nodes,"offered_tx_s":args.rate,"bound_ms":args.bound_ms,"transaction_bytes":args.useful_bytes+40,"useful_transaction_bytes":args.useful_bytes,"ingress_batch_ms":args.ingress_batch_ms,"warmup_seconds":args.warmup,"measurement_seconds":args.duration,"accounting_schema":1,"endpoint_contract":cohort_metrics.ENDPOINT,"latency_endpoint":"Independent origin application ingress to payload-verified contiguous native header/worker-batch output using one local monotonic clock; includes observer polling and local read cost.","cohort":manifest["cohort"],"unique_completion_tps":window["unique_completion_tps"],"completion_count":window["completion_count"],"mean_latency_ms":reduced["mean_latency_ms"],"mean_latency_scope":"completed cohort members only; censored cohort quantiles authoritative","generated_count":manifest["cohort"]["scheduled"],"generation_tps":manifest["cohort"]["scheduled"]/args.duration,"traffic_boundary":"successful_replica_tcp_stream_writes","replica_tcp_written_bytes":written,"replica_tcp_read_bytes":sum(row["window_read_bytes"] for row in io),"replica_tcp_written_bytes_per_second":written/args.duration,"end_pending_generated_transactions_at_origins":[row["pending"] for row in manifest["cohort"]["origins"]],"resource_cost":cohort_metrics.cost_ratios(written,manifest["cohort"])}
-        manifest["comparison"]["finite_run_resource_cost"]=cohort_metrics.cost_ratios(total,manifest["cohort"],boundary="finite_run")
-        manifest["comparison"].update(generated_count=window["admission_count"],generation_tps=window["admission_tps"])
-        manifest["native_fault_scope"]="Faulty worker initial payload broadcasts and optional payload repair replies; primary consensus/control and honest custody unchanged. Extra faulty-origin traffic is excluded from honest useful-work credit."
-        manifest["checks"]={"independent_primary_and_worker_processes":True,"native_crypto_storage_batching_preserved":True,"formal_materialization_endpoint":True,"finite_arrivals_and_unfinished_cohorts":True}
-        manifest["status"]="completed"
+        else:
+            staging=native_cohort_store.NativeStore(output/"native-cohort-stage.sqlite",population_profile=args.population_profile)
+            try:
+                for i in range(args.nodes):staging.legacy(output/f"ledger-{i}.json",i)
+                archive=staging.archive(output/"cohorts")
+            finally:staging.close()
+            reduced=native_cohort_store.reduce_archive(archive,output/"cohort-reduction.sqlite",correct,args.deadline_ms)
+            manifest.update({key:reduced[key] for key in ("cohort","agreement","cohort_archive","output_exclusions","finite_output_receipt")})
+            manifest["compact_output_agreement"]={**reduced["agreement"],"receipt_check":"native final rolling receipt fingerprint checked against streamed exact output; checkpoint/bitmap diagnostics retained in raw ledgers"}
+            io=[json.loads((output/f"observer-{i}"/role/"io.json").read_text()) for i in running for role in ("primary","worker-0")]
+            written=sum(row["window_written_bytes"] for row in io);total=sum(row["written_bytes"] for row in io)
+            manifest["traffic_ledger"]={"per_process":io,"measurement_written_bytes":written,"whole_run_written_bytes":total,"counter_boundary":"successful_replica_tcp_stream_writes","includes":"native primary and worker sockets including intra-validator traffic; external client sends excluded"}
+            window=manifest["cohort"]["window"]
+            manifest["comparison"]={"protocol":profile if bundle else "autobahn","replicas":args.nodes,"offered_tx_s":args.rate,"bound_ms":args.bound_ms,"transaction_bytes":args.useful_bytes+40,"useful_transaction_bytes":args.useful_bytes,"ingress_batch_ms":args.ingress_batch_ms,"warmup_seconds":args.warmup,"measurement_seconds":args.duration,"accounting_schema":1,"endpoint_contract":cohort_metrics.ENDPOINT,"latency_endpoint":"Independent origin application ingress to payload-verified contiguous native header/worker-batch output using one local monotonic clock; includes observer polling and local read cost.","cohort":manifest["cohort"],"unique_completion_tps":window["unique_completion_tps"],"completion_count":window["completion_count"],"mean_latency_ms":reduced["mean_latency_ms"],"mean_latency_scope":"completed cohort members only; censored cohort quantiles authoritative","generated_count":manifest["cohort"]["scheduled"],"generation_tps":manifest["cohort"]["scheduled"]/args.duration,"traffic_boundary":"successful_replica_tcp_stream_writes","replica_tcp_written_bytes":written,"replica_tcp_read_bytes":sum(row["window_read_bytes"] for row in io),"replica_tcp_written_bytes_per_second":written/args.duration,"end_pending_generated_transactions_at_origins":[row["pending"] for row in manifest["cohort"]["origins"]],"resource_cost":cohort_metrics.cost_ratios(written,manifest["cohort"])}
+            manifest["comparison"]["finite_run_resource_cost"]=cohort_metrics.cost_ratios(total,manifest["cohort"],boundary="finite_run")
+            manifest["comparison"].update(generated_count=window["admission_count"],generation_tps=window["admission_tps"])
+            manifest["native_fault_scope"]="Faulty worker initial payload broadcasts and optional payload repair replies; primary consensus/control and honest custody unchanged. Extra faulty-origin traffic is excluded from honest useful-work credit."
+            manifest["checks"]={"independent_primary_and_worker_processes":True,"native_crypto_storage_batching_preserved":True,"formal_materialization_endpoint":True,"finite_arrivals_and_unfinished_cohorts":True}
+            manifest["status"]="completed"
     except BaseException as error:
         import traceback
         manifest["status"]="failed";manifest["error"]=f"{type(error).__name__}: {error}";(output/"error.txt").write_text(traceback.format_exc())
@@ -222,6 +299,27 @@ def main():
         if usage_before is not None:
             usage_after=resource.getrusage(resource.RUSAGE_CHILDREN)
             manifest["process_cpu"]={"scope":"Whole finite run through process shutdown; all native primary/worker and application child processes, excludes runner and prior build/genesis", "user_seconds":usage_after.ru_utime-usage_before.ru_utime,"system_seconds":usage_after.ru_stime-usage_before.ru_stime}
+        if bundle and manifest.get("status")=="completed":
+            verify=[str(bundle["cli"]),"--protocol",profile,"--config",str(output/"primary-config.json"),
+                    "--verify-workload-archive",str(output/"typed-archive.json")]
+            manifest["commands"].append({"argv":verify,"role":"offline-native-archive-verification"})
+            try:
+                checked=subprocess.run(verify,capture_output=True,text=True,check=True)
+                manifest["native_output_evidence"]=json.loads(checked.stdout)
+                (output/"verified-native-output.json").write_text(checked.stdout)
+                verified=manifest["native_output_evidence"]["replicas"]
+                manifest["finite_delivery_observation"]={"all_correct_delivered_transactions":all(row["transactions"]>0 for row in verified),
+                    "all_correct_verified_slots":all(row["complete_slots"]>0 for row in verified),
+                    "transaction_prefix_lengths":[row["transactions"] for row in verified]}
+                if args.pause_replica is not None and args.cohort_observer=="full":
+                    import autobahn_fault_evidence
+                    joined=autobahn_fault_evidence.summarize(output,bundle["verifier"],profile,correct,args.pause_replica,manifest["pause_signals"])
+                    manifest["fault_recovery_evidence"]=joined
+                    manifest["fault_recovery_checker_sha256"]=artifact.sha256(autobahn_fault_evidence.__file__)
+                    (output/"fault-recovery.json").write_text(json.dumps(joined,indent=2)+"\n")
+            except (subprocess.SubprocessError, ValueError) as error:
+                manifest["status"]="failed"
+                manifest["error"]="Offline Autobahn typed proof verification failed: "+(getattr(error,"stderr",None) or str(error))
         if shaped:manifest["network_shaping_cleanup"]=network_delay.clear_from_environment()
         manifest["runner_sha256"]=artifact.sha256(__file__);manifest["finished_unix_ns"]=time.time_ns()
         (output/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n");print(output)

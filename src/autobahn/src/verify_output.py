@@ -1,0 +1,119 @@
+"""Verify an Autobahn full/compact ledger against the native binary's typed slot projection."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+
+def demand(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def replay(verifier, root, replica, ledger):
+    run = subprocess.run([verifier, root / "committee.json", root / f"observer-{replica}/proofs"],
+                         stdout=subprocess.PIPE, check=True, text=True)
+    canonical = []
+    decisions = []
+    for line in run.stdout.splitlines():
+        if line.startswith("H "):
+            _, slot, height, author, header, parent, batches = line.split(" ", 6)
+            canonical.append((int(slot), int(height), author, header, parent, [v for v in batches.split(",") if v]))
+        else:
+            label, slot, view, phase, signers = line.split(" ")
+            demand(label == "S", "unknown native proof projection")
+            decisions.append({"slot":int(slot),"view":int(view),"phase":phase,"signers":signers.split(",")})
+    observed = [(h["slot"], h["height"], h["author"], h["header_id"], h["parent_id"], h["batches"])
+                for h in ledger["native_ordered_headers"]]
+    demand(all(request["origin"] == replica for request in ledger["requests"]), "ledger request origin mismatch")
+    demand(canonical[:len(observed)] == observed, "observer headers differ from verified native slot projection")
+    count = ledger["contiguous_headers_materialized"]
+    demand(type(count) is int and 0 <= count <= len(observed), "invalid materialized header count")
+    demand(ledger["payload_blocked_headers"] == len(observed)-count, "inconsistent pending header count")
+    receipt = ledger["compact_receipt"]
+    payload_size = receipt["useful_bytes"]
+    digest = hashlib.sha256()
+    ordinal = 0
+    batches = []
+    prefix = []
+    seen = set()
+    outputs = ledger["outputs"] if ledger["cohort_observer"] == "full" else None
+    for _, _, _, _, _, payload in observed[:count]:
+        for batch in payload:
+            if batch in seen:
+                continue
+            seen.add(batch)
+            raw = (root / f"observer-{replica}/worker-0" / f"batch-{batch}.bin").read_bytes()
+            demand(hashlib.sha512(raw).digest()[:32].hex() == batch, "worker payload digest mismatch")
+            variant, transactions = struct.unpack_from("<IQ", raw)
+            demand(variant == 0 and transactions <= (len(raw)-12)//8, "invalid native bincode batch")
+            offset = 12
+            for _ in range(transactions):
+                size, = struct.unpack_from("<Q", raw, offset)
+                offset += 8
+                tx = raw[offset:offset+size]
+                offset += size
+                demand(len(tx) == size and size >= 40 and tx[:16] == bytes([1])+bytes(7)+b"DLGCOH01", "bad application payload")
+                origin, sequence, useful = struct.unpack_from("<QQQ",tx,16)
+                demand(useful == payload_size and size == useful+40 and
+                       tx[40:] == bytes((origin+sequence+i)%251 for i in range(useful)), "application identity/body mismatch")
+                identity = f"{origin}:{sequence}:{hashlib.blake2b(tx[8:]).digest()[:32].hex()}"
+                if outputs is not None:
+                    row = outputs[ordinal]
+                    demand((row["output_index"],row["origin"],row["sequence"],row["useful_bytes"],row["request_id"],row["exact_batch_id"])
+                           == (ordinal,origin,sequence,useful,identity,batch), "exact output ordinal or content mismatch")
+                encoded = json.dumps([ordinal,identity,batch],separators=(",",":")).encode()
+                digest.update(struct.pack("<Q",len(encoded))); digest.update(encoded)
+                ordinal += 1
+            demand(offset == len(raw), "trailing or truncated native batch")
+            row = {"exact_batch_id":batch,"payload_bytes":len(raw)-12-8*transactions,
+                   "output_count":ordinal,"output_sha256":digest.hexdigest()}
+            batches.append(row)
+            prefix.append((batch,ordinal,digest.hexdigest()))
+    if outputs is not None:
+        demand(len(outputs) == ordinal, "extra/missing materialized transaction")
+    demand(receipt["output_sha256"] == digest.hexdigest() and receipt["output_count"] == ordinal and
+           receipt["batch_checkpoints"] == batches, "candidate receipt disagrees with offline native replay")
+    return {"id":replica,"complete_slots":len(decisions),"fast_slots":sum(r["phase"]=="fast" for r in decisions),
+            "slow_slots":sum(r["phase"]=="slow" for r in decisions),"first_slot":decisions[0],
+            "materialized_headers":count,"transactions":ordinal,"output_sha256":digest.hexdigest()},prefix
+
+
+def main(mode, verifier, input_path, config_json):
+    config = json.loads(config_json)
+    root = Path(config["directory"]).resolve(strict=True)
+    archive = Path(input_path).resolve(strict=True)
+    demand(archive.parent == root, "ledger/index must belong to the configured run")
+    if mode == "ledger":
+        name = re.fullmatch(r"ledger-(0|[1-9][0-9]*)\.json",archive.name)
+        demand(name and int(name[1]) in config["correct"], "unknown correct-authority ledger")
+        ids = [int(name[1])]
+    else:
+        index = load(archive)
+        demand(index == {"schema":"autobahn-native-output-v1","profile":config["profile"],"correct":config["correct"],
+                         "committee_sha256":config["committee_sha256"]}, "archive index differs from run configuration")
+        ids = config["correct"]
+    rows = []
+    prefixes = []
+    for i in ids:
+        summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"))
+        rows.append(summary); prefixes.append(prefix)
+    longest = max(prefixes,key=len)
+    demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")
+    print(json.dumps({"schema":"autobahn-verified-output-v1","profile":config["profile"],"replicas":rows,
+                      "common_batch_prefix":min(map(len,prefixes)),"native_qc_binds_lane_tip_map":False,
+                      "evidence":"Typed native phase QCs, signed lane header chains, retained worker batch bytes and exact application order.",
+                      "scope":"Native slot/view/phase signatures exclude the proposal map. Correct observer output prefix agreement is checked separately."},
+                     sort_keys=True,separators=(",",":")))
+
+if __name__ == "__main__":
+    try: main(*sys.argv[1:])
+    except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, subprocess.SubprocessError) as e:
+        sys.exit(f"Autobahn evidence verification failed: {e}")

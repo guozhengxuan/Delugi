@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import argparse
 import hashlib
 import json
+import os
 import resource
 import subprocess
 import tomllib
@@ -81,8 +82,13 @@ def source_inventory(root, include_workspace=True):
         base = manifest.parent
         for directory in (base / "src", base / "tests"):
             if directory.exists():
-                files.update(str(p.relative_to(root)) for p in directory.rglob("*.rs")
-                             if "target" not in p.relative_to(directory).parts)
+                for current, children, names in os.walk(directory):
+                    current = Path(current)
+                    # Crates nested under src/ enter the inventory via Cargo
+                    # dependency edges, just like crates elsewhere in the repo.
+                    children[:] = [child for child in children if child != "target"
+                                   and not (current / child / "Cargo.toml").is_file()]
+                    files.update(str((current / n).relative_to(root)) for n in names if n.endswith(".rs"))
         build = data.get("package", {}).get("build", "build.rs")
         if isinstance(build, str) and (base / build).exists():
             files.add(str((base / build).relative_to(root)))

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Run one local profile through the shared campaign adapter and save its effective controls."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+
+import campaign_adapters
+
+
+def run(config, profile, case, nodes, rate, receipt, output):
+    output = Path(output).resolve()
+    artifact = Path(receipt).resolve(strict=True)
+    resolved = campaign_adapters.resolve(config, profile, nodes, rate, case, local_ports=True)
+    measurement = config['duration']
+    command = campaign_adapters.local_command(
+        resolved, {'source_build_receipt': str(artifact)}, output/'trial',
+        nodes=nodes, rate=rate, seconds=measurement['measure_s'], drain=measurement['drain_s'])
+    output.mkdir(parents=True, exist_ok=False)
+    resolved['effective']['network'] = {
+        'topology':'loopback', 'added_one_way_delay_ms':0, 'validator_egress_mbps':None,
+        'source':'explicit unshaped local qualification override'}
+    resolved['command'] = command
+    (output/'resolved.json').write_text(json.dumps(resolved,indent=2)+'\n')
+    with (output/'controller.log').open('xb') as log:
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--config', type=Path, required=True)
+    p.add_argument('--protocol', required=True)
+    p.add_argument('--case', default='healthy')
+    p.add_argument('--nodes', type=int, required=True)
+    p.add_argument('--rate', type=int, required=True)
+    p.add_argument('--source-build-receipt', type=Path, required=True)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--unshaped-loopback', action='store_true', required=True,
+                   help='record zero injected delay and uncapped loopback in effective controls')
+    a = p.parse_args()
+    run(json.loads(a.config.read_bytes()), a.protocol, a.case, a.nodes, a.rate,
+        a.source_build_receipt, a.output)

@@ -28,6 +28,17 @@ class Sources(unittest.TestCase):
             inventory = conformance.source_inventory(root)
             self.assertEqual(set(inventory), set(contents) - {"benchmarks/baselines/native/src/lib.rs", "shared/net/target/ignored.rs", "core/raptr/Cargo.toml"})
             self.assertNotIn("shared/net/src/lib.rs", conformance.source_inventory(root, include_workspace=False))
+            # The root package's src tree can contain a whole independent
+            # workspace. Only an actual Cargo path edge should add that source.
+            nested = root / "src" / "counterpart"
+            (nested / "src").mkdir(parents=True)
+            (nested / "Cargo.toml").write_text('[package]\nname="counterpart"\n')
+            (nested / "src/lib.rs").write_text("standalone")
+            self.assertEqual(inventory, conformance.source_inventory(root))
+            with (root / "Cargo.toml").open("a") as manifest:
+                manifest.write('counterpart={path="src/counterpart"}\n')
+            self.assertIn("src/counterpart/src/lib.rs", conformance.source_inventory(root))
+
             old = inventory["shared/net/src/lib.rs"]
             (root / "shared/net/src/lib.rs").write_text("changed")
             self.assertNotEqual(old, conformance.source_inventory(root)["shared/net/src/lib.rs"])
