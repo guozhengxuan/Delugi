@@ -6,27 +6,25 @@ transaction path from signed batches through availability proofs, ordered
 descriptors, payload retrieval and materialization. Deterministic traces exercise
 protocol semantics; independent replica processes exercise the same state
 machines over real TCP and measure local end-to-end latency and traffic.
-The default ordering schedule paces originating PROG messages against proposal
-readiness, with a Δ release deadline, and immediately bundles already-enabled
-ordering messages per peer.
+The default ordering pipeline sends PROG immediately, prepares REPORT as soon
+as its evidence is ready, and bundles enabled ordering messages per peer.
+The [pipeline design and tests](docs/architecture/2026-10-29-pipeline.md)
+describe the round-by-round conditions.
 
-The sustained-load harness runs four independent replicas with paced transaction
-generation and measures unique completions, latency, queue growth and TCP traffic.
-The [matched comparison](benchmarks/MATCHED_COMPARISON.md) runs Delugi and pinned
-Raptr/Mysticeti paper artifacts with the same offered rates, serialized transaction
-size and ingress cadence. [Baseline documentation](benchmarks/README.md) also retains
-the earlier native workload measurements. The
-[timing-controlled rerun](benchmarks/TIMING_COMPARISON.md) matches added one-way
-delay 10 ms and bound 100 ms across all three. The
-[Vantage architecture review](benchmarks/ARCHITECTURE_COMPARISON.md) records local
-tests and the recommended framework for formal evaluation.
+## Architecture and evaluation
+
+| To find | Start here |
+| --- | --- |
+| Delugi and Raptr code | [Consensus service interface](core-api/src/lib.rs), [Delugi core](core/delugi), [Raptr core](core/raptr), [shared services](shared) and [node entry points](node) |
+| Local counterpart builds and configuration | [Build and run guide](benchmark/COUNTERPART_NODE.md) for the six opt-in profiles under [src](src). Simple-IT and Autobahn each have two pinned variants. Mysticeti-C uses the paper branch. Commit Moonshot is a paper-derived Rust implementation. |
+| Verified local behavior | [December 4 evaluation](benchmarks/results/counterparts-local-2026-12-04/README.md) covers healthy and recovery cases, signed replay, and the Delugi/Raptr regression checks. |
+| Four-region Delugi and Raptr evaluation | [Fabric benchmark guide](benchmark/README.md) for deployment settings, run parameters, log collection and plots |
+| Earlier experiments | [October progress record](PROGRESS.md), [matched comparison](benchmarks/MATCHED_COMPARISON.md), [timing-controlled comparison](benchmarks/TIMING_COMPARISON.md), [native baselines](benchmarks/README.md) and [Vantage architecture review](benchmarks/ARCHITECTURE_COMPARISON.md) |
 
 ## Shared workspace
 
-The opt-in counterpart packages under `src/` use the shared node CLI and a single local campaign configuration. Simple-IT and Autobahn each retain two distinct author revisions. Mysticeti-C uses the paper branch. Commit Moonshot is a paper-derived Rust implementation. See the [local build and run guide](benchmark/COUNTERPART_NODE.md) and [verified outputs and recovery cases](benchmarks/results/counterparts-local-2026-12-04/README.md).
-
 The [code structure and consensus interface diagrams](output/pdf/delugi-code-structure-2026-10-22.pdf)
-map the current Delugi/Raptr implementation and distinguish CLI parameters,
+map the October 22 Delugi/Raptr implementation and distinguish CLI parameters,
 node configuration, fixed limits and work needed for cloud evaluation.
 [Source notes and parameter references](docs/architecture/delugi-code-structure-2026-10-22.txt)
 and [editable vector overview](output/figures/delugi-code-structure-2026-10-22.svg)
@@ -80,7 +78,7 @@ executables or manually rewritten stamps. `scripts/build_raptr_shared.py` suppor
 guarded `test` and `build` actions; only a successful build can issue an executable
 receipt. Existing Delugi runners accept it through `--shared-build-receipt`.
 
-Current acceptance includes local conformance and a
+The October acceptance checks included local conformance and a
 [four-host Aliyun Linux-release pilot](benchmarks/results/aliyun-four-host-pilot-2026-10-26.txt)
 with no added delay and Delta100ms. Delugi and Raptr each passed three healthy
 round-4 trials and three silent-leader recovery trials on independent hosts.
@@ -101,8 +99,8 @@ independent Delugi/Raptr replica launch, and per-host evidence collection throug
 `scripts/aliyun_bench.py`. Its initial four-host healthy/silent-leader matrix is
 finite and unshaped; all 12 cloud trials passed with per-host evidence and owned
 process cleanup. The four instances and dedicated security group were deleted
-after collection. Matched sustained comparisons remain the next qualification
-stage. Plans are offline and remote actions require `--execute`.
+after collection. The [Fabric benchmark guide](benchmark/README.md) documents
+the subsequent sustained WAN runs. Plans are offline and remote actions require `--execute`.
 
 ## Implemented ordering
 
@@ -114,7 +112,7 @@ stage. Plans are offline and remote actions require `--execute`.
 - `core/delugi/src/slot.rs`: once-only full-validation VOTEs, CER amplification, immutable
   terminal outcomes and independent direct commitments.
 - `core/delugi/src/replica.rs`: complete generic ordering handlers, predecessor-closed PROG
-  admission, default PROG pacing, exact reports followed by CLOSED, independent 7Δ/3Δ timers, retained
+  admission, immediate PROG with optional pacing, exact reports followed by CLOSED, independent 7Δ/3Δ timers, retained
   old-round work, atomic in-memory effects and immediate local self-delivery.
 - `core/delugi/src/scanner.rs`: coherent descending classification, nearest-authority barriers,
   fixed signed entries and contiguous once-only descriptor delivery.
@@ -346,7 +344,7 @@ and repeated silent leaders. The input-readiness contract is now measured from
 the bounded evidence trigger, rather than arbitrary early admission. See the
 [pipeline proof and local measurements](benchmarks/results/pipeline-2026-10-29/README.md).
 
-[Fresh default validation](PROGRESS.md#default-ordering-schedule) passed the full
+[Validation of the earlier PROG-paced default](PROGRESS.md#default-ordering-schedule) passed the full
 test suite and real-process recovery checks, and sustained 4,000 tx/s at 71.0 ms
 mean transaction latency without backlog growth over the measured 60 seconds.
 
@@ -468,7 +466,6 @@ Raw archives remain local and ignored; preserve them separately. Current paper
 working-tree hashes and Git HEAD are pinned in `provenance/spec-2026-10-19.json`.
 The earlier snapshot and its measurements remain available for historical replay.
 
-[PROGRESS.md](PROGRESS.md) links the latest verified run.
 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) maps the formal modules and next
 stages. The current composition implements the 13 October Option A revision.
 The legacy `legacy-1mib-v1` profile supports availability committees of 4 or 7

@@ -28,7 +28,7 @@ The process cells exercised explicit commits. The directed schedule supplied the
 
 The report reader independently decodes bincode's little-endian fixed-width public records and rebuilds the big-endian Ed25519 vote preimages from their phase, view, block digest and signer. It hashes the exact transactions, checks the native block digests and links them to the frozen input bytes. The healthy and recovery schedules together supply seven quorum certificates. The four direct engine probes inspect state and emitted effects outside these schedules.
 
-The frozen vectors SHA-256 is `449f1aa933948ba455365556f7d037cad7a83f0e1d0dc584dd28c031672f634d`. The pre-merge capture SHA-256 is `7148c088df109998c5c1ff58ad69aaa242c400c2a1d4dc726442aa37ee5db708`. The exact certificate signer IDs and proof SHA-256s are in [the independent checks](premerge-proofs.json), together with the authenticated unrelated-child negative. [The changed-input check](premerge-changed-input.json) records both request identities. [The rule probes](premerge-rules.json) pin the tested Rust sources and compiler.
+The frozen vectors SHA-256 is `449f1aa933948ba455365556f7d037cad7a83f0e1d0dc584dd28c031672f634d`. The pre-merge and release runs produced byte-identical copies of three reports. The [capture](release/captured.json) has SHA-256 `7148c088df109998c5c1ff58ad69aaa242c400c2a1d4dc726442aa37ee5db708`. The [independent checks](release/proofs.json) record the certificate signers, proof digests and the rejection of an authenticated unrelated child. The [changed-input check](release/changed-input.json) records both request identities. The [pre-merge rule probes](premerge-rules.json) separately pin the Rust sources and compiler for that snapshot.
 
 ## Saved process runs
 
@@ -53,8 +53,8 @@ Run from the checkout root, with a Python interpreter that provides cryptography
 review=benchmarks/results/counterparts-local-2026-12-04/commit-moonshot/native-review
 fixture=benchmarks/fixtures/counterparts/commit-moonshot
 scratch=$(mktemp -d)
-python3 -B "$fixture/verify.py" "$review/premerge-captured.json"
-python3 -B "$review/moonshot_native_independent.py" --vectors "$fixture/vectors.json" --report "$review/premerge-captured.json" --output "$scratch/check.json"
+python3 -B "$fixture/verify.py" "$review/release/captured.json"
+python3 -B "$review/moonshot_native_independent.py" --vectors "$fixture/vectors.json" --report "$review/release/captured.json" --output "$scratch/check.json"
 python3 -B "$review/run_moonshot_rules.py" --checkout "$PWD" --output "$scratch/direct-rules.json"
 ```
 
