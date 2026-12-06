@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import counterpart_artifacts as artifacts
+from build_unified_native import DEV_PACKAGE_PROFILES, RAPTR_ARCHIVE_SHA, RUST
 
 
 class UnifiedReceiptTest(unittest.TestCase):
@@ -22,7 +23,11 @@ class UnifiedReceiptTest(unittest.TestCase):
             native = 'simpleit-mempool-native'
             record = {'format': artifacts.UNIFIED_FORMAT, 'status': 'built',
                       'lock_sha256': artifacts.digest(lock), 'sources': dict(sources),
-                      'compiled_features': {native: ['benchmark']}, 'artifacts': {}}
+                      'compiled_features': {native: ['benchmark']}, 'artifacts': {},
+                      'profile': 'debug', 'command': ['cargo', 'build', '--locked', '--offline'],
+                      'rustc': f'rustc {RUST}\nrelease: {RUST}\n', 'upstream_raptr': RAPTR_ARCHIVE_SHA,
+                      'dev_package_profiles': DEV_PACKAGE_PROFILES,
+                      'environment': {'RUSTFLAGS': '--cfg tokio_unstable'}}
             for name in ('simpleit-node', native):
                 binary = root / name
                 binary.write_text(name)
@@ -43,6 +48,11 @@ class UnifiedReceiptTest(unittest.TestCase):
                         del incomplete[field][key]
                         with self.assertRaises(ValueError):
                             select(incomplete)
+                for key, value in [('profile', 'release'), ('rustc', 'rustc 1.78'),
+                                   ('upstream_raptr', 'other'), ('command', ['cargo', 'build']),
+                                   ('environment', {'RUSTFLAGS': '-C target-cpu=native'})]:
+                    with self.subTest(changed=key), self.assertRaises(ValueError):
+                        select(dict(record, **{key: value}))
                 wrong_lock = dict(record, lock_sha256='incorrect')
                 with self.assertRaisesRegex(ValueError, 'lock'):
                     select(wrong_lock)

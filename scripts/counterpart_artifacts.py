@@ -201,7 +201,17 @@ def verify_unified(path, record, profile, root):
         raise ValueError('incomplete unified build or unknown protocol')
     if digest(root / 'core/build/Cargo.lock') != record.get('lock_sha256'):
         raise ValueError('unified dependency lock changed')
-    from build_unified_native import inputs
+    from build_unified_native import DEV_PACKAGE_PROFILES, RAPTR_ARCHIVE_SHA, RUST, inputs
+    command = record.get('command', [])
+    mode = record.get('profile')
+    compiler = record.get('rustc', '').splitlines()
+    if (f'release: {RUST}' not in compiler or record.get('upstream_raptr') != RAPTR_ARCHIVE_SHA
+            or record.get('environment', {}).get('RUSTFLAGS') != '--cfg tokio_unstable'
+            or record.get('dev_package_profiles') != DEV_PACKAGE_PROFILES):
+        raise ValueError('unified compiler, native source or build settings differ')
+    if (mode not in ('debug', 'release') or not isinstance(command, list) or '--locked' not in command
+            or ('--release' in command) != (mode == 'release')):
+        raise ValueError('unified Cargo command and build profile disagree')
     if inputs(root) != record.get('sources'):
         raise ValueError('unified source inventory differs from checkout')
     features = record.get('compiled_features', {})
