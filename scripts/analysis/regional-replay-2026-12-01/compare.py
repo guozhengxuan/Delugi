@@ -3,6 +3,9 @@ import argparse
 import json
 from pathlib import Path
 
+from regional_network import network_model
+
+
 HERE = Path(__file__).resolve().parent
 
 def interval(values):
@@ -34,7 +37,6 @@ def compare(source):
     if abs(center_gap-center_wait-productive_residual[1]) > .00001:
         raise ValueError("productive-REPORT decomposition failed to close")
     cadence = d["cadence"]
-    from replay_delugi import network_model
     one_way = network_model()["matrix_ms"]
     weighted_gap, matching, n = 0, 0, 0
     for row in d["winner_signers_by_request"]:

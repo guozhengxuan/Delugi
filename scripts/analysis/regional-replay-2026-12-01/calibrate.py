@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 from run_tcp_delay import DelayProxy, address_tuple, verify_proxy
-from replay_delugi import network_model
+from regional_network import network_model
 
 
 async def echo(reader, writer):
