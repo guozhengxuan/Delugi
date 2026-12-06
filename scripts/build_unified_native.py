@@ -28,6 +28,9 @@ PRODUCTS = {"delugi": ("delugi-node", "delugi-replica"), "raptr-shared-node": ("
             "simpleit-runtime": ("simpleit-node",), "autobahn-counterpart": ("autobahn-node",),
             "delugi-mysticeti": ("mysticeti-node", "mysticeti-c-native", "mysticeti-replay"),
             "delugi-moonshot": ("moonshot-node", "moonshot-replay")}
+# Upstream was qualified in release mode; its initial slot lookups use unsigned wraparound.
+DEV_PACKAGE_PROFILES = {"autobahn-primary": {"overflow-checks": False},
+                        "autobahn-blips-primary": {"overflow-checks": False}}
 for family in NATIVE:
     PRODUCTS[family + "-native"] = ((family + "-native", family + "-verifier")
                                      if family.startswith("autobahn") else (family + "-native",))
@@ -255,17 +258,39 @@ def configure(workspace, upstream, variants):
                           ("patch.crates-io", raptr["patch"]["crates-io"])):
         text += "\n[" + section + "]\n" + "".join(k + " = " + toml_value(v) + "\n" for k,v in data.items())
     text += '\n[profile.dev]\ndebug = 0\nincremental = false\n[profile.release]\ndebug = 0\nincremental = false\n'
+    for name, profile in DEV_PACKAGE_PROFILES.items():
+        text += "\n[profile.dev.package." + name + "]\n"
+        text += "".join(k + " = " + toml_value(v) + "\n" for k,v in profile.items())
     main.write_text(text)
     shutil.copyfile(workspace / LOCK, workspace / "Cargo.lock")
 
 
+def read_preparation(directory):
+    marker = directory / "preparation.json"
+    if directory.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ValueError(f"unrecognized preparation directory: {directory}")
+    info = json.loads(marker.read_bytes())
+    if info.get("format") != "delugi-unified-source-v1" or info.get("generated_files") != tree(directory / "workspace"):
+        raise ValueError(f"unverified generated build workspace: {directory}")
+    if {p.name for p in directory.iterdir()} != {"preparation.json", "workspace"}:
+        raise ValueError(f"unexpected files in generated preparation directory: {directory}")
+    return info
+
+
 def prepare(work, upstream, simpleit_checkout, sources):
     key = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
-    snapshots = work / "snapshots"
-    snapshots.mkdir(exist_ok=True)
-    snapshot = snapshots / key
-    if not snapshot.is_dir():
-        with tempfile.TemporaryDirectory(dir=snapshots) as tmp:
+    snapshot = work / "prepared"
+    backup = work / "prepared.previous"
+    if backup.exists():
+        read_preparation(backup)
+        if not snapshot.exists():
+            backup.rename(snapshot)
+        else:
+            read_preparation(snapshot)
+            shutil.rmtree(backup)
+    old = read_preparation(snapshot) if snapshot.exists() else None
+    if old is None or old["input_key"] != key:
+        with tempfile.TemporaryDirectory(dir=work, prefix=".unified-preparation-") as tmp:
             stage = Path(tmp)
             workspace = stage / "workspace"
             workspace.mkdir(parents=True)
@@ -302,17 +327,30 @@ def prepare(work, upstream, simpleit_checkout, sources):
                         or any(base[n] != before[profile][n] for n in base if n not in overlays)):
                     raise ValueError(f"unrecognized native source change in {profile}")
             configure(workspace, upstream, variants)
-            identity = {"input_key": key, "raptr_archive_sha256": RAPTR_ARCHIVE_SHA,
+            identity = {"format": "delugi-unified-source-v1", "input_key": key, "raptr_archive_sha256": RAPTR_ARCHIVE_SHA,
                         "variant_input_sha256": before, "generated_files": tree(workspace)}
             write_json(stage / "preparation.json", identity)
             for name in ("dispersed", "simpleit-mempool", "simpleit-dispersed"):
                 shutil.rmtree(stage / name)
-            stage.rename(snapshot)
-    workspace = snapshot / "workspace"
-    info = json.loads((snapshot / "preparation.json").read_bytes())
-    if info["generated_files"] != tree(workspace) or info["input_key"] != key:
-        raise ValueError(f"modified generated build workspace: {workspace}")
-    return workspace, info
+            if old is not None:
+                for name, digest in identity["generated_files"].items():
+                    dest = workspace / name
+                    if old["generated_files"].get(name) == digest:
+                        previous = (snapshot / "workspace" / name).stat()
+                        os.utime(dest, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                    else:
+                        # Cargo compares mtimes, including across source restores.
+                        os.utime(dest, None)
+                snapshot.rename(backup)
+            try:
+                stage.rename(snapshot)
+            except BaseException:
+                if backup.exists() and not snapshot.exists():
+                    backup.rename(snapshot)
+                raise
+            if backup.exists():
+                shutil.rmtree(backup)
+    return snapshot / "workspace", read_preparation(snapshot)
 
 
 def cargo_env(cargo_home, offline):
@@ -466,7 +504,7 @@ def run(args):
     target = args.target_dir.resolve() if args.target_dir else work / "target"
     if (not independent_directory(work, ROOT) or not independent_directory(target, ROOT) or args.jobs < 1
             or work.is_relative_to(target)
-            or any(target.is_relative_to(work / n) for n in ("upstream", "sources", "snapshots"))):
+            or any(target.is_relative_to(work / n) for n in ("upstream", "sources", "prepared", "prepared.previous"))):
         raise ValueError("use external work and target directories and a positive job count")
     flags = ["--locked"] + ([] if args.online else ["--offline"])
     env = cargo_env(args.cargo_home.resolve() if args.cargo_home else None, not args.online)
@@ -481,7 +519,7 @@ def run(args):
     cargo = ["cargo", "+" + toolchain]
     host = next(row.split(": ", 1)[1] for row in compiler.splitlines() if row.startswith("host: "))
     with build_lock(work / ".source.lock"), build_lock(target / ".unified.lock"):
-        if any((work / n).is_symlink() for n in ("upstream", "sources", "snapshots")):
+        if any((work / n).is_symlink() for n in ("upstream", "sources", "prepared", "prepared.previous")):
             raise ValueError("unified build input directories cannot be symlinks")
         sources = inputs()
         raptr_repo = source_repository(args.raptr_repo, work, "raptr", "https://github.com/aptos-labs/aptos-core.git",
@@ -539,6 +577,7 @@ def run(args):
                                           "LIBCLANG_PATH", "BINDGEN_EXTRA_CLANG_ARGS", "Z_LIB_DIR", "CARGO_INCREMENTAL"}},
                              "compiled_repo_inputs": compiled, "linked_sources": linked,
                              "cargo_config_sha256": config_hashes, "external_dependencies": external,
+                             "dev_package_profiles": DEV_PACKAGE_PROFILES,
                              "generated_files": after, "upstream_raptr": RAPTR_ARCHIVE_SHA,
                              "variant_inputs": identity["variant_input_sha256"]})
         print(receipt)

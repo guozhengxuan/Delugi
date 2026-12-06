@@ -31,6 +31,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+from local_results import new_run_path
 import network_delay
 import cohort_metrics
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -532,7 +533,7 @@ def argument_parser():
     parser.add_argument("--pause-seconds", type=float, default=0.5)
     native_faults.add_arguments(parser)
     parser.add_argument("--tokio-workers", type=int, default=2, help="Tokio workers per validator; consensus has its own thread")
-    parser.add_argument("--output", type=Path, help="New output directory; default results/local/baseline-mysticeti-UUID")
+    parser.add_argument("--output", type=Path, help="New run directory (default: private local state)")
     return parser
 
 
@@ -572,7 +573,7 @@ def main():
         parser.error("cohort transaction-size must equal useful-bytes +40 metadata +8 native vector encoding")
     if args.rate <= 0 or args.useful_bytes <= 0 or args.drain < 0 or args.deadline_ms <= 0 or args.ingress_batch_ms <= 0 or args.transaction_size <= 16 + TRANSACTION_ENCODING_OVERHEAD or args.duration <= 0 or args.warmup < 0 or args.tokio_workers <= 0 or not 1 <= args.bound_ms <= 60_000:
         parser.error("rate must be a positive multiple of40, transaction-size >24, duration >0, warmup >=0, tokio-workers >0 and bound-ms within1..60000")
-    output = (args.output or ROOT / "results/local" / ("baseline-mysticeti-" + uuid.uuid4().hex)).resolve()
+    output = (args.output or new_run_path("baseline-mysticeti")).resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"schema": 2, "baseline": "mysticeti", "source_commit": COMMIT, "source_remote": REMOTE, "status": "running",
                 "started_unix_ns": time.time_ns(), "commands": [], "patches": [], "raw_logs": [], "output_directory": str(output),

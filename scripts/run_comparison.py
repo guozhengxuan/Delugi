@@ -18,7 +18,7 @@ import statistics
 import subprocess
 import sys
 import time
-import uuid
+from local_results import new_run_path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cohort_metrics import ENDPOINT
@@ -277,7 +277,7 @@ def main():
             or args.warmup < 0 or args.duration <= 0 or args.transaction_size <= 0 or args.ingress_batch_ms <= 0 or args.useful_bytes < 0
             or len(args.protocols) != len(set(args.protocols)) or len(args.rates) != len(set(args.rates))):
         parser.error("Use distinct positive rates/protocols, positive repeats/duration/cadence, and nonnegative warmup/useful bytes")
-    output = (args.output or ROOT / "results/local" / ("comparison-" + uuid.uuid4().hex)).resolve()
+    output = (args.output or new_run_path("comparison")).resolve()
     output.mkdir(parents=True, exist_ok=False)
     shutil.copy2(__file__, output / "runner.py")
     manifest_path = output / "manifest.json"

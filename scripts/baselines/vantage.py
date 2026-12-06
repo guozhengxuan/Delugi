@@ -21,9 +21,12 @@ import signal
 import socket
 import subprocess
 import time
-import uuid
+
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from local_results import new_run_path
 SOURCE = ROOT / "benchmarks/baselines/vantage"
 COMMIT = "199098c4978e4a97a7d3707ec9aac6de086969db"
 REMOTE = "https://github.com/polinikita/vantage-bft.git"
@@ -258,7 +261,7 @@ def main():
     args = parser.parse_args()
     if min(args.rate, args.transaction_size, args.duration, args.delta_ms) <= 0 or args.warmup < 0:
         parser.error("rate, size, duration and delta must be positive; warmup nonnegative")
-    output = (args.output or ROOT / "results/local" / ("vantage-" + uuid.uuid4().hex)).resolve()
+    output = (args.output or new_run_path("vantage")).resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"schema": 1, "status": "incomplete", "classification": "pinned_upstream_build_test_and_single_process_native_functional_smokes",
                 "started_utc": datetime.now(timezone.utc).isoformat(), "machine": {"system":platform.system(),"architecture":platform.machine(),"logical_cpus":os.cpu_count()},

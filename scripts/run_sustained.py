@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-import uuid
+from local_results import new_run_path
 
 from run_network import add_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
 from run_network import (add_shared_artifact_arguments, archive_shared_delugi_build,
@@ -805,7 +805,7 @@ def main():
         parser.error("disk profile requires an explicit shared build receipt with compiled backend")
     useful_bytes = args.useful_bytes if args.useful_bytes is not None else (args.transaction_size - 60 if args.transaction_size is not None else 472)
     transaction_size = useful_bytes + 60
-    output = (args.output or ROOT / "results/local" / ("sustained-" + uuid.uuid4().hex)).resolve()
+    output = (args.output or new_run_path("sustained")).resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"schema": 2, "status": "incomplete", "protocol": "delugi", "replicas": args.nodes,
                 "started_utc": datetime.now(timezone.utc).isoformat(), "machine": machine_metadata(),

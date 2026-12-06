@@ -21,7 +21,8 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
+
+from local_results import new_run_path
 
 ROOT = Path(__file__).resolve().parents[1]
 # Also support the standalone importlib-based regression tests.
@@ -50,7 +51,8 @@ def verify_shared_delugi_build(binary, receipt_path, storage_profile=STORAGE_PRO
     if verified.get("format") == "delugi-unified-build-v1":
         if storage_profile == STORAGE_PROFILES[1] and "rocksdb-records" not in verified["compiled_features"]["delugi-core"]:
             raise ValueError("disk profile requires compiled delugi-core/rocksdb-records")
-        return stamp, dict(verified, receipt_sha256=contract.sha256(receipt_path))
+        return stamp, dict(verified, binary=stamp["artifacts"][Path(binary).name],
+                           receipt_sha256=contract.sha256(receipt_path))
     protocols = verified.get("protocols")
     if (not isinstance(protocols, list) or not all(isinstance(value, str) for value in protocols)
             or len(set(protocols)) != len(protocols) or "delugi" not in protocols
@@ -895,6 +897,7 @@ def main():
     add_shared_artifact_arguments(parser)
     add_ordering_arguments(parser)
     add_spec_arguments(parser)
+    parser.add_argument("--output", type=Path, help="directory for this run (default: private local state)")
     args = parser.parse_args()
     if not args.shared_build_receipt and args.binary.resolve() != (ROOT / "target/release/delugi-replica").resolve():
         parser.error("custom network binary requires an explicit shared build receipt")
@@ -902,7 +905,7 @@ def main():
         parser.error("disk profile requires an explicit shared build receipt with compiled backend")
     if args.repeats < 1 or not 10 <= args.bound_ms <= 10000 or args.timeout <= 0 or not 1 <= args.transaction_bytes <= 4096:
         parser.error("invalid bounded experiment arguments")
-    run = ROOT / "results" / "local" / ("network-" + uuid.uuid4().hex)
+    run = (args.output or new_run_path("network")).resolve()
     run.mkdir(parents=True)
     manifest = {"schema": 3, "classification": "real_process_loopback_tcp_option_a_integration",
                 "status": "incomplete", "started_utc": datetime.now(timezone.utc).isoformat(),

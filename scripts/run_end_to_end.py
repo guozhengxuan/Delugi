@@ -8,10 +8,11 @@ import json
 import platform
 import subprocess
 import sys
-import uuid
 
 from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
+
+from local_results import new_run_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,8 +24,9 @@ def sha(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_spec_arguments(parser)
+    parser.add_argument("--output", type=Path, help="directory for this run (default: private local state)")
     args = parser.parse_args()
-    run = ROOT / "results" / "local" / ("composed-" + uuid.uuid4().hex)
+    run = (args.output or new_run_path("composed")).resolve()
     run.mkdir(parents=True, exist_ok=False)
     manifest = {
         "schema": 3,

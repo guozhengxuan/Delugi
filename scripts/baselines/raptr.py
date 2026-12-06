@@ -23,13 +23,13 @@ import subprocess
 import sys
 import time
 import urllib.request
-import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 PIN = "a4c98047cf8aeae3571168d02fb7e343140d2948"
 URL = "https://github.com/aptos-labs/aptos-core.git"
 PATCH = ROOT / "benchmarks/patches/raptr-local.patch"
 sys.path.insert(0, str(ROOT / "scripts"))
+from local_results import new_run_path
 
 
 def sha256(path):
@@ -524,7 +524,7 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     args.source = args.source.resolve()
-    archive = (args.output or ROOT / "results/local" / ("baseline-raptr-" + uuid.uuid4().hex)).resolve()
+    archive = (args.output or new_run_path("baseline-raptr")).resolve()
     archive.mkdir(parents=True, exist_ok=False)
     shutil.copy2(Path(__file__), archive / "runner.py")
     manifest = {"baseline": "raptr", "source_url": URL, "source_commit": PIN,

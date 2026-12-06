@@ -85,8 +85,23 @@ def decompose(ctx, cohorts=None, traces=None, output='latency-decomposition', pr
 
 
 @task
+def build_native(ctx, online=False, release=False, jobs=2, work_dir=None, prepare_only=False):
+    """Build every native protocol locally into a shared external Cargo target."""
+    import subprocess
+    import sys
+    from bench.config import ROOT
+    command = [sys.executable, '-B', str(ROOT / 'scripts/build_unified_native.py'), '--jobs', str(jobs)]
+    if work_dir:
+        command.extend(['--work-dir', work_dir])
+    for enabled, flag in ((online, '--online'), (release, '--release'), (prepare_only, '--prepare-only')):
+        if enabled:
+            command.append(flag)
+    subprocess.run(command, check=True)
+
+
+@task
 def build(ctx, settings='settings.json', nodes=4, revision=None):
-    """Dispatch one pinned common Linux build on the saved fleet."""
+    """Dispatch the historical Delugi/Raptr Linux builder on the saved fleet."""
     from bench.build import execute
     show(execute(settings,'dispatch',nodes,revision))
 
