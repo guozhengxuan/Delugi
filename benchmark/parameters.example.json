@@ -64,6 +64,6 @@
   },
   "specification": {
     "manifest": "provenance/spec-2026-10-19.json",
-    "paper_repository": "results/local/migration-acceptance-n4-ablation-canonical-unbundled-20261019/snapshot/paper"
+    "paper_repository": "../Delugi-archives/spec-2026-10-19"
   }
 }

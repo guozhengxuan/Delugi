@@ -561,7 +561,7 @@ common-node={path="../../../node"}
         self.assertEqual(env,{'KEEP':'yes','NO_PROXY':'127.0.0.1,localhost,::1'})
 
     def test_pause_and_resume_require_observed_owned_states(self):
-        child=object.__new__(runner.Child);child.id=1;child.process=SimpleNamespace(pid=123)
+        child=object.__new__(runner.Child);child.id=1;child.process=SimpleNamespace(pid=123,poll=lambda:None)
         signals=[];child.owned=SimpleNamespace(send=signals.append)
         identity={'pid':123,'parent_pid':99,'group':123,'start':'fixed-start','rss_bytes':10}
         states=[dict(identity,state=state) for state in ('R','T','T','R')]
@@ -572,6 +572,31 @@ common-node={path="../../../node"}
         self.assertEqual(observation['observed_paused_lower_bound_us'],100000)
         self.assertEqual(observation['observed_paused_upper_bound_us'],300000)
         self.assertEqual(observation['stop_identity']['start'],observation['resume_identity']['start'])
+        self.assertEqual(observation['resume_outcome'], 'running_observed')
+
+    def test_immediate_exit_on_resume_requires_expired_arm_after_complete_observation(self):
+        child = object.__new__(runner.Child)
+        stderr = self.root / 'stderr'
+        child.stderr = SimpleNamespace(name=stderr)
+        child.owned = SimpleNamespace(send=lambda sig: self.assertEqual(sig, runner.signal.SIGCONT))
+        expected = 'arm epoch must be within next10seconds\n'
+        for code, message, end, valid in (
+                (1, expected, 3, True), (1, expected, None, False),
+                (1, expected, 30, False), (1, expected + 'fatal\n', 3, False),
+                (-9, expected, 3, False)):
+            with self.subTest(code=code, message=message, end=end):
+                child.process = SimpleNamespace(poll=lambda: code)
+                stderr.write_text(message)
+                observation = dict(stop_sent_us=1, stop_observed_us=2, observation_ended_us=end)
+                with patch.object(child, '_leader', return_value={'state': 'T'}), patch.object(runner, 'clock_us', return_value=5):
+                    if valid:
+                        child.resume(observation)
+                        self.assertEqual(observation['resume_outcome'], 'exited_on_expired_arm')
+                        self.assertEqual(observation['resume_exit_code'], 1)
+                        self.assertNotIn('resume_identity', observation)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'exited unexpectedly'):
+                            child.resume(observation)
 
     def test_missing_pause_acknowledgement_fails(self):
         child=object.__new__(runner.Child);child.id=1;child.process=SimpleNamespace(pid=123)

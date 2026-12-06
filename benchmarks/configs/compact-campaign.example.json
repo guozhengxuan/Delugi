@@ -16,7 +16,7 @@
   "fault_cases": ["missing-data", "silent-first-leader"],
   "specification": {
     "manifest": "provenance/spec-2026-10-19.json",
-    "paper_repository": "results/local/migration-acceptance-n4-ablation-canonical-unbundled-20261019/snapshot/paper"
+    "paper_repository": "../Delugi-archives/spec-2026-10-19"
   },
   "protocol_options": {"delugi": {}, "raptr": {}, "simpleit-mempool": {}, "simpleit-dispersed": {}, "autobahn": {}, "mysticeti-c": {}}
 }

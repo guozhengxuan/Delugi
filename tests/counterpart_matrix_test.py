@@ -22,6 +22,20 @@ class Matrix(unittest.TestCase):
         self.receipt.write_text('{}')
         self.config = json.loads((ROOT / 'benchmarks/configs/counterparts-local.example.json').read_bytes())
 
+    def test_common_profiles_select_the_shared_executable_from_one_receipt(self):
+        self.config['protocols'] += ['delugi', 'raptr']
+        self.config['protocol_options'].update(delugi={}, raptr={})
+        binary = self.base / 'raptr-shared-node'
+        with patch.object(matrix, 'resolve_receipt', return_value=self.receipt), \
+                patch.object(local, 'verify_receipt', return_value=({'node': binary}, {})) as verify:
+            cells = matrix.plan(self.config, self.receipt, self.base, ['healthy'], [])
+        common = {row['protocol']: row['command'] for _, row in cells if row['protocol'] in ('delugi', 'raptr')}
+        self.assertEqual(set(common), {'delugi', 'raptr'})
+        self.assertEqual(verify.call_count, 2)
+        for command in common.values():
+            self.assertEqual(command[command.index('--binary') + 1], str(binary))
+            self.assertIn(str(self.receipt), command)
+
     def test_plan_binds_each_cell_to_requested_profile_rate_and_case(self):
         self.config['total_honest_input_tps'] = [100, 150]
         with patch.object(matrix, 'resolve_receipt', return_value=self.receipt) as receipt:

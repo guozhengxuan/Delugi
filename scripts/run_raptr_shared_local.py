@@ -471,17 +471,32 @@ class Child:
         self.owned.send(signal.SIGCONT)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            code = self.process.poll()
+            if code is not None:
+                # This fixture stops the first leader before arming the cluster.
+                # A quick wakeup can read the expired arm and exit between ps samples.
+                with Path(self.stderr.name).open("rb") as log:
+                    log.seek(max(0, log.seek(0, os.SEEK_END) - 256))
+                    last_line = log.read().splitlines()[-1:]
+                end = observation.get("observation_ended_us")
+                if (code != 1 or last_line != [b"arm epoch must be within next10seconds"]
+                        or end is None or not observation["stop_observed_us"] <= end <= observation["resume_sent_us"]):
+                    raise RuntimeError(f"silent leader exited unexpectedly after SIGCONT with status {code}")
+                observation.update(resume_outcome="exited_on_expired_arm", resume_exit_code=code)
+                break
             row = self._leader()
             if not row["state"].startswith(("T", "t", "Z")):
-                observation.update(resume_observed_us=clock_us(),
-                                   resume_identity=row, status="completed")
-                observation["observed_paused_lower_bound_us"] = observation["resume_sent_us"] - observation["stop_observed_us"]
-                observation["observed_paused_upper_bound_us"] = observation["resume_observed_us"] - observation["stop_sent_us"]
-                if observation["observed_paused_lower_bound_us"] <= 0:
-                    raise ValueError("pause did not span a positive observed interval")
-                return observation
+                observation.update(resume_outcome="running_observed", resume_identity=row)
+                break
             time.sleep(.005)
-        raise TimeoutError("silent leader resume acknowledgement missing")
+        else:
+            raise TimeoutError("silent leader resume acknowledgement missing")
+        observation.update(resume_observed_us=clock_us(), status="completed")
+        observation["observed_paused_lower_bound_us"] = observation["resume_sent_us"] - observation["stop_observed_us"]
+        observation["observed_paused_upper_bound_us"] = observation["resume_observed_us"] - observation["stop_sent_us"]
+        if observation["observed_paused_lower_bound_us"] <= 0:
+            raise ValueError("pause did not span a positive observed interval")
+        return observation
 
     def check(self, allow_exit=False):
         members = self.owned.members()

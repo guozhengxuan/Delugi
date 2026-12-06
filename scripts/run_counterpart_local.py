@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 
 import campaign_adapters
+from counterpart_artifacts import verify_receipt
 
 
 def prepare(config, profile, case, nodes, rate, receipt, output):
@@ -14,8 +15,13 @@ def prepare(config, profile, case, nodes, rate, receipt, output):
     artifact = Path(receipt).resolve(strict=True)
     resolved = campaign_adapters.resolve(config, profile, nodes, rate, case, local_ports=True)
     measurement = config['duration']
+    if profile in ('delugi', 'raptr'):
+        binaries, _ = verify_receipt(artifact, profile)
+        selected = {'binary': str(binaries['node']), 'build_receipt': str(artifact)}
+    else:
+        selected = {'source_build_receipt': str(artifact)}
     command = campaign_adapters.local_command(
-        resolved, {'source_build_receipt': str(artifact)}, output/'trial',
+        resolved, selected, output/'trial',
         nodes=nodes, rate=rate, seconds=measurement['measure_s'], drain=measurement['drain_s'])
     resolved['effective']['network'] = {
         'topology':'loopback', 'added_one_way_delay_ms':0, 'validator_egress_mbps':None,
