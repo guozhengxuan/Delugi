@@ -123,7 +123,11 @@ def run_build(nonce, commit, install_packages=False):
         command('source-checkout', ['git','checkout','--detach',commit], source)
         command('linux-supervisor-tests', [sys.executable,'-m','unittest','discover','-s','tests',
                 '-p','common_cloud_worker_linux_test.py'], source, timeout=120)
-        native = source/'benchmarks/baselines/raptr'
+        # The selected revision owns the layout used by its source-bound build guard.
+        catalog = json.loads((source/'provenance/baselines.json').read_bytes())
+        native = (source/catalog['baselines']['raptr']['checkout']).resolve()
+        if not native.is_relative_to(source.resolve()) or native == source:
+            raise ValueError('Raptr checkout must be inside the selected source revision')
         native.parent.mkdir(parents=True, exist_ok=True)
         command('native-init', ['git','init',str(native)])
         command('native-remote', ['git','remote','add','origin',NATIVE_REPOSITORY], native)

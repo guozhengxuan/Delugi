@@ -20,7 +20,7 @@ class Matrix(unittest.TestCase):
         self.base = Path(self.temp.name).resolve()
         self.receipt = self.base / 'build-receipt.json'
         self.receipt.write_text('{}')
-        self.config = json.loads((ROOT / 'benchmarks/configs/counterparts-local.example.json').read_bytes())
+        self.config = json.loads((ROOT / 'benchmark/configs/counterparts-local.example.json').read_bytes())
 
     def test_common_profiles_select_the_shared_executable_from_one_receipt(self):
         self.config['protocols'] += ['delugi', 'raptr']

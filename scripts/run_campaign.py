@@ -32,7 +32,7 @@ ADAPTERS = {
     "shoal": {"path": "scripts/baselines/shoal.py", "nodes": [4, 7],
               "faults": ["none", "process_pause", "payload_omission"],
               "fault_nodes": {"none": [4, 7], "process_pause": [4], "payload_omission": [4]},
-              "acceptance": "benchmarks/fixtures/shoal-native-local-acceptance-2026-10-19.json"},
+              "acceptance": "benchmark/fixtures/shoal-native-local-acceptance-2026-10-19.json"},
     "raptr": {"path": "scripts/baselines/raptr.py", "nodes": [], "faults": []},
 }
 

@@ -20,7 +20,7 @@ def audit(upstream, port, output):
     git = ["git", "-C", str(upstream)]
     if subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip() != PIN:
         raise ValueError("Wrong Mysticeti upstream pin")
-    patch = (ROOT / "benchmarks/patches/mysticeti-local.patch").read_bytes()
+    patch = (ROOT / "benchmark/patches/mysticeti-local.patch").read_bytes()
     if subprocess.check_output(git + ["diff", "HEAD"]) != patch:
         raise ValueError("Reference checkout must have exactly the recorded historical instrumentation")
     names = subprocess.check_output(git + [

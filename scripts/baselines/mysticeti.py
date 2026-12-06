@@ -40,16 +40,16 @@ import native_cohort_store
 import mysticeti_receipts
 import mysticeti_wal
 
-SOURCE = ROOT / "benchmarks/baselines/mysticeti"
+SOURCE = ROOT / "benchmark/baselines/mysticeti"
 COMMIT = "96fd83154bb5e168def9a81ee8f3e90e94e46a2e"
 REMOTE = "https://github.com/asonnino/mysticeti.git"
-CACHE = ROOT / "benchmarks/.cache"
-RUSTUP_HOME = ROOT / "benchmarks/toolchains/mysticeti"
+CACHE = ROOT / "benchmark/.cache"
+RUSTUP_HOME = ROOT / "benchmark/toolchains/mysticeti"
 CARGO_HOME = CACHE / "mysticeti-cargo"
 TARGET = CACHE / "mysticeti-target"
 BINARY = TARGET / "release/mysticeti"
 TOOLCHAIN = "1.78"
-PATCH = ROOT / "benchmarks/patches/mysticeti-local.patch"
+PATCH = ROOT / "benchmark/patches/mysticeti-local.patch"
 TRANSACTION_ENCODING_OVERHEAD = 8  # bincode Vec<u8> length
 
 

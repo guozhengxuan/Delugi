@@ -69,5 +69,5 @@ def prepare(repository):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repository", type=Path, default=ROOT.parents[1] / "benchmarks/baselines/raptr")
+    parser.add_argument("--repository", type=Path, default=ROOT.parents[1] / "benchmark/baselines/raptr")
     prepare(parser.parse_args().repository)

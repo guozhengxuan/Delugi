@@ -18,7 +18,7 @@ class CompactCampaignTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.config = json.loads((ROOT / 'benchmarks/configs/compact-campaign.example.json').read_text())
+        self.config = json.loads((ROOT / 'benchmark/configs/compact-campaign.example.json').read_text())
         self.config['specification'] = {'manifest': 'spec.json', 'paper_repository': 'paper'}
         files = []
         for name in ('ordering', 'dissemination'):

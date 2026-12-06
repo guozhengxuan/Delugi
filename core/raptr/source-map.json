@@ -2,7 +2,7 @@
   "schema": 1,
   "upstream_repository": "https://github.com/aptos-labs/aptos-core.git",
   "source_commit": "a4c98047cf8aeae3571168d02fb7e343140d2948",
-  "local_checkout": "benchmarks/baselines/raptr",
+  "local_checkout": "benchmark/baselines/raptr",
   "contract_version": "raptr-output-v1",
   "status": "pure_contract_only_native_core_not_yet_wired",
   "files": [
@@ -141,7 +141,7 @@
     }
   ],
   "historical_patch": {
-    "path": "benchmarks/patches/raptr-local.patch",
+    "path": "benchmark/patches/raptr-local.patch",
     "sha256": "f6f3e6bddf6843eb90da2b83bd4bce7e6d4f6d93e78be0c29e69f55163576fb0"
   },
   "limitations": [

@@ -18,7 +18,7 @@ ROOT = HERE.parents[2]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--checkout", type=Path, default=ROOT / "benchmarks/baselines/mysticeti")
+    parser.add_argument("--checkout", type=Path, default=ROOT / "benchmark/baselines/mysticeti")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="delugi-mysticeti-sparse-") as temp:
         work = Path(temp)
@@ -32,8 +32,8 @@ def main():
         (src / "bin").mkdir(exist_ok=True)
         (src / "bin/sparse.rs").write_text("fn main() { mysticeti_core::sparse::experiment(); }\n")
         environment = os.environ.copy()
-        environment.update(CARGO_HOME=str(ROOT / "benchmarks/.cache/mysticeti-cargo"),
-                           RUSTUP_HOME=str(ROOT / "benchmarks/toolchains/mysticeti"),
+        environment.update(CARGO_HOME=str(ROOT / "benchmark/.cache/mysticeti-cargo"),
+                           RUSTUP_HOME=str(ROOT / "benchmark/toolchains/mysticeti"),
                            CARGO_INCREMENTAL="0", CARGO_PROFILE_RELEASE_DEBUG="0")
         # Defaults to a temporary target. Optional caller-provided target enables local reuse.
         trace = work / "sparse.csv"

@@ -30,7 +30,7 @@ def replace(text,old,new,count=1):
 
 def sources(variant):
     if variant not in ('simpleit-mempool','simpleit-dispersed'):raise ValueError('explicit Simple-IT variant required')
-    source=ROOT/'benchmarks/baselines'/variant
+    source=ROOT/'benchmark/baselines'/variant
     pin=UPSTREAMS[variant][1]
     head=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
     if head!=pin:raise ValueError('Simple-IT checkout differs from selected pin')
@@ -288,7 +288,7 @@ mod evaluation_threshold_tests {
 
 def prepare(variant):
     source,pin,output,original=sources(variant)
-    patch_path=ROOT/'benchmarks/patches'/(variant+'-evaluation.patch')
+    patch_path=ROOT/'benchmark/patches'/(variant+'-evaluation.patch')
     previous = patch_path.exists() and subprocess.run(
         ['git','-C',str(source),'apply','--reverse','--check',str(patch_path)],
         capture_output=True).returncode==0
@@ -323,9 +323,9 @@ def source_identity(variant):
     if changed-set(output):raise ValueError('unrecorded native source changes')
     untracked=set(subprocess.check_output(['git','-C',str(source),'ls-files','--others','--exclude-standard'],text=True).splitlines())
     if untracked-set(NEW_FILES)-{'Cargo.lock'}:raise ValueError('unrecorded native source files')
-    lock=ROOT/'benchmarks/locks'/(variant+'-evaluation-2026-10-27.lock')
+    lock=ROOT/'benchmark/locks'/(variant+'-evaluation-2026-10-27.lock')
     if (source/'Cargo.lock').read_bytes()!=lock.read_bytes():raise ValueError('native dependency lock differs')
-    patch=ROOT/'benchmarks/patches'/(variant+'-evaluation.patch')
+    patch=ROOT/'benchmark/patches'/(variant+'-evaluation.patch')
     return {'variant':variant,'source_commit':pin,'patch_sha256':guard.sha256(patch),
             'cargo_lock_sha256':guard.sha256(lock),
             'adapter_sources':{str(p.relative_to(ROOT)):guard.sha256(p) for p in
@@ -333,11 +333,11 @@ def source_identity(variant):
 
 
 def build(variant,directory,release=False):
-    source=ROOT/'benchmarks/baselines'/variant;identity=source_identity(variant)
+    source=ROOT/'benchmark/baselines'/variant;identity=source_identity(variant)
     directory=Path(directory).resolve();directory.mkdir(parents=True,exist_ok=False)
-    target=ROOT/'benchmarks/.cache/simpleit-target';target.mkdir(parents=True,exist_ok=True)
+    target=ROOT/'benchmark/.cache/simpleit-target';target.mkdir(parents=True,exist_ok=True)
     env={k:v for k,v in os.environ.items() if k in guard.ENV_KEYS}
-    env.update(CARGO_HOME=str(ROOT/'benchmarks/.cache/autobahn-cargo'),CARGO_TARGET_DIR=str(target),
+    env.update(CARGO_HOME=str(ROOT/'benchmark/.cache/autobahn-cargo'),CARGO_TARGET_DIR=str(target),
         CARGO_BUILD_JOBS='2',CARGO_INCREMENTAL='0',CARGO_PROFILE_DEV_DEBUG='0',CARGO_PROFILE_RELEASE_DEBUG='0')
     if platform.system()=='Darwin' and 'LIBCLANG_PATH' not in env:
         env['LIBCLANG_PATH']='/opt/homebrew/opt/llvm@14/lib'

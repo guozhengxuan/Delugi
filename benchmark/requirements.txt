@@ -1,2 +1,2 @@
--r ../benchmarks/requirements-campaign.txt
+-r requirements-campaign.txt
 fabric==3.2.2

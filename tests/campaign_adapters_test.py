@@ -10,7 +10,7 @@ import campaign_adapters as adapters
 
 class Adapters(unittest.TestCase):
     def test_report_schedule_and_trace_settings_are_resolved_and_validated(self):
-        config=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+        config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         config['protocol_options']['delugi'].update(report_schedule='admission',
             causal_trace={'detail_stride':1,'max_events':200000})
         result=adapters.resolve(config,'delugi',10,100)
@@ -82,7 +82,7 @@ class Adapters(unittest.TestCase):
         silence = adapters.resolve(self.config,'mysticeti-c',4,100,'silent-first-leader',local_ports=True)
         with self.assertRaises(ValueError):
             adapters.local_command(silence, opts, '/tmp/out')
-    def setUp(self):self.config=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+    def setUp(self):self.config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
     def test_all_native_profiles_have_identical_honest_population_and_windows(self):
         for n in (10,50):
             for p in adapters.contract.PROTOCOLS:

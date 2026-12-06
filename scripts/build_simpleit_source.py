@@ -61,7 +61,7 @@ def build(profile, output, native_target, cli_target, *, cargo_home=None, materi
         include(path)
     if profile == 'simpleit-dispersed':
         include(package/'dispersed/materialize.py')
-    cargo_home = str(Path(cargo_home or ROOT/'benchmarks/.cache/autobahn-cargo').resolve())
+    cargo_home = str(Path(cargo_home or ROOT/'benchmark/.cache/autobahn-cargo').resolve())
     target = scoped/'target'
     mode = 'release' if release else 'debug'
     flags = ['--offline','--locked','--jobs','2'] + (['--release'] if release else [])

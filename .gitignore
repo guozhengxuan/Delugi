@@ -4,9 +4,9 @@
 __pycache__/
 *.py[cod]
 .DS_Store
-/benchmarks/baselines/
-/benchmarks/.cache/
-/benchmarks/toolchains/
+/benchmark/baselines/
+/benchmark/.cache/
+/benchmark/toolchains/
 /benchmark/settings.json
 /benchmark/parameters.json
 /benchmark/.state/

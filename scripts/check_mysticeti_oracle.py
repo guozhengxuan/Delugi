@@ -10,7 +10,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "benchmarks/fixtures/counterparts/mysticeti-c"
+FIXTURE = ROOT / "benchmark/fixtures/counterparts/mysticeti-c"
 
 
 def driver(command, directory, name, inputs):

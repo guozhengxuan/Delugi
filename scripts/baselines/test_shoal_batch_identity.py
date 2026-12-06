@@ -27,7 +27,7 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--expect-legacy-collision',action='store_true')
     args=parser.parse_args()
-    root=Path(__file__).resolve().parents[2]/'benchmarks/baselines/shoal'
+    root=Path(__file__).resolve().parents[2]/'benchmark/baselines/shoal'
     hash_path=root/'crates/aptos-crypto/src/hash.rs'
     hook_path=root/'consensus/src/dag/shoal_plus_plus/shoalpp_order_notifier.rs'
     hash_source=hash_path.read_text();hook=hook_path.read_text()

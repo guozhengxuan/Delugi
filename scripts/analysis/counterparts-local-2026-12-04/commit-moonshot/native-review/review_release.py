@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-FIXTURE_PATH = Path("benchmarks/fixtures/counterparts/commit-moonshot")
+FIXTURE_PATH = Path("fixtures/counterparts/commit-moonshot")
 
 
 def sha(path):
@@ -41,7 +41,10 @@ def main():
     if not all(path.is_file() for path in configs.values()):
         raise ValueError("both saved process archives are required")
     dest.mkdir(parents=True, exist_ok=False)
-    fixture = root / FIXTURE_PATH
+    fixture = root / "benchmark" / FIXTURE_PATH
+    if not fixture.is_dir():
+        # Older release checkouts retain their original fixture paths.
+        fixture = root / "benchmarks" / FIXTURE_PATH
     expected = fixture / "vectors.json"
     with tempfile.TemporaryDirectory(prefix="moonshot-release-acceptance-") as temp:
         tmp = Path(temp).resolve()

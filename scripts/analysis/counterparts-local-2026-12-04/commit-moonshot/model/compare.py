@@ -7,7 +7,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = next(p for p in HERE.parents if (p / "scripts/baselines/commit_moonshot_model.py").is_file())
-FIX = ROOT / "benchmarks/fixtures/counterparts/commit-moonshot"
+FIX = ROOT / "benchmark/fixtures/counterparts/commit-moonshot"
 sys.path.insert(0, str(ROOT / "scripts/baselines"))
 import commit_moonshot_model as model
 

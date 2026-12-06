@@ -29,10 +29,10 @@ GUARD = contract.ownership
 PIN = contract.PIN
 ARCHIVE_SHA256 = 'a3da363be4fe6e93eef27c81e5ba30cc8182e73cd468ea72792d5215ad437932'
 TARGET = ROOT / 'core/raptr/.native-deps/target'
-CARGO_HOME = ROOT / 'benchmarks/.cache/raptr-cargo'
-TOOLCHAIN = ROOT / 'benchmarks/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin'
+CARGO_HOME = ROOT / 'benchmark/.cache/raptr-cargo'
+TOOLCHAIN = ROOT / 'benchmark/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin'
 NATIVE = ROOT / f'core/raptr/.native-deps/{PIN}'
-SOURCE_GIT = ROOT / 'benchmarks/baselines/raptr'
+SOURCE_GIT = ROOT / 'benchmark/baselines/raptr'
 MANIFEST = ROOT / 'core/raptr/node/Cargo.toml'
 CONFIG = ROOT / 'core/raptr/native/.cargo/config.toml'
 SOURCE_ROOTS = ('core/delugi', 'core/raptr/node', 'core/raptr/native', 'core/raptr/qs', 'core/raptr/transport',
@@ -116,7 +116,7 @@ def prepare_native_archive(output, root=ROOT):
         raise ValueError('reviewed native dependency source metadata differs')
     archive=output/'native-source.tar'
     with archive.open('xb') as stream:
-        subprocess.run(['git','-C',str(root/'benchmarks/baselines/raptr'),'archive','--format=tar',PIN],
+        subprocess.run(['git','-C',str(root/'benchmark/baselines/raptr'),'archive','--format=tar',PIN],
                        stdout=stream,stderr=subprocess.PIPE,check=True,timeout=60)
     record=archive_manifest(archive,root/f'core/raptr/.native-deps/{PIN}',ARCHIVE_SHA256)
     return dict(record,commit=PIN,archive_sha256=ARCHIVE_SHA256,

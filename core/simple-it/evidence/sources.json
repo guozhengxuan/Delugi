@@ -4,7 +4,7 @@
     "simpleit-mempool": {
       "variant": "simpleit-mempool",
       "base_index": "mempool-sources.json",
-      "base_index_sha256": "e3becc1afa0d855d2bc508bdebfd8fed29299c73fab41804e088aeef501c31f2",
+      "base_index_sha256": "1badc9ede7ec6b6abaa227c240258199ba76972953987b8a6d8281d9979e7d7d",
       "patch": "simpleit-mempool.patch",
       "patch_sha256": "db30363ee15d08b247c78775441be650e99c4b127087d06cb9fbab87f6c1b08c",
       "journal_module_sha256": "2dd1f870f31bb78defb60e32ecdc9e8dc4bfd5127701fe4a6cb2427fd12efb32",
@@ -75,7 +75,7 @@
     "simpleit-dispersed": {
       "variant": "simpleit-dispersed",
       "base_index": "dispersed/sources.json",
-      "base_index_sha256": "24bbb7608e492ea802f755c65e6b8efb946b1f53965ffd20c70f2e649c485cd2",
+      "base_index_sha256": "a946356c0bd8809b4d9324658b5c1f303be5e57f0abc506fd746d98b7171eede",
       "patch": "simpleit-dispersed.patch",
       "patch_sha256": "8a559ef385414a35e6d0a06fc8f029eb10538e81950ffdae9a4ce902b750c3e6",
       "journal_module_sha256": "2dd1f870f31bb78defb60e32ecdc9e8dc4bfd5127701fe4a6cb2427fd12efb32",

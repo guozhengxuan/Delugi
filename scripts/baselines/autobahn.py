@@ -110,7 +110,7 @@ def main():
         source,pin=artifact.prepare("autobahn",args.disruption_artifact)
     silent={1} if args.silent_first_leader else set()
     running=[index for index in range(args.nodes) if index not in silent]
-    target=artifact.ROOT/"benchmarks/.cache"/("autobahn-blips-target" if args.disruption_artifact else "autobahn-target")
+    target=artifact.ROOT/"benchmark/.cache"/("autobahn-blips-target" if args.disruption_artifact else "autobahn-target")
     output=(args.output or new_run_path("autobahn-native")).resolve();output.mkdir(parents=True,exist_ok=False)
     manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"counterpart_receipt":str(args.counterpart_receipt) if bundle else None,"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
     processes=[];streams=[];native_by_replica={i:[] for i in range(args.nodes)};shaped=False;usage_before=None

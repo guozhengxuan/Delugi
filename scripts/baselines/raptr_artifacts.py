@@ -24,11 +24,11 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "benchmarks/baselines/raptr"
-PATCH = ROOT / "benchmarks/patches/raptr-cohort-2026-10-21.patch"
-TARGET = ROOT / "benchmarks/.cache/raptr-cohort-target"
-CARGO_HOME = ROOT / "benchmarks/.cache/raptr-cargo"
-TOOLCHAIN = ROOT / "benchmarks/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin"
+SOURCE = ROOT / "benchmark/baselines/raptr"
+PATCH = ROOT / "benchmark/patches/raptr-cohort-2026-10-21.patch"
+TARGET = ROOT / "benchmark/.cache/raptr-cohort-target"
+CARGO_HOME = ROOT / "benchmark/.cache/raptr-cargo"
+TOOLCHAIN = ROOT / "benchmark/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin"
 PIN = "a4c98047cf8aeae3571168d02fb7e343140d2948"
 URL = "https://github.com/aptos-labs/aptos-core.git"
 CONTRACT = "raptr-native-receipt-v1"

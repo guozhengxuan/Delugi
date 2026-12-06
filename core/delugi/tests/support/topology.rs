@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 fn november_links() -> Links {
     let source: Value = serde_json::from_str(include_str!(
-        "../../../../benchmarks/fixtures/regional-replay/network-matrix.json"
+        "../../../../benchmark/fixtures/regional-replay/network-matrix.json"
     ))
     .unwrap();
     let mut rtt_us = [[0; 4]; 4];

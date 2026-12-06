@@ -206,7 +206,7 @@ class BoundedNativeArchives(unittest.TestCase):
                 finally:store.close()
 
     def test_archived_native_diagnostic_events_are_accepted_without_invented_rejection(self):
-        path=Path(__file__).resolve().parents[1]/"benchmarks/fixtures/mysticeti-native-journal-prefix-2026-10-19.jsonl"
+        path=Path(__file__).resolve().parents[1]/"benchmark/fixtures/mysticeti-native-journal-prefix-2026-10-19.jsonl"
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);store=native.NativeStore(root/"stage.sqlite")
             try:

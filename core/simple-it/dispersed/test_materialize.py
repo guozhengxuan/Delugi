@@ -13,7 +13,7 @@ from materialize import HERE, materialize
 class DispersedSourceTests(unittest.TestCase):
     def setUp(self):
         root = Path(os.environ.get("DELUGI_INPUTS_ROOT", HERE.parents[2]))
-        self.git = Path(os.environ.get("SIMPLEIT_GIT_CHECKOUT", root / "benchmarks/baselines/simpleit-dispersed"))
+        self.git = Path(os.environ.get("SIMPLEIT_GIT_CHECKOUT", root / "benchmark/baselines/simpleit-dispersed"))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

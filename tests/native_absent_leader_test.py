@@ -17,7 +17,7 @@ class AbsentLeader(unittest.TestCase):
     def test_real_native_first_leader_absence_and_verified_output(self):
         p=os.environ['NATIVE_ABSENT_PROTOCOL'];self.assertIn(p,('autobahn','mysticeti'))
         base=Path(os.environ['NATIVE_ABSENT_OUTPUT']).resolve();base.mkdir(parents=True,exist_ok=False)
-        binary=ROOT/'benchmarks/.cache'/f'{p}-target/release'/('node' if p=='autobahn' else 'mysticeti')
+        binary=ROOT/'benchmark/.cache'/f'{p}-target/release'/('node' if p=='autobahn' else 'mysticeti')
         if p=='autobahn':
             stamp=json.loads((binary.parent.parent/'build-provenance.json').read_text())
             node=next(r for r in stamp['binaries'] if Path(r['path']).name=='node')

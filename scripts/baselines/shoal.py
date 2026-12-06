@@ -77,7 +77,7 @@ def validate(args):
 
 
 def command_plan(args, run_id):
-    correct=validate(args);root=args.output.resolve();target=artifacts.ROOT/"benchmarks/.cache/shoal-target"
+    correct=validate(args);root=args.output.resolve();target=artifacts.ROOT/"benchmark/.cache/shoal-target"
     fixture=target/"release/shoal-fixture";binary=target/"release/aptos-node"
     warmup=int(args.warmup*1e6);duration=int(args.duration*1e6)
     rates=[args.rate//len(correct)+(correct.index(index)<args.rate%len(correct)) if index in correct else 0 for index in range(args.nodes)]

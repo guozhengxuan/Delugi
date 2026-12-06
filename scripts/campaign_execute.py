@@ -370,7 +370,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                 from campaign_plot import render
                 state['plots']=render(state,output/'figures')
             except ImportError:
-                state['plots']={'status':'dependency_missing','next':'install benchmarks/requirements-campaign.txt and run scripts/campaign_plot.py on state.json'}
+                state['plots']={'status':'dependency_missing','next':'install benchmark/requirements-campaign.txt and run scripts/campaign_plot.py on state.json'}
             except Exception as error:state['plots']={'status':'failed','error':str(error)}
             aliyun_bench.save(state_path,state)
         return state

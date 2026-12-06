@@ -23,7 +23,7 @@ import build_raptr_shared as build
 from baselines.raptr import config_metrics_address, metric_rows
 from baselines.raptr_ingress import encode_batch
 
-PATCHES = [ROOT/'benchmarks/patches/raptr-local.patch', ROOT/'benchmarks/patches/raptr-aptos-plus.patch']
+PATCHES = [ROOT/'benchmark/patches/raptr-local.patch', ROOT/'benchmark/patches/raptr-aptos-plus.patch']
 MARKER = 'DELUGI_EVAL_APTOS_PLUS activated proof-only Jolteon* with order votes'
 DROPPED = 'DELUGI_EVAL_APTOS_PLUS restricted initial QS message to its creator'
 METRICS = ('raptr_baseline_ingress_transactions','raikou_mempool_insert_to_commit_latency_count',

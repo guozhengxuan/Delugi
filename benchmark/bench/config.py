@@ -108,7 +108,7 @@ class Settings:
 
 
 def example_parameters():
-    old=read(ROOT/'benchmarks/configs/compact-campaign.native-services.json')
+    old=read(ROOT/'benchmark/configs/compact-campaign.native-services.json')
     return {'bench':{'protocols':list(campaign.PROTOCOLS),'nodes':[4],'rate':[100],
         'tx_size':1,'duration':60,'drain':15,'runs':1,'faults':1,
         'cases':['healthy','silent-first-leader'],'fault_rate':100,'seed':1},

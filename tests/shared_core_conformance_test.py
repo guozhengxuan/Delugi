@@ -20,13 +20,13 @@ class Sources(unittest.TestCase):
                         "core/delugi/Cargo.toml": '[package]\nname="core"\n',
                         "shared/net/Cargo.toml": '[package]\nname="net"\n', "shared/net/src/lib.rs": "net",
                         "helper/Cargo.toml": '[package]\nname="helper"\n', "helper/src/lib.rs": "helper",
-                        "tests/contract.rs": "test", "benchmarks/baselines/native/src/lib.rs": "excluded",
+                        "tests/contract.rs": "test", "benchmark/baselines/native/src/lib.rs": "excluded",
                         "core/raptr/Cargo.toml": '[dependencies]\nlarge-native={path="/external/not-ours"}\n',
                         "shared/net/target/ignored.rs": "excluded"}
             for name, data in contents.items():
                 path = root / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(data)
             inventory = conformance.source_inventory(root)
-            self.assertEqual(set(inventory), set(contents) - {"benchmarks/baselines/native/src/lib.rs", "shared/net/target/ignored.rs", "core/raptr/Cargo.toml"})
+            self.assertEqual(set(inventory), set(contents) - {"benchmark/baselines/native/src/lib.rs", "shared/net/target/ignored.rs", "core/raptr/Cargo.toml"})
             self.assertNotIn("shared/net/src/lib.rs", conformance.source_inventory(root, include_workspace=False))
             # The root package's src tree can contain a whole independent
             # workspace. Only an actual Cargo path edge should add that source.

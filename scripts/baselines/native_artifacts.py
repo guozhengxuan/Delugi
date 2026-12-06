@@ -64,8 +64,8 @@ def prepare(protocol, disruption=False):
 def build(protocol, *, disruption=False, jobs=2, output, toolchain=None):
     source, pin = prepare(protocol, disruption)
     suffix = "-blips" if disruption else ""
-    target = ROOT / "benchmarks/.cache" / f"{protocol}{suffix}-target"
-    cargo_home = ROOT / "benchmarks/.cache" / f"{protocol}-cargo"
+    target = ROOT / "benchmark/.cache" / f"{protocol}{suffix}-target"
+    cargo_home = ROOT / "benchmark/.cache" / f"{protocol}-cargo"
     output.mkdir(parents=True, exist_ok=False)
     env = os.environ.copy()
     env.update(CARGO_TARGET_DIR=str(target), CARGO_HOME=str(cargo_home), CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0")

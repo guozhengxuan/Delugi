@@ -24,7 +24,7 @@ def result(rate,*,completed=True):
 class Execution(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
-        c=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+        c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         paper = self.root / 'paper'
         (paper / 'protocol').mkdir(parents=True)
         files = []
@@ -110,7 +110,7 @@ class Execution(unittest.TestCase):
             campaign.execute(self.plan,{},self.root/'campaign',backend_factory=self.factory,validate=lambda p,a:{'test':'changed'})
         self.assertEqual(self.events,[])
     def test_native_settings_bind_all_roles_and_named_faults(self):
-        c=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+        c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         for p in campaign.NATIVE:
             for n in (10,50):
                 for case in ('healthy','missing-data','silent-first-leader'):

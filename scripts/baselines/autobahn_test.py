@@ -48,7 +48,7 @@ class NativeBatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):runner.prefix_agreement(ledgers,[0,1,2])
 
     def test_saved_native_upcall_fixture_really_disagrees(self):
-        path=Path(__file__).resolve().parents[2]/'benchmarks/fixtures/autobahn-raw-output-order-2026-10-19.json'
+        path=Path(__file__).resolve().parents[2]/'benchmark/fixtures/autobahn-raw-output-order-2026-10-19.json'
         fixture=json.loads(path.read_text())
         ledgers={int(k):{'outputs':v} for k,v in fixture['first_outputs'].items()}
         with self.assertRaises(RuntimeError):runner.prefix_agreement(ledgers,[0,1,2,3])

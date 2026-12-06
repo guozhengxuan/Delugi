@@ -27,7 +27,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 PIN = "a4c98047cf8aeae3571168d02fb7e343140d2948"
 URL = "https://github.com/aptos-labs/aptos-core.git"
-PATCH = ROOT / "benchmarks/patches/raptr-local.patch"
+PATCH = ROOT / "benchmark/patches/raptr-local.patch"
 sys.path.insert(0, str(ROOT / "scripts"))
 from local_results import new_run_path
 
@@ -498,8 +498,8 @@ def run_benchmark(args, env, archive, manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=ROOT / "benchmarks/baselines/raptr")
-    parser.add_argument("--toolchain", type=Path, default=ROOT / "benchmarks/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin")
+    parser.add_argument("--source", type=Path, default=ROOT / "benchmark/baselines/raptr")
+    parser.add_argument("--toolchain", type=Path, default=ROOT / "benchmark/toolchains/mysticeti/toolchains/1.78-aarch64-apple-darwin/bin")
     parser.add_argument("--build", action="store_true", help="Build release node and Forge before running")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--nodes", type=int, default=4)
@@ -541,7 +541,7 @@ def main():
                     "offered_load": "Native clients are paced at configured aggregate rate. Optional matched mode sends one multi-transaction HTTP request every configured ingress interval per origin, preserving native consensus and Quorum Store batching. Actual mempool insertion counts, inserted BCS bytes, and pending insertion-minus-completion counts are measured. Every native insertion asserts the configured serialized size; byte/count metric scrape skew is retained separately. Pending values are signed admission-minus-completion estimates from non-atomic scrapes; negative estimates remain visible with flags rather than being interpreted as counter regressions. Client pre-generation counts are not measured and not presented as achieved load."}}
     env = os.environ.copy()
     env.update(PATH=str(args.toolchain.resolve()) + os.pathsep + env["PATH"],
-               CARGO_HOME=str(ROOT / "benchmarks/.cache/raptr-cargo"),
+               CARGO_HOME=str(ROOT / "benchmark/.cache/raptr-cargo"),
                CARGO_NET_GIT_FETCH_WITH_CLI="true", CARGO_BUILD_JOBS=str(args.jobs),
                CONSENSUS_ONLY_PERF_TEST="1", FORGE_BUILD_WITHOUT_INDEXER="1")
     if platform.system() == "Darwin":

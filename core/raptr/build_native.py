@@ -47,7 +47,7 @@ def run(output, target, command):
     for key in list(env):
         if key.startswith(("CARGO_PROFILE_", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
             env.pop(key)
-    env.update(CARGO_HOME=str(REPOSITORY / "benchmarks/.cache/raptr-cargo"),
+    env.update(CARGO_HOME=str(REPOSITORY / "benchmark/.cache/raptr-cargo"),
                CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0",
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
                CFLAGS="-Dfdopen=fdopen")

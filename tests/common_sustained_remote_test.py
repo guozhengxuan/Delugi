@@ -14,7 +14,7 @@ import campaign_adapters
 
 class CommonLifecycle(unittest.TestCase):
     def run_fixture(self,case='healthy',fail_verify=False):
-        c=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+        c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         selected=campaign_adapters.resolve(c,'raptr',4,1001,case)
         prepared={};ready=set();events=[];verified={};parent=self
         hosts=[{'replica':i,'advertised':f'10.0.0.{i+1}:8000','artifact':{'directory':'/publication','binary_sha256':'a'*64},'budget':{}} for i in range(4)]

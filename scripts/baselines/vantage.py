@@ -27,13 +27,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from local_results import new_run_path
-SOURCE = ROOT / "benchmarks/baselines/vantage"
+SOURCE = ROOT / "benchmark/baselines/vantage"
 COMMIT = "199098c4978e4a97a7d3707ec9aac6de086969db"
 REMOTE = "https://github.com/polinikita/vantage-bft.git"
 TOOLCHAIN = "1.95.0"
-RUSTUP_HOME = ROOT / "benchmarks/toolchains/vantage"
-CARGO_HOME = ROOT / "benchmarks/.cache/vantage-cargo"
-TARGET = ROOT / "benchmarks/.cache/vantage-target"
+RUSTUP_HOME = ROOT / "benchmark/toolchains/vantage"
+CARGO_HOME = ROOT / "benchmark/.cache/vantage-cargo"
+TARGET = ROOT / "benchmark/.cache/vantage-target"
 BINARY = TARGET / "release/node"
 WORKSPACE_CRATES = ("primary", "node", "store", "crypto", "worker", "network", "config", "metrics")
 PROTOCOLS = ("vantage", "autobahn-optimistic", "autobahn-seamless", "simple-it", "simple-it-bracha")

@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 def network_model():
-    fixture = Path(__file__).resolve().parents[3] / "benchmarks/fixtures/regional-replay"
+    fixture = Path(__file__).resolve().parents[3] / "benchmark/fixtures/regional-replay"
     raw = (fixture / "network-matrix.json").read_bytes()
     archive = json.loads(raw)
     peers = range(len(archive["regions"]))
