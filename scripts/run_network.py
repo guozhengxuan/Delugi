@@ -47,6 +47,10 @@ def verify_shared_delugi_build(binary, receipt_path, storage_profile=STORAGE_PRO
     verified = contract.validate_build(binary, stamp, source_root=root)
     if storage_profile not in STORAGE_PROFILES:
         raise ValueError("unknown Delugi storage profile")
+    if verified.get("format") == "delugi-unified-build-v1":
+        if storage_profile == STORAGE_PROFILES[1] and "rocksdb-records" not in verified["compiled_features"]["delugi-core"]:
+            raise ValueError("disk profile requires compiled delugi-core/rocksdb-records")
+        return stamp, dict(verified, receipt_sha256=contract.sha256(receipt_path))
     protocols = verified.get("protocols")
     if (not isinstance(protocols, list) or not all(isinstance(value, str) for value in protocols)
             or len(set(protocols)) != len(protocols) or "delugi" not in protocols
@@ -83,6 +87,9 @@ def archive_shared_delugi_build(binary, receipt_path, directory, storage_profile
     root, directory = Path(source_root or ROOT).resolve(), Path(directory)
     stamp, verified = verify_shared_delugi_build(binary, receipt_path, storage_profile, root)
     directory.mkdir(parents=True, exist_ok=False)
+    if verified.get("format") == "delugi-unified-build-v1":
+        contract.copy_verified(receipt_path, directory / "unified-build.json", verified["receipt_sha256"])
+        return dict(verified, retained_binary=str(Path(binary).resolve()), archive=str(directory))
     contract.copy_verified(receipt_path, directory / "build-receipt.json", verified["receipt_sha256"])
     total = 0
     for name, expected in sorted({**stamp["sources"], **stamp["profiles"]}.items()):
@@ -930,7 +937,7 @@ def main():
 
     shared_validation = None
     try:
-        sources = [ROOT / item for item in ("Cargo.toml", "Cargo.lock", "README.md", "IMPLEMENTATION_PLAN.md",
+        sources = [ROOT / item for item in ("Cargo.toml", "Cargo.lock",
                                             "scripts/run_network.py", "scripts/spec_provenance.py", "scripts/shared_core_conformance.py")]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})
         sources += sorted((ROOT / "tests").glob("*network*.py"))

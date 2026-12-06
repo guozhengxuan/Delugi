@@ -110,9 +110,9 @@ def build(output, manifest):
 
 def select_runtime(args, output, manifest):
     if args.source_build_receipt:
-        from build_mysticeti_counterpart import verify
+        from build_mysticeti_counterpart import LEGACY_LOCK, UNIFIED_FORMAT, verify
         path = args.source_build_receipt.resolve(strict=True)
-        artifacts, receipt = verify(path)
+        artifacts, receipt = verify(path, source_root=getattr(args, "source_build_root", None))
         manifest["baseline"] = "mysticeti-c"
         manifest["implementation"] = "in-tree-native"
         manifest["build_provenance"] = receipt
@@ -120,7 +120,18 @@ def select_runtime(args, output, manifest):
         manifest["binary"] = {"path": str(artifacts["node"]), "sha256": sha256(artifacts["node"]),
                               "bytes": artifacts["node"].stat().st_size}
         manifest["cli"] = {"path": str(artifacts["cli"]), "sha256": sha256(artifacts["cli"])}
-        manifest["cargo_lock_sha256"] = receipt["sources"]["src/mysticeti/Cargo.lock"]["sha256"]
+        if receipt.get("format") == UNIFIED_FORMAT:
+            manifest["source_build_profile"] = UNIFIED_FORMAT
+            manifest["cargo_lock_path"] = "core/build/Cargo.lock"
+            manifest["cargo_lock_sha256"] = receipt["lock_sha256"]
+            manifest["toolchain"] = receipt.get("rustc")
+        else:
+            legacy = LEGACY_LOCK in receipt["sources"]
+            lock = LEGACY_LOCK if legacy else "Cargo.lock"
+            manifest["source_build_profile"] = "native-rust-1.78" if legacy else "root-workspace-facade-v1"
+            manifest["cargo_lock_path"] = lock
+            manifest["cargo_lock_sha256"] = receipt["sources"][lock]["sha256"]
+            manifest["toolchain"] = receipt["commands"][0]["rustc"]
         return artifacts["node"], artifacts["cli"]
     if args.build or args.build_only or not BINARY.exists():
         build(output, manifest)
@@ -494,6 +505,8 @@ def write_source_process_config(output, genesis, client_paths):
 
 def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source-build-root", type=Path,
+                        help="checkout of the exact source revision for verification of an archived receipt")
     parser.add_argument("--source-build-receipt", type=Path,
                         help="Use an independently built, source-bound in-tree Mysticeti-C bundle")
     parser.add_argument("--build", action="store_true", help="Build the pinned artifact even if the binary exists")
@@ -526,6 +539,8 @@ def argument_parser():
 def main():
     parser = argument_parser()
     args = parser.parse_args()
+    if args.source_build_root and not args.source_build_receipt:
+        parser.error("--source-build-root requires --source-build-receipt")
     if args.source_build_receipt and (args.build or args.build_only):
         parser.error("--source-build-receipt selects an already built in-tree bundle")
     try:

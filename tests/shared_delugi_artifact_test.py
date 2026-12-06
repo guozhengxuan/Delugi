@@ -142,7 +142,7 @@ class SharedArtifactTests(unittest.TestCase):
         self.assertFalse(network.validate_storage_snapshots({0: {}}, network.STORAGE_PROFILES[0])[0]["counters_available"])
 
     def test_network_shared_path_never_invokes_cargo_and_rechecks_after_trial(self):
-        for name in ("Cargo.toml", "Cargo.lock", "README.md", "IMPLEMENTATION_PLAN.md", "scripts/run_network.py",
+        for name in ("Cargo.toml", "Cargo.lock", "scripts/run_network.py",
                      "scripts/spec_provenance.py", "scripts/shared_core_conformance.py"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -57,7 +57,7 @@ def main():
 
     try:
         sources = [ROOT / name for name in (
-            "Cargo.toml", "Cargo.lock", "README.md", "IMPLEMENTATION_PLAN.md",
+            "Cargo.toml", "Cargo.lock",
             "scripts/run_ordering.py", "scripts/spec_provenance.py", "scripts/shared_core_conformance.py",
         )]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})

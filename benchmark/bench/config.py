@@ -2,8 +2,10 @@
 from __future__ import annotations
 import copy
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'scripts'))
 import compact_campaign as campaign
@@ -117,26 +119,41 @@ def example_parameters():
         'specification':old['specification']}
 
 
-def initialize(directory, loom, lease_paths=(), inventory=None):
+def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=None):
     """Import Loom and existing reviewed leases once; never reads access secrets."""
     import alibaba_deployment as cloud
     directory=Path(directory).expanduser().resolve();directory.mkdir(parents=True,exist_ok=True)
     if any((directory/f).exists() for f in ('settings.json','parameters.json')):
         raise ValueError('settings/parameters already exist; edit them in place')
     loom=Path(loom).expanduser().resolve();original=read(loom)
-    port=original['ports']['consensus'];private=directory/'.state';private.mkdir(mode=0o700,exist_ok=True)
+    port=original['ports']['consensus']
     # Freeze credential *paths*, not credentials; do not mutate Loom's project.
     saved=copy.deepcopy(original)
     for key in ('path','accesskey'):saved['key'][key]=path_at(loom.parent,saved['key'][key])
+    leases=[]
+    for source in lease_paths:
+        record=read(source)
+        leases.append(cloud.validate_plan(record.get('plan',record)))
+    if bool(leases)==bool(inventory):raise ValueError('import saved regional leases OR an existing authenticated inventory')
+    n=sum(p['maximum_instances'] for p in leases) if leases else len(read(inventory)['hosts'])
+    if n not in (4,10,50):raise ValueError('supported testbed sizes are 4,10,50')
+    cross=len({p['region'] for p in leases})>1
+    params=example_parameters();params['bench']['nodes']=[n]
+    if state_directory is None:
+        state_home=Path(os.environ.get('XDG_STATE_HOME',''))
+        if not state_home.is_absolute():
+            state_home=Path.home()/'.local'/'state'
+        parent=state_home/'delugi'/'benchmark'
+        parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        private=Path(tempfile.mkdtemp(prefix='deployment-',dir=parent)).resolve()
+    else:
+        private=Path(path_at(directory,state_directory))
+        private.mkdir(parents=True,mode=0o700)
     cloud.save(private/'loom-settings.json',saved)
     plans=[]
-    for i,source in enumerate(lease_paths):
-        p=read(source);p=copy.deepcopy(p.get('plan',p));p['settings']=str(private/'loom-settings.json')
-        cloud.validate_plan(p);target=private/f'regional-plan-{i}.json';cloud.save(target,p);plans.append(str(target))
-    if bool(plans)==bool(inventory):raise ValueError('import saved regional leases OR an existing authenticated inventory')
-    n=sum(read(p)['maximum_instances'] for p in plans) if plans else len(read(inventory)['hosts'])
-    if n not in (4,10,50):raise ValueError('supported testbed sizes are 4,10,50')
-    cross=len({read(p)['region'] for p in plans})>1
+    for i,p in enumerate(leases):
+        p['settings']=str(private/'loom-settings.json')
+        target=private/f'regional-plan-{i}.json';cloud.save(target,p);plans.append(str(target))
     data={'schema':1,'loom_settings':str(private/'loom-settings.json'),
         'state_directory':str(private),'artifacts':str(private/'artifacts.json'),
         'testbeds':{str(n):{'lease_plans':plans,'inventory':str(Path(inventory).expanduser().resolve()) if inventory else None,
@@ -145,7 +162,6 @@ def initialize(directory, loom, lease_paths=(), inventory=None):
         'ssh':{'user':'root','python':'/usr/bin/python3','interface':'eth0','connect_timeout_s':60,'keepalive_s':10,'keepalive_count':3},
         'ports':{'consensus':port,'control':port+1},'resources':{'cpus':[0,1,2,3],'memory_bytes':16*2**30},
         'timeouts':{'provision_s':600,'poll_s':5,'install_s':900,'minimum_remaining_s':1800},'keep_alive':True}
-    params=example_parameters();params['bench']['nodes']=[n]
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),
-        'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}
+        'state_directory':str(private),'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}

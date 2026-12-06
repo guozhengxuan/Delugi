@@ -6,18 +6,8 @@ publish = false
 license = "Apache-2.0"
 description = "Source-mapped Raptr application output contract; native core extraction in progress"
 
-[workspace]
-
 [dependencies]
 delugi-shared-output = { path = "../../shared/output" }
 
 [lib]
 path = "src/lib.rs"
-
-[profile.dev]
-debug = 0
-incremental = false
-
-[profile.test]
-debug = 0
-incremental = false

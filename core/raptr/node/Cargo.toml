@@ -22,7 +22,7 @@ shared-crypto-aptos = { path = "../../../shared/crypto-aptos" }
 shared-crypto = { path = "../../../shared/crypto" }
 shared-network = { path = "../../../shared/network" }
 shared-metrics = { path = "../../../shared/metrics" }
-core-api = { path = "../../../core-api" }
+core-api = { path = "../../api" }
 common-node = { path = "../../../node" }
 shared-mempool = { path = "../../../shared/mempool" }
 shared-runtime = { path = "../../../shared/runtime" }

@@ -26,10 +26,11 @@ def prefix_sha256(path, length):
 
 def check(trial, replay):
     manifest = json.loads((trial / "manifest.json").read_bytes())
-    built = manifest["build_provenance"]["artifacts"]
+    receipt = manifest["build_provenance"]
+    replay_name = "mysticeti-replay" if receipt.get("format") == "delugi-unified-build-v1" else "replay"
     if manifest["status"] != "completed" or manifest["implementation"] != "in-tree-native":
         raise ValueError("A completed native in-tree run is required")
-    if digest(replay) != built["replay"]["sha256"]:
+    if digest(replay) != receipt["artifacts"][replay_name]["sha256"]:
         raise ValueError("Use the replay artifact from the same build as the measured native process")
     committee = trial / "genesis/committee.yaml"
     summaries = {}
@@ -80,7 +81,7 @@ def check(trial, replay):
                                    "wal_boundary_bytes": boundary, "wal_prefix_sha256": wal["wal_sha256"],
                                    "ordered_transactions_sha256": sequence.hexdigest()}
     return {"manifest_sha256": digest(trial/"manifest.json"), "rust_replay_sha256": digest(replay),
-            "independent_wal_readers": ["scripts/baselines/mysticeti_wal.py", "src/mysticeti/src/wal_replay.rs"],
+            "independent_wal_readers": ["scripts/baselines/mysticeti_wal.py", "core/mysticeti/src/wal_replay.rs"],
             "observer_wal_and_full_journal_checks": summaries}
 
 

@@ -137,7 +137,7 @@ def destroy(ctx, settings='settings.json', params='parameters.json'):
 
 
 @task
-def init(ctx, loom='../../Loom/benchmark/settings.json', lease_plans='', inventory=None, directory='.'):
-    """Import Loom settings and comma-separated saved lease plans once, offline."""
+def init(ctx, loom='../../Loom/benchmark/settings.json', lease_plans='', inventory=None, directory='.', state_directory=None):
+    """Import Loom settings offline. Use --state-directory to choose a fresh deployment state path."""
     from bench.config import initialize
-    show(initialize(directory,loom,[p.strip() for p in lease_plans.split(',') if p.strip()],inventory))
+    show(initialize(directory,loom,[p.strip() for p in lease_plans.split(',') if p.strip()],inventory,state_directory))

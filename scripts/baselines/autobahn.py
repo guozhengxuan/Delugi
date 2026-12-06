@@ -101,10 +101,10 @@ def main():
     profile="autobahn-blips" if args.disruption_artifact else "autobahn"
     bundle = None
     if args.counterpart_receipt:
-        from counterpart_artifacts import verify_receipt
+        from counterpart_artifacts import UNIFIED_FORMAT, verify_receipt
         bundle,stamp=verify_receipt(args.counterpart_receipt,profile)
         if set(bundle)!={"cli","node","verifier"}: raise ValueError("incomplete Autobahn in-tree bundle")
-        source=artifact.ROOT/"src/autobahn/profiles"/("blips" if args.disruption_artifact else "normal")
+        source=artifact.ROOT/"core/autobahn/profiles"/("blips" if args.disruption_artifact else "normal")
         pin=artifact.selection("autobahn",args.disruption_artifact)
     else:
         source,pin=artifact.prepare("autobahn",args.disruption_artifact)
@@ -116,8 +116,10 @@ def main():
     processes=[];streams=[];native_by_replica={i:[] for i in range(args.nodes)};shaped=False;usage_before=None
     try:
         if bundle is not None:
+            unified = stamp.get("format") == UNIFIED_FORMAT
             manifest.update(baseline=profile,implementation="in-tree native artifact",build_receipt_sha256=artifact.sha256(args.counterpart_receipt),
-                            cargo_lock_sha256=artifact.sha256(source/"Cargo.lock"),
+                            source_build_profile=stamp["format"], cargo_lock_path="core/build/Cargo.lock" if unified else str((source/"Cargo.lock").relative_to(artifact.ROOT)),
+                            cargo_lock_sha256=stamp["lock_sha256"] if unified else artifact.sha256(source/"Cargo.lock"),
                             executable_sha256={key:artifact.sha256(path) for key,path in bundle.items()})
         else:
             if args.build or args.build_only:artifact.build("autobahn",disruption=args.disruption_artifact,output=output/"build",toolchain="stable")

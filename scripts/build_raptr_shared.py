@@ -36,7 +36,7 @@ SOURCE_GIT = ROOT / 'benchmarks/baselines/raptr'
 MANIFEST = ROOT / 'core/raptr/node/Cargo.toml'
 CONFIG = ROOT / 'core/raptr/native/.cargo/config.toml'
 SOURCE_ROOTS = ('core/delugi', 'core/raptr/node', 'core/raptr/native', 'core/raptr/qs', 'core/raptr/transport',
-                'core/raptr/src', 'core-api', 'node', 'shared')
+                'core/raptr/src', 'core/api', 'node', 'shared')
 SOURCE_EXTRAS = ('Cargo.toml', 'Cargo.lock', 'core/raptr/Cargo.toml', 'core/raptr/Cargo.lock', 'core/raptr/native-source.json',
                  'scripts/build_raptr_shared.py', 'scripts/run_raptr_shared_local.py',
                  'scripts/baselines/raptr_artifacts.py')

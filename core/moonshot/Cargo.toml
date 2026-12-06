@@ -1,0 +1,28 @@
+[package]
+name = "delugi-moonshot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Paper-derived Commit Moonshot (Doidge et al., DSN 2024) Rust implementation, replay engine, and ProtocolFactory"
+
+[dependencies]
+core-api = { path = "../api" }
+common-node = { path = "../../node" }
+shared-network = { path = "../../shared/network" }
+bincode = { workspace = true }
+ed25519-dalek = { workspace = true }
+getrandom = { workspace = true }
+libc = { workspace = true }
+rand = "=0.7.3"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[[bin]]
+name = "moonshot-node"
+path = "src/bin/moonshot_node.rs"
+
+[[bin]]
+name = "moonshot-replay"
+path = "src/bin/moonshot_replay.rs"

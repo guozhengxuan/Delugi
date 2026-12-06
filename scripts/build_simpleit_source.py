@@ -9,7 +9,7 @@ import platform
 import subprocess
 import sys
 
-from counterpart_artifacts import ROOT, build_bundle, digest
+from counterpart_artifacts import ROOT, build_bundle, cargo_package_inputs, digest
 
 
 def check_native_tree(root, expected):
@@ -19,7 +19,7 @@ def check_native_tree(root, expected):
 
 
 def build(profile, output, native_target, cli_target, *, cargo_home=None, materialized=None, release=False):
-    package = ROOT / 'src/simple-it'
+    package = ROOT / 'core/simple-it'
     evidence = package / 'evidence'
     if profile == 'simpleit-mempool':
         native = package / 'mempool'
@@ -43,14 +43,13 @@ def build(profile, output, native_target, cli_target, *, cargo_home=None, materi
                         '--source',native,'--output',prepared],check=True)
     workspace = prepared/'workspace'
     check_native_tree(workspace,witness['tree_files_sha256'])
-    files = {}
+    files = cargo_package_inputs(package, ["simpleit-node"], embedded=[evidence / "verify.py"])
     def include(path):
         files[path.relative_to(ROOT).as_posix()] = path
     for path in (index_path, Path(__file__).resolve(), ROOT/'scripts/counterpart_artifacts.py',
-                 package/'Cargo.toml', package/'Cargo.lock', ROOT/'core-api/Cargo.toml', ROOT/'node/Cargo.toml',
-                 ROOT/'node/src/lib.rs', ROOT/'core-api/src/lib.rs', evidence/'materialize.py',
+                 evidence/'materialize.py',
                  evidence/'sources.json', evidence/witness['patch'], evidence/'native/decision_journal.rs',
-                 evidence/'verify.py', *sorted((package/'src').glob('*.rs'))):
+                 evidence/'verify.py'):
         include(path)
     for rel in index['tree_files_sha256']:
         if native.is_relative_to(ROOT):
@@ -71,11 +70,12 @@ def build(profile, output, native_target, cli_target, *, cargo_home=None, materi
     if platform.system() == 'Darwin':
         native_env['LIBCLANG_PATH'] = os.environ.get('LIBCLANG_PATH','/opt/homebrew/opt/llvm@14/lib')
     commands = [(workspace, ['cargo','+nightly','build','-p','node','--features','benchmark','--bin','node',*flags],native_env),
-                (package, ['cargo','build','--bin','simpleit-node',*flags],{'CARGO_TARGET_DIR':str(cli_target)})]
+                (package, ['cargo','+stable','build','-p','simpleit-runtime','--bin','simpleit-node',*flags],{'CARGO_TARGET_DIR':str(cli_target)})]
     return build_bundle(profile,output,files,commands,{
         'node': (target/mode/'node', profile+'-native'),
         'cli': (cli_target/mode/'simpleit-node','simpleit-node')},
-        compiled_trees=[(workspace,witness['tree_files_sha256'])])
+        compiled_trees=[(workspace,witness['tree_files_sha256'])],
+        cargo_binaries=[cli_target/mode/'simpleit-node'])
 
 
 if __name__ == '__main__':

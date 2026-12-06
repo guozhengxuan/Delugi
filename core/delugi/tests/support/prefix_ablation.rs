@@ -498,7 +498,7 @@ fn spoiling(k: u32) -> Value {
 
 fn matrix() -> [[u64; 4]; 4] {
     let evidence: Value = serde_json::from_str(include_str!(
-        "../../../../benchmarks/results/delta-wan-2026-11-18/network-matrix.json"
+        "../../../../benchmarks/fixtures/regional-replay/network-matrix.json"
     ))
     .unwrap();
     let mut rtt = [[0; 4]; 4];

@@ -431,7 +431,7 @@ class Simulation:
 
 
 def regional_config():
-    path = Path(__file__).resolve().parents[2] / "benchmarks/results/delta-wan-2026-11-18/network-matrix.json"
+    path = Path(__file__).resolve().parents[2] / "benchmarks/fixtures/regional-replay/network-matrix.json"
     matrix = json.loads(path.read_text())
     rtt = {(r["from"], r["to"]): round(1000 * r["median_ms"]) for r in matrix["directed_rtt"]}
     links = [[1000 if i == j else (rtt[i, j] + rtt[j, i]) // 4

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
-NOVEMBER = ROOT / 'benchmarks/results/delta-wan-2026-11-18'
+NOVEMBER = ROOT / 'benchmarks/fixtures/regional-replay'
 
 
 def write_json(path, value):

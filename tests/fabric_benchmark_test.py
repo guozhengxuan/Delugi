@@ -180,13 +180,42 @@ class FabricBenchmark(unittest.TestCase):
         source=self.root/'loom-source.json';source.write_text(json.dumps(loom))
         inventory=self.root/'external.json';inventory.write_text(json.dumps({'hosts':[{}]*4}))
         out=self.root/'imported'
-        result=config.initialize(out,source,inventory=inventory)
+        with patch.dict('os.environ',{'XDG_STATE_HOME':str(self.root/'state-home')}):
+            result=config.initialize(out,source,inventory=inventory)
         self.assertTrue(result['no_cloud_calls']);self.assertFalse(result['credentials_copied'])
         self.assertEqual(json.loads(source.read_text()),loom)
         imported=config.read(out/'settings.json');self.assertEqual(imported['ports']['consensus'],12000)
-        paths=config.read(out/'.state/loom-settings.json')
+        state=Path(result['state_directory'])
+        self.assertEqual(state.parent,(self.root/'state-home/delugi/benchmark').resolve())
+        self.assertFalse((out/'.state').exists())
+        self.assertEqual(state.stat().st_mode & 0o777,0o700)
+        paths=config.read(state/'loom-settings.json')
         self.assertEqual(paths['key']['accesskey'],str((self.root/'absent-secret.json').resolve()))
         with self.assertRaisesRegex(ValueError,'already exist'):config.initialize(out,source,inventory=inventory)
+
+    def test_external_state_is_reused_by_fleet_and_runs(self):
+        loom=self.root/'loom.json'
+        loom.write_text(json.dumps({'ports':{'consensus':12000},'key':{'path':'test-key','accesskey':'test-access'}}))
+        inventory=self.root/'external.json'
+        inventory.write_text(json.dumps({'hosts':[{}]*4}))
+        directory=self.root/'config'
+        state=(self.root/'deployment-state').resolve()
+        result=config.initialize(directory,loom,inventory=inventory,state_directory='../deployment-state')
+        (directory/'parameters.json').write_text(json.dumps(self.params))
+        bench=remote.Bench(result['settings'],result['parameters'])
+        self.assertEqual(bench.run_directory('healthy'),state/'runs/healthy')
+        self.assertEqual(instance.InstanceManager(bench.settings,4).base,state/'testbeds/4')
+        self.assertEqual(Path(bench.settings.data['artifacts']),state/'artifacts.json')
+        self.assertEqual(sorted(p.name for p in directory.iterdir()),['parameters.json','settings.json'])
+        with self.assertRaises(FileExistsError):
+            config.initialize(self.root/'other-config',loom,inventory=inventory,state_directory=state)
+
+    def test_existing_checkout_relative_state_setting(self):
+        self.settings.update(state_directory='.state',artifacts='.state/artifacts.json')
+        self.write()
+        b=self.bench()
+        self.assertEqual(b.run_directory('old'),self.root.resolve()/'.state/runs/old')
+        self.assertEqual(Path(b.settings.data['artifacts']),self.root.resolve()/'.state/artifacts.json')
 
     def test_protocol_selection_reuses_other_saved_native_options(self):
         self.params['bench']['protocols']=['delugi','raptr'];self.write()

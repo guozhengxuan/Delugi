@@ -6,4 +6,4 @@ publish = false
 autobins = false
 
 [dependencies]
-core-api = { path = "../core-api" }
+core-api = { path = "../core/api" }

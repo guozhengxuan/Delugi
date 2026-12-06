@@ -1,0 +1,16 @@
+[package]
+name = "simpleit-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+common-node = { path = "../../node" }
+core-api = { path = "../api" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[[bin]]
+name = "simpleit-node"
+path = "src/main.rs"

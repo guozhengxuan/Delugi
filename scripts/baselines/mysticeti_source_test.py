@@ -11,6 +11,19 @@ import build_mysticeti_counterpart
 
 
 class IntegratedRuntimeTests(unittest.TestCase):
+    def test_unified_receipt_requires_native_code_for_each_executable(self):
+        m = build_mysticeti_counterpart
+        roles = {role: Path(binary) for role, binary in zip(("node", "cli", "replay"), m.BINARIES)}
+        compiled = {binary: list(paths) for binary, paths in m.REQUIRED_INPUTS.items()}
+        record = {"format": m.UNIFIED_FORMAT, "status": "built", "compiled_repo_inputs": compiled,
+                  "sources": {path: "" for paths in compiled.values() for path in paths},
+                  "rustc": "rustc 1.92.0 (test)\nrelease: 1.92.0\ncommit-hash: " + "1" * 40}
+        with patch.object(m, "verify_receipt", return_value=(roles, record)):
+            self.assertEqual(m.verify("unified-build.json"), (roles, record))
+            compiled["mysticeti-c-native"].remove("core/mysticeti/crates/mysticeti-core/src/validator.rs")
+            with self.assertRaisesRegex(ValueError, "compiled native implementation inputs"):
+                m.verify("unified-build.json")
+
     def test_per_replica_config_selects_each_independent_native_ingress(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

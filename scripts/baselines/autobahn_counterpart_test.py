@@ -10,7 +10,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[2]
-spec=importlib.util.spec_from_file_location("autobahn_verified_output",ROOT/"src/autobahn/src/verify_output.py")
+spec=importlib.util.spec_from_file_location("autobahn_verified_output",ROOT/"core/autobahn/src/verify_output.py")
 verifier=importlib.util.module_from_spec(spec);spec.loader.exec_module(verifier)
 
 class NativeProjectionTests(unittest.TestCase):

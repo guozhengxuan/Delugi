@@ -8,7 +8,7 @@ import platform
 import subprocess
 import tempfile
 
-from counterpart_artifacts import ROOT, build_bundle, digest
+from counterpart_artifacts import ROOT, build_bundle, cargo_package_inputs, digest
 
 
 def build(profile, output, cache=None, jobs=2):
@@ -16,7 +16,7 @@ def build(profile, output, cache=None, jobs=2):
     if profile not in names or jobs < 1:
         raise ValueError("invalid Autobahn profile or job count")
     name = names[profile]
-    package = ROOT / "src/autobahn"
+    package = ROOT / "core/autobahn"
     native = package / "profiles" / name
     identities = json.loads((package / "PROFILES.json").read_bytes())["profiles"][name]
     baseline = identities["base_files_before_port_overlays"]
@@ -28,10 +28,9 @@ def build(profile, output, cache=None, jobs=2):
         if file not in overlay and digest(native/file) != expected:
             raise ValueError(f"unreviewed change to native {name}/{file}")
     owned = [*native_files,package/"PROFILES.json",package/"verify_native.rs",package/"commit_evidence.rs",
-             package/"Cargo.toml",package/"Cargo.lock",*(package/"src"/f for f in ("lib.rs","main.rs","verify_output.py")),
-             ROOT/"core-api/Cargo.toml",ROOT/"core-api/src/lib.rs",ROOT/"node/Cargo.toml",ROOT/"node/src/lib.rs",
              Path(__file__),ROOT/"scripts/counterpart_artifacts.py"]
     sources = {p.relative_to(ROOT).as_posix():p for p in owned}
+    sources.update(cargo_package_inputs(package, ["autobahn-node"], embedded=[package / "src/verify_output.py"]))
     before = hashlib.sha256(json.dumps({k:digest(v) for k,v in sorted(sources.items())},
                                       sort_keys=True,separators=(",",":")).encode()).hexdigest()
     native_env = {}
@@ -48,11 +47,12 @@ def build(profile, output, cache=None, jobs=2):
         cargo = ["cargo","+stable","build","--offline","--locked","--release","--jobs",str(jobs)]
         commands = [(native,cargo+["--target-dir",str(native_target),"-p","node","--features","benchmark",
                                   "--bin","node","--bin","autobahn-verify"],native_env),
-                    (package,cargo+["--target-dir",str(cli_target),"--bin","autobahn-node"],None)]
+                    (package,cargo+["--target-dir",str(cli_target),"-p","autobahn-counterpart","--bin","autobahn-node"],None)]
         products = {"node":(native_target/"release/node",profile+"-native"),
                     "verifier":(native_target/"release/autobahn-verify",profile+"-verifier"),
                     "cli":(cli_target/"release/autobahn-node","autobahn-node")}
-        return build_bundle(profile,output,sources,commands,products)
+        return build_bundle(profile,output,sources,commands,products,
+                            cargo_binaries=[cli_target/"release/autobahn-node"])
 
 
 if __name__ == "__main__":

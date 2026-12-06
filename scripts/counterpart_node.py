@@ -21,6 +21,7 @@ HELP = """counterpart_node.py [--manifest FILE] --protocol NAME [common node arg
 counterpart_node.py create-manifest FILE BUILD_RECEIPT [BUILD_RECEIPT ...]
 
 Set DELUGI_COUNTERPART_MANIFEST to reuse a manifest across commands.
+Pass unified-build.json directly to select any protocol from the unified build.
 Pass --protocol NAME --help for the installed bundle's own CLI.
 """
 
@@ -75,9 +76,12 @@ def create_manifest(destination, receipts):
 
 
 def _verified_bundle(manifest, profile):
-    check_profile(profile)
     manifest = Path(manifest).resolve(strict=True)
     record = json.loads(manifest.read_bytes(), object_pairs_hook=unique_object)
+    if isinstance(record, dict) and record.get("format") == counterpart_artifacts.UNIFIED_FORMAT:
+        binaries = counterpart_artifacts.verify_unified(manifest, record, profile, counterpart_artifacts.ROOT)
+        return manifest, binaries["cli"]
+    check_profile(profile)
     if not isinstance(record, dict) or set(record) != {"format","profiles"} or record["format"] != FORMAT:
         raise ValueError("invalid counterpart bundle manifest")
     profiles = record["profiles"]

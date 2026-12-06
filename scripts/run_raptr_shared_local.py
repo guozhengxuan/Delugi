@@ -282,6 +282,19 @@ def validate_build_jobs(value):
 
 
 def validate_build(binary, stamp, source_root=ROOT):
+    from counterpart_artifacts import UNIFIED_FORMAT, verify_unified
+    if stamp.get("format") == UNIFIED_FORMAT:
+        binary = Path(binary).resolve(strict=True)
+        products = verify_unified(binary.parent / "unified-build.json", stamp, "raptr", Path(source_root).resolve())
+        if binary != products["node"]:
+            raise ValueError("expected the unified Raptr and Delugi node")
+        compiled = set(stamp["compiled_repo_inputs"][binary.name])
+        for name in ("node/src/shared_main.rs", "core/delugi/src/factory.rs", "core/raptr/node/src/factory.rs"):
+            if name not in compiled:
+                raise ValueError(f"unified common node omits {name}")
+        return {"format": UNIFIED_FORMAT, "protocols": ["delugi", "raptr"],
+                "binary_sha256": stamp["artifacts"][binary.name]["sha256"],
+                "compiled_features": stamp["compiled_features"], "lock_sha256": stamp["lock_sha256"]}
     """A successful compiler exit alone is not an artifact/source binding."""
     source_root, binary = Path(source_root).resolve(), Path(binary).resolve()
     build_root = receipt_build_root(stamp, source_root)
@@ -333,7 +346,7 @@ def validate_build(binary, stamp, source_root=ROOT):
     # New source files in the mutable rehost service/core trees cannot disappear
     # merely because an older build stamp still names the files it knew about.
     roots = ("core/raptr/node", "core/raptr/native", "core/raptr/qs", "core/raptr/transport",
-             "core/raptr/src", "core-api", "node", "shared")
+             "core/raptr/src", "core/api", "node", "shared")
     if "delugi" in capabilities["protocols"]:
         roots += ("core/delugi",)
     for name in roots:
@@ -357,6 +370,12 @@ def archive_build(binary, stamp_path, directory, source_root=ROOT):
     result = validate_build(binary, stamp, source_root)
     directory = Path(directory)
     directory.mkdir()
+    if result.get("format") == "delugi-unified-build-v1":
+        saved = directory / "unified-build.json"
+        copy_verified(stamp_path, saved, sha256(stamp_path))
+        result.update(archived_bytes=saved.stat().st_size, executable=str(Path(binary).resolve()),
+                      source_root=str(Path(source_root).resolve()), receipt_sha256=sha256(saved))
+        return stamp, result
     archived = directory / "raptr-shared-node"
     copy_verified(binary, archived, stamp["binary"]["sha256"])
     archived.chmod(0o700)
@@ -380,7 +399,8 @@ def archive_build(binary, stamp_path, directory, source_root=ROOT):
             raise ValueError("source/artifact archive exceeds declared disk envelope")
         copy_verified(source, directory / "source" / name, expected)
     atomic_json(directory / "build-receipt.json", stamp)
-    result.update(archived_bytes=total, executable=str(archived), source_root=str(Path(source_root).resolve()))
+    result.update(archived_bytes=total, executable=str(archived), source_root=str(Path(source_root).resolve()),
+                  binary_sha256=stamp["binary"]["sha256"])
     return stamp, result
 
 
@@ -1262,7 +1282,7 @@ def execute(binary, stamp_path, output, case, *, counts=None, useful_bytes=128, 
             raise ValueError("authenticated evidence changed across verification/reduction")
         record["authenticated_files"] = bound_evidence
         validate_build(binary, stamp)
-        if any(sha256(ROOT / name) != expected for name, expected in controllers.items()) or sha256(executable) != stamp["binary"]["sha256"]:
+        if any(sha256(ROOT / name) != expected for name, expected in controllers.items()) or sha256(executable) != record["artifact"]["binary_sha256"]:
             raise ValueError("controller/source/executable drifted during the fixture")
         if time.monotonic() >= deadline:
             raise TimeoutError("verification exceeded the whole-run deadline")

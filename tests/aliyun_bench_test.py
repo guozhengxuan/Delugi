@@ -259,7 +259,7 @@ class PortableTests(unittest.TestCase):
 
     def test_linux_publication_round_trip_and_tamper_rejection(self):
         binary,stamp,_=self.common_build_fixture()
-        for directory in ('core/raptr/qs','core/raptr/transport','core/raptr/src','core-api'):
+        for directory in ('core/raptr/qs','core/raptr/transport','core/raptr/src','core/api'):
             path=self.root/directory/'lib.rs';path.write_text('// fixture\n')
             stamp['sources'][path.relative_to(self.root).as_posix()]=raptr.sha256(path)
         binary.write_bytes(b'\x7fELF\x02\x01'+b'\0'*12+struct.pack('<H',62))

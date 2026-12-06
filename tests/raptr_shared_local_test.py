@@ -138,7 +138,7 @@ class RunnerTests(unittest.TestCase):
 
     def build_fixture(self):
         roots = ('core/raptr/node','core/raptr/native','core/raptr/qs','core/raptr/transport',
-                 'core/raptr/src','core-api','node','shared')
+                 'core/raptr/src','core/api','node','shared')
         for name in roots: (self.root/name).mkdir(parents=True,exist_ok=True)
         names = ('core/raptr/node/Cargo.toml','core/raptr/node/Cargo.lock','core/raptr/native-source.json',
                  'core/raptr/Cargo.toml','core/raptr/Cargo.lock','core/raptr/native/.cargo/config.toml',
@@ -355,6 +355,7 @@ common-node={path="../../../node"}
         receipt=self.root/'receipt.json';runner.atomic_json(receipt,stamp)
         _,result=runner.archive_build(binary,receipt,self.root/'archive',self.root)
         self.assertEqual(runner.sha256(result['executable']),stamp['binary']['sha256'])
+        self.assertEqual(result['binary_sha256'],stamp['binary']['sha256'])
         self.assertFalse((self.root/'archive/source/unrelated-secret').exists())
 
     def test_offline_verifier_must_bind_exact_index_and_signers(self):
@@ -612,7 +613,7 @@ common-node={path="../../../node"}
             (keys/'committee.json').write_text('{}');(keys/'genesis-ledger.bcs').write_bytes(b'genesis')
             return {'schema':1,'nodes':4,'profile':runner.PROFILE}
         with patch.object(runner,'unused_addresses',return_value=[f'127.0.0.1:{9000+i}' for i in range(4)]),\
-             patch.object(runner,'archive_build',return_value=({'binary':{'sha256':runner.sha256(binary)}},{'executable':str(binary)})),\
+             patch.object(runner,'archive_build',return_value=({}, {'binary_sha256':runner.sha256(binary),'executable':str(binary)})),\
              patch.object(runner,'run_command',side_effect=keygen),patch.object(runner,'Child',FakeChild),\
              patch.object(runner,'wait_ready',return_value={i:{'ready_us':1} for i in range(4)}),\
              patch.object(runner,'await_completion',return_value={'observed_us':1}),\

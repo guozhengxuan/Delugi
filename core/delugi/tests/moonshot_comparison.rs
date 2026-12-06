@@ -11,7 +11,7 @@ const FAULTY: [Id; 5] = [0, 3, 6, 9, 12];
 
 fn links() -> [[u64; 4]; 4] {
     let rtts: Value = serde_json::from_str(include_str!(
-        "../../../benchmarks/results/delta-wan-2026-11-18/network-matrix.json"
+        "../../../benchmarks/fixtures/regional-replay/network-matrix.json"
     ))
     .unwrap();
     let mut measured = [[0; 4]; 4];

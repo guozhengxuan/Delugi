@@ -44,7 +44,7 @@ def audit(upstream, port, output):
         if candidate != instrumented:
             delta.extend(difflib.unified_diff(instrumented.decode().splitlines(keepends=True),
                          candidate.decode().splitlines(keepends=True), fromfile="instrumented/"+original,
-                         tofile="src/mysticeti/"+target))
+                         tofile="core/mysticeti/"+target))
     added = {}
     for tree in ["src", "crates", "tests", "fixtures"]:
         for p in sorted((port/tree).rglob("*")):
@@ -70,7 +70,7 @@ def audit(upstream, port, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, required=True)
-    parser.add_argument("--port", type=Path, default=ROOT/"src/mysticeti")
+    parser.add_argument("--port", type=Path, default=ROOT/"core/mysticeti")
     parser.add_argument("--output", type=Path, required=True)
     args=parser.parse_args()
     audit(args.upstream, args.port, args.output)

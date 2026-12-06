@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -24,6 +25,17 @@ class Execution(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
         c=json.loads((ROOT/'benchmarks/configs/compact-campaign.native-services.json').read_text())
+        paper = self.root / 'paper'
+        (paper / 'protocol').mkdir(parents=True)
+        files = []
+        for name in ('ordering', 'dissemination'):
+            relative = f'protocol/{name}.tex'
+            content = name.encode()
+            (paper / relative).write_bytes(content)
+            files.append({'path': relative, 'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
+        spec = self.root / 'spec.json'
+        spec.write_text(json.dumps({'schema': 2, 'review_status': 'reviewed', 'files': files}))
+        c['specification'] = {'manifest': str(spec), 'paper_repository': str(paper)}
         c.update(protocols=['delugi','raptr'],committees=[10],total_honest_input_tps=[1000,4000],protocol_options={'delugi':{},'raptr':{}})
         self.plan=campaign.contract.create_plan(c);self.events=[];self.fail=False;self.zero=False;self.crash=False;self.remaining=3600
         parent=self
