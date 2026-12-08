@@ -45,7 +45,7 @@ fn success(address: &str, token: &str, kind: &str, round: Option<u64>) -> Value 
 
 #[test]
 #[ignore = "requires loopback socket permission; launches four real replica processes"]
-fn prestart_frames_survive_and_prepared_producers_accept_consecutive_batches_before_auto_reports() {
+fn prestart_frames_survive_and_prepared_producers_accept_consecutive_batches_before_round_entry_observations() {
     let binary = env!("CARGO_BIN_EXE_delugi-replica");
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,7 +126,7 @@ fn prestart_frames_survive_and_prepared_producers_accept_consecutive_batches_bef
         success(address, token, "prepare", None);
     }
     // Prepared producers accept consecutive batches before ordering admission,
-    // with no holding gate and no controller observation/report command.
+    // without an inter-batch quorum or controller-triggered observation.
     success(&addresses[4], token, "submit", Some(1));
     success(&addresses[4], token, "submit", Some(2));
     let producer = success(&addresses[4], token, "snapshot", None);
@@ -165,7 +165,7 @@ fn prestart_frames_survive_and_prepared_producers_accept_consecutive_batches_bef
         }
         assert!(
             Instant::now() < deadline,
-            "prestart mailbox did not restore batches and answer automatic REPORT"
+            "prestart mailbox did not restore batches and produce a round-entry observation"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -202,8 +202,8 @@ fn prestart_frames_survive_and_prepared_producers_accept_consecutive_batches_bef
 
 #[test]
 #[ignore = "requires loopback socket permission; launches a real replica and authenticated Byzantine peer"]
-fn invalid_signed_report_is_rejected_without_stopping_subsequent_batch_progress() {
-    use delugi::availability::{genesis_binding, AvailabilityConfig};
+fn invalid_signed_observation_is_rejected_without_stopping_subsequent_batch_progress() {
+    use delugi::availability::AvailabilityConfig;
     use delugi::batch::BatchStore;
     use delugi::composed::Message;
     use delugi::transport::{Layer, Transport, TransportSettings};
@@ -266,26 +266,12 @@ fn invalid_signed_report_is_rejected_without_stopping_subsequent_batch_progress(
     }
     success(&address, token, "prepare", None);
 
-    // Transport authentication succeeds, but the scheduled leader's REPORT
-    // signature is corrupted. This bounded invalid protocol input must not
-    // kill the receiver or consume its one observation for the opportunity.
+    // A bad observation signature must not consume the valid signer's place in the pool.
     let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
-    let base = genesis_binding(&availability.mmr, 2, 4);
-    let mut report = availability
-        .report(&base, &wire::fixture_key(1), 1)
-        .unwrap();
-    report.signature[0] ^= 1;
-    peer.send(
-        0,
-        Layer::Dissemination,
-        wire::encode(&Message::Report {
-            request: report,
-            base,
-        })
-        .unwrap(),
-    )
-    .unwrap();
     let mut producer = BatchStore::new(committee, 4).unwrap();
+    let mut obs = availability.observe(1, 1, &wire::fixture_key(1), &mut producer).unwrap();
+    obs.signature[0] ^= 1;
+    peer.send(0, Layer::Dissemination, wire::encode(&Message::Observation(obs)).unwrap()).unwrap();
     let record = producer
         .produce(&wire::fixture_key(1), 1, vec![17; 32])
         .unwrap();

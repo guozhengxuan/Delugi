@@ -1,5 +1,5 @@
 use delugi::availability::{
-    AvailabilityConfig, AvailabilityProof, Descriptor, SourceRef, WeakAvailability,
+    AvailabilityConfig, AvailabilityProof, Descriptor,
 };
 use delugi::batch::BatchStore;
 use delugi::end_to_end::{self, Config, PayloadDelay, Run};
@@ -63,7 +63,7 @@ fn assert_complete(run: &Run) {
                 wire::decode(&record.payload).unwrap();
             assert!(transactions.iter().any(|tx| tx.id == executed.transaction));
         }
-        assert_eq!(node.observations.len(), expected_rounds.len());
+        assert!((1..=run.config.rounds).all(|r| node.observations.contains_key(&r)));
         for round in 1..=run.config.rounds {
             if run.config.silent == Some(((round - 1) % u64::from(run.config.nodes)) as u32) {
                 assert_eq!(node.ordering.statuses()[&round], Status::Skip);
@@ -89,7 +89,7 @@ fn honest_round_four_orders_and_materializes_real_batches() {
     assert!(run.sends.iter().any(|send| send.kind == "HISTORY3"));
     assert!(run.sends.iter().any(|send| send.kind == "CLOSED"));
     assert!(run.sends.iter().any(|send| send.kind == "OBS"));
-    assert!(run.sends.iter().any(|send| send.kind == "REPORT"));
+    assert!(run.sends.iter().all(|send| send.kind != "REPORT"));
     assert!(run.nodes.iter().all(|node| node.store.custody_count() > 0));
 }
 
@@ -262,7 +262,7 @@ fn duplicate_packets_do_not_duplicate_observations_or_execution() {
     for (plain, duplicated) in plain.nodes.iter().zip(&duplicated.nodes) {
         assert_eq!(plain.executed, duplicated.executed);
         assert_eq!(plain.observations, duplicated.observations);
-        assert_eq!(duplicated.observations.len(), 4);
+        assert!(duplicated.observations.keys().copied().eq(1..=duplicated.ordering.current_round()));
     }
     assert!(duplicated.sends.iter().any(|send| send.injected_duplicate));
 }
@@ -321,9 +321,9 @@ fn q_uses_canonical_supplied_evidence_and_self_contained_base_authentication() {
     bad_witness.push(0);
     assert!(!verifier.q(4, &proposal.value, &bad_witness));
     let mut proof: AvailabilityProof = wire::decode(&proposal.witness).unwrap();
-    assert!(proof.sources.is_empty());
-    assert!(proof.coordinates.iter().all(|wa| matches!(wa,
-        WeakAvailability::Witnesses { witnesses, .. } if witnesses.iter().all(|w| matches!(w.source, SourceRef::Current(_))))));
+    let signers: BTreeSet<_> = proof.pool.iter().map(|obs| obs.signer).collect();
+    assert!(proof.coordinates.iter().flatten().all(|w|
+        w.witnesses.iter().all(|sig| signers.contains(&sig.signer))));
     proof.pool[0].signature[0] ^= 1;
     assert!(!verifier.q(4, &proposal.value, &wire::encode(&proof).unwrap()));
     // A new local held frontier cannot change the truth of the old input.

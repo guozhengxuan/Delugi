@@ -114,75 +114,29 @@ mod streaming_regression {
     use super::*;
 
     #[test]
-    fn history_ready_comparison_keeps_inputs_fresh_after_admission() {
+    fn round_entry_observations_are_independent_of_history_and_leader_silence() {
         let run = run_with_schedules(
-            Config {
-                rounds: 12,
-                silent: Some(0),
-                until: 3000,
-                ..Config::default()
-            },
-            100,
-            crate::replica::OrderingSchedule::ProgressPacing { release_delay_ms: 100 },
-            composed::ReportSchedule::HistoryReady,
-        )
-        .unwrap();
-        assert_eq!(run.summary()["pass"], true);
-        for (&round, &proposed_at) in &run.proposals {
-            let leader = ((round - 1) % 4) as usize;
-            let ready = run.nodes[leader].input_ready[&round];
-            assert_eq!(
-                proposed_at, ready,
-                "an immutable input aged waiting for history at round {round}"
-            );
-            if round > 3 {
-                let history_ready = run
-                    .trace
-                    .iter()
-                    .find(|e| {
-                        e["event"] == "proposal_history_ready"
-                            && e["replica"] == leader
-                            && e["round"] == round
-                    })
-                    .unwrap()["at"]
-                    .as_u64()
-                    .unwrap();
-                let report = run
-                    .sends
-                    .iter()
-                    .find(|e| e.kind == "REPORT" && e.index == round)
-                    .unwrap();
-                assert!(report.at >= history_ready);
+            Config { rounds: 12, silent: Some(0), until: 3000, ..Config::default() },
+            100, crate::replica::OrderingSchedule::ProgressPacing { release_delay_ms: 100 },
+        ).unwrap();
+        for replica in run.nodes.iter().filter(|node| node.id != 0) {
+            for round in 1..=12 {
+                let obs = &replica.observations[&round];
+                assert_eq!(obs.signer, replica.id);
+                assert_eq!(obs.body.round, round);
             }
         }
-        // Round 8 is admitted long before the late stream finishes. Its fresh
-        // REPORT must nevertheless cover every batch at height 12 (t=1100).
-        for node in run.nodes.iter().filter(|n| n.id != 0) {
-            for producer in 1..4 {
-                let last = node
-                    .executed
-                    .iter()
-                    .filter(|e| e.producer == producer && e.height == 12)
-                    .map(|e| e.round)
-                    .max()
-                    .unwrap();
-                assert!(
-                    last <= 8,
-                    "new batches waited for obsolete future snapshots: round {last}"
-                );
-            }
-            assert_eq!(node.ordering.last_delivered(), 12);
-        }
+        assert!(run.sends.iter().all(|s| s.kind != "REPORT"));
     }
 }
 
 fn run_with_production_interval(config: Config, production_interval: u64) -> Result<Run, String> {
     run_with_schedules(config, production_interval,
-        crate::replica::OrderingSchedule::Canonical, composed::ReportSchedule::Pipeline)
+        crate::replica::OrderingSchedule::Canonical)
 }
 
 fn run_with_schedules(config: Config, production_interval: u64,
-    ordering: crate::replica::OrderingSchedule, reporting: composed::ReportSchedule) -> Result<Run, String> {
+    ordering: crate::replica::OrderingSchedule) -> Result<Run, String> {
     if !matches!(config.nodes, 4 | 7)
         || config.rounds == 0
         || config.rounds > 32
@@ -238,8 +192,7 @@ fn run_with_schedules(config: Config, production_interval: u64,
                 config.chunk_capacity,
             )?;
             node.ordering.configure_ordering(ordering)?;
-            node.configure_report_schedule(reporting)?;
-            node.set_opportunity_limit(config.rounds)?;
+            node.set_construction_round_limit(config.rounds)?;
             Ok::<_, String>(node)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -271,7 +224,7 @@ fn run_with_schedules(config: Config, production_interval: u64,
         if run.config.silent != Some(id) {
             // Prepare the finite workload before ordering begins. Delayed
             // payload experiments still leave the selected receiver missing
-            // bytes; its automatic REPORT response uses the empty fallback.
+            // bytes; its OBS records only its locally held prefixes.
             run.schedule(2 * run.config.delta, Event::Start(id));
         }
     }
@@ -389,8 +342,7 @@ impl Run {
                         composed::Message::Batch(r) => {
                             ("BATCH", r.header.body.height, r.payload.len())
                         }
-                        composed::Message::Observation(o) => ("OBS", o.body.opportunity, 0),
-                        composed::Message::Report { base, .. } => ("REPORT", base.opportunity, 0),
+                        composed::Message::Observation(o) => ("OBS", o.body.round, 0),
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height, 0),
                         composed::Message::Data(d) => (
                             "DATA",
@@ -521,13 +473,13 @@ impl Run {
         let x: usize = self.sends.iter().map(|s| s.x_bytes).sum();
         let pi: usize = self.sends.iter().map(|s| s.pi_bytes).sum();
         let payload: usize = self.sends.iter().map(|s| s.payload_bytes).sum();
-        json!({"schema":1,"experiment":"composed-end-to-end","classification":"deterministic_semantic_trace",
+        json!({"schema":2,"experiment":"composed-end-to-end","classification":"deterministic_semantic_trace",
             "pass":pass,"config":self.config,"proposal_times":self.proposals,"expected_rounds":expected_rounds,
             "expected_distinct_transactions":expected_transactions,
-            "scope":"Option A authenticated bases, autonomous signed REPORT/OBS, all-current construction and exact-batch materialization; honest producers plus optional silent replica",
-            "base_contract":"leader chooses greatest locally held earlier direct certificate or genesis; Q checks supplied immutable evidence; Byzantine forks use distinct exact batch identities",
-            "readiness":"finite workload emitted at tick 0; ordering begins at 2delta; the default pipeline launches REPORT when its predecessor or recovery predicate is satisfied; ordering_input_ready and proposal emission are recorded separately",
-            "execution":"ordering round, producer index, height, transaction position; repeated exact batches suppressed; repeated transaction IDs deterministic no-op; zero modeled CPU/service time; indefinite in-memory custody",
+            "scope":"Timer-free frontier construction from unilateral OBS and canonical single-branch output; correct producers plus optional silent replica",
+            "base_contract":"leader chooses greatest locally held earlier direct certificate or genesis; Q checks supplied immutable evidence; verified fork conflicts freeze the ordered producer chain",
+            "readiness":"finite workload emitted at tick 0; ordering begins at 2delta; each correct replica signs OBS on round entry; ordering_input_ready and proposal emission are recorded separately",
+            "execution":"ordering round, producer index, height, transaction position; one batch per producer and height; repeated transaction IDs deterministic no-op; zero modeled CPU/service time; indefinite in-memory custody",
             "network_contract":"authenticated scheduler peer IDs; real bounded canonical messages, Ed25519 and SHA-256; eventual old packets; no real transport or wall-clock performance claims",
             "replicas":correct.iter().map(|n|json!({"replica":n.id,"input_ready":n.input_ready,
                 "ordered_at":n.ordered_at,"materialized_at":n.executed_at,"executed_rounds":n.executed_rounds,

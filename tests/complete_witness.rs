@@ -2,11 +2,11 @@
 //! Sparse subtree commitments exercise u64-height canonical proofs without
 //! materializing an exponential payload history. Every proof hash, observation,
 //! base certificate, history signature, and transport frame is verified.
-//! Historical sources deliberately exercise Q's accepted envelope; the reference
-//! all-current constructor and benchmark scheduling remain unchanged.
+//! Each signed observation contains checkpoints only. The idle witnesses carry
+//! the large cross-chunk proofs for those signed descendants.
 use delugi::availability::{
-    AvailabilityConfig, AvailabilityProof, BaseCertificate, Descriptor, Observation, Observed,
-    Source, SourceRef, WeakAvailability, Witness,
+    AvailabilityConfig, AvailabilityProof, BaseCertificate, Descriptor, Observation,
+    PrefixAvailability, Witness,
 };
 use delugi::history::{self, CerProof, Entries, History, ReportHeader};
 use delugi::mmr::{self, BasicProof, Checkpoint, Config, Peak, PrefixProof};
@@ -139,6 +139,7 @@ fn fixture() -> (AvailabilityConfig, Proposal) {
         base: 0,
         frontier: (0..31).map(|id| mmr::genesis(&config.mmr, id)).collect(),
         targets: frontier.clone(),
+        freezes: vec![false; 31],
     })
     .unwrap();
     let base_header = wire::sign(
@@ -173,71 +174,26 @@ fn fixture() -> (AvailabilityConfig, Proposal) {
             .collect(),
     })
     .unwrap();
-    let observed: Vec<_> = triples
-        .iter()
-        .map(|(_, b, proof)| Observed {
-            checkpoint: b.clone(),
-            proof: proof.clone(),
-        })
-        .collect();
-    let observation = |id, opportunity| {
-        wire::sign(
-            &wire::fixture_key(id),
-            id,
-            Observation {
-                context: committee.context.clone(),
-                opportunity,
-                base: 1,
-                frontier_hash: wire::hash(&frontier),
-                coordinates: observed.clone(),
-            },
-        )
-    };
     let round = 113;
-    let mut proof = AvailabilityProof {
-        authentication: authentication.clone(),
-        pool: (0..21).map(|id| observation(id, round)).collect(),
-        coordinates: Vec::new(),
-        sources: Vec::new(),
-    };
-    for k in 0..31 {
-        let mut witnesses = Vec::new();
-        for id in 0..11 {
-            let source = if k < 21 {
-                SourceRef::Current(id)
-            } else {
-                let source = Source {
-                    frontier: frontier.clone(),
-                    authentication: authentication.clone(),
-                    observation: observation(id, 2 + (k as u64 - 21) * 11 + id as u64),
-                };
-                let digest = source.digest().unwrap();
-                proof.sources.push((digest, source));
-                SourceRef::Historical(digest)
-            };
-            witnesses.push(Witness {
-                reporter: id,
-                source,
-                base_bridge: PrefixProof::Empty,
-                target_to_source: triples[k].2.clone(),
-            });
-        }
-        proof.coordinates.push(WeakAvailability::Witnesses {
-            base_to_target: PrefixProof::Empty,
-            witnesses,
-        });
-    }
-    proof.sources.sort_by_key(|(digest, _)| *digest);
+    let observed: Vec<_> = triples.iter().map(|(_, tip, _)| tip.clone()).collect();
+    let pool = (0..31).map(|id| wire::sign(&wire::fixture_key(id), id, Observation {
+        context: committee.context.clone(), round, coordinates: observed.clone(),
+    })).collect();
+    let coordinates = triples.iter().map(|(_, _, extension)| Some(PrefixAvailability {
+        base_to_target: PrefixProof::Empty,
+        witnesses: (0..11).map(|signer| Witness { signer, proof: extension.clone() }).collect(),
+    })).collect();
+    let proof = AvailabilityProof { authentication, pool, coordinates, forks: Vec::new() };
     let value = wire::encode(&Descriptor {
         base: 1,
         frontier: frontier.clone(),
         targets: frontier,
+        freezes: vec![false; 31],
     })
     .unwrap();
     let witness = committee.encode(&proof).unwrap();
-    // A valid large witness, rather than padding or simultaneous impossible
-    // maxima in separate proof components, must exercise most of the envelope.
-    assert!(witness.len() > committee.input_budget() * 9 / 10);
+    // The vector-only OBS format still permits genuine multi-MiB witnesses.
+    assert!(witness.len() > wire::MAX_WIRE_BYTES);
     assert!(value.len() + witness.len() <= committee.input_budget());
     let history = History::Evidence {
         reports: (0..21)
@@ -296,11 +252,11 @@ fn fixture() -> (AvailabilityConfig, Proposal) {
         },
     );
     eprintln!(
-        "authenticated fixture: value={} witness={} budget={} historical_sources={}",
+        "authenticated fixture: value={} witness={} budget={} observations={}",
         value.len(),
         witness.len(),
         committee.input_budget(),
-        proof.sources.len()
+        proof.pool.len()
     );
     (
         config,
@@ -314,7 +270,7 @@ fn fixture() -> (AvailabilityConfig, Proposal) {
 }
 
 #[test]
-fn near_capacity_authenticated_witness_passes_q_and_rejects_tampering() {
+fn large_authenticated_witness_passes_q_and_rejects_tampering() {
     let (config, mut proposal) = fixture();
     config
         .committee
@@ -325,18 +281,11 @@ fn near_capacity_authenticated_witness_passes_q_and_rejects_tampering() {
     let PrefixProof::Crossing {
         remaining: BasicProof::Extension { suffix, .. },
         ..
-    } = &mut bad_prefix.pool[0].body.coordinates[0].proof
+    } = &mut bad_prefix.coordinates[0].as_mut().unwrap().witnesses[0].proof
     else {
         panic!("wrong fixture proof")
     };
     suffix[0][0] ^= 1;
-    let reporter = bad_prefix.pool[0].signer;
-    bad_prefix.pool[0] = wire::sign(
-        &wire::fixture_key(reporter),
-        reporter,
-        bad_prefix.pool[0].body.clone(),
-    );
-    // Even a valid ordinary signature cannot authenticate an inconsistent MMR extension.
     assert!(!config.q(
         proposal.header.body.round,
         &proposal.value,
@@ -344,7 +293,7 @@ fn near_capacity_authenticated_witness_passes_q_and_rejects_tampering() {
     ));
     drop(bad_prefix);
     let mut witness: AvailabilityProof = config.committee.decode(&proposal.witness).unwrap();
-    witness.sources[0].1.observation.signature[0] ^= 1;
+    witness.pool[0].signature[0] ^= 1;
     let changed = config.committee.encode(&witness).unwrap();
     assert!(!config.q(proposal.header.body.round, &proposal.value, &changed));
     // Re-signing the outer proposal cannot turn corrupt nested evidence into Q.
@@ -359,8 +308,8 @@ fn near_capacity_authenticated_witness_passes_q_and_rejects_tampering() {
 }
 
 #[test]
-#[ignore = "requires permission to bind localhost TCP sockets; transfers a near-32MiB authenticated witness"]
-fn near_capacity_authenticated_witness_reaches_q_over_complete_tcp_frame() {
+#[ignore = "requires permission to bind localhost TCP sockets; transfers a multi-MiB authenticated witness"]
+fn large_authenticated_witness_reaches_q_over_complete_tcp_frame() {
     let (config, proposal) = fixture();
     let guards: Vec<_> = (0..31)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())

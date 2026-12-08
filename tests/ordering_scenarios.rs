@@ -218,7 +218,7 @@ fn silent_first_leader_requires_history_wait_then_three_honest_anchors() {
             )
             .all(|event| event["at"] == 760));
     }
-    // A failed opportunity is counted, and traffic to the silent node is charged.
+    // A failed round is counted, and traffic to the silent node is charged.
     assert!(!run.proposal_times.contains_key(&1));
     assert!(run.sends.iter().any(|packet| packet.to == 0));
     assert!(run

@@ -11,6 +11,27 @@ from bisect import bisect_left, bisect_right
 
 SCHEMA = 1
 ENDPOINT = "admission_to_origin_local_payload_verified_contiguous_output_v1"
+DELUGI_BATCH_POSITION = "delugi-producer-height-v1"
+
+
+def delugi_batch_positions(ledgers):
+    marked = [ledger.get("batch_output_identity") == DELUGI_BATCH_POSITION for ledger in ledgers.values()]
+    if any(marked) and not all(marked):
+        raise ValueError("mixed Delugi batch identity formats in one cohort")
+    return any(marked)
+
+
+def batch_position(row):
+    producer, height = row.get("producer"), row.get("height")
+    if type(producer) is not int or not 0 <= producer < 2**32 or type(height) is not int or not 1 <= height < 2**64:
+        raise ValueError("Delugi batch requires a valid producer and positive height")
+    # TEXT also represents heights beyond SQLite's signed integer range.
+    return f"{producer}:{height}"
+
+
+def batch_volume_boundary(by_position):
+    unit = "producer-height" if by_position else "exact"
+    return f"distinct {unit} batch payloads in selected replica measurement window"
 
 
 def identity(value):
@@ -254,15 +275,28 @@ def summarize_cohorts(ledgers, *, correct_replicas=None, deadline_ms=1000, outpu
                            if all_requests[key].get("admitted_us") is not None
                            and all_requests[key].get("materialized_us") is not None}
     reference = ledgers[output_replica]
-    seen_batches, batch_bytes, total_batch_bytes = set(), 0, 0
-    for row in reference["batches"]:
-        key = identity(row["exact_batch_id"])
-        if key in seen_batches:
-            raise ValueError("duplicate exact batch identity in materialized batch ledger")
-        seen_batches.add(key)
-        total_batch_bytes += number(row["payload_bytes"], "payload_bytes")
-        if reference["window_start_us"] <= row["materialized_us"] < reference["window_end_us"]:
-            batch_bytes += number(row["payload_bytes"], "payload_bytes")
+    by_position = delugi_batch_positions(ledgers)
+    agreed = {}
+    batch_bytes = total_batch_bytes = 0
+    for replica in (ledgers if by_position else [output_replica]):
+        seen_batches, seen_positions = set(), set()
+        for row in ledgers[replica]["batches"]:
+            key = identity(row["exact_batch_id"])
+            if key in seen_batches:
+                raise ValueError("duplicate exact batch identity in materialized batch ledger")
+            seen_batches.add(key)
+            if by_position:
+                position = batch_position(row)
+                if position in seen_positions:
+                    raise ValueError("duplicate Delugi producer-height position in materialized batch ledger")
+                seen_positions.add(position)
+                if replica in correct and agreed.setdefault(position, key) != key:
+                    raise ValueError("correct replicas disagree on batch digest at a Delugi producer-height position")
+            if replica == output_replica:
+                size = number(row["payload_bytes"], "payload_bytes")
+                total_batch_bytes += size
+                if reference["window_start_us"] <= row["materialized_us"] < reference["window_end_us"]:
+                    batch_bytes += size
     total_scheduled = len(cohort_ids)
     fractions = [r["deadline_completion_fraction"] for r in origins if r["scheduled"]]
     # Admission is checked at the origin; reference output membership is checked
@@ -306,7 +340,7 @@ def summarize_cohorts(ledgers, *, correct_replicas=None, deadline_ms=1000, outpu
                    "u_out_bytes": useful_bytes, "useful_goodput_bytes_per_second": useful_rate,
                    "carried_in_completion_count": carried_in,
                    "m_out_bytes": batch_bytes, "m_out_replica": output_replica,
-                   "m_out_boundary": "distinct exact batch payloads in selected replica measurement window"},
+                   "m_out_boundary": batch_volume_boundary(by_position)},
         "finite_run": {"m_out_bytes": total_batch_bytes,
                        "u_out_bytes": sum(row["useful_bytes"] for row in reference_useful.values()),
                        "unique_honest_completion_count": len(reference_useful),

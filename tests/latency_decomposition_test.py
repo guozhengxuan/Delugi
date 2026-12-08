@@ -28,6 +28,12 @@ class Decomposition(unittest.TestCase):
         self.assertEqual(stages,[2,2,5,4,4,2])
         self.assertEqual(sum(stages),19)
 
+    def test_entry_trace_uses_this_producers_payload_ready(self):
+        events = self.events[:-1]+[event('payload_ready',15,producer=0),event('payload_ready',18,producer=1)]
+        self.batch['detail']['producer'] = 1
+        self.assertEqual(d.request_stages(self.request,self.output,self.sealed,self.batch,{4:events}),
+                         [2,2,5,4,4,2])
+
     def test_forked_proposal_is_not_used_and_missing_events_are_not_zero_filled(self):
         events=[event('proposal_validated',4,digest='other'),*self.events]
         self.assertEqual(d.request_stages(self.request,self.output,self.sealed,self.batch,{4:events})[1],2)

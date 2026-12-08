@@ -15,7 +15,8 @@ from pathlib import Path
 import sqlite3
 import stat
 
-from cohort_metrics import ENDPOINT, SCHEMA, _request_key, _validate_request, identity, number, window_stability
+from cohort_metrics import (ENDPOINT, SCHEMA, _request_key, _validate_request, batch_position,
+                            batch_volume_boundary, delugi_batch_positions, identity, number, window_stability)
 
 FORMAT = "delugi-cohort-pages-v2"
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -159,6 +160,8 @@ def collect_sharded(controller, snapshots, directory, warmup_seconds, measuremen
                     "window_end_us": start + round((warmup_seconds + measurement_seconds) * 1_000_000),
                     "observed_us": (frozen_at or {}).get(replica) or snapshot["elapsed_us"],
                     "censor_boundary": "protocol quiescence", "streams": {}}
+        if "batch_output_identity" in snapshot:
+            metadata["batch_output_identity"] = snapshot["batch_output_identity"]
         for command, stream in (("cohort", "requests"), ("outputs", "outputs"), ("batches", "batches")):
             index_path = destination / (stream + ".index.jsonl")
             offset = pages = index_bytes = 0
@@ -231,6 +234,8 @@ class CohortDatabase:
         self.path = Path(path)
         if self.path.exists():
             raise ValueError("derived cohort database must be new")
+        self.ledgers = {int(k): v for k, v in ledgers.items()}
+        self.by_position = delugi_batch_positions(self.ledgers)
         self.db = sqlite3.connect(self.path)
         self.db.execute("PRAGMA cache_size=-16384")
         self.db.execute("PRAGMA temp_store=FILE")
@@ -241,10 +246,11 @@ class CohortDatabase:
             observed INTEGER, observed_present INTEGER, UNIQUE(origin,sequence));
           CREATE TABLE outputs(replica INTEGER,id TEXT,origin INTEGER,useful INTEGER,ordinal INTEGER,done INTEGER,
             PRIMARY KEY(replica,id));
-          CREATE TABLE batches(replica INTEGER,id TEXT,payload INTEGER,done INTEGER,PRIMARY KEY(replica,id));
+          CREATE TABLE batches(replica INTEGER,id TEXT,payload INTEGER,done INTEGER,position TEXT,PRIMARY KEY(replica,id));
           CREATE TABLE latency(endpoint TEXT,completed INTEGER,value INTEGER);
         ''')
-        self.ledgers = {int(k): v for k, v in ledgers.items()}
+        if self.by_position:
+            self.db.execute("CREATE UNIQUE INDEX batch_position_per_replica ON batches(position,replica)")
         self.max_ordinal = {}
 
     def scalar(self, query, parameters=()):
@@ -285,11 +291,13 @@ class CohortDatabase:
                 published = row.get("post_handler_published_us")
                 if timestamp > observed or (published is not None and not timestamp <= number(published, "post_handler_published_us") <= collected):
                     raise ValueError("batch publication or materialization exceeds its boundary")
+                position = batch_position(row) if self.by_position else None
                 try:
-                    self.db.execute("INSERT INTO batches VALUES(?,?,?,?)", (replica, identity(row["exact_batch_id"]),
-                        number(row["payload_bytes"], "payload_bytes"), number(row["materialized_us"], "materialized_us")))
+                    self.db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (replica, identity(row["exact_batch_id"]),
+                        number(row["payload_bytes"], "payload_bytes"), timestamp, position))
                 except sqlite3.IntegrityError as error:
-                    raise ValueError("duplicate exact batch identity") from error
+                    cause = "exact batch identity or Delugi producer-height position" if self.by_position else "exact batch identity"
+                    raise ValueError(f"duplicate {cause} in materialized batch ledger") from error
             self.db.commit()
         if self.scalar("SELECT count(*) FROM outputs o JOIN requests r USING(id) WHERE o.origin!=r.origin OR o.useful!=r.useful"):
             raise ValueError("output identity content disagrees with admitted manifest")
@@ -329,6 +337,10 @@ class CohortDatabase:
         self.db.execute("CREATE TABLE windows(replica INTEGER PRIMARY KEY,start INTEGER,end INTEGER,observed INTEGER,correct INTEGER)")
         for replica, ledger in self.ledgers.items():
             self.db.execute("INSERT INTO windows VALUES(?,?,?,?,?)", (replica,ledger["window_start_us"],ledger["window_end_us"],ledger["observed_us"],int(replica in correct)))
+        if self.by_position and self.db.execute("""
+                SELECT 1 FROM batches JOIN windows USING(replica) WHERE correct=1
+                GROUP BY position HAVING min(id) != max(id) LIMIT 1""").fetchone():
+            raise ValueError("correct replicas disagree on batch digest at a Delugi producer-height position")
         origins = []
         totals = {key:0 for key in ("completion_count","u_out_bytes","carried_in_completion_count","admission_count","admission_tps","unique_completion_tps","useful_goodput_bytes_per_second","pending_at_start","pending_at_end")}
         observed_origins = {}
@@ -420,7 +432,7 @@ class CohortDatabase:
                 "stability":window_stability(self.ledgers, correct, lambda origin: self.db.execute(
                     "SELECT scheduled,admitted,done,rejected FROM requests WHERE origin=?", (origin,))),
                 "m_out_bytes":window_batch,"m_out_replica":reference_id,
-                "m_out_boundary":"distinct exact batch payloads in selected replica measurement window"},
+                "m_out_boundary":batch_volume_boundary(self.by_position)},
             "finite_run":{"m_out_bytes":total_batch,"u_out_bytes":useful_volume,"unique_honest_completion_count":useful_count,
                 "output_replica":reference_id,"output_prefix_count":prefix,
                 "boundary":"selected final output prefix intersected with honest origin admission-to-output completions; setup/warmup/drain retained"}}

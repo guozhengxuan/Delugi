@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from phase_delta_comparison import inspect_cutoff, observation_phase
+from phase_delta_comparison import check_input, inspect_cutoff, observation_phase
 
 
 def proposal(target, local_candidate, covering, digest):
@@ -40,6 +40,28 @@ class PhaseReduction(unittest.TestCase):
         self.assertEqual(support['at_least_two_covering_in_frozen_pool'],1)
         with self.assertRaisesRegex(ValueError,'differs from leader emission'):
             inspect_cutoff([(10,1,'different')],proposals,0,5,9,6)
+
+    def test_round_entry_proof_pool_can_grow_and_equality_can_exceed_local_height(self):
+        pool = [{"signer":i,"heights":[0,0,0,0],"checkpoints":[{"digest":i}]*4} for i in range(4)]
+        snapshots = {(i,1):dict(o) for i,o in enumerate(pool)}
+        detail = dict(frontier_heights=[1,0,0,0],target_heights=[1,0,0,0],local_heights=[0]*4,
+                      pool=pool, candidates=[])
+        check_input(detail,[0,1,2],snapshots,1,current=True)
+        snapshots[3,1]["checkpoints"] = [{"digest":"other branch"}]*4
+        with self.assertRaisesRegex(ValueError,"differ from their producers"):
+            check_input(detail,[0,1,2],snapshots,1,current=True)
+
+    def test_inherited_base_does_not_count_as_a_new_batch_selection(self):
+        inherited = proposal(6, [], [6, 6, 6], 'old')
+        inherited['input']['frontier_heights'] = [5, 0, 0, 0]
+        advancing = proposal(5, [], [5, 5, 5], 'new')
+        advancing['input']['frontier_heights'] = [4, 0, 0, 0]
+        proposals = {5: inherited, 4: advancing}
+        accepted = [(10, 5, 'old'), (20, 4, 'new')]
+        current = inspect_cutoff(accepted, proposals, 0, 5, 0, 4, current=True)
+        self.assertEqual(current[:4], (20, 4, 20, 20))
+        self.assertFalse(current[4])
+        self.assertEqual(inspect_cutoff(accepted, proposals, 0, 5, 0, 4)[:2], (10, 5))
 
     def test_phase_residual_is_weighted_by_time_and_clipped_to_the_cohort(self):
         phase=observation_phase([0,2000,10000],[1000,2000,3000,9000])

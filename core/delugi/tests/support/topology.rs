@@ -1,4 +1,4 @@
-//! Deterministic network order statistics at the actual frozen-pool boundary.
+//! Deterministic network order statistics at the entry observations and the prepared input.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -27,12 +27,12 @@ struct Sample {
     round: u64,
     leader: Id,
     batch: u64,
-    report: u64,
+    entry: u64,
     first: u64,
     second: u64,
     first_snapshot: u64,
     second_snapshot: u64,
-    freeze: u64,
+    ready: u64,
     proposal: u64,
     rank_first: u64,
     rank_second: u64,
@@ -45,20 +45,20 @@ fn summary(rows: &[&Sample]) -> Value {
     json!({
         "batches": rows.len(),
         "distinct_first_including_proposals":rows.iter().map(|r|r.round).collect::<BTreeSet<_>>().len(),
-        "report_already_in_flight_at_broadcast": rows.iter().filter(|r|r.report < r.batch).count(),
-        "batch_to_productive_report_ms":ms(|r|r.report as i64-r.batch as i64),
-        "report_to_first_remote_obs_ms":ms(|r|(r.first-r.report) as i64),
-        "report_to_first_responder_snapshot_ms":ms(|r|(r.first_snapshot-r.report) as i64),
+        "leader_entered_before_batch_broadcast": rows.iter().filter(|r|r.entry < r.batch).count(),
+        "batch_to_leader_entry_ms":ms(|r|r.entry as i64-r.batch as i64),
+        "leader_entry_to_first_remote_obs_ms":ms(|r|r.first as i64-r.entry as i64),
+        "leader_entry_to_first_responder_snapshot_ms":ms(|r|r.first_snapshot as i64-r.entry as i64),
         "first_responder_snapshot_to_remote_obs_ms":ms(|r|(r.first-r.first_snapshot) as i64),
-        "report_to_second_responder_snapshot_ms":ms(|r|(r.second_snapshot-r.report) as i64),
+        "leader_entry_to_second_responder_snapshot_ms":ms(|r|r.second_snapshot as i64-r.entry as i64),
         "second_responder_snapshot_to_remote_obs_ms":ms(|r|(r.second-r.second_snapshot) as i64),
         "first_to_second_remote_obs_ms":ms(|r|(r.second-r.first) as i64),
-        "second_remote_obs_to_freeze_ms":ms(|r|(r.freeze-r.second) as i64),
-        "report_to_freeze_ms":ms(|r|(r.freeze-r.report) as i64),
-        "freeze_to_proposal_ms":ms(|r|(r.proposal-r.freeze) as i64),
+        "second_remote_obs_to_ready_ms":ms(|r|(r.ready-r.second) as i64),
+        "leader_entry_to_ready_ms":ms(|r|(r.ready-r.entry) as i64),
+        "ready_to_proposal_ms":ms(|r|(r.proposal-r.ready) as i64),
         "batch_to_first_proposal_ms":ms(|r|(r.proposal-r.batch) as i64),
-        "predicted_first_remote_rtt_ms":ms(|r|r.rank_first as i64),
-        "predicted_second_remote_rtt_ms":ms(|r|r.rank_second as i64)
+        "first_remote_link_ms":ms(|r|r.rank_first as i64),
+        "second_remote_link_ms":ms(|r|r.rank_second as i64)
     })
 }
 
@@ -86,48 +86,39 @@ fn study(links: Links) -> Value {
             .min_by_key(|p| (p.at, p.round))
             .unwrap();
         let i = &h.inputs[&p.round];
-        let remote = &h.remote_pool_arrivals[&p.round];
-        assert_eq!(remote.len(), 2);
-        assert_eq!(i.report_at, h.snapshot_at[&(p.leader, p.round)]);
+        assert_eq!(i.entry_at, h.snapshot_at[&(p.leader, p.round)]);
         let actual: BTreeSet<_> = i.pool.iter().map(|o| o.signer).collect();
-        assert_eq!(actual, BTreeSet::from([p.leader, remote[0].0, remote[1].0]));
-        let mut rtts: Vec<_> = (0..N)
-            .filter(|peer| *peer != p.leader)
-            .map(|peer| {
-                links[p.leader as usize][peer as usize] + links[peer as usize][p.leader as usize]
-            })
+        assert_eq!(actual.len(), i.pool.len());
+        let mut remote: Vec<_> = i
+            .pool
+            .iter()
+            .filter(|o| o.signer != p.leader)
+            .map(|o| (o.signer, h.arrivals[&(p.round, o.signer)]))
             .collect();
-        rtts.sort_unstable();
-        assert_eq!(remote[0].1 - i.report_at, rtts[0]);
-        assert_eq!(remote[1].1 - i.report_at, rtts[1]);
-        for &(signer, arrival) in remote {
+        remote.sort_unstable_by_key(|&(signer, arrival)| (arrival, signer));
+        assert!(remote.len() >= 2);
+        for &(signer, arrival) in &remote {
             let snapshot = h.snapshot_at[&(signer, p.round)];
-            assert_eq!(
-                snapshot - i.report_at,
-                links[p.leader as usize][signer as usize]
-            );
             assert_eq!(
                 arrival - snapshot,
                 links[signer as usize][p.leader as usize]
             );
+            assert!(arrival <= i.fixed_at);
         }
-        // The leader's collect() installs the frozen pool on its third distinct
-        // signature. The same virtual-time handler constructs the verified input.
-        assert_eq!(remote[1].1, i.fixed_at);
         assert!(i.fixed_at <= p.at && b.at <= p.at);
         rows.push(Sample {
             round: p.round,
             leader: p.leader,
             batch: b.at,
-            report: i.report_at,
+            entry: i.entry_at,
             first: remote[0].1,
             second: remote[1].1,
             first_snapshot: h.snapshot_at[&(remote[0].0, p.round)],
             second_snapshot: h.snapshot_at[&(remote[1].0, p.round)],
-            freeze: i.fixed_at,
+            ready: i.fixed_at,
             proposal: p.at,
-            rank_first: rtts[0],
-            rank_second: rtts[1],
+            rank_first: links[remote[0].0 as usize][p.leader as usize],
+            rank_second: links[remote[1].0 as usize][p.leader as usize],
         });
     }
     assert_eq!(rows.len(), 1000);

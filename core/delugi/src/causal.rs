@@ -94,7 +94,7 @@ impl Trace {
         }
         let end = offset.saturating_add(limit).min(state.events.len());
         Ok(
-            json!({"schema":"delugi-causal-trace-v1","replica":self.0.replica,
+            json!({"schema":"delugi-causal-trace-v2","replica":self.0.replica,
             "clock":"microseconds from this replica's monotonic Runtime origin",
             "wall_origin_us":self.0.wall_origin_us,"host_clock_anchor":self.0.host_clock_anchor,"detail_stride":self.0.stride,
             "detail_width":DETAIL_WIDTH.min(self.0.stride),"max_events":self.0.cap,
@@ -247,7 +247,7 @@ impl Trace {
             .open(path)
             .map_err(|e| e.to_string())?;
         let state = self.0.state.lock().unwrap();
-        let document = json!({"schema":"delugi-causal-trace-v1","replica":self.0.replica,
+        let document = json!({"schema":"delugi-causal-trace-v2","replica":self.0.replica,
             "clock":"microseconds from this replica's monotonic Runtime origin",
             "wall_origin_us":self.0.wall_origin_us,"host_clock_anchor":self.0.host_clock_anchor,"detail_stride":self.0.stride,
             "detail_width":DETAIL_WIDTH.min(self.0.stride),"max_events":self.0.cap,
@@ -280,8 +280,7 @@ pub(crate) fn dissemination_key(
 ) -> (&'static str, u64, Option<Id>) {
     use crate::composed::Message as M;
     match message {
-        M::Report { request, base } => ("REPORT", base.opportunity, Some(request.signer)),
-        M::Observation(o) => ("OBS", o.body.opportunity, Some(o.signer)),
+        M::Observation(o) => ("OBS", o.body.round, Some(o.signer)),
         M::Batch(_) => ("BATCH", 0, None),
         M::Fetch { .. } => ("FETCH", 0, None),
         M::Data(_) | M::DataPart(_) => ("DATA", 0, None),
@@ -361,7 +360,7 @@ mod tests {
         ));
         trace.write(&path, &Err("original failure".into())).unwrap();
         let decoded: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(decoded["schema"], "delugi-causal-trace-v1");
+        assert_eq!(decoded["schema"], "delugi-causal-trace-v2");
         assert_eq!(decoded["run_error"], "original failure");
         assert_eq!(decoded["events"][0]["start_us"], start);
         assert!(decoded["events"][0]["at_us"].as_u64().unwrap() >= start);

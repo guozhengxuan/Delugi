@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Analyze full proposal contents from verify_phase_local.py, using local clocks."""
+import delugi_trace as dt
 import argparse
 from collections import Counter
 import hashlib
@@ -20,6 +21,12 @@ def analyze(path):
     traces = {i: read(path/f'trace-{i}.json') for i in range(4)}
     logs = {i: [json.loads(line) for line in (path/f'replica-{i}.stdout.jsonl').read_text().splitlines()]
             for i in range(4)}
+    current = dt.consistent_version(traces.values())
+
+    def checkpoint(obs, k):
+        coord = obs['body']['coordinates'][k]
+        return coord if current else coord['checkpoint']
+
     proposals = {}
     for i, events in logs.items():
         for event in events:
@@ -29,22 +36,25 @@ def analyze(path):
                 header = event['message']['Propose']['header']
                 assert header['signer'] == i and header['body']['round'] == r
                 pool = event['availability_proof']['pool']
-                assert len(pool) == 3 and len({o['signer'] for o in pool}) == 3
-                assert all(o['body']['opportunity'] == r and
-                           o['body']['base'] == event['descriptor']['base'] for o in pool)
+                signers = [o['signer'] for o in pool]
+                dt.validate_pool(signers, signers, i, 4, current)
+                if current:
+                    assert all(o['body']['round'] == r for o in pool)
+                else:
+                    assert all(o['body']['opportunity'] == r and
+                               o['body']['base'] == event['descriptor']['base'] for o in pool)
                 for j, target in enumerate(event['descriptor']['targets']):
                     assert target['producer'] == j
-                    assert all(o['body']['coordinates'][j]['checkpoint']['producer'] == j and
-                               o['body']['coordinates'][j]['checkpoint']['context'] == target['context']
+                    assert all(checkpoint(o, j)['producer'] == j and
+                               checkpoint(o, j)['context'] == target['context']
                                for o in pool)
                 proposals[r] = event
     order = [s['executed'] for s in result['snapshots'].values()]
     assert all(x == order[0] for x in order)
-    rows, excluded_opportunities = [], Counter()
+    rows, excluded_rounds = [], Counter()
     accepted_digests = {}
     for i, trace in traces.items():
         assert trace['replica'] == i and trace['dropped'] == 0 and trace['run_error'] is None
-        assert trace['schema'] == 'delugi-causal-trace-v1'
         assert trace['clock'] == "microseconds from this replica's monotonic Runtime origin"
         events = trace['events']
         accepted_events = [e for e in events if e['event'] == 'proposal_validated']
@@ -78,15 +88,14 @@ def analyze(path):
                     continue
                 p = proposals[r]
                 assert p['descriptor']['targets'][i]['height'] < h
-                covering = sum(o['body']['coordinates'][i]['checkpoint']['height'] >= h
+                covering = sum(checkpoint(o, i)['height'] >= h
                                for o in p['availability_proof']['pool'])
-                assert len(p['availability_proof']['pool']) == 3
-                excluded_opportunities['insufficient_covering_snapshots' if covering < 2
+                excluded_rounds['insufficient_covering_snapshots' if covering < 2
                                        else 'covering_but_source_readiness_unobserved'] += 1
             p = proposals[first]
-            covering = sum(o['body']['coordinates'][i]['checkpoint']['height'] >= h
+            covering = sum(checkpoint(o, i)['height'] >= h
                            for o in p['availability_proof']['pool'])
-            assert covering >= 2
+            assert covering >= 2 or (current and p['descriptor']['frontier'][i]['height'] >= h)
             rows.append({'origin': i, 'height': h, 'first_local_round': first,
                          'execution_round': executing, 'covering_pool_sources': covering,
                          'seal_to_first_local_proposal_ms': (accepts[first]-sealed['at_us'])/1000,
@@ -101,7 +110,7 @@ def analyze(path):
             'means_ms': {k: mean(r[k] for r in rows) for k in keys},
             'first_execution_leaders': dict(Counter((r['execution_round']-1)%4 for r in rows)),
             'first_local_inclusion_leaders': dict(Counter((r['first_local_round']-1)%4 for r in rows)),
-            'earlier_excluded_batch_opportunities': dict(excluded_opportunities),
+            ('earlier_excluded_batch_rounds' if current else 'earlier_excluded_batch_opportunities'): dict(excluded_rounds),
             'timer_expiries_by_replica': {str(i): dict(Counter(e['event'] for e in trace['events']
                 if e['event'] in ('main_timer_expiry', 'catchup_timer_expiry')))
                 for i, trace in traces.items()},

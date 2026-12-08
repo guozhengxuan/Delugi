@@ -315,9 +315,8 @@ impl Run {
                 Effect::Send { to, message } => {
                     let (kind, index) = match &message {
                         composed::Message::Batch(record) => ("BATCH", record.header.body.height),
-                        composed::Message::Report { base, .. } => ("REPORT", base.opportunity),
                         composed::Message::Observation(observation) => {
-                            ("OBS", observation.body.opportunity)
+                            ("OBS", observation.body.round)
                         }
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height),
                         composed::Message::Data(data) => ("DATA", data.to.height),

@@ -65,7 +65,7 @@ impl ResourceProfile {
 /// Leave room for the protocol's `r + 3` indexing without wrapping.
 pub const MAX_ROUND: u64 = u64::MAX - 3;
 pub const GENESIS_HISTORY_ROUNDS: u64 = 3;
-const PROFILE: &str = "delugi/reference/ordering/v3-option-a";
+const PROFILE: &str = "delugi/reference/ordering/v4-timer-free-obs";
 const SIGNATURE_BYTES: usize = 64;
 const SIGNATURE_CACHE_ENTRIES: usize = 4096;
 const SIGNATURE_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -632,7 +632,7 @@ impl Committee {
             ordered_keys,
         );
         encoded_size(&profile)?;
-        // Preserve legacy bytes and configuration hashes exactly. New envelopes
+        // Preserve the legacy envelope encoding within this protocol version. Larger envelopes
         // additionally name their version and committee allocation bound.
         let configuration = if resource_profile == ResourceProfile::Legacy1MibV1 {
             hash(&profile)

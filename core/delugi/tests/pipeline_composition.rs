@@ -2,7 +2,7 @@
 //! virtual time. This is a protocol regression, not a performance benchmark.
 use delugi_core::availability::{genesis_binding, AvailabilityConfig, AvailabilityProof};
 use delugi_core::batch::{BatchStore, Record};
-use delugi_core::composed::{self, Effect, Node, ReportSchedule};
+use delugi_core::composed::{self, Effect, Node};
 use delugi_core::end_to_end::transactions;
 use delugi_core::history::{self, Entries, History};
 use delugi_core::replica::{Effect as OrderingEffect, OrderingSchedule};
@@ -26,8 +26,7 @@ impl Packet {
             Self::Ordering(message) => delugi_core::simulation::message_kind(message),
             Self::Availability(message) => match message {
                 composed::Message::Batch(record) => ("BATCH", record.header.body.height),
-                composed::Message::Report { base, .. } => ("REPORT", base.opportunity),
-                composed::Message::Observation(obs) => ("OBS", obs.body.opportunity),
+                composed::Message::Observation(obs) => ("OBS", obs.body.round),
                 composed::Message::Fetch { target, .. } => ("FETCH", target.height),
                 composed::Message::Data(data) => ("DATA", data.to.height),
                 composed::Message::DataPart(part) => ("DATA", part.requested_to.height),
@@ -106,9 +105,7 @@ impl Harness {
                 node.ordering
                     .configure_ordering(OrderingSchedule::Canonical)
                     .unwrap();
-                node.configure_report_schedule(ReportSchedule::Pipeline)
-                    .unwrap();
-                node.set_opportunity_limit(rounds).unwrap();
+                node.set_construction_round_limit(rounds).unwrap();
                 node
             })
             .collect();
@@ -352,34 +349,13 @@ impl Harness {
                     | Message::Cer(_)
                     | Message::Closed(_)
                     | Message::Prog(_),
-                )
-                | Packet::Availability(composed::Message::Report { .. }) => {
+                ) => {
                     assert_eq!(sent.to, None, "this protocol message must be broadcast");
                 }
                 Packet::Availability(composed::Message::Observation(observation)) => {
-                    assert_eq!(sent.to, Some(leader(observation.body.opportunity)));
+                    assert_eq!(sent.to, Some(leader(observation.body.round)));
                 }
                 _ => {}
-            }
-            if let Packet::Availability(composed::Message::Report { base, .. }) = &sent.packet {
-                let completed_prefix = self
-                    .sent
-                    .iter()
-                    .filter(|prior| prior.at <= sent.at && Some(prior.from) != self.silent)
-                    .filter_map(|prior| match &prior.packet {
-                        Packet::Ordering(Message::History3(report)) => {
-                            Some(report.header.body.horizon)
-                        }
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
-                assert!(
-                    base.opportunity <= completed_prefix + 4,
-                    "REPORT {} outran every correct completed prefix {}",
-                    base.opportunity,
-                    completed_prefix
-                );
             }
             if let Packet::Ordering(message) = &sent.packet {
                 match message {
@@ -445,17 +421,16 @@ impl Harness {
                             .unwrap();
                         let proof: AvailabilityProof =
                             self.committee.decode(&proposal.witness).unwrap();
-                        assert_eq!(
-                            proof
+                        assert!((3..=N as usize).contains(
+                            &proof
                                 .pool
                                 .iter()
                                 .map(|o| o.signer)
                                 .collect::<BTreeSet<_>>()
-                                .len(),
-                            3
-                        );
+                                .len()
+                        ));
                         for observation in &proof.pool {
-                            assert_eq!(observation.body.opportunity, round);
+                            assert_eq!(observation.body.round, round);
                             if observation.signer == sent.from {
                                 assert!(self.observations[&(sent.from, round)] <= sent.at);
                             } else {
@@ -503,45 +478,33 @@ fn healthy_pipeline_emits_the_complete_signed_wave_every_delta() {
     run.run_until(18 * DELTA);
     let startup = 2 * DELTA;
     for round in 1..=12 {
-        let proposal_at = startup + (round + 1) * DELTA;
+        let collector = leader(round);
+        let entry = startup + (round - 1) * DELTA;
+        let proposal_at = entry + DELTA;
         assert_eq!(
-            run.only_send_time(leader(round), "PROPOSE", round),
-            proposal_at,
-            "proposal round {round}\n{}",
-            run.step_trace()
+            run.nodes[collector as usize].input_ready[&round],
+            proposal_at
         );
+        assert_eq!(run.only_send_time(collector, "PROPOSE", round), proposal_at);
         for id in 0..N {
+            assert_eq!(run.observations[&(id, round)], entry);
+            if id != collector {
+                assert_eq!(run.only_send_time(id, "OBS", round), entry);
+            }
             assert_eq!(run.commits[&(id, round)].0, proposal_at + 3 * DELTA);
         }
     }
     for round in 4..=10 {
-        let wave = startup + (round + 1) * DELTA;
-        assert_eq!(run.only_send_time(leader(round), "PROPOSE", round), wave);
-        assert_eq!(
-            run.only_send_time(leader(round + 2), "REPORT", round + 2),
-            wave
-        );
+        let proposal_at = run.only_send_time(leader(round), "PROPOSE", round);
         for id in 0..N {
-            // Local proposal validation and local OBS need no network hop.
             let vote_at = if id == leader(round - 1) {
-                wave - DELTA
+                proposal_at - DELTA
             } else {
-                wave
+                proposal_at
             };
             assert_eq!(run.only_send_time(id, "VOTE", round - 1), vote_at);
             for kind in ["CER", "HISTORY3", "CLOSED"] {
-                assert_eq!(
-                    run.only_send_time(id, kind, round - 2),
-                    wave,
-                    "{kind} wave {round} replica {id}\n{}",
-                    run.step_trace()
-                );
-            }
-            assert_eq!(run.only_send_time(id, "PROG", round + 2), wave);
-            if id == leader(round + 1) {
-                assert_eq!(run.observations[&(id, round + 1)], wave - DELTA);
-            } else {
-                assert_eq!(run.only_send_time(id, "OBS", round + 1), wave);
+                assert_eq!(run.only_send_time(id, kind, round - 2), proposal_at);
             }
         }
     }
@@ -564,7 +527,7 @@ fn healthy_pipeline_emits_the_complete_signed_wave_every_delta() {
 #[test]
 fn silent_leader_pipeline_keeps_three_anchors_and_finishes_late_streamed_batches() {
     let mut run = Harness::new(Some(0), 12);
-    run.workload(12, 100);
+    run.workload(12, DELTA / 2);
     run.run_until(3500);
     let expected: BTreeSet<_> = (1..N)
         .flat_map(|id| (1..=12).map(move |height| transactions(id, height, 1, 8)[0].id))
@@ -591,29 +554,18 @@ fn silent_leader_pipeline_keeps_three_anchors_and_finishes_late_streamed_batches
             );
         }
     }
-    for sent in &run.sent {
-        let (kind, round) = sent.packet.key();
-        if kind == "REPORT" && round > 4 {
-            let prefix = run
-                .sends(sent.from, "HISTORY3", round - 4)
-                .first()
-                .map(|s| s.at);
-            let history = run
-                .notices
-                .get(&(sent.from, "proposal_history_ready".into(), round));
-            let closed = run.statement_signers(sent.from, Kind::Closed, round - 3, None, sent.at);
-            assert!(
-                prefix.is_some_and(|at| at <= sent.at)
-                    || history.is_some_and(|at| *at <= sent.at)
-                    || closed.len() >= 2,
-                "REPORT {round} outran its own completed prefix"
+    for id in 1..N {
+        for round in 1..=12 {
+            assert_eq!(
+                run.observations[&(id, round)],
+                run.notices[&(id, "admission".into(), round)]
             );
         }
+        assert!(run.nodes[id as usize]
+            .executed
+            .iter()
+            .any(|e| e.height == 12));
     }
-    assert!(run.nodes[1]
-        .executed
-        .iter()
-        .any(|e| e.height == 12 && e.round >= 8));
     run.assert_typed_causality();
 }
 
@@ -638,15 +590,15 @@ fn fork_proposals(run: &Harness) -> (Proposal, Proposal, Record, Record) {
     let base = genesis_binding(a.config(), 1, N as usize);
     let common = run
         .availability
-        .observe(&base, &mut empty, &wire::fixture_key(3), 3)
+        .observe(base.round, 3, &wire::fixture_key(3), &mut empty)
         .unwrap();
     let make = |store: &mut BatchStore, honest: Id| {
         let pool = vec![
             run.availability
-                .observe(&base, store, &wire::fixture_key(0), 0)
+                .observe(base.round, 0, &wire::fixture_key(0), store)
                 .unwrap(),
             run.availability
-                .observe(&base, store, &wire::fixture_key(honest), honest)
+                .observe(base.round, honest, &wire::fixture_key(honest), store)
                 .unwrap(),
             common.clone(),
         ];
@@ -789,7 +741,7 @@ fn equivocating_leader_cannot_turn_forked_witnesses_into_conflicting_commits() {
 }
 
 #[test]
-fn pipeline_timeout_fallback_requires_distinct_authenticated_closed_at_the_exact_horizon() {
+fn closed_messages_do_not_gate_observation_or_substitute_for_a_current_quorum() {
     let mut run = Harness::new(None, 5);
     let effects = run.nodes[0].start(0).unwrap();
     run.emit(0, effects);
@@ -824,8 +776,8 @@ fn pipeline_timeout_fallback_requires_distinct_authenticated_closed_at_the_exact
     run.run_until(2);
     assert_eq!(run.nodes[0].ordering.current_round(), 5);
     assert!(run.nodes[0].ordering.own_reports().is_empty());
-    assert!(run.sends(0, "REPORT", 5).is_empty());
-    for (at, horizon, signer) in [(3, 1, 1), (4, 2, 1), (5, 2, 1), (6, 3, 2)] {
+    assert_eq!(run.observations[&(0, 5)], 2);
+    for (at, signer) in [(3, 1), (4, 1), (5, 2)] {
         run.schedule(
             at,
             Event::Deliver {
@@ -833,7 +785,7 @@ fn pipeline_timeout_fallback_requires_distinct_authenticated_closed_at_the_exact
                 to: 0,
                 packet: Packet::Ordering(Message::Closed(statement(
                     Kind::Closed,
-                    horizon,
+                    2,
                     signer,
                     &run.committee,
                 ))),
@@ -841,15 +793,10 @@ fn pipeline_timeout_fallback_requires_distinct_authenticated_closed_at_the_exact
             },
         );
     }
-    run.run_until(6);
-    assert!(
-        run.sends(0, "REPORT", 5).is_empty(),
-        "duplicates or wrong horizons opened a REPORT"
-    );
     let mut forged = statement(Kind::Closed, 2, 2, &run.committee);
     forged.signature[0] ^= 1;
     run.schedule(
-        7,
+        6,
         Event::Deliver {
             from: 2,
             to: 0,
@@ -857,34 +804,32 @@ fn pipeline_timeout_fallback_requires_distinct_authenticated_closed_at_the_exact
             reject: true,
         },
     );
-    run.run_until(7);
-    assert!(run.sends(0, "REPORT", 5).is_empty());
-    for at in [8, 9] {
+    run.run_until(6);
+    assert_eq!(run.rejected, 1);
+    assert!(!run.nodes[0].input_ready.contains_key(&5));
+    assert!(!run.nodes[0].ordering.input_preparation_ready(5));
+    let mut store = BatchStore::new(run.committee.clone(), 4).unwrap();
+    for (at, signer) in [(7, 1), (8, 1), (9, 2)] {
+        let obs = run
+            .availability
+            .observe(5, signer, &wire::fixture_key(signer), &mut store)
+            .unwrap();
         run.schedule(
             at,
             Event::Deliver {
-                from: 2,
+                from: signer,
                 to: 0,
-                packet: Packet::Ordering(Message::Closed(statement(
-                    Kind::Closed,
-                    2,
-                    2,
-                    &run.committee,
-                ))),
+                packet: Packet::Availability(composed::Message::Observation(obs)),
                 reject: false,
             },
         );
     }
+    run.run_until(8);
+    assert!(!run.nodes[0].input_ready.contains_key(&5));
     run.run_until(9);
-    assert_eq!(run.rejected, 1);
-    assert_eq!(run.only_send_time(0, "REPORT", 5), 8);
-    assert!(run.nodes[0].ordering.own_reports().is_empty());
-    assert!(
-        !run.nodes[0].ordering.input_preparation_ready(5),
-        "test accidentally supplied HISTORY3 quorum"
-    );
+    assert_eq!(run.nodes[0].input_ready[&5], 9);
+    assert!(run.sends(0, "PROPOSE", 5).is_empty());
 }
-
 #[test]
 fn silent_leader_still_recovers_when_link_delay_is_close_to_the_timer_bound() {
     let mut run = Harness::new(Some(0), 12);
@@ -907,7 +852,7 @@ fn silent_leader_still_recovers_when_link_delay_is_close_to_the_timer_bound() {
             );
         }
     }
-    assert!(run.only_send_time(leader(12), "REPORT", 12) > 4 * run.delta);
+    assert!(run.observations[&(leader(12), 12)] > 4 * run.delta);
     run.assert_typed_causality();
 }
 

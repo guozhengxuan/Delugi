@@ -9,7 +9,7 @@ import platform
 import subprocess
 import sys
 
-from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
 
 from local_results import new_run_path
@@ -33,16 +33,16 @@ def main():
         "classification": "deterministic_semantic_trace",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "machine": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
-        "scope": "Signed BATCH/MMR/OBS/WA through ordering and payload retrieval to deterministic transaction materialization; Option A authenticated bases and automatic signed reporting, honest sequential producers and optional silent replica; no real transport or performance measurement",
+        "scope": "Signed BATCH and round-entry OBS through prefix verification, ordering, suffix retrieval and canonical single-branch output; correct sequential producers and an optional silent replica in a deterministic simulator",
         "source_files": [], "trials": [], "status": "incomplete",
         "crypto_keys": "Public deterministic fixture_key(id) seeds; never deployment keys",
         "event_order": "Arrival tick then increasing insertion sequence; synchronous engine self-delivery",
         "storage": "In-memory evidence and once-only state, retained for full run; no crash recovery",
-        "input_readiness": "Finite batch workload is prepared before ordering starts; bounded pipeline evidence triggers each leader's once-only report request; all-current construction with empty fallback; readiness and proposal time recorded separately",
+        "input_readiness": "Finite batch workload is prepared before ordering starts; each leader selects its greatest known eligible base at observation quorum. Readiness and proposal time are recorded separately",
         "accounting": "Every nonself packet, including silent recipients, injected duplicates, and control traffic beyond workload; serialization bytes exclude transport overhead",
         "warmup": "None; finite semantic traces, not performance trials",
         "gate": "correctness_conformance_only",
-        "scheduling": scheduling_provenance({"ordering_mode": "canonical", "ordering_batch": False, "report_schedule": "pipeline"},
+        "scheduling": scheduling_provenance({"ordering_mode": "canonical", "ordering_batch": False},
                                              transport="deterministic_event_queue"),
     }
 

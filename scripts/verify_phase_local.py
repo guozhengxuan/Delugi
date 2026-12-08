@@ -43,7 +43,7 @@ def run(args):
               'settings': {'delay_ms': args.delay_ms if matrix is None else None,
                            'matrix_ms': matrix, 'bound_ms': args.bound_ms,
                            'rate': args.rate, 'count': args.count,
-                           'warmup_s': args.warmup, 'opportunity_limit': 32}}
+                           'warmup_s': args.warmup, 'construction_round_limit': 32}}
     try:
         keys = subprocess.run([str(binary), '--keygen', str(out/'keys'), '--nodes', '4'],
                               cwd=ROOT, text=True, capture_output=True, check=True)
@@ -55,7 +55,6 @@ def run(args):
                   'bound_ms': args.bound_ms, 'chunk_capacity': 64, 'workload_rounds': 32,
                   'silent': None, 'max_runtime_ms': 30000,
                   'ordering_mode': 'canonical', 'ordering_batch': True,
-                  'report_schedule': 'pipeline',
                   'causal_trace': {'detail_stride': 1, 'max_events': 100000}}
         config.update(network.storage_options(out, 'shared-rocksdb-written-v1'))
         path = out/'config.json'

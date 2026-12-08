@@ -456,14 +456,18 @@ def archived_build(binary, manifest_path, output):
         raise RuntimeError("archived build compiler provenance disagrees")
     original_sources = {entry["path"]: entry["sha256"] for entry in source["source_files"]}
     inputs = stamp["inputs"]["sources"]
-    if not {"Cargo.toml", "Cargo.lock", "src/transport.rs", "src/process.rs"}.issubset(inputs):
+    roots = ("src/", "core/delugi/src/")
+    if not {"Cargo.toml", "Cargo.lock"}.issubset(inputs) or not any(
+            {prefix + "transport.rs", prefix + "process.rs"}.issubset(inputs) for prefix in roots):
         raise RuntimeError("archived build lacks required source identity")
+    from shared_core_conformance import file_in
     copied = []
     for name, digest in inputs.items():
         relative = Path(name)
-        if relative.is_absolute() or ".." in relative.parts or (name not in ("Cargo.toml", "Cargo.lock") and not name.startswith("src/")):
+        is_rust_source = relative.suffix == ".rs" and relative.parts[0] in {"src", "core", "shared", "node", "tests", "examples"}
+        if name != "Cargo.lock" and relative.name != "Cargo.toml" and not is_rust_source:
             raise RuntimeError("archived build has an invalid source path")
-        data = (manifest_path.parent / "snapshot" / relative).read_bytes()
+        data = file_in(manifest_path.parent / "snapshot", name).read_bytes()
         if original_sources.get(name) != digest or run_network.sha(data) != digest:
             raise RuntimeError(f"archived source disagrees with build stamp: {name}")
         destination = output / "binary-source" / relative
@@ -482,9 +486,12 @@ def archived_build(binary, manifest_path, output):
 
 def verify_archived_ordering_config(output):
     """Never silently reinterpret the new defaults when replaying an old binary."""
-    source = (output / "binary-source/src/process.rs").read_text()
-    if "pub ordering_mode:" not in source:
-        raise RuntimeError("archived binary predates explicit ordering modes; replay it with its original archived harness")
+    from spec_provenance import CURRENT_WIRE_PROFILE
+    for prefix in ("core/delugi/src", "src"):
+        wire = output / "binary-source" / prefix / "wire.rs"
+        if wire.is_file() and f'const PROFILE: &str = "{CURRENT_WIRE_PROFILE}";' in wire.read_text():
+            return
+    raise RuntimeError("archived binary uses a different wire profile; replay it with its original archived harness")
 
 
 def current_source_paths(build_stamp):
@@ -495,7 +502,7 @@ def current_source_paths(build_stamp):
 def trial_options(args):
     """Keep the finite and sustained fixtures on the same explicit schedule."""
     return {name: getattr(args, name) for name in (
-        "ordering_batch", "round_barrier_ms", "progress_pacing_ms", "ordering_mode", "report_schedule")}
+        "ordering_batch", "round_barrier_ms", "progress_pacing_ms", "ordering_mode")}
 
 
 def run_finite(binary, directory, silent, args):
@@ -555,7 +562,7 @@ def main():
                 "delay_model": delay_model,
                 "scheduling": run_network.scheduling_provenance({**run_network.ordering_options(
                     args.bound_ms, args.ordering_batch, args.round_barrier_ms,
-                    args.progress_pacing_ms, args.ordering_mode), "report_schedule": args.report_schedule}),
+                    args.progress_pacing_ms, args.ordering_mode)}),
                 "machine": run_network.machine_metadata(), "source_files": [], "trials": []}
     try:
         manifest["specification"] = run_network.archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository)
@@ -577,7 +584,7 @@ def main():
                                                      text=True, check=True).stdout.strip()
         if not args.archived_build_manifest:
             manifest["binary_git_head"] = manifest["harness_git_head"]
-        sources += [ROOT / name for name in ("scripts/run_tcp_delay.py", "scripts/run_network.py", "scripts/run_sustained.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/spec_provenance.py", "scripts/shared_core_conformance.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/latency_decomposition.py", "scripts/evaluation_parameters.py", "tests/tcp_delay_test.py")]
+        sources += [ROOT / name for name in ("scripts/run_tcp_delay.py", "scripts/run_network.py", "scripts/run_sustained.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/spec_provenance.py", "scripts/shared_core_conformance.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/latency_decomposition.py", "scripts/delugi_trace.py", "scripts/evaluation_parameters.py", "tests/tcp_delay_test.py")]
         for source in sources:
             relative, data = source.relative_to(ROOT), source.read_bytes()
             destination = output / "snapshot" / relative

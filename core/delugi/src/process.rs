@@ -80,7 +80,7 @@ pub struct Config {
     /// Zero-wait, per-effect-drain ordering packet aggregation, enabled by default.
     #[serde(default = "default_ordering_batch")]
     pub ordering_batch: bool,
-    /// Defaults to PROG pacing. Explicit canonical/barrier modes support comparisons.
+    /// Defaults to immediate PROG. Pacing and the round barrier are opt-in comparisons.
     #[serde(default)]
     pub ordering_mode: Option<OrderingMode>,
     /// Experimental ordering send barrier; its fallback begins at round entry.
@@ -89,9 +89,6 @@ pub struct Config {
     /// Origin-PROG release deadline; defaults to bound_ms in progress mode.
     #[serde(default)]
     pub progress_pacing_ms: Option<u64>,
-    /// Availability REPORT trigger; admission is retained for historical ablations.
-    #[serde(default)]
-    pub report_schedule: composed::ReportSchedule,
     /// Optional bounded diagnostics, collected through control after quiescence.
     #[serde(default)]
     pub causal_trace: Option<CausalTraceSettings>,
@@ -658,6 +655,8 @@ struct OutputEntry {
 #[derive(Serialize)]
 struct BatchEntry {
     exact_batch_id: Digest,
+    producer: Id,
+    height: u64,
     payload_bytes: usize,
     materialized_us: u64,
     post_handler_published_us: u64,
@@ -1049,18 +1048,11 @@ impl Runtime {
                     }
                 },
                 Effect::Send { to, message } => {
-                    if let composed::Message::Report { request, base } = &message {
-                        if self.config.sustained.is_none() {
-                            self.log(json!({"event":"report_broadcast","round":base.opportunity,
-                            "report":request,"base":base}))?;
-                        }
-                    }
                     let (kind, index, payload) = match &message {
                         composed::Message::Batch(r) => {
                             ("BATCH", r.header.body.height, r.payload.len())
                         }
-                        composed::Message::Observation(o) => ("OBS", o.body.opportunity, 0),
-                        composed::Message::Report { base, .. } => ("REPORT", base.opportunity, 0),
+                        composed::Message::Observation(o) => ("OBS", o.body.round, 0),
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height, 0),
                         composed::Message::Data(d) => (
                             "DATA",
@@ -1148,6 +1140,8 @@ impl Runtime {
                 if detailed {
                     self.load.batches.push(BatchEntry {
                         exact_batch_id: digest,
+                        producer: batch.header.producer,
+                        height: batch.header.height,
                         payload_bytes: batch.payload.len(),
                         materialized_us: self.node.batch_observed_us[index],
                         post_handler_published_us: published_at,
@@ -1471,7 +1465,8 @@ impl Runtime {
             "output_rows":self.load.outputs.len(),"batch_rows":self.load.batches.len(),"pending_timestamps":self.load.pending.len(),
             "output_timestamps":self.node.output_observed_us.len(),"batch_timestamps":self.node.batch_observed_us.len()});
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
-        snapshot["report_schedule"] = json!(self.config.report_schedule);
+        snapshot["observation_trigger"] = json!("round_entry");
+        snapshot["batch_output_identity"] = json!("delugi-producer-height-v1");
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
         if let Some(trace) = &self.causal {
             snapshot["causal_trace"] = trace.summary();
@@ -1733,18 +1728,6 @@ impl Runtime {
                 self.log(json!({"event":"submitted","round":r,"height":r,"transactions":ids}))?;
                 Ok(json!({"transactions":ids,"height":r,"round":r}))
             }
-            "report" => {
-                if !self.active || self.config.silent == Some(self.id) {
-                    return Err("replica cannot report".into());
-                }
-                let r = c.round.ok_or("report requires round")?;
-                if r == 0 || r > self.config.workload_rounds {
-                    return Err("unknown reporting opportunity".into());
-                }
-                let e = self.node.report(now, r)?;
-                self.effects(e)?;
-                Ok(json!({"round":r,"reported":true}))
-            }
             "snapshot" => Ok(self.snapshot()),
             "observe_prefix" => {
                 if self.config.observer_mode != workload::ObserverMode::Full {
@@ -2004,7 +1987,6 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
         config.chunk_capacity,
     )?;
     node.ordering.configure_ordering(schedule)?;
-    node.configure_report_schedule(config.report_schedule)?;
     if config.storage_profile == StorageProfile::SharedRocksdbWritten {
         let parent = config
             .storage_directory
@@ -2014,7 +1996,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             .enable_shared_rocksdb(&parent.join(format!("replica-{id}")))?;
     }
     if config.sustained.is_none() {
-        node.set_opportunity_limit(config.workload_rounds)?;
+        node.set_construction_round_limit(config.workload_rounds)?;
     }
     let transport = Transport::bind_at(
         id,
@@ -2094,7 +2076,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             "run_context",
             0,
             json!({"instance":rt.config.instance,
-            "bound_ms":rt.config.bound_ms,"silent":rt.config.silent,"report_schedule":rt.config.report_schedule,
+            "bound_ms":rt.config.bound_ms,"silent":rt.config.silent,"observation_trigger":"round_entry",
             "protocol":"delugi","endpoint":"origin-local verified contiguous append"}),
         );
         rt.causal = Some(trace.clone());
@@ -2363,7 +2345,7 @@ mod tests {
         };
         assert!(fault.omits(1, 2, "BATCH", 100));
         assert!(fault.omits(1, 2, "DATA", 299));
-        for kind in ["FETCH", "OBS", "REPORT", "VOTE", "PROPOSE"] {
+        for kind in ["FETCH", "OBS", "VOTE", "PROPOSE"] {
             assert!(!fault.omits(1, 2, kind, 150));
         }
         assert!(!fault.omits(0, 2, "BATCH", 150));
@@ -2572,7 +2554,7 @@ mod tests {
                 4,
             )
             .unwrap();
-            node.set_opportunity_limit(4).unwrap();
+            node.set_construction_round_limit(4).unwrap();
             node.start(0).unwrap();
             node
         };
@@ -2670,7 +2652,6 @@ mod tests {
             config.ordering_schedule().unwrap(),
             OrderingSchedule::Canonical
         );
-        assert_eq!(config.report_schedule, composed::ReportSchedule::Pipeline);
         assert!(config.round_barrier_ms.is_none());
         assert!(config.progress_pacing_ms.is_none());
         config.validate(0).unwrap();

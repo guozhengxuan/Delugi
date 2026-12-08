@@ -2,31 +2,32 @@
 //!
 //! Bases are authenticated by earlier directly certified ordering descriptors.
 //! Validation uses only supplied evidence; it never consults a mutable frontier.
-//! The reference constructor uses current observations at every coordinate.
+//! Observations are signed once on round entry. Leaders join them to a certified base.
 
 use crate::batch::BatchStore;
+pub use crate::batch::ForkProof;
 use crate::history::{Entries, Entry};
 use crate::mmr::{self, Checkpoint, Config as MmrConfig, PrefixProof};
-use crate::wire::{
-    self, Committee, Context, Digest, Header, Id, Kind, Signed, SigningDomain, Statement,
-};
+#[cfg(test)]
+use crate::wire::Digest;
+use crate::wire::{self, Committee, Context, Header, Id, Kind, Signed, SigningDomain, Statement};
 use ed25519_dalek::Keypair;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NamedBase {
-    pub opportunity: u64,
+    pub round: u64,
     pub identity: u64,
     pub frontier: Vec<Checkpoint>,
     pub authentication: Vec<u8>,
 }
 
 /// Public genesis needs no external certificate. Its name binds the full base.
-pub fn genesis_binding(config: &MmrConfig, opportunity: u64, n: usize) -> NamedBase {
+pub fn genesis_binding(config: &MmrConfig, round: u64, n: usize) -> NamedBase {
     let frontier: Vec<_> = (0..n).map(|id| mmr::genesis(config, id as Id)).collect();
     NamedBase {
-        opportunity,
+        round,
         identity: 0,
         frontier,
         authentication: Vec::new(),
@@ -42,36 +43,17 @@ pub struct BaseCertificate {
     pub cers: Vec<Signed<Statement>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReportRequest {
-    pub context: Context,
-    pub opportunity: u64,
-    pub base: u64,
-    pub frontier_hash: Digest,
-    pub authentication_hash: Digest,
-}
-
-impl SigningDomain for ReportRequest {
-    const DOMAIN: &'static str = "dissemination-report";
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Observed {
-    pub checkpoint: Checkpoint,
-    pub proof: PrefixProof,
-}
-
+/// A round-entry observation. All checkpoints refer to complete prefixes
+/// held from genesis. No base, proof, or request is part of the signed vector.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
     pub context: Context,
-    pub opportunity: u64,
-    pub base: u64,
-    pub frontier_hash: Digest,
-    pub coordinates: Vec<Observed>,
+    pub round: u64,
+    pub coordinates: Vec<Checkpoint>,
 }
 
 impl SigningDomain for Observation {
-    const DOMAIN: &'static str = "dissemination-observation";
+    const DOMAIN: &'static str = "dissemination-observation-v2";
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,81 +61,53 @@ pub struct Descriptor {
     pub base: u64,
     pub frontier: Vec<Checkpoint>,
     pub targets: Vec<Checkpoint>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Source {
-    pub frontier: Vec<Checkpoint>,
-    pub authentication: Vec<u8>,
-    pub observation: Signed<Observation>,
-}
-
-impl Source {
-    pub fn digest(&self) -> Result<Digest, String> {
-        let preimage = ("dissemination-source", self);
-        wire::encoded_size(&preimage)?;
-        Ok(wire::hash(&preimage))
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SourceRef {
-    Current(u32),
-    Historical(Digest),
+    pub freezes: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Witness {
-    pub reporter: Id,
-    pub source: SourceRef,
-    pub base_bridge: PrefixProof,
-    pub target_to_source: PrefixProof,
+    pub signer: Id,
+    pub proof: PrefixProof,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum WeakAvailability {
-    /// The sole noncurrent equality encoding; it carries no holder assertion.
-    Base,
-    Witnesses {
-        base_to_target: PrefixProof,
-        witnesses: Vec<Witness>,
-    },
+pub struct PrefixAvailability {
+    /// Empty at equality. For an advancing coordinate this links F[k] to T[k].
+    pub base_to_target: PrefixProof,
+    pub witnesses: Vec<Witness>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AvailabilityProof {
     pub authentication: Vec<u8>,
     pub pool: Vec<Signed<Observation>>,
-    pub coordinates: Vec<WeakAvailability>,
-    /// Strictly increasing canonical source hashes; source bytes are embedded.
-    pub sources: Vec<(Digest, Source)>,
+    pub coordinates: Vec<Option<PrefixAvailability>>,
+    pub forks: Vec<ForkProof>,
 }
 
-#[derive(Clone, Debug)]
-pub struct CachedWitness {
-    pub source: Source,
-    /// Original-source base to this cached coordinate's base. Keeping this
-    /// proof matters when the cache outlives proof-producing payload state.
-    pub base_bridge: PrefixProof,
-    pub target_to_source: PrefixProof,
+impl AvailabilityProof {
+    pub fn witness_ids(&self, k: usize) -> Option<Vec<Id>> {
+        Some(
+            self.coordinates
+                .get(k)?
+                .as_ref()?
+                .witnesses
+                .iter()
+                .map(|w| w.signer)
+                .collect(),
+        )
+    }
 }
 
-#[derive(Clone, Debug)]
-pub struct CachedCoordinate {
-    pub base: Checkpoint,
-    pub target: Checkpoint,
-    pub base_to_target: PrefixProof,
-    pub witnesses: Vec<CachedWitness>,
-}
-
-/// Constructor work observed on the existing selection path. Local candidates
-/// are indexed checkpoints, not a claim that every associated payload is held.
-/// Empty-with-progress counters distinguish valid fallback from useful output;
-/// the workload ledger separately identifies pending honest application data.
+/// Constructor metrics distinguish indexed checkpoints, provable advances, and
+/// valid descriptors with no advance. The workload ledger tracks pending requests.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConstructionMetrics {
     pub completed_constructions: u64,
-    pub frozen_reports: u64,
+    pub observations: u64,
+    pub idle_coordinates: u64,
+    pub unproven_coordinates: u64,
+    pub fork_excluded_coordinates: u64,
     pub advanced_coordinates: u64,
     pub empty_coordinates: u64,
     pub indexed_candidates: u64,
@@ -172,14 +126,14 @@ pub struct ConstructionMetrics {
 /// Optional observations from the real selection loop. Heights identify a prefix
 /// in the non-equivocating benchmark workload. They are not fork identifiers.
 #[derive(Default)]
-pub(crate) struct ConstructionTrace {
+pub struct ConstructionTrace {
     pub local_heights: Vec<u64>,
     pub target_heights: Vec<u64>,
     pub candidates: Vec<CandidateTrace>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct CandidateTrace {
+pub struct CandidateTrace {
     producer: Id,
     height: u64,
     base_proof: bool,
@@ -189,7 +143,10 @@ pub(crate) struct CandidateTrace {
 impl ConstructionMetrics {
     pub fn add(&mut self, other: &Self) {
         self.completed_constructions += other.completed_constructions;
-        self.frozen_reports += other.frozen_reports;
+        self.observations += other.observations;
+        self.idle_coordinates += other.idle_coordinates;
+        self.unproven_coordinates += other.unproven_coordinates;
+        self.fork_excluded_coordinates += other.fork_excluded_coordinates;
         self.advanced_coordinates += other.advanced_coordinates;
         self.empty_coordinates += other.empty_coordinates;
         self.indexed_candidates += other.indexed_candidates;
@@ -221,8 +178,6 @@ pub struct AvailabilityConfig {
     pub mmr: MmrConfig,
     observation_budget: usize,
     base_certificate_budget: usize,
-    #[cfg(test)]
-    base_verification_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Experimental constructor filter. Only advancing targets require exact endpoints.
     #[cfg(test)]
     horizontal_exact: bool,
@@ -242,14 +197,12 @@ impl AvailabilityConfig {
             observation_budget,
             base_certificate_budget,
             #[cfg(test)]
-            base_verification_calls: Default::default(),
-            #[cfg(test)]
             horizontal_exact: false,
         })
     }
 
     /// Maximum complete signed OBS accepted by this configuration. The reserve
-    /// admits every pool of n-f accepted observations plus every all-current WA.
+    /// admits all n observations and all per-chain proofs in one complete input.
     pub fn observation_budget(&self) -> usize {
         self.observation_budget
     }
@@ -257,57 +210,11 @@ impl AvailabilityConfig {
     pub fn verify_named_base(&self, base: &NamedBase) -> Result<(), String> {
         wire::encoded_size(base)?;
         self.verify_base(
-            base.opportunity,
+            base.round,
             base.identity,
             &base.frontier,
             &base.authentication,
         )
-    }
-
-    pub fn report(
-        &self,
-        base: &NamedBase,
-        key: &Keypair,
-        id: Id,
-    ) -> Result<Signed<ReportRequest>, String> {
-        self.verify_named_base(base)?;
-        if self.committee.keys.get(id as usize).map(|k| k.as_bytes()) != Some(key.public.as_bytes())
-        {
-            return Err("REPORT key does not match signer".into());
-        }
-        let request = wire::sign(
-            key,
-            id,
-            ReportRequest {
-                context: self.committee.context.clone(),
-                opportunity: base.opportunity,
-                base: base.identity,
-                frontier_hash: wire::hash(&base.frontier),
-                authentication_hash: wire::hash(&base.authentication),
-            },
-        );
-        self.verify_report(&request, base)?;
-        Ok(request)
-    }
-
-    pub fn verify_report(
-        &self,
-        request: &Signed<ReportRequest>,
-        base: &NamedBase,
-    ) -> Result<(), String> {
-        wire::encoded_size(request)?;
-        self.verify_named_base(base)?;
-        self.committee.verify_signature(request)?;
-        if request.signer != ((base.opportunity - 1) % self.committee.keys.len() as u64) as Id
-            || request.body.context != self.committee.context
-            || request.body.opportunity != base.opportunity
-            || request.body.base != base.identity
-            || request.body.frontier_hash != wire::hash(&base.frontier)
-            || request.body.authentication_hash != wire::hash(&base.authentication)
-        {
-            return Err("REPORT leader, context, base, or attachment binding mismatch".into());
-        }
-        Ok(())
     }
 
     fn verify_frontier(&self, frontier: &[Checkpoint]) -> Result<(), String> {
@@ -318,7 +225,7 @@ impl AvailabilityConfig {
             if checkpoint.producer != k as Id {
                 return Err("frontier producer index mismatch".into());
             }
-            mmr::verify_prefix(&self.mmr, checkpoint, checkpoint, &PrefixProof::Empty)?;
+            mmr::validate_checkpoint(&self.mmr, checkpoint)?;
         }
         Ok(())
     }
@@ -330,12 +237,9 @@ impl AvailabilityConfig {
         frontier: &[Checkpoint],
         eta: &[u8],
     ) -> Result<(), String> {
-        #[cfg(test)]
-        self.base_verification_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         wire::encoded_size(&(r, b, frontier, eta))?;
         if r == 0 || r > wire::MAX_ROUND || b >= r {
-            return Err("base must be an earlier round of a supported opportunity".into());
+            return Err("base must be an earlier round of a supported round".into());
         }
         self.verify_frontier(frontier)?;
         let n = self.committee.keys.len();
@@ -385,112 +289,57 @@ impl AvailabilityConfig {
 
     pub fn verify_observation(
         &self,
-        base: &NamedBase,
-        observation: &Signed<Observation>,
-    ) -> Result<(), String> {
-        self.verify_named_base(base)?;
-        self.verify_observation_at(base.opportunity, base.identity, &base.frontier, observation)
-    }
-
-    fn verify_observation_at(
-        &self,
-        r: u64,
-        b: u64,
-        frontier: &[Checkpoint],
+        round: u64,
         observation: &Signed<Observation>,
     ) -> Result<(), String> {
         if wire::encoded_size(observation)? > self.observation_budget as u64 {
-            return Err("observation exceeds its compatible component budget".into());
+            return Err("observation exceeds component budget".into());
         }
-        self.committee.verify_signature(observation)?;
-        let body = &observation.body;
-        if body.context != self.committee.context
-            || body.opportunity != r
-            || body.base != b
-            || body.frontier_hash != wire::hash(&frontier)
-            || body.coordinates.len() != self.committee.keys.len()
+        if round == 0
+            || round > wire::MAX_ROUND
+            || observation.body.round != round
+            || observation.body.context != self.committee.context
         {
-            return Err("observation opportunity, base, context, or vector shape mismatch".into());
+            return Err("observation round or context mismatch".into());
         }
-        for (k, observed) in body.coordinates.iter().enumerate() {
-            if observed.checkpoint.producer != k as Id {
-                return Err("observation producer index mismatch".into());
-            }
-            mmr::verify_prefix(
-                &self.mmr,
-                &frontier[k],
-                &observed.checkpoint,
-                &observed.proof,
-            )?;
-        }
-        Ok(())
+        self.verify_frontier(&observation.body.coordinates)?;
+        self.committee.verify_signature(observation)
     }
 
-    /// Caller owns the one-OBS-per-opportunity flag. Obligations are registered
-    /// before the signature is formed; failures may conservatively retain more.
     pub fn observe(
         &self,
-        base: &NamedBase,
-        store: &mut BatchStore,
-        key: &Keypair,
+        round: u64,
         id: Id,
+        key: &Keypair,
+        store: &mut BatchStore,
     ) -> Result<Signed<Observation>, String> {
         if self.committee.keys.get(id as usize).map(|k| k.as_bytes()) != Some(key.public.as_bytes())
+            || round == 0
+            || round > wire::MAX_ROUND
         {
-            return Err("observation key does not match reporter".into());
+            return Err("incorrect observation signer or round".into());
         }
-        self.verify_named_base(base)?;
-        let mut coordinates = Vec::with_capacity(base.frontier.len());
-        for (k, a) in base.frontier.iter().enumerate() {
-            // A held extension must be taller or exactly equal to the authenticated base.
-            let mut candidates = store.checkpoints_above(k as Id, a.height);
-            candidates.push(a.clone());
-            sort_checkpoints(&mut candidates);
-            let selected = candidates
-                .into_iter()
-                .find_map(|c| {
-                    if !store.holds(a, &c) {
-                        return None;
-                    }
-                    store.proof(a, &c).ok().map(|proof| Observed {
-                        checkpoint: c,
-                        proof,
-                    })
-                })
-                .ok_or("authenticated base equality is unavailable")?;
-            if selected.checkpoint != *a {
-                store.register_custody(a, &selected.checkpoint)?;
-            }
-            coordinates.push(selected);
+        store.check_storage_health()?;
+        let coordinates = store.observation_frontier().to_vec();
+        self.verify_frontier(&coordinates)?;
+        for tip in &coordinates {
+            store.register_custody(&mmr::genesis(&self.mmr, tip.producer), tip)?;
         }
         let body = Observation {
             context: self.committee.context.clone(),
-            opportunity: base.opportunity,
-            base: base.identity,
-            frontier_hash: wire::hash(&base.frontier),
+            round,
             coordinates,
         };
-        // Reserve the complete signature-domain framing before the infallible
-        // local signing helper. Incoming checks use its fallible verifier.
-        if wire::encoded_size(&body)? > (wire::MAX_WIRE_BYTES - 512) as u64 {
-            return Err("observation leaves insufficient signature framing space".into());
-        }
-        let observation = wire::sign(key, id, body);
-        // The same immutable base was verified before construction. Keep all
-        // signed observation and prefix checks without rechecking its certificate.
-        self.verify_observation_at(
-            base.opportunity,
-            base.identity,
-            &base.frontier,
-            &observation,
-        )?;
-        Ok(observation)
+        Ok(wire::sign(key, id, body))
     }
 
     pub fn decode_descriptor(&self, bytes: &[u8]) -> Result<Descriptor, String> {
         let x: Descriptor = wire::decode(bytes)?;
         self.verify_frontier(&x.frontier)?;
         self.verify_frontier(&x.targets)?;
+        if x.freezes.len() != self.committee.keys.len() {
+            return Err("expected one freeze flag per producer".into());
+        }
         Ok(x)
     }
 
@@ -505,221 +354,154 @@ impl AvailabilityConfig {
         self.verify_availability(r, &x, &pi)
     }
 
+    fn checked_pool<'a>(
+        &self,
+        r: u64,
+        pool: &'a [Signed<Observation>],
+    ) -> Result<BTreeMap<Id, &'a Observation>, String> {
+        let n = self.committee.keys.len();
+        if !(n - (n - 1) / 3..=n).contains(&pool.len()) {
+            return Err("observation count outside n-f..n".into());
+        }
+        let mut signers = BTreeMap::new();
+        for observation in pool {
+            self.verify_observation(r, observation)?;
+            if signers
+                .insert(observation.signer, &observation.body)
+                .is_some()
+            {
+                return Err("duplicate observation signer".into());
+            }
+        }
+        Ok(signers)
+    }
+
     pub fn verify_availability(
         &self,
         r: u64,
         x: &Descriptor,
         pi: &AvailabilityProof,
     ) -> Result<(), String> {
-        // Each bounded size fits the selected complete-message profile and usize. Keep the
-        // same x, pi, then combined-input guard order without allocating bytes.
+        let n = self.committee.keys.len();
+        let f = (n - 1) / 3;
         let xb = self.committee.encoded_size(x)? as usize;
         let pb = self.committee.encoded_size(pi)? as usize;
         self.committee.validate_input_lengths(xb, pb)?;
-        self.verify_frontier(&x.frontier)?;
-        self.verify_frontier(&x.targets)?;
         self.verify_base(r, x.base, &x.frontier, &pi.authentication)?;
-        let n = self.committee.keys.len();
-        let f = (n - 1) / 3;
-        if pi.pool.len() != n - f || pi.coordinates.len() != n {
-            return Err("availability pool or coordinate count is not exact".into());
+        self.verify_frontier(&x.targets)?;
+        if x.freezes.len() != n || pi.coordinates.len() != n || pi.forks.len() > n {
+            return Err("availability coordinate count mismatch".into());
         }
-        let mut reporters = BTreeSet::new();
-        for observation in &pi.pool {
-            self.verify_observation_at(r, x.base, &x.frontier, observation)?;
-            if !reporters.insert(observation.signer) {
-                return Err("duplicate current reporter".into());
+        let pool = self.checked_pool(r, &pi.pool)?;
+        let mut excluded = BTreeSet::new();
+        for fork in &pi.forks {
+            let k = fork.verify(&self.committee)?;
+            if !x.freezes[k as usize] || !excluded.insert(k) {
+                return Err("unused or duplicate fork proof".into());
             }
         }
-        let mut sources = BTreeMap::new();
-        let mut previous = None;
-        for (digest, source) in &pi.sources {
-            if previous.map_or(false, |last| last >= *digest) || source.digest()? != *digest {
-                return Err("source table is not canonical or a source hash mismatches".into());
-            }
-            self.verify_historical_source(r, source)?;
-            previous = Some(*digest);
-            sources.insert(*digest, source);
-        }
-        let mut used = BTreeSet::new();
-        let mut current = 0;
+        let mut proven = 0;
         for k in 0..n {
-            let a = &x.frontier[k];
-            let c = &x.targets[k];
-            let (base_to_target, witnesses) = match &pi.coordinates[k] {
-                WeakAvailability::Base => {
-                    if c != a {
-                        return Err("noncurrent base form must be exact equality".into());
-                    }
-                    continue;
+            let base = &x.frontier[k];
+            let target = &x.targets[k];
+            if x.freezes[k] != excluded.contains(&(k as Id)) {
+                return Err("freeze flag without fork evidence".into());
+            }
+            let Some(w) = &pi.coordinates[k] else {
+                if target != base {
+                    return Err("coordinate without a prefix witness must stay at base".into());
                 }
-                WeakAvailability::Witnesses {
-                    base_to_target,
-                    witnesses,
-                } => (base_to_target, witnesses),
+                proven += usize::from(x.freezes[k]);
+                continue;
             };
-            mmr::verify_prefix(&self.mmr, a, c, base_to_target)?;
-            if witnesses.len() != f + 1 {
-                return Err("WA requires exactly f+1 witnesses".into());
+            if x.freezes[k] || w.witnesses.len() != f + 1 {
+                return Err("incorrect witness count or frozen coordinate".into());
             }
-            let mut identities = BTreeSet::new();
-            let mut is_current = true;
-            for witness in witnesses {
-                let observation = match &witness.source {
-                    SourceRef::Current(index) => {
-                        if witness.base_bridge != PrefixProof::Empty {
-                            return Err("current source bridge must be empty".into());
-                        }
-                        pi.pool
-                            .get(*index as usize)
-                            .ok_or("current source index is unresolved")?
-                    }
-                    SourceRef::Historical(digest) => {
-                        is_current = false;
-                        let source = sources
-                            .get(digest)
-                            .ok_or("historical source reference is unresolved")?;
-                        used.insert(*digest);
-                        mmr::verify_prefix(
-                            &self.mmr,
-                            &source.frontier[k],
-                            a,
-                            &witness.base_bridge,
-                        )?;
-                        &source.observation
-                    }
-                };
-                if observation.signer != witness.reporter {
-                    return Err("WA reporter does not match source signer".into());
+            mmr::verify_prefix(&self.mmr, base, target, &w.base_to_target)?;
+            let mut signers = BTreeSet::new();
+            for witness in &w.witnesses {
+                if !signers.insert(witness.signer) {
+                    return Err("duplicate witness signer".into());
                 }
-                if !identities.insert(observation.signer) {
-                    return Err("duplicate verified WA signer".into());
+                let tip = &pool
+                    .get(&witness.signer)
+                    .ok_or("unresolved witness signer")?
+                    .coordinates[k];
+                // Only an idle coordinate may link a shorter observation towards the base.
+                if target == base && tip.height < base.height {
+                    mmr::verify_prefix(&self.mmr, tip, base, &witness.proof)?;
+                } else {
+                    mmr::verify_prefix(&self.mmr, target, tip, &witness.proof)?;
                 }
-                mmr::verify_prefix(
-                    &self.mmr,
-                    c,
-                    &observation.body.coordinates[k].checkpoint,
-                    &witness.target_to_source,
-                )?;
             }
-            if is_current {
-                current += 1;
-            }
+            proven += 1;
         }
-        if current < n - f {
-            return Err("frontier lacks n-f current coordinates".into());
-        }
-        if used.len() != sources.len() {
-            return Err("unused historical source table entry".into());
+        if proven < n - f {
+            return Err("fewer than n-f proven chains".into());
         }
         Ok(())
     }
 
-    fn verify_historical_source(&self, r: u64, source: &Source) -> Result<(), String> {
-        wire::encoded_size(source)?;
-        let old = &source.observation.body;
-        if old.opportunity >= r {
-            return Err("historical source is not from an earlier opportunity".into());
-        }
-        self.verify_frontier(&source.frontier)?;
-        self.verify_base(
-            old.opportunity,
-            old.base,
-            &source.frontier,
-            &source.authentication,
-        )?;
-        self.verify_observation_at(
-            old.opportunity,
-            old.base,
-            &source.frontier,
-            &source.observation,
-        )
-    }
-
-    /// Construct all coordinates from a frozen current pool. Empty selections
-    /// copy the reporters' already verified proofs and need no source payload.
-    pub fn build_all_current(
-        &self,
-        base: &NamedBase,
-        pool: &[Signed<Observation>],
-        store: &BatchStore,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let (value, proof, _) = self.build_all_current_with_metrics(base, pool, store)?;
-        Ok((value, proof))
-    }
-
-    pub fn build_all_current_with_metrics(
-        &self,
-        base: &NamedBase,
-        pool: &[Signed<Observation>],
-        store: &BatchStore,
-    ) -> Result<(Vec<u8>, Vec<u8>, ConstructionMetrics), String> {
-        self.build_all_current_traced(base, pool, store, None)
-    }
-
-    pub(crate) fn build_all_current_traced(
+    /// Evaluate the leader's chosen base without changing it. A quorum can
+    /// still be insufficient while delayed records or observations arrive.
+    pub fn try_construct(
         &self,
         base: &NamedBase,
         pool: &[Signed<Observation>],
         store: &BatchStore,
         mut trace: Option<&mut ConstructionTrace>,
-    ) -> Result<(Vec<u8>, Vec<u8>, ConstructionMetrics), String> {
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, ConstructionMetrics)>, String> {
         let _cost = crate::meter::measure(crate::meter::Operation::AvailabilityConstruct);
-        let mut metrics = ConstructionMetrics {
-            frozen_reports: pool.len() as u64,
-            ..ConstructionMetrics::default()
-        };
-        self.verify_named_base(base)?;
         let n = self.committee.keys.len();
-        let f = (n - 1) / 3;
-        if pool.len() != n - f {
-            return Err("construction requires a frozen exact n-f pool".into());
+        let quorum = n - (n - 1) / 3;
+        self.verify_named_base(base)?;
+        if pool.len() < quorum {
+            return Ok(None);
         }
-        let mut reporters = BTreeSet::new();
-        for observation in pool {
-            // The base is fixed and was checked once above; every observation
-            // still needs its own signature, binding, shape, and prefix checks.
-            self.verify_observation_at(
-                base.opportunity,
-                base.identity,
-                &base.frontier,
-                observation,
-            )?;
-            if !reporters.insert(observation.signer) {
-                return Err("construction pool has duplicate reporters".into());
-            }
-        }
+        self.checked_pool(base.round, pool)?;
+        let mut metrics = ConstructionMetrics {
+            observations: pool.len() as u64,
+            ..Default::default()
+        };
         let mut targets = Vec::with_capacity(n);
         let mut coordinates = Vec::with_capacity(n);
-        for k in 0..n {
-            let (target, wa) = self.build_coordinate_with_metrics(
-                &base.frontier[k],
-                k,
-                pool,
-                store,
-                &mut metrics,
-                trace.as_deref_mut(),
-            )?;
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.target_heights.push(target.height);
+        let mut freezes = Vec::with_capacity(n);
+        let mut forks = Vec::new();
+        for (k, a) in base.frontier.iter().enumerate() {
+            let fork = store.fork_proof(k as Id);
+            let (target, witness) = if let Some(proof) = fork {
+                forks.push(proof.clone());
+                metrics.fork_excluded_coordinates += 1;
+                if let Some(t) = trace.as_deref_mut() {
+                    t.local_heights.push(store.observation_frontier()[k].height);
+                }
+                (a.clone(), None)
+            } else {
+                self.build_coordinate(a, k, pool, store, &mut metrics, trace.as_deref_mut())?
+            };
+            if let Some(t) = trace.as_deref_mut() {
+                t.target_heights.push(target.height);
             }
             targets.push(target);
-            coordinates.push(wa);
+            coordinates.push(witness);
+            freezes.push(fork.is_some());
+        }
+        if metrics.unproven_coordinates > (n - quorum) as u64 {
+            return Ok(None);
         }
         let x = Descriptor {
             base: base.identity,
             frontier: base.frontier.clone(),
             targets,
+            freezes,
         };
         let pi = AvailabilityProof {
             authentication: base.authentication.clone(),
             pool: pool.to_vec(),
             coordinates,
-            sources: Vec::new(),
+            forks,
         };
-        self.verify_availability(base.opportunity, &x, &pi)?;
-        let value = self.committee.encode(&x)?;
-        let proof = self.committee.encode(&pi)?;
+        self.verify_availability(base.round, &x, &pi)?;
         metrics.completed_constructions = 1;
         if metrics.advanced_coordinates == 0 {
             metrics.wholly_empty_inputs = 1;
@@ -728,7 +510,23 @@ impl AvailabilityConfig {
             metrics.wholly_empty_with_observed_advance =
                 u64::from(metrics.empty_with_observed_advance > 0);
         }
-        Ok((value, proof, metrics))
+        Ok(Some((
+            self.committee.encode(&x)?,
+            self.committee.encode(&pi)?,
+            metrics,
+        )))
+    }
+
+    pub fn build_all_current(
+        &self,
+        base: &NamedBase,
+        pool: &[Signed<Observation>],
+        store: &BatchStore,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (x, pi, _) = self
+            .try_construct(base, pool, store, None)?
+            .ok_or("awaiting n-f proven chains")?;
+        Ok((x, pi))
     }
 
     pub fn construct(
@@ -740,25 +538,7 @@ impl AvailabilityConfig {
         self.build_all_current(base, pool, store)
     }
 
-    #[cfg(test)]
     fn build_coordinate(
-        &self,
-        a: &Checkpoint,
-        k: usize,
-        pool: &[Signed<Observation>],
-        store: &BatchStore,
-    ) -> Result<(Checkpoint, WeakAvailability), String> {
-        self.build_coordinate_with_metrics(
-            a,
-            k,
-            pool,
-            store,
-            &mut ConstructionMetrics::default(),
-            None,
-        )
-    }
-
-    fn build_coordinate_with_metrics(
         &self,
         a: &Checkpoint,
         k: usize,
@@ -766,154 +546,105 @@ impl AvailabilityConfig {
         store: &BatchStore,
         metrics: &mut ConstructionMetrics,
         mut trace: Option<&mut ConstructionTrace>,
-    ) -> Result<(Checkpoint, WeakAvailability), String> {
+    ) -> Result<(Checkpoint, Option<PrefixAvailability>), String> {
         let threshold = (self.committee.keys.len() - 1) / 3 + 1;
         let mut candidates = store.checkpoints_above(k as Id, a.height);
         sort_checkpoints(&mut candidates);
-        if let Some(trace) = trace.as_deref_mut() {
-            trace
-                .local_heights
-                .push(candidates.first().map_or(a.height, |cp| cp.height));
+        if let Some(t) = trace.as_deref_mut() {
+            t.local_heights.push(store.observation_frontier()[k].height);
         }
         let local_candidates = candidates.len();
         metrics.indexed_candidates += local_candidates as u64;
+        // Source ordering is independent of the candidate intermediate target.
+        let mut observations: Vec<_> = pool.iter().collect();
+        observations.sort_by_key(|o| (std::cmp::Reverse(o.body.coordinates[k].height), o.signer));
         for target in candidates {
             metrics.examined_candidates += 1;
+            if !store.holds(a, &target) {
+                metrics.base_proof_unavailable += 1;
+                continue;
+            }
             let Ok(base_to_target) = store.proof(a, &target) else {
-                if let Some(trace) = trace.as_deref_mut() {
-                    trace.candidates.push(CandidateTrace {
-                        producer: a.producer,
-                        height: target.height,
-                        base_proof: false,
-                        usable_signers: Vec::new(),
-                    });
-                }
                 metrics.base_proof_unavailable += 1;
                 continue;
             };
-            let mut usable = Vec::new();
-            for (index, observation) in pool.iter().enumerate() {
-                let source_cp = &observation.body.coordinates[k].checkpoint;
+            let mut witnesses = Vec::new();
+            for o in &observations {
+                let tip = &o.body.coordinates[k];
+                if tip.height < target.height {
+                    break;
+                }
                 #[cfg(test)]
-                if self.horizontal_exact && source_cp != &target {
+                if self.horizontal_exact && tip != &target {
                     continue;
                 }
-                if !store.holds(a, source_cp) {
+                if !store.holds(a, tip) {
                     metrics.source_suffix_unavailable += 1;
                     continue;
                 }
-                let Ok(target_to_source) = store.proof(&target, source_cp) else {
+                let Ok(proof) = store.proof(&target, tip) else {
                     metrics.target_proof_unavailable += 1;
                     continue;
                 };
-                usable.push((
-                    source_cp.height,
-                    observation.signer,
-                    index,
-                    target_to_source,
-                ));
+                witnesses.push(Witness {
+                    signer: o.signer,
+                    proof,
+                });
+                if witnesses.len() == threshold {
+                    break;
+                }
             }
-            usable.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.candidates.push(CandidateTrace {
-                    producer: a.producer,
+            if let Some(t) = trace.as_deref_mut() {
+                t.candidates.push(CandidateTrace {
+                    producer: k as Id,
                     height: target.height,
                     base_proof: true,
-                    usable_signers: usable.iter().map(|(_, signer, _, _)| *signer).collect(),
+                    usable_signers: witnesses.iter().map(|w| w.signer).collect(),
                 });
             }
-            if usable.len() < threshold {
-                metrics.source_threshold_unmet += 1;
-                continue;
+            if witnesses.len() == threshold {
+                metrics.advanced_coordinates += 1;
+                return Ok((
+                    target,
+                    Some(PrefixAvailability {
+                        base_to_target,
+                        witnesses,
+                    }),
+                ));
             }
-            let witnesses = usable
-                .into_iter()
-                .take(threshold)
-                .map(|(_, reporter, index, target_to_source)| Witness {
-                    reporter,
-                    source: SourceRef::Current(index as u32),
-                    base_bridge: PrefixProof::Empty,
-                    target_to_source,
-                })
-                .collect();
-            metrics.advanced_coordinates += 1;
-            return Ok((
-                target,
-                WeakAvailability::Witnesses {
-                    base_to_target,
-                    witnesses,
-                },
-            ));
+            metrics.source_threshold_unmet += 1;
         }
         metrics.empty_coordinates += 1;
         metrics.empty_with_local_candidates += u64::from(local_candidates > 0);
-        metrics.empty_with_observed_advance += u64::from(
-            pool.iter()
-                .any(|observation| observation.body.coordinates[k].checkpoint.height > a.height),
-        );
-        let mut ordered: Vec<_> = pool.iter().enumerate().collect();
-        ordered.sort_by_key(|(_, observation)| observation.signer);
-        let witnesses = ordered
-            .into_iter()
-            .take(threshold)
-            .map(|(index, observation)| Witness {
-                reporter: observation.signer,
-                source: SourceRef::Current(index as u32),
-                base_bridge: PrefixProof::Empty,
-                target_to_source: observation.body.coordinates[k].proof.clone(),
-            })
-            .collect();
-        Ok((
-            a.clone(),
-            WeakAvailability::Witnesses {
-                base_to_target: PrefixProof::Empty,
-                witnesses,
-            },
-        ))
-    }
-
-    /// Retain complete original signed sources and selected prefix proofs.
-    pub fn cache(
-        &self,
-        r: u64,
-        x: &Descriptor,
-        pi: &AvailabilityProof,
-    ) -> Result<Vec<CachedCoordinate>, String> {
-        self.verify_availability(r, x, pi)?;
-        let sources: BTreeMap<_, _> = pi.sources.iter().cloned().collect();
-        let mut result = Vec::new();
-        for (k, wa) in pi.coordinates.iter().enumerate() {
-            let WeakAvailability::Witnesses {
-                base_to_target,
-                witnesses,
-            } = wa
-            else {
-                continue;
+        metrics.empty_with_observed_advance +=
+            u64::from(pool.iter().any(|o| o.body.coordinates[k].height > a.height));
+        let mut witnesses = Vec::new();
+        for o in observations {
+            let tip = &o.body.coordinates[k];
+            let (from, to) = if tip.height < a.height {
+                (tip, a)
+            } else {
+                (a, tip)
             };
-            let mut retained = Vec::new();
-            for witness in witnesses {
-                let source = match &witness.source {
-                    SourceRef::Current(index) => Source {
-                        frontier: x.frontier.clone(),
-                        authentication: pi.authentication.clone(),
-                        observation: pi.pool[*index as usize].clone(),
-                    },
-                    SourceRef::Historical(digest) => sources[digest].clone(),
-                };
-                retained.push(CachedWitness {
-                    source,
-                    base_bridge: witness.base_bridge.clone(),
-                    target_to_source: witness.target_to_source.clone(),
+            if let Ok(proof) = store.proof(from, to) {
+                witnesses.push(Witness {
+                    signer: o.signer,
+                    proof,
                 });
+                if witnesses.len() == threshold {
+                    metrics.idle_coordinates += 1;
+                    return Ok((
+                        a.clone(),
+                        Some(PrefixAvailability {
+                            base_to_target: PrefixProof::Empty,
+                            witnesses,
+                        }),
+                    ));
+                }
             }
-            result.push(CachedCoordinate {
-                base: x.frontier[k].clone(),
-                target: x.targets[k].clone(),
-                base_to_target: base_to_target.clone(),
-                witnesses: retained,
-            });
         }
-        Ok(result)
+        metrics.unproven_coordinates += 1;
+        Ok((a.clone(), None))
     }
 }
 
@@ -928,6 +659,7 @@ fn compatible_budgets(committee: &Committee, mmr: &MmrConfig) -> Result<(usize, 
         base: 0,
         frontier: frontier.clone(),
         targets: frontier.clone(),
+        freezes: vec![false; n],
     };
     let value = wire::encode(&descriptor)?;
     let header = Signed {
@@ -970,54 +702,25 @@ fn compatible_budgets(committee: &Committee, mmr: &MmrConfig) -> Result<(usize, 
                 .ok_or("certificate size overflow")?,
         )
         .ok_or("certificate size overflow")?;
-    let witness_bytes = 4 + 8 + 4 + MAX_PREFIX_PROOF_BYTES; // reporter, current ref, empty bridge, target proof
-    let wa_bytes = 4
-        + MAX_PREFIX_PROOF_BYTES
-        + 8
-        + (f + 1)
-            .checked_mul(witness_bytes)
-            .ok_or("WA size overflow")?;
-    let fixed = value
-        .len()
-        .checked_add(32)
-        .and_then(|v| v.checked_add(certificate_bytes))
-        .and_then(|v| n.checked_mul(wa_bytes).and_then(|wa| v.checked_add(wa)))
-        .ok_or("availability size overflow")?;
-    let remaining = committee
-        .input_budget()
-        .checked_sub(fixed)
-        .ok_or("committee all-current proof reserve exceeds the ordering input budget")?;
-    let observation_budget = remaining / quorum;
-    let minimum = Signed {
+
+    let observation = Signed {
         signer: 0,
+        signature: vec![0; 64],
         body: Observation {
             context: committee.context.clone(),
-            opportunity: 1,
-            base: 0,
-            frontier_hash: [0; 32],
-            coordinates: frontier
-                .into_iter()
-                .map(|checkpoint| Observed {
-                    checkpoint,
-                    proof: PrefixProof::Empty,
-                })
-                .collect(),
+            round: 1,
+            coordinates: frontier,
         },
-        signature: vec![0; 64],
     };
-    let maximum_observation = wire::encode(&minimum)?
-        .len()
-        .checked_add(
-            n.checked_mul(MAX_PREFIX_PROOF_BYTES - 4)
-                .ok_or("observation size overflow")?,
-        )
-        .ok_or("observation size overflow")?;
-    if observation_budget < maximum_observation {
-        return Err(
-            "committee cannot fit all canonical current observation vectors and WAs".into(),
-        );
+    let obs_bytes = wire::encoded_size(&observation)? as usize;
+    let chain_bytes = 1 + MAX_PREFIX_PROOF_BYTES + 8 + (f + 1) * (4 + MAX_PREFIX_PROOF_BYTES);
+    // Each chain contributes either its full witness or one two-header fork
+    // proof. The former upper bound dominates even at f=1.
+    let total_bytes = value.len() + 32 + certificate_bytes + n * (obs_bytes + chain_bytes);
+    if total_bytes > committee.input_budget() {
+        return Err("committee cannot fit its complete observation pool and prefix proofs".into());
     }
-    Ok((observation_budget, certificate_bytes))
+    Ok((obs_bytes, certificate_bytes))
 }
 
 fn checkpoint_order(a: &Checkpoint, b: &Checkpoint) -> std::cmp::Ordering {
@@ -1047,86 +750,6 @@ mod tests {
         (AvailabilityConfig::new(committee, 4).unwrap(), store)
     }
 
-    fn same_bounded_size<T: Serialize>(value: &T) {
-        assert_eq!(
-            wire::encoded_size(value),
-            wire::encode(value).map(|bytes| bytes.len() as u64)
-        );
-    }
-
-    #[test]
-    fn size_only_guards_match_all_availability_types_and_nested_oversize_errors() {
-        let (config, mut store) = fixture();
-        let binding = base(&config, 1);
-        let pool = observations(&config, &binding, &mut store);
-        let (x, pi) = decoded(&config, &binding, &pool, &store);
-        let request = config.report(&binding, &fixture_key(0), 0).unwrap();
-        let source = Source {
-            frontier: binding.frontier.clone(),
-            authentication: binding.authentication.clone(),
-            observation: pool[0].clone(),
-        };
-        same_bounded_size(&binding);
-        same_bounded_size(&(
-            binding.opportunity,
-            binding.identity,
-            binding.frontier.as_slice(),
-            binding.authentication.as_slice(),
-        ));
-        same_bounded_size(&request);
-        same_bounded_size(&pool[0]);
-        same_bounded_size(&pool[0].body);
-        same_bounded_size(&x);
-        same_bounded_size(&pi);
-        same_bounded_size(&source);
-        same_bounded_size(&("dissemination-source", &source));
-        assert_eq!(
-            source.digest().unwrap(),
-            wire::hash(&("dissemination-source", &source))
-        );
-
-        let mut oversized_base = binding.clone();
-        oversized_base.authentication = vec![0; wire::MAX_WIRE_BYTES];
-        same_bounded_size(&oversized_base);
-        assert_eq!(
-            config.verify_named_base(&oversized_base),
-            wire::encode(&oversized_base).map(|_| ())
-        );
-        let mut oversized_request = request;
-        oversized_request.signature = vec![0; wire::MAX_WIRE_BYTES];
-        same_bounded_size(&oversized_request);
-        assert_eq!(
-            config.verify_report(&oversized_request, &oversized_base),
-            wire::encode(&oversized_request).map(|_| ())
-        );
-        let mut oversized_source = source;
-        oversized_source.observation.body.coordinates[0].proof = PrefixProof::Within {
-            inner: mmr::BasicProof::Extension {
-                peaks: vec![],
-                suffix: vec![[0; 32]; wire::MAX_WIRE_BYTES / 32],
-            },
-        };
-        same_bounded_size(&oversized_source);
-        same_bounded_size(&oversized_source.observation);
-        same_bounded_size(&oversized_source.observation.body);
-        assert_eq!(
-            oversized_source.digest(),
-            wire::encode(&("dissemination-source", &oversized_source)).map(|_| [0; 32])
-        );
-
-        let mut large_pi = pi;
-        for length in [config.committee.input_budget(), wire::MAX_WIRE_BYTES] {
-            large_pi.authentication = vec![0; length];
-            same_bounded_size(&large_pi);
-            let old_guards = wire::encode(&x).and_then(|xb| {
-                wire::encode(&large_pi)
-                    .and_then(|pb| config.committee.validate_input_size(&xb, &pb))
-            });
-            assert!(old_guards.is_err());
-            assert_eq!(config.verify_availability(1, &x, &large_pi), old_guards);
-        }
-    }
-
     fn base(config: &AvailabilityConfig, r: u64) -> NamedBase {
         genesis_binding(&config.mmr, r, config.committee.keys.len())
     }
@@ -1137,7 +760,11 @@ mod tests {
         store: &mut BatchStore,
     ) -> Vec<Signed<Observation>> {
         (0..3)
-            .map(|id| config.observe(base, store, &fixture_key(id), id).unwrap())
+            .map(|id| {
+                config
+                    .observe(base.round, id, &fixture_key(id), store)
+                    .unwrap()
+            })
             .collect()
     }
 
@@ -1161,6 +788,7 @@ mod tests {
             base: 0,
             frontier: base(config, b).frontier,
             targets: targets.clone(),
+            freezes: vec![false; targets.len()],
         })
         .unwrap();
         let leader = ((b - 1) % config.committee.keys.len() as u64) as Id;
@@ -1192,7 +820,7 @@ mod tests {
             })
             .collect();
         NamedBase {
-            opportunity: r,
+            round: r,
             identity: b,
             frontier: targets,
             authentication: wire::encode(&BaseCertificate {
@@ -1202,192 +830,6 @@ mod tests {
             })
             .unwrap(),
         }
-    }
-
-    // Pre-optimization construction path: independently validate the same base
-    // through every public observation check, then validate the assembled input.
-    fn strict_build_all_current(
-        config: &AvailabilityConfig,
-        binding: &NamedBase,
-        pool: &[Signed<Observation>],
-        store: &BatchStore,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        config.verify_named_base(binding)?;
-        let n = config.committee.keys.len();
-        let f = (n - 1) / 3;
-        if pool.len() != n - f {
-            return Err("construction requires a frozen exact n-f pool".into());
-        }
-        let mut reporters = BTreeSet::new();
-        for observation in pool {
-            config.verify_observation(binding, observation)?;
-            if !reporters.insert(observation.signer) {
-                return Err("construction pool has duplicate reporters".into());
-            }
-        }
-        let mut targets = Vec::with_capacity(n);
-        let mut coordinates = Vec::with_capacity(n);
-        for k in 0..n {
-            let (target, wa) = config.build_coordinate(&binding.frontier[k], k, pool, store)?;
-            targets.push(target);
-            coordinates.push(wa);
-        }
-        let x = Descriptor {
-            base: binding.identity,
-            frontier: binding.frontier.clone(),
-            targets,
-        };
-        let pi = AvailabilityProof {
-            authentication: binding.authentication.clone(),
-            pool: pool.to_vec(),
-            coordinates,
-            sources: Vec::new(),
-        };
-        config.verify_availability(binding.opportunity, &x, &pi)?;
-        Ok((wire::encode(&x)?, wire::encode(&pi)?))
-    }
-
-    #[test]
-    fn same_base_rechecks_are_removed_without_changing_signed_or_constructed_bytes() {
-        use std::sync::atomic::Ordering;
-        let (config, mut source) = fixture();
-        for id in 0..4 {
-            source
-                .produce(&fixture_key(id), id, vec![id as u8])
-                .unwrap();
-        }
-        for binding in [
-            base(&config, 1),
-            certified(&config, 1, 3, base(&config, 1).frontier),
-        ] {
-            let coordinates = binding
-                .frontier
-                .iter()
-                .enumerate()
-                .map(|(id, a)| {
-                    let checkpoint = source
-                        .checkpoints(id as Id)
-                        .into_iter()
-                        .max_by_key(|cp| cp.height)
-                        .unwrap();
-                    Observed {
-                        proof: source.proof(a, &checkpoint).unwrap(),
-                        checkpoint,
-                    }
-                })
-                .collect();
-            let expected = wire::sign(
-                &fixture_key(0),
-                0,
-                Observation {
-                    context: config.committee.context.clone(),
-                    opportunity: binding.opportunity,
-                    base: binding.identity,
-                    frontier_hash: wire::hash(&binding.frontier),
-                    coordinates,
-                },
-            );
-            config.base_verification_calls.store(0, Ordering::Relaxed);
-            let actual = config
-                .observe(&binding, &mut source, &fixture_key(0), 0)
-                .unwrap();
-            assert_eq!(config.base_verification_calls.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                wire::encode(&actual).unwrap(),
-                wire::encode(&expected).unwrap()
-            );
-            config.verify_observation(&binding, &actual).unwrap();
-            let mut pool = observations(&config, &binding, &mut source);
-            pool.swap(0, 2);
-            let missing = BatchStore::new(config.committee.clone(), 4).unwrap();
-            for store in [&source, &missing] {
-                config.base_verification_calls.store(0, Ordering::Relaxed);
-                let actual = config.build_all_current(&binding, &pool, store).unwrap();
-                assert_eq!(config.base_verification_calls.load(Ordering::Relaxed), 2);
-                config.base_verification_calls.store(0, Ordering::Relaxed);
-                let expected = strict_build_all_current(&config, &binding, &pool, store).unwrap();
-                assert_eq!(config.base_verification_calls.load(Ordering::Relaxed), 5);
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn construction_still_rejects_invalid_bases_and_each_observation_binding() {
-        let (config, mut store) = fixture();
-        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let binding = certified(&config, 1, 3, base(&config, 1).frontier);
-        let pool = observations(&config, &binding, &mut store);
-        let compare_rejection = |binding: &NamedBase, pool: &[Signed<Observation>]| {
-            let previous = strict_build_all_current(&config, binding, pool, &store);
-            let optimized = config.build_all_current(binding, pool, &store);
-            assert!(previous.is_err());
-            assert_eq!(optimized, previous);
-        };
-        for change in 0..5 {
-            let mut changed = binding.clone();
-            match change {
-                0 => {
-                    let mut certificate: BaseCertificate =
-                        wire::decode(&changed.authentication).unwrap();
-                    certificate.cers[0].signature[0] ^= 1;
-                    changed.authentication = wire::encode(&certificate).unwrap();
-                }
-                1 => changed.opportunity = changed.identity,
-                2 => changed.identity = 0,
-                3 => changed.frontier[0].producer = 1,
-                _ => changed.authentication.push(0),
-            }
-            compare_rejection(&changed, &pool);
-            let mut receiver = store.try_clone_memory().unwrap();
-            assert!(config
-                .observe(&changed, &mut receiver, &fixture_key(0), 0)
-                .is_err());
-        }
-        for change in 0..8 {
-            let mut changed = pool.clone();
-            match change {
-                0 => changed[0].signature[0] ^= 1,
-                1 => changed[0].body.opportunity += 1,
-                2 => changed[0].body.base = 0,
-                3 => changed[0].body.frontier_hash = [99; 32],
-                4 => changed[0].body.context.instance = [99; 32],
-                5 => {
-                    changed[0].body.coordinates.pop();
-                }
-                6 => changed[0].body.coordinates[0].proof = PrefixProof::Empty,
-                _ => changed[1] = changed[0].clone(),
-            }
-            // Except the explicit signature-corruption case, malformed contents
-            // carry a valid signature: structural/prefix checks must still run.
-            if (1..=6).contains(&change) {
-                changed[0] = wire::sign(&fixture_key(0), 0, changed[0].body.clone());
-            }
-            compare_rejection(&binding, &changed);
-        }
-        compare_rejection(&binding, &pool[..2]);
-        assert!(config
-            .observe(&binding, &mut store, &fixture_key(1), 0)
-            .is_err());
-    }
-
-    #[test]
-    fn genesis_and_authenticated_earlier_base_need_no_registry_or_payload() {
-        let (config, mut store) = fixture();
-        let first = base(&config, 1);
-        config.verify_named_base(&first).unwrap();
-        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let pool = observations(&config, &first, &mut store);
-        let (x, _) = decoded(&config, &first, &pool, &store);
-        let authenticated = certified(&config, 1, 3, x.targets);
-        config.verify_named_base(&authenticated).unwrap();
-        // Q/base verification does not reconstruct old Q or fetch old history.
-        let mut missing = BatchStore::new(config.committee.clone(), 4).unwrap();
-        let empty_pool = observations(&config, &authenticated, &mut missing);
-        let (x, pi) = decoded(&config, &authenticated, &empty_pool, &missing);
-        assert_eq!(x.targets, authenticated.frontier);
-        assert!(pi.sources.is_empty());
-        config.verify_availability(3, &x, &pi).unwrap();
     }
 
     #[test]
@@ -1434,7 +876,7 @@ mod tests {
         changed.identity = 0;
         assert!(config.verify_named_base(&changed).is_err());
         let mut changed = valid.clone();
-        changed.opportunity = 1;
+        changed.round = 1;
         assert!(config.verify_named_base(&changed).is_err());
         let mut changed = valid.clone();
         changed.identity = 2;
@@ -1479,369 +921,226 @@ mod tests {
         // this fixed ordering profile explicitly supports n=3f+1 >=4 only.
         assert!(Committee::new([71; 32], vec![fixture_key(0).public]).is_err());
     }
-
     #[test]
-    fn signed_report_authenticates_leader_opportunity_and_attachments() {
-        let (config, _) = fixture();
-        let binding = certified(&config, 1, 2, base(&config, 1).frontier);
-        let request = config.report(&binding, &fixture_key(1), 1).unwrap();
-        config.verify_report(&request, &binding).unwrap();
-        assert!(config.report(&binding, &fixture_key(0), 0).is_err());
-        let mut other = binding.clone();
-        other.opportunity = 3;
-        assert!(config.verify_report(&request, &other).is_err());
-        // Reordering valid CERs preserves certificate validity but must not
-        // preserve the request's exact evidence attachment hash.
-        let mut cert: BaseCertificate = wire::decode(&binding.authentication).unwrap();
-        cert.cers.swap(0, 1);
-        other = binding.clone();
-        other.authentication = wire::encode(&cert).unwrap();
-        config.verify_named_base(&other).unwrap();
-        assert!(config.verify_report(&request, &other).is_err());
-        let mut tampered = request.clone();
-        tampered.body.frontier_hash = [7; 32];
-        assert!(config.verify_report(&tampered, &binding).is_err());
+    fn only_genesis_contiguous_records_enter_the_observation() {
+        let (cfg, mut source) = fixture();
+        let (_, mut receiver) = fixture();
+        let first = source.produce(&fixture_key(0), 0, vec![1]).unwrap();
+        let second = source.produce(&fixture_key(0), 0, vec![2]).unwrap();
+        let before = source.checkpoints(0)[1].clone();
+        receiver
+            .install_boundary(&source.boundary(&before).unwrap())
+            .unwrap();
+        receiver.receive(second).unwrap();
+        let obs = cfg.observe(2, 1, &fixture_key(1), &mut receiver).unwrap();
+        assert_eq!(obs.body.coordinates[0].height, 0);
+        assert!(cfg.verify_observation(1, &obs).is_err());
+        receiver.receive(first).unwrap();
+        let next = cfg.observe(3, 1, &fixture_key(1), &mut receiver).unwrap();
+        assert_eq!(next.body.coordinates[0].height, 2);
+        assert_eq!(
+            wire::encoded_size(&obs).unwrap(),
+            wire::encoded_size(&next).unwrap()
+        );
+        assert_eq!(cfg.observation_budget(), wire::encode(&next).unwrap().len());
     }
 
     #[test]
-    fn observations_bind_complete_vector_and_register_custody() {
-        let (config, mut store) = fixture();
-        let binding = base(&config, 1);
-        store
-            .produce(&fixture_key(0), 0, b"batch".to_vec())
-            .unwrap();
-        let observation = config
-            .observe(&binding, &mut store, &fixture_key(0), 0)
-            .unwrap();
-        assert_eq!(store.custody_count(), 1);
-        config.verify_observation(&binding, &observation).unwrap();
-        assert!(config
-            .verify_observation(&base(&config, 2), &observation)
-            .is_err());
-        let mut changed = observation;
-        changed.body.coordinates[0].checkpoint.height = 0;
-        assert!(config.verify_observation(&binding, &changed).is_err());
-    }
-
-    #[test]
-    fn empty_fallback_copies_current_proofs_without_source_payloads() {
-        let (config, mut source_store) = fixture();
-        let binding = base(&config, 1);
-        for id in 0..4 {
-            source_store
-                .produce(&fixture_key(id), id, vec![id as u8])
-                .unwrap();
-        }
-        let mut pool = observations(&config, &binding, &mut source_store);
-        pool.swap(0, 2);
-        let missing = BatchStore::new(config.committee.clone(), 4).unwrap();
-        let (x, pi) = decoded(&config, &binding, &pool, &missing);
-        assert_eq!(x.targets, binding.frontier);
-        assert!(pi.sources.is_empty());
-        for (k, wa) in pi.coordinates.iter().enumerate() {
-            let WeakAvailability::Witnesses {
-                base_to_target,
-                witnesses,
-            } = wa
-            else {
-                panic!()
-            };
-            assert_eq!(*base_to_target, PrefixProof::Empty);
-            assert_eq!(
-                witnesses.iter().map(|w| w.reporter).collect::<Vec<_>>(),
-                vec![0, 1]
-            );
-            for witness in witnesses {
-                let SourceRef::Current(index) = witness.source else {
-                    panic!()
-                };
-                assert_eq!(
-                    witness.target_to_source,
-                    pool[index as usize].body.coordinates[k].proof
-                );
+    fn growing_pool_and_batch_arrivals_prove_four_distinct_cases_on_the_same_base() {
+        let (cfg, mut source) = fixture();
+        let (_, mut leader) = fixture();
+        let mut observers: Vec<_> = (0..4).map(|_| fixture().1).collect();
+        for producer in 0..4 {
+            for height in 1..=4 {
+                let rec = source
+                    .produce(&fixture_key(producer), producer, vec![height])
+                    .unwrap();
+                if producer == 0 || producer == 2 {
+                    leader.receive(rec.clone()).unwrap();
+                }
+                for (signer, store) in observers.iter_mut().enumerate() {
+                    let tip = match producer {
+                        0 => [4, 3, 1, 0][signer],
+                        1 => 1,
+                        2 => 2,
+                        _ => [1, 1, 1, 2][signer],
+                    };
+                    if height <= tip {
+                        store.receive(rec.clone()).unwrap();
+                    }
+                }
             }
         }
-        config.verify_availability(1, &x, &pi).unwrap();
-        let (measured_value, measured_proof, empty_metrics) = config
-            .build_all_current_with_metrics(&binding, &pool, &missing)
+        let f: Vec<_> = (0..4).map(|k| source.checkpoints(k)[2].clone()).collect();
+        let b = certified(&cfg, 1, 2, f);
+        let mut alternate = fixture().1;
+        let bad = alternate.produce(&fixture_key(2), 2, vec![9]).unwrap();
+        leader.receive(bad).unwrap();
+        let pool: Vec<_> = observers
+            .iter_mut()
+            .enumerate()
+            .map(|(i, s)| cfg.observe(2, i as Id, &fixture_key(i as Id), s).unwrap())
+            .collect();
+        // Both chain 1 and chain 3 require proofs from height 1 to the selected
+        // base, whose trees are initially missing. No timer or base reset can
+        // make either proof available.
+        assert!(cfg
+            .try_construct(&b, &pool[..3], &leader, None)
+            .unwrap()
+            .is_none());
+        assert!(cfg
+            .try_construct(&b, &pool, &leader, None)
+            .unwrap()
+            .is_none());
+        let genesis = mmr::genesis(&cfg.mmr, 1);
+        for rec in source.local_records(&genesis, &b.frontier[1]).unwrap() {
+            leader.receive(rec.clone()).unwrap();
+        }
+        let (value, bytes, metrics) = cfg
+            .try_construct(&b, &pool, &leader, None)
+            .unwrap()
             .unwrap();
-        assert_eq!(measured_value, wire::encode(&x).unwrap());
-        assert_eq!(measured_proof, wire::encode(&pi).unwrap());
-        assert_eq!(empty_metrics.completed_constructions, 1);
-        assert_eq!(empty_metrics.frozen_reports, 3);
-        assert_eq!(empty_metrics.empty_coordinates, 4);
-        assert_eq!(empty_metrics.empty_with_observed_advance, 4);
-        assert_eq!(empty_metrics.empty_with_local_candidates, 0);
-        assert_eq!(empty_metrics.wholly_empty_with_observed_advance, 1);
-        let (advancing, _) = decoded(&config, &binding, &pool, &source_store);
-        assert!(advancing.targets.iter().all(|c| c.height == 1));
-        let (_, _, ready_metrics) = config
-            .build_all_current_with_metrics(&binding, &pool, &source_store)
-            .unwrap();
-        assert_eq!(ready_metrics.advanced_coordinates, 4);
-        assert_eq!(ready_metrics.empty_coordinates, 0);
-        assert_eq!(ready_metrics.source_suffix_unavailable, 0);
-    }
-
-    #[test]
-    fn advancing_construction_requires_complete_source_suffix() {
-        let (config, mut source) = fixture();
-        let binding = base(&config, 1);
-        source.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let leader = source.try_clone_memory().unwrap();
-        source.produce(&fixture_key(0), 0, vec![2]).unwrap();
-        let pool = observations(&config, &binding, &mut source);
-        let (x, _) = decoded(&config, &binding, &pool, &leader);
-        assert_eq!(x.targets[0].height, 0); // Holding target 1 alone is insufficient.
-        let (_, _, metrics) = config
-            .build_all_current_with_metrics(&binding, &pool, &leader)
-            .unwrap();
-        assert_eq!(metrics.empty_with_local_candidates, 1);
-        assert_eq!(metrics.source_suffix_unavailable, 3);
-        assert_eq!(metrics.source_threshold_unmet, 1);
-        assert_eq!(metrics.wholly_empty_with_local_candidates, 1);
-    }
-
-    #[test]
-    fn highest_target_then_highest_source_heights_then_signer_identity() {
-        let (config, mut store) = fixture();
-        let binding = base(&config, 1);
-        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let low = config
-            .observe(&binding, &mut store, &fixture_key(0), 0)
-            .unwrap();
-        store.produce(&fixture_key(0), 0, vec![2]).unwrap();
-        let middle = config
-            .observe(&binding, &mut store, &fixture_key(1), 1)
-            .unwrap();
-        store.produce(&fixture_key(0), 0, vec![3]).unwrap();
-        let high = config
-            .observe(&binding, &mut store, &fixture_key(2), 2)
-            .unwrap();
-        let (x, pi) = decoded(&config, &binding, &[low, middle, high], &store);
-        assert_eq!(x.targets[0].height, 2);
-        let WeakAvailability::Witnesses { witnesses, .. } = &pi.coordinates[0] else {
-            panic!()
-        };
+        assert!(cfg.q(2, &value, &bytes));
+        let x: Descriptor = wire::decode(&value).unwrap();
+        let pi: AvailabilityProof = wire::decode(&bytes).unwrap();
+        assert_eq!(x.base, 1);
         assert_eq!(
-            witnesses.iter().map(|w| w.reporter).collect::<Vec<_>>(),
-            vec![2, 1]
+            x.targets.iter().map(|c| c.height).collect::<Vec<_>>(),
+            [3, 2, 2, 2]
         );
+        assert_eq!(x.freezes, [false, false, true, false]);
+        assert_eq!(
+            (
+                metrics.advanced_coordinates,
+                metrics.idle_coordinates,
+                metrics.fork_excluded_coordinates,
+                metrics.unproven_coordinates
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(pi.witness_ids(0).unwrap(), [0, 1]);
+        assert_eq!(pi.forks.len(), 1);
+        assert!(pi.coordinates[1].is_some());
+        assert!(pi.coordinates[2].is_none() && pi.coordinates[3].is_none());
+        // Reject duplicate signers, a missing or extraneous fork proof, forged
+        // fork pairs, backwards evidence for an advance, and too few proven chains.
+        let mut p = pi.clone();
+        p.pool[0] = p.pool[1].clone();
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.coordinates[0].as_mut().unwrap().witnesses[0].signer = 1;
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.coordinates[0].as_mut().unwrap().witnesses[0].signer = 3;
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.coordinates[1] = None;
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.forks.clear();
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.forks[0].second = p.forks[0].first.clone();
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut p = pi.clone();
+        p.forks.push(p.forks[0].clone());
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut y = x.clone();
+        y.freezes[2] = false;
+        assert!(cfg.verify_availability(2, &y, &pi).is_err());
+        let mut p = pi.clone();
+        p.pool[0].body.coordinates[0].height += 1;
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
     }
 
     #[test]
-    fn empty_current_coordinates_require_distinct_verified_sources() {
-        let (config, mut store) = fixture();
-        let binding = base(&config, 1);
-        let pool = observations(&config, &binding, &mut store);
-        let (x, pi) = decoded(&config, &binding, &pool, &store);
-        let mut changed = pi.clone();
-        changed.pool[1] = changed.pool[0].clone();
-        assert!(config.verify_availability(1, &x, &changed).is_err());
-        let mut changed = pi.clone();
-        if let WeakAvailability::Witnesses { witnesses, .. } = &mut changed.coordinates[0] {
-            witnesses[1] = witnesses[0].clone();
+    fn adding_the_fourth_observation_can_complete_the_original_positive_base() {
+        let (cfg, mut source) = fixture();
+        let (_, leader) = fixture();
+        let genesis = base(&cfg, 1);
+        for k in 0..4 {
+            for h in 1..=2 {
+                source.produce(&fixture_key(k), k, vec![h]).unwrap();
+            }
         }
-        assert!(config.verify_availability(1, &x, &changed).is_err());
-        let mut changed = pi;
-        changed.coordinates[0] = WeakAvailability::Base;
-        config.verify_availability(1, &x, &changed).unwrap();
-        changed.coordinates[1] = WeakAvailability::Base;
-        assert!(config.verify_availability(1, &x, &changed).is_err());
-    }
-
-    fn use_historical_coordinate(
-        pi: &mut AvailabilityProof,
-        k: usize,
-        old_x: &Descriptor,
-        old_pi: &AvailabilityProof,
-    ) {
-        let WeakAvailability::Witnesses {
-            base_to_target,
-            witnesses,
-        } = &old_pi.coordinates[k]
-        else {
-            panic!()
-        };
-        let mut historical = Vec::new();
-        for witness in witnesses {
-            let SourceRef::Current(index) = witness.source else {
-                panic!()
-            };
-            let source = Source {
-                frontier: old_x.frontier.clone(),
-                authentication: old_pi.authentication.clone(),
-                observation: old_pi.pool[index as usize].clone(),
-            };
-            let digest = source.digest().unwrap();
-            pi.sources.push((digest, source));
-            historical.push(Witness {
-                reporter: witness.reporter,
-                source: SourceRef::Historical(digest),
-                base_bridge: PrefixProof::Empty,
-                target_to_source: witness.target_to_source.clone(),
-            });
-        }
-        pi.sources.sort_by_key(|(digest, _)| *digest);
-        pi.coordinates[k] = WeakAvailability::Witnesses {
-            base_to_target: base_to_target.clone(),
-            witnesses: historical,
-        };
-    }
-
-    #[test]
-    fn historical_extension_validates_original_sources_and_rejects_unused_entries() {
-        let (config, mut store) = fixture();
-        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let old_pool = observations(&config, &base(&config, 1), &mut store);
-        let (old_x, old_pi) = decoded(&config, &base(&config, 1), &old_pool, &store);
-        let mut missing = BatchStore::new(config.committee.clone(), 4).unwrap();
-        let pool = observations(&config, &base(&config, 2), &mut missing);
-        let (mut x, mut pi) = decoded(&config, &base(&config, 2), &pool, &missing);
-        x.targets[0] = old_x.targets[0].clone();
-        use_historical_coordinate(&mut pi, 0, &old_x, &old_pi);
-        config.verify_availability(2, &x, &pi).unwrap();
-        let extra = Source {
-            frontier: old_x.frontier.clone(),
-            authentication: old_pi.authentication.clone(),
-            observation: old_pool[2].clone(),
-        };
-        pi.sources.push((extra.digest().unwrap(), extra));
-        pi.sources.sort_by_key(|(digest, _)| *digest);
-        assert!(config.verify_availability(2, &x, &pi).is_err());
-    }
-
-    #[test]
-    fn historical_source_labels_cannot_duplicate_a_real_signer() {
-        let (config, mut store) = fixture();
-        let old_pool = observations(&config, &base(&config, 1), &mut store);
-        let (old_x, old_pi) = decoded(&config, &base(&config, 1), &old_pool, &store);
-        let pool = observations(&config, &base(&config, 3), &mut store);
-        let (x, mut pi) = decoded(&config, &base(&config, 3), &pool, &store);
-        use_historical_coordinate(&mut pi, 0, &old_x, &old_pi);
-        // A second genuinely signed source at another opportunity is still the
-        // same reporter. Its distinct source digest adds no holder identity.
-        let repeated = Source {
-            frontier: base(&config, 2).frontier,
-            authentication: vec![],
-            observation: config
-                .observe(&base(&config, 2), &mut store, &fixture_key(0), 0)
-                .unwrap(),
-        };
-        let digest = repeated.digest().unwrap();
-        pi.sources
-            .retain(|(_, source)| source.observation.signer == 0);
-        pi.sources.push((digest, repeated));
-        pi.sources.sort_by_key(|(digest, _)| *digest);
-        let WeakAvailability::Witnesses { witnesses, .. } = &mut pi.coordinates[0] else {
-            panic!()
-        };
-        witnesses[1].source = SourceRef::Historical(digest);
-        assert!(config.verify_availability(3, &x, &pi).is_err()); // Claimed signer 1 is false.
-        let WeakAvailability::Witnesses { witnesses, .. } = &mut pi.coordinates[0] else {
-            panic!()
-        };
-        witnesses[1].reporter = 0;
-        assert!(config.verify_availability(3, &x, &pi).is_err()); // Actual signer is duplicated.
-    }
-
-    #[test]
-    fn historical_sources_preserve_authenticated_original_base_and_bridge() {
-        let (config, mut store) = fixture();
-        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
-        let intermediate = store
-            .checkpoints(0)
-            .into_iter()
-            .max_by_key(|c| c.height)
+        let frontier = (0..4).map(|k| source.checkpoints(k)[2].clone()).collect();
+        let b = certified(&cfg, 1, 2, frontier);
+        let pool: Vec<_> = (0..4)
+            .map(|i| {
+                // Two equal tips for chains 2 and 3 arrive only with the fourth OBS.
+                let coordinates = (0..4)
+                    .map(|k| {
+                        if k < 2 || i == 0 || i == 3 {
+                            b.frontier[k].clone()
+                        } else {
+                            source.checkpoints(k as Id)[1].clone()
+                        }
+                    })
+                    .collect();
+                wire::sign(
+                    &fixture_key(i),
+                    i,
+                    Observation {
+                        context: cfg.committee.context.clone(),
+                        round: 2,
+                        coordinates,
+                    },
+                )
+            })
+            .collect();
+        assert!(cfg
+            .try_construct(&b, &pool[..3], &leader, None)
+            .unwrap()
+            .is_none());
+        let (x, p, _) = cfg
+            .try_construct(&b, &pool, &leader, None)
+            .unwrap()
             .unwrap();
-        store.produce(&fixture_key(0), 0, vec![2]).unwrap();
-        let old_pool = observations(&config, &base(&config, 1), &mut store);
-        let (old_x, old_pi) = decoded(&config, &base(&config, 1), &old_pool, &store);
-        let mut frontier = old_x.frontier.clone();
-        frontier[0] = intermediate;
-        let binding = certified(&config, 1, 3, frontier);
-        let pool = observations(&config, &binding, &mut store);
-        let (x, mut pi) = decoded(&config, &binding, &pool, &store);
-        use_historical_coordinate(&mut pi, 0, &old_x, &old_pi);
-        let WeakAvailability::Witnesses {
-            base_to_target,
-            witnesses,
-        } = &mut pi.coordinates[0]
-        else {
-            panic!()
-        };
-        *base_to_target = store.proof(&x.frontier[0], &x.targets[0]).unwrap();
-        for witness in witnesses {
-            witness.base_bridge = store.proof(&old_x.frontier[0], &x.frontier[0]).unwrap();
-        }
-        config.verify_availability(3, &x, &pi).unwrap();
-        // Authenticated old metadata is not relabelled to the new frontier.
-        let mut changed = pi.clone();
-        changed.sources[0].1.frontier = x.frontier.clone();
-        assert!(config.verify_availability(3, &x, &changed).is_err());
-        let WeakAvailability::Witnesses { witnesses, .. } = &mut pi.coordinates[0] else {
-            panic!()
-        };
-        witnesses[0].base_bridge = PrefixProof::Empty;
-        assert!(config.verify_availability(3, &x, &pi).is_err());
+        assert_eq!(cfg.decode_descriptor(&x).unwrap().targets, b.frontier);
+        assert!(cfg.q(2, &x, &p));
+        assert_ne!(genesis.frontier, b.frontier);
     }
 
     #[test]
-    fn byzantine_producer_forks_are_independently_valid_at_equal_heights() {
-        let (config, mut branch_a) = fixture();
-        let mut branch_b = branch_a.try_clone_memory().unwrap();
-        let mut empty = branch_a.try_clone_memory().unwrap();
-        branch_a
-            .produce(&fixture_key(0), 0, b"fork A".to_vec())
-            .unwrap();
-        branch_b
-            .produce(&fixture_key(0), 0, b"fork B".to_vec())
-            .unwrap();
-        let a = base(&config, 1);
-        let b = base(&config, 2);
-        let pool_a = vec![
-            config
-                .observe(&a, &mut branch_a, &fixture_key(0), 0)
-                .unwrap(),
-            config
-                .observe(&a, &mut branch_a, &fixture_key(1), 1)
-                .unwrap(),
-            config.observe(&a, &mut empty, &fixture_key(2), 2).unwrap(),
-        ];
-        let pool_b = vec![
-            config
-                .observe(&b, &mut branch_b, &fixture_key(0), 0)
-                .unwrap(),
-            config.observe(&b, &mut empty, &fixture_key(1), 1).unwrap(),
-            config
-                .observe(&b, &mut branch_b, &fixture_key(2), 2)
-                .unwrap(),
-        ];
-        let (xa, pa) = config.build_all_current(&a, &pool_a, &branch_a).unwrap();
-        let (xb, pb) = config.build_all_current(&b, &pool_b, &branch_b).unwrap();
-        assert!(config.q(1, &xa, &pa));
-        assert!(config.q(2, &xb, &pb));
-        let xa: Descriptor = wire::decode(&xa).unwrap();
-        let xb: Descriptor = wire::decode(&xb).unwrap();
-        assert_eq!(xa.targets[0].height, xb.targets[0].height);
-        assert_ne!(xa.targets[0], xb.targets[0]);
-        assert!(branch_a.proof(&xa.targets[0], &xb.targets[0]).is_err());
-
-        // The authenticated base can be missing locally while a fork at its height is held.
-        let binding = certified(&config, 1, 3, xa.targets);
-        let pool = observations(&config, &binding, &mut branch_b);
-        for observation in &pool {
-            let observed = &observation.body.coordinates[0];
-            assert_eq!(observed.checkpoint, binding.frontier[0]);
-            assert_eq!(observed.proof, PrefixProof::Empty);
+    fn genesis_needs_no_inline_proofs_and_q_rejects_malformed_inputs() {
+        let (cfg, mut store) = fixture();
+        let b = base(&cfg, 1);
+        let mut pool = observations(&cfg, &b, &mut store);
+        for o in &mut pool {
+            let mut body = o.body.clone();
+            // A canonical height-1 checkpoint is sufficient for an idle genesis
+            // witness. No corresponding subtree or opening is held by the leader.
+            body.coordinates[0].height = 1;
+            body.coordinates[0].partial = [42; 32];
+            *o = wire::sign(&fixture_key(o.signer), o.signer, body);
         }
-        let (x, pi) = decoded(&config, &binding, &pool, &branch_b);
-        assert_eq!(x.targets, binding.frontier);
-        config.verify_availability(3, &x, &pi).unwrap();
+        let (x, p) = decoded(&cfg, &b, &pool, &store);
+        assert_eq!(x.targets, b.frontier);
+        assert!(p.coordinates[0]
+            .as_ref()
+            .unwrap()
+            .witnesses
+            .iter()
+            .all(|w| w.proof == PrefixProof::Empty));
+        assert!(cfg.verify_availability(2, &x, &p).is_err());
+        let mut bad = p.clone();
+        bad.coordinates[0].as_mut().unwrap().witnesses[0].signer = 99;
+        assert!(cfg.verify_availability(1, &x, &bad).is_err());
+        let mut y = x.clone();
+        y.freezes.pop();
+        assert!(cfg.verify_availability(1, &y, &p).is_err());
+        let mut pbytes = wire::encode(&p).unwrap();
+        pbytes.push(0);
+        assert!(!cfg.q(1, &wire::encode(&x).unwrap(), &pbytes));
+        assert!(!cfg.q(1, &[255; 2], &[]));
+        assert!(!cfg.q(1, &vec![0; wire::MAX_WIRE_BYTES], &[]));
+        let mut bad = p.pool[0].clone();
+        bad.signature = vec![0; cfg.observation_budget()];
+        assert!(cfg.verify_observation(1, &bad).is_err());
     }
 
     #[test]
-    fn compatible_component_budgets_reserve_the_complete_current_aggregate() {
+    fn complete_profiles_reserve_all_n_observations_and_max_height_proofs() {
         use crate::mmr::{BasicProof, Peak};
         let basic = BasicProof::Extension {
             peaks: vec![
@@ -1853,7 +1152,7 @@ mod tests {
             ],
             suffix: vec![[0; 32]; 128],
         };
-        let maximum = PrefixProof::Crossing {
+        let proof = PrefixProof::Crossing {
             completion: basic.clone(),
             completed_root: [0; 32],
             top_peaks: vec![
@@ -1866,8 +1165,8 @@ mod tests {
             remaining: basic,
         };
         assert_eq!(
-            wire::encode(&maximum).unwrap().len(),
-            MAX_PREFIX_PROOF_BYTES
+            wire::encoded_size(&proof).unwrap(),
+            MAX_PREFIX_PROOF_BYTES as u64
         );
         for (n, profile) in [
             (4, wire::ResourceProfile::Legacy1MibV1),
@@ -1877,166 +1176,30 @@ mod tests {
         ] {
             let committee = Committee::with_profile(
                 [71; 32],
-                (0..n).map(|id| fixture_key(id).public).collect(),
+                (0..n).map(|i| fixture_key(i).public).collect(),
                 profile,
             )
             .unwrap();
             let config = AvailabilityConfig::new(committee, 4).unwrap();
-            let f = (n as usize - 1) / 3;
-            let quorum = n as usize - f;
-            let binding = base(&config, 1);
-            let maximum_observation = Signed {
-                signer: 0,
-                body: Observation {
-                    context: config.committee.context.clone(),
-                    opportunity: 1,
-                    base: 0,
-                    frontier_hash: [0; 32],
-                    coordinates: binding
-                        .frontier
-                        .iter()
-                        .cloned()
-                        .map(|checkpoint| Observed {
-                            checkpoint,
-                            proof: maximum.clone(),
-                        })
-                        .collect(),
-                },
-                signature: vec![0; 64],
-            };
-            assert!(
-                wire::encode(&maximum_observation).unwrap().len() <= config.observation_budget()
-            );
-            let value = wire::encode(&Descriptor {
-                base: 0,
-                frontier: binding.frontier.clone(),
-                targets: binding.frontier,
-            })
-            .unwrap();
-            let wa = WeakAvailability::Witnesses {
-                base_to_target: maximum.clone(),
-                witnesses: (0..=f)
-                    .map(|i| Witness {
-                        reporter: i as Id,
-                        source: SourceRef::Current(i as u32),
-                        base_bridge: PrefixProof::Empty,
-                        target_to_source: maximum.clone(),
-                    })
-                    .collect(),
-            };
-            let fixed = value.len()
-                + 32
-                + config.base_certificate_budget
-                + n as usize * wire::encode(&wa).unwrap().len();
-            assert!(
-                fixed + quorum * config.observation_budget() <= config.committee.input_budget()
-            );
-            assert!(
-                fixed + quorum * (config.observation_budget() + 1)
-                    > config.committee.input_budget()
-            );
-            // Serialize the entire conservative u64-height aggregate, including
-            // the authenticated-base reserve. These synthetic roots test size
-            // closure; cryptographically valid inputs are tested separately.
-            let aggregate = AvailabilityProof {
-                authentication: vec![0; config.base_certificate_budget],
-                pool: vec![maximum_observation; quorum],
-                coordinates: vec![wa; n as usize],
-                sources: vec![],
-            };
-            let proof = config.committee.encode(&aggregate).unwrap();
+            let mut store = BatchStore::new(config.committee.clone(), 4).unwrap();
+            let b = base(&config, 1);
+            let pool = (0..n)
+                .map(|i| config.observe(1, i, &fixture_key(i), &mut store).unwrap())
+                .collect::<Vec<_>>();
+            let (x, mut pi) = decoded(&config, &b, &pool, &store);
+            pi.authentication = vec![0; config.base_certificate_budget];
+            for w in pi.coordinates.iter_mut().flatten() {
+                w.base_to_target = proof.clone();
+                for witness in &mut w.witnesses {
+                    witness.proof = proof.clone();
+                }
+            }
+            let value_bytes = config.committee.encoded_size(&x).unwrap() as usize;
+            let proof_bytes = config.committee.encoded_size(&pi).unwrap() as usize;
             config
                 .committee
-                .validate_input_size(&value, &proof)
+                .validate_input_lengths(value_bytes, proof_bytes)
                 .unwrap();
-            if n == 31 {
-                assert!(proof.len() > wire::MAX_WIRE_BYTES);
-            }
         }
-        for n in [10, 13] {
-            let committee =
-                Committee::new([71; 32], (0..n).map(|id| fixture_key(id).public).collect())
-                    .unwrap();
-            assert!(AvailabilityConfig::new(committee, 4).is_err());
-        }
-    }
-
-    #[test]
-    fn complete_profiles_accept_authenticated_all_current_and_empty_inputs() {
-        for (n, profile) in [(31, wire::ResourceProfile::Complete32MibN31V1), (50, wire::ResourceProfile::Complete64MibN50V1)] {
-        let quorum = n - (n - 1) / 3;
-        let committee = Committee::with_profile(
-            [72; 32],
-            (0..n).map(|id| fixture_key(id).public).collect(),
-            profile,
-        )
-        .unwrap();
-        let config = AvailabilityConfig::new(committee.clone(), 4).unwrap();
-        let mut store = BatchStore::new(committee, 4).unwrap();
-        let binding = base(&config, 1);
-        let empty_pool: Vec<_> = (0..quorum)
-            .map(|id| {
-                config
-                    .observe(&binding, &mut store, &fixture_key(id), id)
-                    .unwrap()
-            })
-            .collect();
-        let (empty_value, empty_proof) = config
-            .build_all_current(&binding, &empty_pool, &store)
-            .unwrap();
-        assert!(config.q(1, &empty_value, &empty_proof));
-        assert_eq!(
-            config.decode_descriptor(&empty_value).unwrap().targets,
-            binding.frontier
-        );
-        for id in 0..n {
-            store.produce(&fixture_key(id), id, vec![id as u8]).unwrap();
-        }
-        let pool: Vec<_> = (0..quorum)
-            .map(|id| {
-                config
-                    .observe(&binding, &mut store, &fixture_key(id), id)
-                    .unwrap()
-            })
-            .collect();
-        let (value, proof) = config.build_all_current(&binding, &pool, &store).unwrap();
-        assert!(config.q(1, &value, &proof));
-        assert!(config
-            .decode_descriptor(&value)
-            .unwrap()
-            .targets
-            .iter()
-            .all(|point| point.height == 1));
-        assert!(!config.q(1, &value, &proof[..proof.len() - 1]));
-        let mut malformed: AvailabilityProof = config.committee.decode(&proof).unwrap();
-        malformed.pool[0].signature[0] ^= 1;
-        assert!(!config.q(1, &value, &config.committee.encode(&malformed).unwrap()));
-        }
-    }
-
-    #[test]
-    fn malformed_oversized_and_noncanonical_inputs_fail_without_fetches() {
-        let (config, mut store) = fixture();
-        assert!(!config.q(1, &[255; 10], &[255; 10]));
-        assert!(!config.q(1, &vec![0; wire::MAX_WIRE_BYTES], &[]));
-        let binding = base(&config, 1);
-        let mut observation = config
-            .observe(&binding, &mut store, &fixture_key(0), 0)
-            .unwrap();
-        observation.signature = vec![0; config.observation_budget()];
-        assert!(config
-            .verify_observation(&binding, &observation)
-            .unwrap_err()
-            .contains("component budget"));
-        let pool = observations(&config, &binding, &mut store);
-        let (x, mut pi) = decoded(&config, &binding, &pool, &store);
-        let WeakAvailability::Witnesses { witnesses, .. } = &mut pi.coordinates[0] else {
-            panic!()
-        };
-        witnesses[0].source = SourceRef::Current(99);
-        assert!(config.verify_availability(1, &x, &pi).is_err());
-        let mut binding = binding;
-        binding.opportunity = 0;
-        assert!(config.verify_named_base(&binding).is_err());
     }
 }

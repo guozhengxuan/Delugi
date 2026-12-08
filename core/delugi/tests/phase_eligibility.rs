@@ -1,10 +1,8 @@
 //! Offline diagnostic of the real signed core. Virtual message times exclude
 //! CPU, queues, disk, TCP and serialization delay; serialization/checks still run.
 //! No production guards, quorums, or constructor behavior are changed.
-use delugi_core::availability::{
-    AvailabilityConfig, AvailabilityProof, Descriptor, NamedBase, Observation,
-};
-use delugi_core::composed::{self, Effect, Node, ReportSchedule};
+use delugi_core::availability::{AvailabilityConfig, AvailabilityProof, Descriptor, Observation};
+use delugi_core::composed::{self, Effect, Node};
 use delugi_core::end_to_end::transactions;
 use delugi_core::mmr::Checkpoint;
 use delugi_core::replica::{Effect as OrderingEffect, OrderingSchedule};
@@ -41,7 +39,7 @@ struct Batch {
 struct Input {
     round: u64,
     leader: Id,
-    report_at: u64,
+    entry_at: u64,
     fixed_at: u64,
     value: Vec<u8>,
     proof: Vec<u8>,
@@ -65,10 +63,8 @@ struct Harness {
     serial: u64,
     queue: BTreeMap<(u64, u64), Event>,
     batches: Vec<Batch>,
-    reports: BTreeMap<u64, (u64, NamedBase)>,
-    delivered_obs: BTreeMap<u64, BTreeMap<Id, Signed<Observation>>>,
-    remote_pool_arrivals: BTreeMap<u64, Vec<(Id, u64)>>,
     audit_eligibility: bool,
+    arrivals: BTreeMap<(u64, Id), u64>,
     inputs: BTreeMap<u64, Input>,
     proposals: Vec<Proposal>,
     received_proposal: BTreeMap<(Id, u64), u64>,
@@ -100,9 +96,7 @@ impl Harness {
                 n.ordering
                     .configure_ordering(OrderingSchedule::Canonical)
                     .unwrap();
-                n.configure_report_schedule(ReportSchedule::Pipeline)
-                    .unwrap();
-                n.set_opportunity_limit(rounds).unwrap();
+                n.set_construction_round_limit(rounds).unwrap();
                 n
             })
             .collect();
@@ -115,10 +109,8 @@ impl Harness {
             serial: 0,
             queue: BTreeMap::new(),
             batches: vec![],
-            reports: BTreeMap::new(),
-            delivered_obs: BTreeMap::new(),
-            remote_pool_arrivals: BTreeMap::new(),
             audit_eligibility: true,
+            arrivals: BTreeMap::new(),
             inputs: BTreeMap::new(),
             proposals: vec![],
             received_proposal: BTreeMap::new(),
@@ -132,12 +124,6 @@ impl Harness {
     }
     fn send(&mut self, from: Id, to: Option<Id>, packet: Packet) {
         match &packet {
-            Packet::Availability(composed::Message::Report { base, .. }) => {
-                assert!(self
-                    .reports
-                    .insert(base.opportunity, (self.now, base.clone()))
-                    .is_none());
-            }
             Packet::Ordering(Message::Propose(p)) => {
                 let r = p.header.body.round;
                 self.committee
@@ -146,14 +132,14 @@ impl Harness {
                 let input = &self.inputs[&r];
                 assert_eq!(
                     p.value, input.value,
-                    "observer reconstructed a different construction snapshot"
+                    "proposal changed the prepared descriptor"
                 );
                 assert_eq!(
                     p.witness, input.proof,
-                    "observer reconstructed a different frozen pool"
+                    "proposal changed the prepared availability proof"
                 );
                 let proof: AvailabilityProof = self.committee.decode(&p.witness).unwrap();
-                assert_eq!(proof.pool.len(), 3);
+                assert!((3..=N as usize).contains(&proof.pool.len()));
                 assert!(self.proposals.iter().all(|prior| prior.round != r));
                 self.proposals.push(Proposal {
                     round: r,
@@ -175,18 +161,10 @@ impl Harness {
         }
     }
     fn observe_state(&mut self, id: Id) {
-        // This is invoked immediately after the real handler, before another
-        // network/workload event. Reconstruct the exact immutable first pool
-        // and run the public pure constructor against that handler's store.
-        for (&r, obs) in &self.nodes[id as usize].observations {
+        // Read the signed input from the same handler that fixed it. Later
+        // observations and streamed batches cannot change that round's value.
+        for &r in self.nodes[id as usize].observations.keys() {
             self.snapshot_at.entry((id, r)).or_insert(self.now);
-            if leader(r) == id {
-                self.delivered_obs
-                    .entry(r)
-                    .or_default()
-                    .entry(id)
-                    .or_insert_with(|| obs.clone());
-            }
         }
         let ready = self.nodes[id as usize]
             .input_ready
@@ -196,12 +174,14 @@ impl Harness {
             .collect::<Vec<_>>();
         for (r, at) in ready {
             assert_eq!(leader(r), id);
-            let (report_at, base) = &self.reports[&r];
-            let pool = self.delivered_obs[&r].values().cloned().collect::<Vec<_>>();
-            assert_eq!(pool.len(), 3, "must capture input before a fourth OBS");
-            let store = &self.nodes[id as usize].store;
-            let (value, proof) = self.availability.construct(base, store, &pool).unwrap();
+            let node = &self.nodes[id as usize];
+            let (value, proof) = node.ordering.prepared_input(r).unwrap();
+            let (value, proof) = (value.to_vec(), proof.to_vec());
             let descriptor: Descriptor = self.committee.decode(&value).unwrap();
+            let pi: AvailabilityProof = self.committee.decode(&proof).unwrap();
+            let pool = pi.pool;
+            assert!((3..=N as usize).contains(&pool.len()));
+            let store = &node.store;
             let mut eligibility = BTreeMap::new();
             let batches = if self.audit_eligibility {
                 &self.batches[..]
@@ -212,17 +192,19 @@ impl Harness {
                 let k = batch.origin as usize;
                 let support = pool
                     .iter()
-                    .filter(|o| o.body.coordinates[k].checkpoint.height >= batch.height)
+                    .filter(|o| o.body.coordinates[k].height >= batch.height)
                     .count();
-                let covered_base = base.frontier[k].height >= batch.height;
+                let covered_base = descriptor.frontier[k].height >= batch.height;
                 let usable = pool
                     .iter()
                     .filter(|o| {
-                        let cp = &o.body.coordinates[k].checkpoint;
+                        let cp = &o.body.coordinates[k];
                         cp.height >= batch.height
-                            && store.holds(&base.frontier[k], cp)
+                            && store.holds(&descriptor.frontier[k], cp)
                             && (covered_base
-                                || (store.proof(&base.frontier[k], &batch.checkpoint).is_ok()
+                                || (store
+                                    .proof(&descriptor.frontier[k], &batch.checkpoint)
+                                    .is_ok()
                                     && store.proof(&batch.checkpoint, cp).is_ok()))
                     })
                     .count();
@@ -232,8 +214,10 @@ impl Harness {
                     "eligible exact honest prefix omitted"
                 );
                 let local_ready = covered_base
-                    || (store.holds(&base.frontier[k], &batch.checkpoint)
-                        && store.proof(&base.frontier[k], &batch.checkpoint).is_ok());
+                    || (store.holds(&descriptor.frontier[k], &batch.checkpoint)
+                        && store
+                            .proof(&descriptor.frontier[k], &batch.checkpoint)
+                            .is_ok());
                 eligibility.insert(
                     (batch.origin, batch.height),
                     (support, usable, included, local_ready),
@@ -244,7 +228,7 @@ impl Harness {
                 Input {
                     round: r,
                     leader: id,
-                    report_at: *report_at,
+                    entry_at: self.snapshot_at[&(id, r)],
                     fixed_at: at,
                     value,
                     proof,
@@ -261,29 +245,10 @@ impl Harness {
         }
     }
     fn emit(&mut self, id: Id, effects: Vec<Effect>) {
-        // REPORT can be opened inside this handler; retain binding before
-        // reconstructing any inputs generated in the same handler.
-        for effect in &effects {
-            if let Effect::Send {
-                message: composed::Message::Report { base, .. },
-                ..
-            } = effect
-            {
-                self.reports
-                    .entry(base.opportunity)
-                    .or_insert((self.now, base.clone()));
-            }
-        }
         self.observe_state(id);
         for e in effects {
             match e {
                 Effect::Send { to, message } => {
-                    if matches!(&message, composed::Message::Report { .. }) {
-                        // Binding was captured above; send() performs once-only assertion.
-                        if let composed::Message::Report { base, .. } = &message {
-                            self.reports.remove(&base.opportunity);
-                        }
-                    }
                     self.send(id, to, Packet::Availability(message));
                 }
                 Effect::Ordering(OrderingEffect::Send { to, message }) => {
@@ -349,36 +314,16 @@ impl Harness {
                         result
                     }
                     Packet::Availability(message) => {
+                        if let composed::Message::Observation(o) = &message {
+                            assert_eq!(id, leader(o.body.round));
+                            self.arrivals.entry((o.body.round, o.signer)).or_insert(at);
+                        }
                         let encoded = self.committee.encode(&message).unwrap();
-                        let obs = if let composed::Message::Observation(o) = &message {
-                            Some(o.clone())
-                        } else {
-                            None
-                        };
-                        let result = self.nodes[id as usize].receive(
+                        self.nodes[id as usize].receive(
                             at,
                             from,
                             self.committee.decode(&encoded).unwrap(),
-                        );
-                        if result.is_ok() {
-                            if let Some(o) = obs {
-                                let r = o.body.opportunity;
-                                if !self.inputs.contains_key(&r) {
-                                    let arrivals = self.remote_pool_arrivals.entry(r).or_default();
-                                    if !arrivals.iter().any(|(signer, _)| *signer == o.signer) {
-                                        assert_eq!(id, leader(r));
-                                        assert_ne!(o.signer, id);
-                                        arrivals.push((o.signer, at));
-                                    }
-                                    self.delivered_obs
-                                        .entry(r)
-                                        .or_default()
-                                        .entry(o.signer)
-                                        .or_insert(o);
-                                }
-                            }
-                        }
-                        result
+                        )
                     }
                 },
             }
@@ -474,7 +419,7 @@ impl Harness {
             rows.iter().map(|r| r[key].as_f64().unwrap()).sum::<f64>() / rows.len() as f64
         };
         let per_origin=(0..N).map(|id|{let rs=rows.iter().filter(|r|r["origin"]==id).collect::<Vec<_>>();json!({"origin":id,"n":rs.len(),"broadcast_to_first_proposal_ms":rs.iter().map(|r|r["broadcast_to_first_proposal_ms"].as_f64().unwrap()).sum::<f64>()/rs.len() as f64,"broadcast_to_execution_acceptance_ms":rs.iter().map(|r|r["broadcast_to_execution_acceptance_ms"].as_f64().unwrap()).sum::<f64>()/rs.len() as f64})}).collect::<Vec<_>>();
-        let opportunities=self.inputs.values().map(|i|json!({"round":i.round,"leader":i.leader,"report_us":i.report_at,"fixed_us":i.fixed_at,"base":i.descriptor.base,"frontier":i.descriptor.frontier.iter().map(|p|p.height).collect::<Vec<_>>(),"targets":i.descriptor.targets.iter().map(|p|p.height).collect::<Vec<_>>(),"pool":i.pool.iter().map(|o|json!({"signer":o.signer,"snapshot_us":self.snapshot_at[&(o.signer,i.round)],"heights":o.body.coordinates.iter().map(|c|c.checkpoint.height).collect::<Vec<_>>()})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+        let rounds=self.inputs.values().map(|i|json!({"round":i.round,"leader":i.leader,"leader_entry_us":i.entry_at,"fixed_us":i.fixed_at,"base":i.descriptor.base,"frontier":i.descriptor.frontier.iter().map(|p|p.height).collect::<Vec<_>>(),"targets":i.descriptor.targets.iter().map(|p|p.height).collect::<Vec<_>>(),"pool":i.pool.iter().map(|o|json!({"signer":o.signer,"snapshot_us":self.snapshot_at[&(o.signer,i.round)],"heights":o.body.coordinates.iter().map(|c|c.height).collect::<Vec<_>>()})).collect::<Vec<_>>() })).collect::<Vec<_>>();
         json!({"label":label,"n":rows.len(),"links_us":self.links,"means_ms":{
             "broadcast_to_first_proposal":avg("broadcast_to_first_proposal_ms"),
             "selection_counterfactual_broadcast_to_proposal":avg("selection_counterfactual_broadcast_to_proposal_ms"),
@@ -482,7 +427,7 @@ impl Harness {
             "selection_counterfactual_proposal_gain":avg("selection_counterfactual_proposal_gain_ms"),
             "broadcast_to_first_acceptance":avg("broadcast_to_first_acceptance_ms"),
             "broadcast_to_execution_acceptance":avg("broadcast_to_execution_acceptance_ms"),
-            "broadcast_to_output":avg("broadcast_to_output_ms")},"by_origin":per_origin,"batches":rows,"opportunities":opportunities})
+            "broadcast_to_output":avg("broadcast_to_output_ms")},"by_origin":per_origin,"batches":rows,"rounds":rounds})
     }
 }
 
@@ -517,10 +462,11 @@ fn phase_and_wan_eligibility_diagnostic() {
     let uniform_mean = uniform_result["means_ms"]["broadcast_to_first_proposal"]
         .as_f64()
         .unwrap();
-    assert!(
-        (uniform_mean - 25.).abs() < 1e-8,
-        "actual signed core differs from conditional phase prediction: {uniform_mean}"
-    );
+    // With aligned snapshots every D, the first signed quorum that can include
+    // a broadcast uses the next entry after its D-long propagation; the
+    // signed observations then travel one more link to the leader.
+    let expected_mean_ms = 2.5 * D as f64 / 1000.0;
+    assert!((uniform_mean - expected_mean_ms).abs() < 1e-8);
     let wan: Links = [
         [0, 80_000, 87_500, 32_200],
         [80_000, 0, 6_750, 97_000],
@@ -556,7 +502,7 @@ fn phase_and_wan_eligibility_diagnostic() {
         result["configuration"] = json!({"empty_startup_us":2_000_000,"load_duration_us":10_000_000,"load_offset_us":offset_us,"aggregate_tx_per_second":100,"per_origin_interval_us":40_000,"origin_stagger_us":[0,10_000,20_000,30_000],"chunk_capacity":64,"transactions_per_batch":1,"useful_bytes_per_transaction":1,"link_scale":[link_numerator,link_denominator],"physical_region_per_replica":permutation});
         outputs.push(result);
     }
-    let report = json!({"schema":1,"kind":"signed-core-phase-eligibility-v1","scope":"Real unchanged Delugi Node; deterministic virtual time, signed serialized messages, all proposal Q checks; excludes CPU/disk/network transport queueing. WAN links use half mean directional median RTT, assuming symmetry, not measured protocol one-way delay. A region-cycle permutation, arrival phase and link scaling probe sensitivity. Selection counterfactual removes OBS requirement ONLY in read-only analysis at fixed actual proposal times and input construction snapshots; it is neither a valid altered Delugi execution nor Raptr performance.","checks":{"eligible_but_omitted":0,"reconstructed_inputs_match_actual_proposals":true,"pool_size":3,"wa_support":2},"runs":outputs});
+    let report = json!({"schema":2,"kind":"signed-core-phase-eligibility","scope":"Real unchanged Delugi Node; deterministic virtual time, signed serialized messages, all proposal Q checks; excludes CPU/disk/network transport queueing. WAN links use half mean directional median RTT, assuming symmetry, not measured protocol one-way delay. A region-cycle permutation, arrival phase and link scaling probe sensitivity. Selection counterfactual removes OBS requirement ONLY in read-only analysis at fixed actual proposal times and input construction snapshots; it is neither a valid altered Delugi execution nor Raptr performance.","checks":{"eligible_but_omitted":0,"prepared_inputs_match_actual_proposals":true,"min_pool":3,"max_pool":4,"wa_support":2},"runs":outputs});
     let path =
         std::env::var("DELUGI_PHASE_REPORT").expect("set DELUGI_PHASE_REPORT to output JSON path");
     std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();

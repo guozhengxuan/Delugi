@@ -15,7 +15,7 @@ REQUIRED_SOURCES = {"protocol/ordering.tex", "protocol/dissemination.tex"}
 
 def add_spec_arguments(parser):
     parser.add_argument("--spec-snapshot", type=Path, required=True,
-                        help="explicit reviewed spec manifest (for example provenance/spec-2026-10-19.json)")
+                        help="explicit reviewed spec manifest (for example provenance/spec-2026-12-08.json)")
     parser.add_argument("--paper-repository", type=Path,
                         help="source tree override, including an archived snapshot/paper directory")
 
@@ -65,7 +65,7 @@ def validate_spec(snapshot_path, paper_repository=None):
     return snapshot_path, raw, spec, repository, verified
 
 
-def archive_spec(snapshot_path, archive_root, paper_repository=None):
+def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_profile=None):
     """Verify before writing, then return JSON-ready identity and archived source hashes.
 
     archive_root is normally RUN/snapshot. Call verify_spec_unchanged on the returned
@@ -73,6 +73,8 @@ def archive_spec(snapshot_path, archive_root, paper_repository=None):
     or source files. The selected manifest is preserved verbatim, never rewritten.
     """
     path, raw, spec, repository, verified = validate_spec(snapshot_path, paper_repository)
+    if wire_profile is not None and spec.get("wire_profile") != wire_profile:
+        raise ValueError(f"Selected specification does not describe this binary ({wire_profile})")
     archive_root = Path(archive_root)
     manifest_relative = Path("provenance") / path.name
     destination = archive_root / manifest_relative
@@ -89,8 +91,16 @@ def archive_spec(snapshot_path, archive_root, paper_repository=None):
             "review_status": spec.get("review_status", "historical_snapshot"),
             "files": [{"path": relative, "bytes": len(data), "sha256": digest}
                       for relative, data, digest in verified],
-            "claims": spec.get("claims", {}),
+            "claims": spec.get("claims", {}), "wire_profile": spec.get("wire_profile"),
             "selection": "explicit; hashes verified before trial; no automatic latest or hash refresh"}
+
+
+CURRENT_WIRE_PROFILE = "delugi/reference/ordering/v4-timer-free-obs"
+
+
+def archive_current_spec(snapshot_path, archive_root, paper_repository=None):
+    """Bind a new Delugi trial to the wire protocol implemented by the current runner."""
+    return archive_spec(snapshot_path, archive_root, paper_repository, wire_profile=CURRENT_WIRE_PROFILE)
 
 
 def verify_spec_unchanged(record):
@@ -114,19 +124,11 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
             ("paced" if mode == "progress" else "full_round_barrier"),
             "bundling": "immediate_no_fill_timer" if bundling else "off",
             "transport": transport, "release_deadline_ms": options.get("progress_pacing_ms", options.get("round_barrier_ms")),
-            "report_schedule": options.get("report_schedule", "unrecorded"),
-            "report_schedule_scope": ("validated-predecessor pipeline: admitted leader prepares after own outcome prefix r-4 "
-                "and fully validated PROPOSE(r-3), or own completed prefix r-3, f+1 CLOSED(r-3), or exact HISTORY3(r-3); "
-                "startup r<=3; round 4 uses genesis prefix plus validated PROPOSE(1); two-delay preparation overlaps history; "
-                "fixed observations/inputs and ordering guards/timers are unchanged"
-                if options.get("report_schedule") == "pipeline" else
-                "composition scheduling variant: delay the one REPORT until exact HISTORY3 is ready; "
-                "ordering guards/timers and immutable Q are unchanged; this differs from the pinned paper's entry trigger"
-                if options.get("report_schedule") == "history_ready" else "historical admission trigger or unrecorded"),
+            "observation_trigger": "round_entry",
+            "observation_policy": "Unicast once per entered round. The leader selects its greatest earlier certified base after quorum and waits for n-f proven chains.",
             "required_ablation_cell": ("immediate" if mode == "canonical" else "paced") +
                 ("/bundle-on" if bundling else "/bundle-off") if mode != "barrier" else None,
-            "theorem_scope": ("canonical ordering with bounded pipeline composition; input readiness is measured from "
-                "its evidence trigger, not arbitrary admission; actual timing requires the stated model conditions")
-                if mode == "canonical" and options.get("report_schedule") == "pipeline" else
-                "canonical schedule; measured performance still requires stated model conditions" if mode == "canonical" else
+            "theorem_scope": ("Canonical ordering. Readiness is measured from correct-leader entry for r > r_GST; "
+                              "direct commit is measured from complete proposal broadcast for r > r_GST+3.")
+                if mode == "canonical" else
                 "implementation variant; conformance tests do not establish the canonical timing theorem"}

@@ -1,0 +1,85 @@
+{
+  "schema": 2,
+  "client_date": "2026-12-08",
+  "review_status": "reviewed",
+  "review": {
+    "basis": "December 8 author-confirmed manuscript and reconciliation of the standalone specifications."
+  },
+  "wire_profile": "delugi/reference/ordering/v4-timer-free-obs",
+  "paper_repository": "/Users/zhengxuanguo/gitrepo/delugi-paper",
+  "paper_head": "b5f3e5f623cf2ed1fb9b9954bdeae7ac36a86b82",
+  "source_identity": "SHA-256 of the working-tree source bytes, including the locked manuscript. The paper commit alone does not identify this snapshot.",
+  "files": [
+    {
+      "path": "protocol/dissemination.tex",
+      "bytes": 46021,
+      "sha256": "45c907d7b253ac41e3e7c853afe52632749ad979b6ba6ccb63f4b9beb50beaf1"
+    },
+    {
+      "path": "protocol/ordering.tex",
+      "bytes": 56910,
+      "sha256": "227ff36caf4625a5f1fd07eb4d14dd2c6ab3529bd1fba1468d818bd0ca17f257"
+    },
+    {
+      "path": "paper/sections/model.tex",
+      "bytes": 5829,
+      "sha256": "effff5b59d24e01a33d6a4997110c6e5e390bbf66c91105b42771c83a2b1a28a"
+    },
+    {
+      "path": "paper/sections/overview.tex",
+      "bytes": 4016,
+      "sha256": "94f9b66d5ea7e0492d5cb08f36849943840cb9f5605e1a0d75bc0add219a901d"
+    },
+    {
+      "path": "paper/sections/availability.tex",
+      "bytes": 8176,
+      "sha256": "2f5bbf2fae2c6a0c647d5a0f7e3f9356c2b44e92dc781d36f916fd7fbd94dd5e"
+    },
+    {
+      "path": "paper/sections/ordering.tex",
+      "bytes": 15440,
+      "sha256": "8b1d2be6e3e27ceec6b81eaa2c79ae7eb0ef416273db420360c2956f53ad743f"
+    },
+    {
+      "path": "paper/sections/analysis.tex",
+      "bytes": 13171,
+      "sha256": "fd926facc98eee8651281cd0bbd2809673807d774a6d886b5f0f5b85a4d4f963"
+    },
+    {
+      "path": "paper/figures/pipeline.tex",
+      "bytes": 2212,
+      "sha256": "554d6f6ac6f465cd26eaf8f5368b5ce0128efa7817b8651121efff536d64c5bb"
+    },
+    {
+      "path": "paper/appendices/prefix-proofs.tex",
+      "bytes": 6152,
+      "sha256": "2463a1b198484603e49615cfcb67dbcdec3934c72a34407682168d5065ca2009"
+    },
+    {
+      "path": "paper/appendices/full-proofs.tex",
+      "bytes": 14397,
+      "sha256": "faa305b9c943d0fca5b9fc47243cf5917d585edb3bb47d7f374853d80a9adb4e"
+    },
+    {
+      "path": "paper/appendices/composition-costs.tex",
+      "bytes": 2510,
+      "sha256": "1636c3f41009d0bba916020b5c4b94831da67811fe715f87601392e944d1d67a"
+    }
+  ],
+  "claims": {
+    "input_readiness": "From correct-leader entry at tau in r > r_GST, by tau + delta for synchronized entry or tau + 3 delta otherwise. In earlier rounds construction on the selected base is eventual.",
+    "direct_commit": "From complete prepared proposal broadcast in r > r_GST+3 under the stated premises, 3 delta for synchronized entry or at most 5 delta otherwise. Ordered descriptor delivery and batch output are separate endpoints.",
+    "observation_traffic": "O(kappa n^2) bits per round with one OBS per entered round per replica",
+    "metadata_witness_bound": "O(kappa n^2 log T_r) bits per complete availability proof",
+    "output_denominators": {
+      "M_out": "payload bits in distinct emitted canonical batches, at most one per producer and height",
+      "U_out": "unique useful correct application payload bits, deduplicated by authenticated request identity"
+    }
+  },
+  "scheduling": {
+    "canonical": "immediate originating PROG and entry-triggered OBS",
+    "base": "greatest known certified b < r selected at observation quorum; genesis only when no positive eligible base is known",
+    "timers": "round timer 7 Delta; catch-up timer 3 Delta; timer-free dissemination"
+  },
+  "artifact_manifest": "provenance/baselines.json"
+}

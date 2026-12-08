@@ -24,6 +24,26 @@ impl SigningDomain for BatchHeader {
     const DOMAIN: &'static str = "dissemination-batch";
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ForkProof {
+    pub first: Signed<BatchHeader>,
+    pub second: Signed<BatchHeader>,
+}
+
+impl ForkProof {
+    pub fn verify(&self, committee: &Committee) -> Result<Id, String> {
+        for header in [&self.first, &self.second] {
+            verify_header(committee, header)?;
+        }
+        let a = &self.first.body;
+        let b = &self.second.body;
+        if a.producer != b.producer || a.height != b.height || header_digest(a) == header_digest(b)
+        {
+            return Err("fork proof requires two distinct headers at one producer-height".into());
+        }
+        Ok(a.producer)
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub header: Signed<BatchHeader>,
     pub payload: Vec<u8>,
@@ -63,19 +83,23 @@ pub fn verify_record(committee: &Committee, record: &Record) -> Result<(), Strin
         return Err("batch payload exceeds configured limit".into());
     }
     encode(record)?;
-    let h = &record.header.body;
+    verify_header(committee, &record.header)?;
+    if payload_hash(&record.payload) != record.header.body.payload_hash {
+        return Err("batch payload hash mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_header(committee: &Committee, header: &Signed<BatchHeader>) -> Result<(), String> {
+    let h = &header.body;
     if h.context != committee.context
-        || h.producer != record.header.signer
+        || h.producer != header.signer
         || h.height == 0
         || h.height == u64::MAX
     {
         return Err("batch context, producer or height mismatch".into());
     }
-    committee.verify_signature(&record.header)?;
-    if payload_hash(&record.payload) != h.payload_hash {
-        return Err("batch payload hash mismatch".into());
-    }
-    Ok(())
+    committee.verify_signature(header)
 }
 #[derive(Clone, Debug)]
 struct Branch {
@@ -98,6 +122,9 @@ pub struct BatchStore {
     prefixes: BTreeMap<(Id, u64, Digest), BTreeMap<Digest, usize>>,
     checkpoint_branches: BTreeMap<Digest, BTreeMap<Digest, usize>>,
     checkpoints: BTreeMap<(Id, u64, Digest), Checkpoint>,
+    highest_contiguous: Vec<Checkpoint>,
+    first_headers: BTreeMap<(Id, u64), Digest>,
+    fork_proofs: BTreeMap<Id, ForkProof>,
     attached: BTreeSet<(Digest, Digest)>,
     #[cfg(test)]
     extension_attempts: usize,
@@ -111,6 +138,9 @@ impl BatchStore {
             chunk_capacity,
         };
         config.validate()?;
+        let highest_contiguous = (0..committee.keys.len() as Id)
+            .map(|producer| mmr::genesis(&config, producer))
+            .collect();
         let mut store = Self {
             committee,
             config,
@@ -121,6 +151,9 @@ impl BatchStore {
             prefixes: BTreeMap::new(),
             checkpoint_branches: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
+            highest_contiguous,
+            first_headers: BTreeMap::new(),
+            fork_proofs: BTreeMap::new(),
             attached: BTreeSet::new(),
             #[cfg(test)]
             extension_attempts: 0,
@@ -153,6 +186,9 @@ impl BatchStore {
             prefixes: self.prefixes.clone(),
             checkpoint_branches: self.checkpoint_branches.clone(),
             checkpoints: self.checkpoints.clone(),
+            highest_contiguous: self.highest_contiguous.clone(),
+            first_headers: self.first_headers.clone(),
+            fork_proofs: self.fork_proofs.clone(),
             attached: self.attached.clone(),
             #[cfg(test)]
             extension_attempts: self.extension_attempts,
@@ -250,6 +286,21 @@ impl BatchStore {
         // The optional physical writer completes before any record/index is
         // visible and before a held checkpoint or custody observation can move.
         self.records.put(key, record)?;
+        if !self.fork_proofs.contains_key(&h.producer) {
+            let first = *self
+                .first_headers
+                .entry((h.producer, h.height))
+                .or_insert(digest);
+            if first != digest {
+                self.fork_proofs.insert(
+                    h.producer,
+                    ForkProof {
+                        first: self.records[&(h.producer, first)].header.clone(),
+                        second: self.records[&key].header.clone(),
+                    },
+                );
+            }
+        }
         self.children
             .entry((h.producer, h.height, h.previous))
             .or_default()
@@ -281,6 +332,14 @@ impl BatchStore {
                 .ok_or("branch terminal digest missing")?
         };
         let checkpoint = mmr::checkpoint_digest(&cp);
+        if branch.anchor.height == 0 {
+            let highest = &mut self.highest_contiguous[cp.producer as usize];
+            if cp.height > highest.height
+                || (cp.height == highest.height && checkpoint < mmr::checkpoint_digest(highest))
+            {
+                *highest = cp.clone();
+            }
+        }
         self.prefixes
             .entry((cp.producer, height, digest))
             .or_default()
@@ -376,6 +435,46 @@ impl BatchStore {
             .map(|(_, cp)| cp.clone())
             .collect()
     }
+    pub fn observation_frontier(&self) -> &[Checkpoint] {
+        &self.highest_contiguous
+    }
+    pub fn fork_proof(&self, producer: Id) -> Option<&ForkProof> {
+        self.fork_proofs.get(&producer)
+    }
+    pub fn remember_fork(&mut self, proof: &ForkProof) -> Result<(), String> {
+        let producer = proof.verify(&self.committee)?;
+        self.fork_proofs
+            .entry(producer)
+            .or_insert_with(|| proof.clone());
+        Ok(())
+    }
+    /// Canonical checkpoints on this exact verified interval, excluding the base.
+    pub fn range_checkpoints(
+        &self,
+        base: &Checkpoint,
+        target: &Checkpoint,
+    ) -> Result<Vec<Checkpoint>, String> {
+        self.check_endpoint(base)?;
+        self.check_endpoint(target)?;
+        if base.producer != target.producer || base.height > target.height {
+            return Err("invalid checkpoint interval".into());
+        }
+        if base == target {
+            return Ok(Vec::new());
+        }
+        let branch = self
+            .matching_branch(base, target)
+            .ok_or("exact suffix not held")?;
+        (base.height + 1..=target.height)
+            .map(|h| {
+                branch
+                    .state
+                    .checkpoint_at(h)
+                    .cloned()
+                    .ok_or_else(|| "checkpoint missing on retained branch".into())
+            })
+            .collect()
+    }
     pub(crate) fn checkpoints_above(&self, producer: Id, height: u64) -> Vec<Checkpoint> {
         use std::ops::Bound::{Excluded, Included};
         self.checkpoints
@@ -417,7 +516,7 @@ impl BatchStore {
     pub fn proof(&self, a: &Checkpoint, b: &Checkpoint) -> Result<PrefixProof, String> {
         self.check_endpoint(a)?;
         self.check_endpoint(b)?;
-        if a == b {
+        if a == b || (a.height == 0 && a.producer == b.producer) {
             return Ok(PrefixProof::Empty);
         }
         self.matching_branch(a, b)
@@ -868,6 +967,19 @@ mod tests {
         let mut other = store();
         let b = other.produce(&fixture_key(0), 0, vec![2]).unwrap();
         s.receive(b.clone()).unwrap();
+        let proof = s.fork_proof(0).unwrap().clone();
+        assert_eq!(proof.verify(&s.committee).unwrap(), 0);
+        let expected = s
+            .checkpoints(0)
+            .into_iter()
+            .filter(|cp| cp.height == 1)
+            .min_by_key(mmr::checkpoint_digest)
+            .unwrap();
+        assert_eq!(s.observation_frontier()[0], expected);
+        let mut learned = store();
+        learned.remember_fork(&proof).unwrap();
+        assert_eq!(learned.fork_proof(0), Some(&proof));
+        assert_eq!(learned.record_count(), 0);
         assert_ne!(record_digest(&a), record_digest(&b));
         assert_eq!(s.checkpoints(0).iter().filter(|p| p.height == 1).count(), 2);
         let b2 = other.produce(&fixture_key(0), 0, vec![3]).unwrap();
@@ -880,6 +992,25 @@ mod tests {
             .find(|p| p.height == 1 && p != &at(&other, 1))
             .unwrap();
         assert!(!s.holds(&acp, &end));
+    }
+    #[test]
+    fn disconnected_signed_headers_prove_a_fork_before_either_prefix_arrives() {
+        let mut source = store();
+        source.produce(&fixture_key(0), 0, vec![1]).unwrap();
+        let mut alternate = source.try_clone_memory().unwrap();
+        let left = source.produce(&fixture_key(0), 0, vec![2]).unwrap();
+        let right = alternate.produce(&fixture_key(0), 0, vec![3]).unwrap();
+        let mut receiver = store();
+        receiver.receive(left).unwrap();
+        receiver.receive(right).unwrap();
+        assert_eq!(receiver.observation_frontier()[0].height, 0);
+        let proof = receiver.fork_proof(0).unwrap();
+        assert_eq!(proof.verify(&receiver.committee).unwrap(), 0);
+        let forged = ForkProof {
+            first: proof.first.clone(),
+            second: proof.first.clone(),
+        };
+        assert!(forged.verify(&receiver.committee).is_err());
     }
     #[test]
     fn metadata_boundary_allows_retrieval_without_prebase_payloads() {
@@ -1267,6 +1398,10 @@ mod tests {
                     let mut recovered = store();
                     recovered.accept_data(&data).unwrap();
                     assert!(recovered.holds(a, b));
+                } else if a.height == 0 {
+                    // The empty prefix is public even when the suffix is absent.
+                    assert_eq!(receiver.proof(a, b).unwrap(), PrefixProof::Empty);
+                    assert!(receiver.serve(a, b).is_err());
                 } else {
                     assert!(receiver.proof(a, b).is_err());
                 }

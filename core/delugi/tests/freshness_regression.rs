@@ -1,7 +1,7 @@
 //! Transaction freshness, input readiness, and recovery in the signed composed core.
 //! Virtual time tests causality and recovery cycles, not machine throughput.
 use delugi_core::availability::AvailabilityConfig;
-use delugi_core::composed::{self, Effect, Node, ReportSchedule};
+use delugi_core::composed::{self, Effect, Node};
 use delugi_core::end_to_end::transactions;
 use delugi_core::replica::{Effect as OrderingEffect, OrderingSchedule};
 use delugi_core::wire::{self, Committee, Digest, Id, Message};
@@ -35,14 +35,13 @@ struct Network {
     proposed: BTreeMap<u64, u64>,
     committed: BTreeMap<(Id, u64), u64>,
     entered: BTreeMap<(Id, u64), u64>,
-    reports: BTreeMap<u64, u64>,
     observations: BTreeMap<(Id, u64), usize>,
 }
 fn leader(round: u64, members: Id) -> Id {
     ((round - 1) % u64::from(members)) as Id
 }
 impl Network {
-    fn new(members: Id, silent: &[Id], rounds: u64, schedule: ReportSchedule) -> Self {
+    fn new(members: Id, silent: &[Id], rounds: u64) -> Self {
         let committee = Committee::new(
             [103; 32],
             (0..members)
@@ -65,8 +64,7 @@ impl Network {
                 node.ordering
                     .configure_ordering(OrderingSchedule::Canonical)
                     .unwrap();
-                node.configure_report_schedule(schedule).unwrap();
-                node.set_opportunity_limit(rounds).unwrap();
+                node.set_construction_round_limit(rounds).unwrap();
                 node
             })
             .collect();
@@ -82,7 +80,6 @@ impl Network {
             proposed: BTreeMap::new(),
             committed: BTreeMap::new(),
             entered: BTreeMap::new(),
-            reports: BTreeMap::new(),
             observations: BTreeMap::new(),
         }
     }
@@ -101,14 +98,10 @@ impl Network {
                     .unwrap();
                 assert!(self.proposed.insert(r, self.now).is_none());
             }
-            Packet::Availability(composed::Message::Report { base, .. }) => {
-                assert_eq!(from, leader(base.opportunity, members));
-                assert!(self.reports.insert(base.opportunity, self.now).is_none());
-            }
             Packet::Availability(composed::Message::Observation(observation)) => {
                 *self
                     .observations
-                    .entry((from, observation.body.opportunity))
+                    .entry((from, observation.body.round))
                     .or_default() += 1;
             }
             _ => {}
@@ -219,44 +212,37 @@ impl Network {
 }
 
 #[test]
-fn batches_arriving_during_silence_use_the_same_recovery_anchor() {
-    let mut net = Network::new(N, &[0], 12, ReportSchedule::Pipeline);
+fn later_batches_cross_a_silent_slot_without_changing_earlier_snapshots() {
+    let mut net = Network::new(N, &[0], 16);
     for id in 1..N {
         net.schedule(0, Event::Produce(id, 1));
         net.schedule(2 * DELTA, Event::Start(id));
-        // Both are far inside a timeout, with ample dissemination time before
-        // its third honest anchor may safely release the blocked prefix.
-        net.schedule(250, Event::Produce(id, 2));
-        net.schedule(1_000, Event::Produce(id, 3));
+        net.schedule(55, Event::Produce(id, 2));
+        net.schedule(105, Event::Produce(id, 3));
     }
     net.run(3_000);
     net.assert_agreement();
-    for (height, anchor) in [(2, 4), (3, 8)] {
-        eprintln!(
-            "recovery anchor {anchor}: REPORT={} ms, PROPOSE={} ms, example output={:?}",
-            net.reports[&anchor],
-            net.proposed[&anchor],
-            net.output(1, 1, height)
-        );
+    for id in 1..N {
         for producer in 1..N {
-            for id in 1..N {
+            assert_eq!(
+                net.nodes[id as usize].observations[&1].body.coordinates[producer as usize].height,
+                1
+            );
+            let mut prior = 0;
+            for height in 1..=3 {
                 let (round, output_at) = net.output(id, producer, height);
-                assert_eq!(round, anchor,
-                    "late batch ({producer},{height}) at replica {id} missed recovery anchor {anchor}; \
-                     REPORT times {:?}, PROPOSE times {:?}; actual output {output_at} ms",
-                    net.reports, net.proposed);
-                assert!(
-                    output_at <= net.committed[&(id, anchor)],
-                    "fresh recovery payload waited for an additional timeout cycle"
-                );
+                assert!(round >= prior);
+                assert!(output_at >= net.committed[&(id, round)]);
+                prior = round;
             }
         }
+        assert_eq!(net.nodes[id as usize].ordering.statuses()[&1], Status::Skip);
     }
 }
 
 #[test]
 fn healthy_pipeline_keeps_delta_cadence_with_post_start_arrivals() {
-    let mut net = Network::new(N, &[], 24, ReportSchedule::Pipeline);
+    let mut net = Network::new(N, &[], 24);
     for id in 0..N {
         net.schedule(0, Event::Start(id));
         // No preloaded payloads: repeated arrivals straddle observation cutoffs.
@@ -295,32 +281,24 @@ fn healthy_pipeline_keeps_delta_cadence_with_post_start_arrivals() {
 }
 
 #[test]
-fn admission_and_pipeline_measure_input_readiness_from_their_actual_report() {
-    let round = 4; // Its pipeline predecessor, round one, has a silent leader.
-    let leader = leader(round, N);
-    for schedule in [ReportSchedule::Admission, ReportSchedule::Pipeline] {
-        let mut net = Network::new(N, &[0], round, schedule);
-        for id in 1..N {
-            net.schedule(0, Event::Start(id));
-        }
-        net.schedule(0, Event::Produce(1, 1));
-        net.run(8 * BOUND);
-        net.assert_agreement();
-        let entry = net.entered[&(leader, round)];
-        let report = net.reports[&round];
-        let input = net.nodes[leader as usize].input_ready[&round];
-        assert_eq!(input - report, 2 * DELTA);
-        match schedule {
-            ReportSchedule::Admission => assert_eq!(report, entry),
-            ReportSchedule::Pipeline => assert!(report > entry + 2 * DELTA),
-            ReportSchedule::HistoryReady => unreachable!(),
-        }
-        for id in 1..N {
-            assert_eq!(net.nodes[id as usize].ordering.statuses()[&1], Status::Skip);
-            assert!(net.committed.contains_key(&(id, round)));
-            net.output(id, 1, 1);
-        }
-        eprintln!("{schedule:?} round {round}: entry={entry} REPORT={report} input={input}");
+fn entry_observations_prepare_the_successor_input_before_silent_history_closes() {
+    let round = 4;
+    let collector = leader(round, N);
+    let mut net = Network::new(N, &[0], round);
+    for id in 1..N {
+        net.schedule(0, Event::Start(id));
+    }
+    net.schedule(0, Event::Produce(1, 1));
+    net.run(10 * BOUND);
+    net.assert_agreement();
+    let entry = net.entered[&(collector, round)];
+    let ready = net.nodes[collector as usize].input_ready[&round];
+    assert_eq!(ready - entry, DELTA);
+    assert!(net.proposed[&round] > ready);
+    for id in 1..N {
+        assert_eq!(net.nodes[id as usize].ordering.statuses()[&1], Status::Skip);
+        assert!(net.committed.contains_key(&(id, round)));
+        net.output(id, 1, 1);
     }
 }
 
@@ -328,9 +306,9 @@ fn admission_and_pipeline_measure_input_readiness_from_their_actual_report() {
 fn pre_gst_messages_arrive_after_stabilization_and_close_empty_rounds() {
     const GST: u64 = 3 * BOUND;
     const RELEASE: u64 = GST + 2 * DELTA;
-    // Only opportunity 1 admits automatic inputs, and its leader is silent.
+    // Only round 1 admits automatic inputs, and its leader is silent.
     // The ordering core consequently receives no application input at any time.
-    let mut net = Network::new(N, &[0], 1, ReportSchedule::Admission);
+    let mut net = Network::new(N, &[0], 1);
     net.delivery_delay = |sent_at| {
         if sent_at < GST {
             RELEASE - sent_at
@@ -351,7 +329,6 @@ fn pre_gst_messages_arrive_after_stabilization_and_close_empty_rounds() {
     }
     net.run(RELEASE + 8 * BOUND);
     assert!(net.proposed.is_empty() && net.committed.is_empty());
-    let correct: Vec<_> = (1..N).collect();
     for id in 1..N {
         let node = &net.nodes[id as usize];
         assert!(node.input_ready.is_empty() && node.executed.is_empty());
@@ -360,7 +337,6 @@ fn pre_gst_messages_arrive_after_stabilization_and_close_empty_rounds() {
             let report = &node.ordering.own_reports()[&round];
             delugi_core::history::verify_report(&net.committee, report).unwrap();
             assert!(report.header.body.positives.is_empty());
-            assert_eq!(node.ordering.preparation_closed_signers(round + 3), correct);
         }
     }
 }
@@ -370,7 +346,7 @@ fn two_silent_validators_in_seven_replicas_resolve_with_three_honest_anchors() {
     // Silent rounds 1 and 4 split the five correct leaders into runs of two
     // and three. Rounds 5, 6, 7 must cover both gaps at the maximum fault count.
     let correct = [1, 2, 4, 5, 6];
-    let mut net = Network::new(7, &[0, 3], 7, ReportSchedule::Pipeline);
+    let mut net = Network::new(7, &[0, 3], 7);
     for id in correct {
         net.schedule(0, Event::Produce(id, 1));
         net.schedule(2 * DELTA, Event::Start(id));
@@ -408,123 +384,42 @@ fn two_silent_validators_in_seven_replicas_resolve_with_three_honest_anchors() {
 }
 
 #[test]
-fn speculative_preparation_requires_full_exact_predecessor_validation() {
-    use delugi_core::history::{self, History};
-    use delugi_core::replica::Replica;
-    use delugi_core::wire::{Header, Kind, Proposal, Statement};
-
-    let committee = Committee::new(
-        [104; 32],
-        (0..N).map(|id| wire::fixture_key(id).public).collect(),
-    )
-    .unwrap();
-    let proposal = |round, witness: &[u8]| {
-        let value = b"valid".to_vec();
-        let history = History::Empty;
-        let header = Header {
-            context: committee.context.clone(),
-            round,
-            value_hash: wire::hash(&value),
-            witness_hash: wire::hash(&witness.to_vec()),
-            history_hash: wire::hash(&history),
-            entries: history::project(round, &history),
-        };
-        Proposal {
-            header: wire::sign(
-                &wire::fixture_key(leader(round, N)),
-                leader(round, N),
-                header,
-            ),
-            value,
-            witness: witness.to_vec(),
-            history,
-        }
-    };
-    let statement = |signer, kind, round, digest| {
-        wire::sign(
+fn skipped_admissions_emit_one_observation_per_round_without_a_predecessor_proposal() {
+    use delugi_core::wire::{Kind, Statement};
+    let mut net = Network::new(N, &[], 4);
+    let replica = 3;
+    let base = net.nodes[replica as usize].start(0).unwrap();
+    net.effects(replica, base);
+    for (at, signer) in [(1, 0), (2, 1), (3, 1)] {
+        let progress = wire::sign(
             &wire::fixture_key(signer),
             signer,
             Statement {
-                context: committee.context.clone(),
-                kind,
-                round,
-                digest,
+                context: net.committee.context.clone(),
+                kind: Kind::Prog,
+                round: 3,
+                digest: None,
             },
-        )
-    };
-    for proposal_before_admission in [false, true] {
-        let mut replica = Replica::new(
-            committee.clone(),
-            3,
-            wire::fixture_key(3),
-            BOUND,
-            BTreeMap::new(),
-            |round, value, witness| round <= 3 && value == b"valid" && witness == b"proof",
         );
-        replica.start(0).unwrap();
-        let enter = |replica: &mut Replica, now| {
-            for signer in [0, 1] {
-                replica
-                    .receive(now, Message::Prog(statement(signer, Kind::Prog, 3, None)))
-                    .unwrap();
-            }
-            assert_eq!(replica.current_round(), 4);
-        };
-        if !proposal_before_admission {
-            enter(&mut replica, 1);
+        let effects = net.nodes[replica as usize]
+            .receive_ordering(at, Message::Prog(progress))
+            .unwrap();
+        net.effects(replica, effects);
+    }
+    let node = &net.nodes[replica as usize];
+    assert_eq!(node.ordering.current_round(), 4);
+    assert!(node.ordering.own_reports().is_empty());
+    assert!(node.input_ready.is_empty());
+    assert_eq!(
+        node.observations.keys().copied().collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    for round in 1..=4 {
+        net.availability
+            .verify_observation(round, &node.observations[&round])
+            .unwrap();
+        if replica != leader(round, N) {
+            assert_eq!(net.observations[&(replica, round)], 1);
         }
-        assert!(!replica.pipeline_preparation_ready(4));
-
-        let first = proposal(1, b"proof");
-        let digest = wire::proposal_digest(&first.header.body);
-        // Authentic signed metadata, votes and CERs do not establish Q.
-        replica
-            .receive(
-                2,
-                Message::Vote {
-                    vote: statement(0, Kind::Vote, 1, Some(digest)),
-                    header: Some(first.header.clone()),
-                    value: Some(first.value.clone()),
-                },
-            )
-            .unwrap();
-        replica
-            .receive(3, Message::Cer(statement(0, Kind::Cer, 1, Some(digest))))
-            .unwrap();
-        assert!(!replica.preparation_predecessor_validated(4));
-        assert!(!replica.pipeline_preparation_ready(4));
-        assert!(replica
-            .receive(4, Message::Propose(proposal(1, b"invalid proof")))
-            .is_err());
-        assert!(!replica.preparation_predecessor_validated(4));
-        assert!(!replica.pipeline_preparation_ready(4));
-        // A fully valid neighboring proposal cannot substitute for round k−3.
-        replica
-            .receive(5, Message::Propose(proposal(2, b"proof")))
-            .unwrap();
-        assert!(!replica.preparation_predecessor_validated(4));
-        assert!(!replica.pipeline_preparation_ready(4));
-
-        let effects = replica.receive(6, Message::Propose(first)).unwrap();
-        assert!(replica.preparation_predecessor_validated(4));
-        assert!(effects.iter().any(|e| matches!(
-            e,
-            OrderingEffect::Notice {
-                kind,
-                round: 4
-            } if kind == "pipeline_preparation_ready"
-        )));
-        if proposal_before_admission {
-            assert!(!replica.pipeline_preparation_ready(4));
-            enter(&mut replica, 7);
-        }
-        assert!(
-            replica.own_reports().is_empty(),
-            "test accidentally used completed-prefix fallback"
-        );
-        assert!(
-            replica.pipeline_preparation_ready(4),
-            "both validation/admission arrival orders must enable speculative preparation"
-        );
     }
 }

@@ -36,25 +36,22 @@ def fixture(silent=None):
     for i in live:
         snapshots[i]["observation_evidence"] = {
             str(r): {"signer": i, "signature": [i + 1] * 64,
-                     "body": {"opportunity": r, "base": 0}} for r in rounds}
+                     "body": {"round": r, "coordinates": targets}} for r in range(1, 5)}
     for i in live:
+        events[i] += [{"event": "observation_snapshot", "round": r} for r in range(1, 5)]
         for r in rounds:
             if i == (r - 1) % 4:
                 pool = [copy.deepcopy(snapshots[j]["observation_evidence"][str(r)]) for j in live[:3]]
-                witnesses = [{"reporter": pool[index]["signer"], "source": {"Current": index}}
+                witnesses = [{"signer": pool[index]["signer"], "proof": "Empty"}
                              for index in range(2)]
                 events[i] += [{"event": "input_ready", "round": r, "observed_unix_us": 1050},
-                              {"event": "report_broadcast", "round": r,
-                               "report": {"signer": i, "signature": [i + 1] * 64,
-                                          "body": {"opportunity": r, "base": 0}}},
                               {"event": "proposal", "round": r, "observed_unix_us": 1100,
-                               "descriptor": {"base": 0, "frontier": frontier, "targets": targets},
-                               "availability_proof": {"pool": pool, "sources": [],
-                                                      "coordinates": [{"Witnesses": {"witnesses": copy.deepcopy(witnesses)}}
+                               "descriptor": {"base": 0, "frontier": frontier, "targets": targets, "freezes": [False]*4},
+                               "availability_proof": {"pool": pool, "forks": [],
+                                                      "coordinates": [{"witnesses": copy.deepcopy(witnesses)}
                                                                       for _ in range(4)]}}]
             events[i] += [{"event": "ordered_descriptor", "round": r, "observed_unix_us": 1400, "_controller_received_monotonic_ns": 1450000},
-                          {"event": "materialized", "round": r, "observed_unix_us": 1500},
-                          {"event": "observation_snapshot", "round": r}]
+                          {"event": "materialized", "round": r, "observed_unix_us": 1500}]
         events[i] += [{"event": "transaction_materialized", "round": item["round"],
                        "transaction": item["transaction"], "observed_unix_us": 1500,
                        "_controller_received_monotonic_ns": 1600000} for item in executed]
@@ -100,7 +97,6 @@ class OutputValidation(unittest.TestCase):
         parser = argparse.ArgumentParser()
         runner.add_ordering_arguments(parser)
         defaults = parser.parse_args([])
-        self.assertEqual(defaults.report_schedule, "pipeline")
         self.assertTrue(defaults.ordering_batch)
         self.assertIsNone(defaults.ordering_mode)
         reference = parser.parse_args(["--ordering-mode", "canonical", "--no-ordering-batch"])
@@ -111,54 +107,52 @@ class OutputValidation(unittest.TestCase):
         snapshots, live, submitted, events = fixture()
         result = runner.verify_outputs(snapshots, live, 4, None, submitted, events)
         self.assertEqual(result["transactions_per_correct_replica"], 16)
-        self.assertEqual(result["composition"]["signed_reports"], 4)
+        self.assertEqual(result["composition"]["leader_polls"], 0)
         self.assertEqual(result["composition"]["signed_observations"], 16)
 
-    def test_silent_recovery_has_three_signed_reports_and_nine_observations(self):
+    def test_silent_leader_receives_observations_but_contributes_no_proposal(self):
         snapshots, live, submitted, events = fixture(0)
         result = runner.verify_outputs(snapshots, live, 4, 0, submitted, events)
-        self.assertEqual(result["composition"]["signed_reports"], 3)
-        self.assertEqual(result["composition"]["signed_observations"], 9)
-        self.assertEqual(result["composition"]["empty_coordinates"], 3)
+        self.assertEqual(result["composition"]["inputs"], 3)
+        self.assertEqual(result["composition"]["signed_observations"], 12)
 
-    def test_missing_report_is_rejected(self):
+    def test_missing_entry_observation_is_rejected(self):
         snapshots, live, submitted, events = fixture()
-        events[0] = [event for event in events[0] if event.get("event") != "report_broadcast"]
-        with self.assertRaisesRegex(AssertionError, "missing automatic signed REPORT"):
+        events[0] = [event for event in events[0] if event.get("event") != "observation_snapshot"]
+        with self.assertRaisesRegex(AssertionError, "missing once-per-entry"):
             runner.verify_outputs(snapshots, live, 4, None, submitted, events)
 
-    def test_unsigned_report_is_rejected(self):
+    def test_unsigned_observation_is_rejected(self):
         snapshots, live, submitted, events = fixture()
-        report = next(event for event in events[0] if event.get("event") == "report_broadcast")
-        report["report"]["signature"] = []
-        with self.assertRaisesRegex(AssertionError, "leader signature"):
+        snapshots[0]["observation_evidence"]["1"]["signature"] = []
+        with self.assertRaisesRegex(AssertionError, "invalid or repeated entry"):
             runner.verify_outputs(snapshots, live, 4, None, submitted, events)
 
     def test_missing_observation_evidence_is_rejected(self):
         snapshots, live, submitted, events = fixture()
         del snapshots[2]["observation_evidence"]["1"]
-        with self.assertRaisesRegex(AssertionError, "reporter signature"):
+        with self.assertRaisesRegex(AssertionError, "missing signed observation"):
             runner.verify_outputs(snapshots, live, 4, None, submitted, events)
 
-    def test_reference_input_cannot_use_historical_sources(self):
+    def test_pool_rejects_a_vector_from_another_round(self):
         snapshots, live, submitted, events = fixture()
         proposal = next(event for event in events[0] if event.get("event") == "proposal")
-        proposal["availability_proof"]["sources"] = [[1, {}]]
-        with self.assertRaisesRegex(AssertionError, "historical sources"):
+        proposal["availability_proof"]["pool"][0]["body"]["round"] = 7
+        with self.assertRaisesRegex(AssertionError, "invalid observation pool"):
             runner.verify_outputs(snapshots, live, 4, None, submitted, events)
 
-    def test_reference_input_cannot_use_noncurrent_equality(self):
+    def test_freeze_requires_an_authenticated_fork(self):
         snapshots, live, submitted, events = fixture(0)
         proposal = next(event for event in events[1] if event.get("event") == "proposal")
-        proposal["availability_proof"]["coordinates"][0] = "Base"
-        with self.assertRaisesRegex(AssertionError, "noncurrent coordinate"):
+        proposal["descriptor"]["freezes"][0] = True
+        with self.assertRaisesRegex(AssertionError, "freeze flags"):
             runner.verify_outputs(snapshots, live, 4, 0, submitted, events)
 
     def test_current_witness_must_count_actual_signers(self):
         snapshots, live, submitted, events = fixture()
         proposal = next(event for event in events[0] if event.get("event") == "proposal")
-        proposal["availability_proof"]["coordinates"][0]["Witnesses"]["witnesses"][1]["source"] = {"Current": 0}
-        with self.assertRaisesRegex(AssertionError, "actual signer"):
+        proposal["availability_proof"]["coordinates"][0]["witnesses"][1]["signer"] = 0
+        with self.assertRaisesRegex(AssertionError, "invalid witnesses"):
             runner.verify_outputs(snapshots, live, 4, None, submitted, events)
 
     def test_empty_batch_output_is_rejected(self):

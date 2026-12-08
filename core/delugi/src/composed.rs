@@ -1,10 +1,7 @@
-//! Option A composition: authenticated earlier bases, one signed reporting
-//! request per opportunity, all-current availability, and exact-batch output.
-//! Faulty producers may contribute multiple branches. Payload storage and custody
-//! are retained in memory; cumulative heights never filter unseen batch identities.
+//! Round-entry observations, certified frontier assembly, and canonical batch output.
 use crate::availability::{
-    genesis_binding, AvailabilityConfig, BaseCertificate, ConstructionTrace, Descriptor, NamedBase,
-    Observation, ReportRequest,
+    genesis_binding, AvailabilityConfig, AvailabilityProof, BaseCertificate, ConstructionTrace,
+    Descriptor, NamedBase, Observation,
 };
 use crate::batch::{record_digest, BatchHeader, BatchStore, Data, DataPart, Record};
 use crate::causal::Trace as CausalTrace;
@@ -20,10 +17,6 @@ use std::time::Instant;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Message {
     Batch(Record),
-    Report {
-        request: Signed<ReportRequest>,
-        base: NamedBase,
-    },
     Observation(Signed<Observation>),
     Fetch {
         base: Checkpoint,
@@ -66,21 +59,6 @@ pub struct MaterializedBatch {
     pub payload: Vec<u8>,
 }
 
-/// Availability opportunity scheduling; these policies preserve ordering guards.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReportSchedule {
-    /// Historical paper/implementation schedule, retained for explicit ablations.
-    Admission,
-    /// Freeze observations only after the exact ordering history is available.
-    HistoryReady,
-    /// Two-step-ahead preparation requires both completed prefix progress and
-    /// the preceding validated proposal. Resolved own/CLOSED/history evidence
-    /// independently enables recovery without freezing across a silent round.
-    #[default]
-    Pipeline,
-}
-
 pub struct Node {
     pub id: Id,
     pub ordering: Replica,
@@ -103,27 +81,24 @@ pub struct Node {
     key: Keypair,
     availability: AvailabilityConfig,
     collected: BTreeMap<u64, BTreeMap<Id, Signed<Observation>>>,
-    pools: BTreeMap<u64, Vec<Signed<Observation>>>,
-    // Frozen pools remain retained; only unfinished input construction is retried.
     pending_input_rounds: BTreeSet<u64>,
+    dirty_inputs: BTreeSet<u64>,
+    inherited_bases: BTreeMap<u64, NamedBase>,
+    // The leader fixes the base once, when Step 1 completes locally.
     bindings: BTreeMap<u64, NamedBase>,
-    report_sent: BTreeSet<u64>,
-    report_schedule: ReportSchedule,
-    opportunity_limit: u64,
+    construction_limit: u64,
     delivered_descriptors: BTreeMap<u64, Digest>,
-    pending_ordered: delugi_shared_output::OrderedQueue<(u64, Descriptor)>,
+    pending_ordered: delugi_shared_output::OrderedQueue<(u64, Digest, Descriptor)>,
     cumulative_heights: Vec<u64>,
     requested: BTreeMap<Digest, (Checkpoint, Checkpoint)>,
     pending_requests: BTreeMap<(Id, Digest), (Checkpoint, Checkpoint)>,
     served: BTreeSet<(Id, Digest)>,
-    batch_ids: BTreeSet<(Id, u64, Digest)>,
+    canonical: Vec<Vec<Checkpoint>>,
+    frozen: Vec<bool>,
+    next_output_chain: usize,
     transaction_ids: BTreeSet<Digest>,
     state: Digest,
     causal: Option<CausalTrace>,
-    #[cfg(test)]
-    legacy_pool_scan: bool,
-    #[cfg(test)]
-    retry_pool_checks: usize,
 }
 
 impl Node {
@@ -168,6 +143,10 @@ impl Node {
             move |r, x, pi| verifier.q(r, x, pi),
         )?;
         let store = BatchStore::new(committee.clone(), chunk_capacity)?;
+        let canonical = (0..committee.keys.len())
+            .map(|id| vec![mmr::genesis(store.config(), id as Id)])
+            .collect();
+        let frozen = vec![false; committee.keys.len()];
         let cumulative_heights = vec![0; committee.keys.len()];
         Ok(Self {
             id,
@@ -189,55 +168,45 @@ impl Node {
             key,
             availability,
             collected: BTreeMap::new(),
-            pools: BTreeMap::new(),
             pending_input_rounds: BTreeSet::new(),
+            dirty_inputs: BTreeSet::new(),
+            inherited_bases: BTreeMap::new(),
             bindings: BTreeMap::new(),
-            report_sent: BTreeSet::new(),
-            report_schedule: ReportSchedule::default(),
-            opportunity_limit: wire::MAX_ROUND,
+            construction_limit: wire::MAX_ROUND,
             delivered_descriptors: BTreeMap::new(),
             pending_ordered: delugi_shared_output::OrderedQueue::new(),
             cumulative_heights,
             requested: BTreeMap::new(),
             pending_requests: BTreeMap::new(),
             served: BTreeSet::new(),
-            batch_ids: BTreeSet::new(),
+            canonical,
+            frozen,
+            next_output_chain: 0,
             transaction_ids: BTreeSet::new(),
             state: wire::hash(&"delugi/deterministic-materialization/v1"),
             causal: None,
-            #[cfg(test)]
-            legacy_pool_scan: false,
-            #[cfg(test)]
-            retry_pool_checks: 0,
         })
     }
     pub(crate) fn enable_causal_trace(&mut self, trace: CausalTrace) {
         self.ordering.enable_causal_trace(trace.clone());
         self.causal = Some(trace);
     }
-    pub fn configure_report_schedule(&mut self, schedule: ReportSchedule) -> Result<(), String> {
-        if self.ordering.current_round() != 0 || !self.report_sent.is_empty() {
-            return Err("report schedule must be selected before start".into());
-        }
-        self.report_schedule = schedule;
-        Ok(())
-    }
-    /// Limit autonomous input opportunities in finite experiments. Ordering
-    /// progress remains independent; honest nodes still answer valid REPORTs.
-    pub fn set_opportunity_limit(&mut self, last: u64) -> Result<(), String> {
+    /// Finite workloads can stop constructing new inputs while every entered
+    /// round still sends its OBS and drives ordering progress.
+    pub fn set_construction_round_limit(&mut self, last: u64) -> Result<(), String> {
         if last == 0 || last > wire::MAX_ROUND || self.ordering.current_round() != 0 {
-            return Err("opportunity limit must be fixed before starting".into());
+            return Err("construction round limit must be fixed before starting".into());
         }
-        self.opportunity_limit = last;
+        self.construction_limit = last;
         Ok(())
     }
     pub fn start(&mut self, now: u64) -> Result<Vec<Effect>, String> {
         let effects = self.ordering.start(now)?;
-        self.accept_ordering(now, effects)
+        self.handle_ordering(now, effects)
     }
     pub fn tick(&mut self, now: u64) -> Result<Vec<Effect>, String> {
         let effects = self.ordering.tick(now)?;
-        self.accept_ordering(now, effects)
+        self.handle_ordering(now, effects)
     }
     pub fn receive_ordering(
         &mut self,
@@ -250,7 +219,39 @@ impl Node {
             .as_ref()
             .filter(|t| t.sampled(round))
             .map(CausalTrace::now_us);
+        let new_proposal = if let wire::Message::Propose(p) = &message {
+            let r = p.header.body.round;
+            let d = wire::proposal_digest(&p.header.body);
+            self.ordering
+                .validated_witness(r, d)
+                .is_none()
+                .then_some((r, d))
+        } else {
+            None
+        };
         let effects = self.ordering.receive(now, message)?;
+        if let Some((r, d)) = new_proposal {
+            if let Some(proposal) = self.ordering.validated_proposal(r, d) {
+                let proof: AvailabilityProof = self.committee.decode(&proposal.witness)?;
+                let descriptor = self.availability.decode_descriptor(&proposal.value)?;
+                if descriptor.base > 0 {
+                    self.inherited_bases
+                        .entry(descriptor.base)
+                        .or_insert(NamedBase {
+                            round: r,
+                            identity: descriptor.base,
+                            frontier: descriptor.frontier,
+                            authentication: proof.authentication,
+                        });
+                }
+                for fork in &proof.forks {
+                    self.store.remember_fork(fork)?;
+                }
+                if !proof.forks.is_empty() {
+                    self.dirty_inputs.extend(&self.pending_input_rounds);
+                }
+            }
+        }
         if let Some(start) = ordering_start {
             self.causal.as_ref().unwrap().span(
                 "ordering_return",
@@ -259,12 +260,20 @@ impl Node {
                 json!({"kind":kind}),
             );
         }
+        self.handle_ordering(now, effects)
+    }
+    fn handle_ordering(
+        &mut self,
+        now: u64,
+        effects: Vec<OrderingEffect>,
+    ) -> Result<Vec<Effect>, String> {
         let mut result = self.accept_ordering(now, effects)?;
         result.extend(self.retry(now)?);
         Ok(result)
     }
     pub fn produce(&mut self, now: u64, payload: Vec<u8>) -> Result<Vec<Effect>, String> {
         let record = self.store.produce(&self.key, self.id, payload)?;
+        self.dirty_inputs.extend(&self.pending_input_rounds);
         if let Some(trace) = &self.causal {
             trace.mark("batch_sealed", 0, json!({"exact_batch_id":record_digest(&record),
                 "producer":self.id,"height":record.header.body.height,"payload_bytes":record.payload.len()}));
@@ -280,10 +289,22 @@ impl Node {
         ((round - 1) % self.committee.keys.len() as u64) as Id
     }
     fn choose_base(&self, round: u64) -> Result<NamedBase, String> {
-        for (header, value, cers) in self.ordering.direct_certificates_before(round) {
+        let direct = self.ordering.direct_certificates_before(round).next();
+        if let Some((&b, inherited)) = self.inherited_bases.range(..round).next_back() {
+            if direct
+                .as_ref()
+                .is_none_or(|(header, _, _)| header.body.round <= b)
+            {
+                return Ok(NamedBase {
+                    round,
+                    ..inherited.clone()
+                });
+            }
+        }
+        if let Some((header, value, cers)) = direct {
             let descriptor = self.availability.decode_descriptor(&value)?;
             let base = NamedBase {
-                opportunity: round,
+                round,
                 identity: header.body.round,
                 frontier: descriptor.targets,
                 authentication: wire::encode(&BaseCertificate {
@@ -301,93 +322,44 @@ impl Node {
             self.committee.keys.len(),
         ))
     }
-    /// Open one signed REPORT at the configured preparation boundary. Pipeline
-    /// overlaps the exchange with history collection while bounding speculative
-    /// opportunities by authenticated outcome progress. No fixed input is refreshed.
-    pub fn report(&mut self, now: u64, round: u64) -> Result<Vec<Effect>, String> {
-        if round == 0 || round > wire::MAX_ROUND {
-            return Err("invalid reporting opportunity".into());
-        }
-        if round > self.opportunity_limit
-            || self.leader(round) != self.id
-            || round > self.ordering.current_round()
-            || (self.report_schedule == ReportSchedule::HistoryReady
-                && !self.ordering.input_preparation_ready(round))
-            || (self.report_schedule == ReportSchedule::Pipeline
-                && !self.ordering.pipeline_preparation_ready(round))
-            || self.report_sent.contains(&round)
-        {
-            return Ok(Vec::new());
-        }
-        let base = self.choose_base(round)?;
-        let request = self.availability.report(&base, &self.key, self.id)?;
-        let message = Message::Report {
-            request: request.clone(),
-            base: base.clone(),
-        };
-        self.committee.encoded_size(&message)?;
-        self.report_sent.insert(round);
-        if let Some(trace) = &self.causal {
-            trace.mark(
-                "dissemination_outbox",
-                round,
-                json!({"kind":"REPORT","signer":self.id,"to":null,"base":base.identity,
-                    "schedule":self.report_schedule,"admitted":self.ordering.current_round(),
-                    "local_report_horizon":self.ordering.own_report_horizon(),
-                    "predecessor_proposal_validated":self.ordering.preparation_predecessor_validated(round),
-                    "closed_signers":self.ordering.preparation_closed_signers(round),
-                    "exact_history_ready":self.ordering.input_preparation_ready(round)}),
-            );
-        }
-        let mut effects = vec![Effect::Send { to: None, message }];
-        effects.extend(self.answer_report(now, request, base)?);
-        effects.extend(self.retry(now)?);
-        Ok(effects)
-    }
-    fn answer_report(
-        &mut self,
-        now: u64,
-        request: Signed<ReportRequest>,
-        base: NamedBase,
-    ) -> Result<Vec<Effect>, String> {
-        // Invalid requests never consume the one-observation opportunity. This
-        // handler intentionally does not require local ordering admission.
-        self.availability.verify_report(&request, &base)?;
-        let round = base.opportunity;
+    fn observe_entry(&mut self, now: u64, round: u64) -> Result<Vec<Effect>, String> {
         if self.observations.contains_key(&round) {
             return Ok(Vec::new());
         }
         let snapshot_start = self.causal.as_ref().map(CausalTrace::now_us);
         let observation = self
             .availability
-            .observe(&base, &mut self.store, &self.key, self.id)?;
-        self.bindings.insert(round, base);
-        self.observations.insert(round, observation.clone());
-        if let Some(trace) = &self.causal {
+            .observe(round, self.id, &self.key, &mut self.store)?;
+        let to = self.leader(round);
+        let heights: Vec<_> = observation
+            .body
+            .coordinates
+            .iter()
+            .map(|c| c.height)
+            .collect();
+        if let (Some(trace), Some(start)) = (&self.causal, snapshot_start) {
             trace.span(
                 "observation_fixed",
                 round,
-                snapshot_start.unwrap(),
-                json!({"base":observation.body.base,
-                    "heights":observation.body.coordinates.iter().map(|c| c.checkpoint.height).collect::<Vec<_>>()}),
+                start,
+                json!({"heights":heights,"checkpoints":observation.body.coordinates}),
+            );
+            trace.mark(
+                "dissemination_outbox",
+                round,
+                json!({"kind":"OBS","signer":self.id,"to":to}),
             );
         }
+        self.committee
+            .encoded_size(&Message::Observation(observation.clone()))?;
+        self.observations.insert(round, observation.clone());
         let mut effects = vec![Effect::Trace(
-            json!({"event":"observation_snapshot", "replica":self.id,
-            "round":round,"base":observation.body.base,"at":now,
-            "heights":observation.body.coordinates.iter().map(|o|o.checkpoint.height).collect::<Vec<_>>()}),
+            json!({"event":"observation_snapshot","replica":self.id,
+            "round":round,"at":now,"heights":heights}),
         )];
-        let to = self.leader(round);
         if to == self.id {
             self.collect(observation)?;
         } else {
-            if let Some(trace) = &self.causal {
-                trace.mark(
-                    "dissemination_outbox",
-                    round,
-                    json!({"kind":"OBS","signer":self.id,"to":to}),
-                );
-            }
             effects.push(Effect::Send {
                 to: Some(to),
                 message: Message::Observation(observation),
@@ -396,34 +368,38 @@ impl Node {
         Ok(effects)
     }
     fn collect(&mut self, observation: Signed<Observation>) -> Result<(), String> {
-        let round = observation.body.opportunity;
+        let round = observation.body.round;
         if round == 0 || round > wire::MAX_ROUND || self.leader(round) != self.id {
             return Err("observation addressed to wrong collector".into());
         }
-        let base = self
-            .bindings
-            .get(&round)
-            .ok_or("observation has no fixed signed REPORT binding")?;
-        self.availability.verify_observation(base, &observation)?;
-        if self.pools.contains_key(&round) {
+        self.availability.verify_observation(round, &observation)?;
+        if round > self.construction_limit || self.input_ready.contains_key(&round) {
             return Ok(());
         }
-        let received = self.collected.entry(round).or_default();
-        received.entry(observation.signer).or_insert(observation);
         let quorum = self.committee.keys.len() - (self.committee.keys.len() - 1) / 3;
-        if received.len() == quorum {
-            self.pools
-                .insert(round, received.values().cloned().collect());
-            self.pending_input_rounds.insert(round);
+        let received = self.collected.entry(round).or_default();
+        if received.contains_key(&observation.signer) {
+            return Ok(());
+        }
+        received.insert(observation.signer, observation);
+        if received.len() >= quorum
+            && received.contains_key(&self.id)
+            && !self.bindings.contains_key(&round)
+        {
+            let signers: Vec<_> = received.keys().copied().collect();
+            let base = self.choose_base(round)?;
             if let Some(trace) = &self.causal {
                 trace.mark(
-                    "observation_pool_fixed",
+                    "observation_quorum",
                     round,
-                    json!({
-                        "signers":received.keys().copied().collect::<Vec<_>>()
-                    }),
+                    json!({"signers":signers, "base":base.identity}),
                 );
             }
+            self.bindings.insert(round, base);
+            self.pending_input_rounds.insert(round);
+        }
+        if self.pending_input_rounds.contains(&round) {
+            self.dirty_inputs.insert(round);
         }
         Ok(())
     }
@@ -435,11 +411,6 @@ impl Node {
         }
         self.committee.encoded_size(&message)?;
         match message {
-            Message::Report { request, base } => {
-                let mut effects = self.answer_report(now, request, base)?;
-                effects.extend(self.retry(now)?);
-                return Ok(effects);
-            }
             Message::Batch(record) => {
                 let identity = self.causal.as_ref().map(|trace| {
                     (
@@ -450,6 +421,9 @@ impl Node {
                     )
                 });
                 let inserted = self.store.receive(record)?;
+                if inserted {
+                    self.dirty_inputs.extend(&self.pending_input_rounds);
+                }
                 if let (Some(trace), Some((start, producer, height, digest))) =
                     (&self.causal, identity)
                 {
@@ -487,8 +461,12 @@ impl Node {
                 if self.requested.get(&key) != Some(&(data.from.clone(), data.to.clone())) {
                     return Err("unsolicited or mismatched DATA endpoints".into());
                 }
-                self.store
-                    .accept_requested_data(&data.from, &data.to, &data)?;
+                if self
+                    .store
+                    .accept_requested_data(&data.from, &data.to, &data)?
+                {
+                    self.dirty_inputs.extend(&self.pending_input_rounds);
+                }
             }
             Message::DataPart(part) => {
                 let key = suffix_key(&part.requested_from, &part.requested_to);
@@ -497,59 +475,47 @@ impl Node {
                 {
                     return Err("unsolicited or mismatched DATA part endpoints".into());
                 }
-                self.store.accept_requested_part(
+                if self.store.accept_requested_part(
                     &part.requested_from,
                     &part.requested_to,
                     &part,
-                )?;
+                )? {
+                    self.dirty_inputs.extend(&self.pending_input_rounds);
+                }
             }
         }
         self.retry(now)
     }
-    fn pending_pool_rounds(&mut self) -> Vec<u64> {
-        #[cfg(test)]
-        {
-            if self.legacy_pool_scan {
-                self.retry_pool_checks += self.pools.len();
-                return self
-                    .pools
-                    .keys()
-                    .copied()
-                    .filter(|r| !self.input_ready.contains_key(r))
-                    .collect();
-            }
-            self.retry_pool_checks += self.pending_input_rounds.len();
-        }
-        self.pending_input_rounds
-            .iter()
-            .copied()
-            .filter(|r| !self.input_ready.contains_key(r))
-            .collect()
-    }
     fn retry(&mut self, now: u64) -> Result<Vec<Effect>, String> {
         let mut effects = Vec::new();
-        // Keep the original ascending entry snapshot, including when accepting
-        // ordering effects recursively constructs an input from another pool.
-        let rounds = self.pending_pool_rounds();
-        for r in rounds {
+        // Step 2 wakes on new proof state or observations. Ordering timers
+        // alone cannot change constructibility.
+        while let Some(r) = self.dirty_inputs.pop_first() {
             let construction_start = self.causal.as_ref().map(CausalTrace::now_us);
             let mut membership = self.causal.as_ref().map(|_| ConstructionTrace::default());
-            // Construction consumes the frozen pool and this finite store snapshot
-            // exactly once. Every unavailable advance has an immediate empty fallback.
-            let (x, pi, construction) = self.availability.build_all_current_traced(
+            let pool: Vec<_> = self.collected[&r].values().cloned().collect();
+            let Some((x, pi, construction)) = self.availability.try_construct(
                 &self.bindings[&r],
-                &self.pools[&r],
+                &pool,
                 &self.store,
                 membership.as_mut(),
-            )?;
+            )?
+            else {
+                continue;
+            };
             let (value_bytes, witness_bytes) = (x.len(), pi.len());
             if let (Some(trace), Some(start), Some(membership)) =
                 (&self.causal, construction_start, membership)
             {
                 let end = trace.now_us();
                 let base = &self.bindings[&r];
-                let pool = self.pools[&r].iter().map(|o| json!({"signer":o.signer,
-                    "heights":o.body.coordinates.iter().map(|c| c.checkpoint.height).collect::<Vec<_>>()})).collect::<Vec<_>>();
+                let pool = pool
+                    .iter()
+                    .map(|o| {
+                        json!({"signer":o.signer,"checkpoints":o.body.coordinates,
+                    "heights":o.body.coordinates.iter().map(|c| c.height).collect::<Vec<_>>()})
+                    })
+                    .collect::<Vec<_>>();
                 trace.at("input_membership", r, end, Some(start), json!({"base":base.identity,
                     "frontier_heights":base.frontier.iter().map(|c| c.height).collect::<Vec<_>>(),
                     "local_heights":membership.local_heights, "target_heights":membership.target_heights,
@@ -561,11 +527,16 @@ impl Node {
                 }
             }
             self.committee.validate_input_size(&x, &pi)?;
-            let next = self.ordering.supply_input(now, r, x, pi)?;
+            let signers = self
+                .causal
+                .as_ref()
+                .map(|_| pool.iter().map(|o| o.signer).collect());
+            let next = self
+                .ordering
+                .supply_observed_input(now, r, x, pi, signers)?;
             self.input_ready.insert(r, now);
             self.construction_metrics.add(&construction);
-            // Errors before input fixation retain the pool for the next retry.
-            // Remove before accept_ordering, which can itself call retry.
+            // Inputs and their signed observations are immutable once supplied.
             self.pending_input_rounds.remove(&r);
             effects.push(Effect::Trace(
                 json!({"event":"ordering_input_ready","replica":self.id,"round":r,"at":now,
@@ -608,7 +579,6 @@ impl Node {
         effects: Vec<OrderingEffect>,
     ) -> Result<Vec<Effect>, String> {
         let mut result = Vec::new();
-        let mut ready_opportunities = BTreeSet::new();
         for effect in effects {
             if let OrderingEffect::Deliver(delivery) = &effect {
                 let descriptor = self.availability.decode_descriptor(&delivery.value)?;
@@ -629,139 +599,159 @@ impl Node {
                 }
                 self.delivered_descriptors.insert(delivery.round, identity);
                 self.ordered_at.insert(delivery.round, now);
-                self.pending_ordered.push_back((delivery.round, descriptor));
+                self.pending_ordered
+                    .push_back((delivery.round, delivery.digest, descriptor));
             }
             if let OrderingEffect::Notice { kind, round } = &effect {
-                if kind == "admission"
-                    || kind == "proposal_history_ready"
-                    || kind == "pipeline_preparation_ready"
-                {
-                    ready_opportunities.insert(*round);
+                if kind == "admission" {
+                    result.extend(self.observe_entry(now, *round)?);
                 }
             }
             result.push(Effect::Ordering(effect));
         }
         result.extend(self.materialize(now)?);
-        for round in ready_opportunities {
-            result.extend(self.report(now, round)?);
-        }
         Ok(result)
     }
     fn materialize(&mut self, now: u64) -> Result<Vec<Effect>, String> {
-        let materialize_round = self.pending_ordered.front().map(|(r, _)| *r);
+        let materialize_round = self.pending_ordered.front().map(|(r, _, _)| *r);
         let materialize_start = self
             .causal
             .as_ref()
             .filter(|t| materialize_round.is_some_and(|r| t.sampled(r)))
             .map(CausalTrace::now_us);
         let mut effects = Vec::new();
-        while let Some((round, descriptor)) = self.pending_ordered.front().cloned() {
-            let mut missing = false;
-            for (base, target) in descriptor.frontier.iter().zip(&descriptor.targets) {
-                if !self.store.holds(base, target) {
-                    missing = true;
-                    let key = suffix_key(base, target);
-                    if !self.requested.contains_key(&key) {
-                        self.requested.insert(key, (base.clone(), target.clone()));
-                        effects.push(Effect::Send {
-                            to: None,
-                            message: Message::Fetch {
-                                base: base.clone(),
-                                target: target.clone(),
-                            },
-                        });
-                    }
-                }
-            }
-            if missing {
-                if let Some(trace) = &self.causal {
-                    if trace.sampled(round) {
-                        trace.mark(
-                            "payload_wait",
-                            round,
-                            json!({"requested_suffixes":self.requested.len()}),
-                        );
-                    }
-                }
-                break;
-            }
-            if let Some(trace) = &self.causal {
-                trace.mark("payload_ready", round, json!({}));
-            }
-            // Expand each descriptor's own exact named suffixes in producer then
-            // height order. No relation to a previous raw target is required.
-            let mut records = Vec::new();
-            for (base, target) in descriptor.frontier.iter().zip(&descriptor.targets) {
-                if base != target {
-                    records.extend(self.store.local_records(base, target)?);
-                }
-            }
-            for record in records {
-                let digest = record_digest(record);
-                let identity = (
-                    record.header.body.producer,
-                    record.header.body.height,
-                    digest,
-                );
-                if !self.batch_ids.insert(identity) {
+        while let Some((round, digest, descriptor)) = self.pending_ordered.front().cloned() {
+            if self.next_output_chain < descriptor.targets.len() {
+                let k = self.next_output_chain;
+                let base = &descriptor.frontier[k];
+                let target = &descriptor.targets[k];
+                let canonical = &self.canonical[k];
+                let height = self.cumulative_heights[k];
+                if self.frozen[k] || descriptor.freezes[k] {
+                    self.frozen[k] = true;
+                    self.next_output_chain += 1;
                     continue;
                 }
-                // Decode only a previously unseen batch. A faulty producer's
-                // malformed application payload remains in the common batch log
-                // and executes as a no-op.
-                let transactions: Vec<Transaction> =
-                    wire::decode(&record.payload).unwrap_or_default();
-                self.cumulative_heights[identity.0 as usize] =
-                    self.cumulative_heights[identity.0 as usize].max(identity.1);
-                self.materialized_batches.push(MaterializedBatch {
-                    round,
-                    header: record.header.body.clone(),
-                    payload: record.payload.clone(),
-                });
-                if let Some(trace) = &self.causal {
-                    trace.mark(
-                        "batch_materialized",
-                        round,
-                        json!({"exact_batch_id":digest,
-                        "producer":identity.0,"height":identity.1}),
-                    );
+                if target.height <= height {
+                    self.frozen[k] = canonical[target.height as usize] != *target;
+                    self.next_output_chain += 1;
+                    continue;
                 }
-                for tx in transactions {
-                    // Application convention: unique transaction IDs execute once;
-                    // repeated IDs are deterministic no-ops, even in other batches.
-                    if !self.transaction_ids.insert(tx.id) {
-                        continue;
-                    }
-                    let mut appended = false;
-                    let mut append = || {
-                        assert!(!appended, "output observer attempted a second append");
-                        appended = true;
-                        self.state = wire::hash(&("execution-step", self.state, tx.id, &tx.bytes));
-                        self.executed.push(Executed {
-                            round,
-                            producer: record.header.body.producer,
-                            height: record.header.body.height,
-                            batch_digest: digest,
-                            transaction: tx.id,
-                            state_hash: self.state,
-                        });
-                        if let Some(clock) = self.output_clock {
-                            self.output_observed_us
-                                .push(clock.elapsed().as_micros() as u64);
+                // A non-frozen delivered base precedes this descriptor and
+                // was accepted on the canonical branch (Lemma 9).
+                if base.height > height || canonical[base.height as usize] != *base {
+                    return Err("delivered base violates canonical prefix precedence".into());
+                }
+                if !self.store.holds(base, target) {
+                    let key = suffix_key(base, target);
+                    if !self.requested.contains_key(&key) {
+                        let recipients = self
+                            .ordering
+                            .validated_witness(round, digest)
+                            .map(|bytes| self.committee.decode::<AvailabilityProof>(bytes))
+                            .transpose()?
+                            .and_then(|proof| proof.witness_ids(k));
+                        let message = Message::Fetch {
+                            base: base.clone(),
+                            target: target.clone(),
+                        };
+                        if let Some(witnesses) = recipients {
+                            for id in witnesses {
+                                effects.push(Effect::Send {
+                                    to: Some(id),
+                                    message: message.clone(),
+                                });
+                            }
+                        } else {
+                            effects.push(Effect::Send { to: None, message });
                         }
-                    };
-                    if let Some(observer) = &self.output_receipt_observer {
-                        observer(&tx, &mut append);
-                    } else {
-                        append();
+                        self.requested.insert(key, (base.clone(), target.clone()));
                     }
-                    assert!(appended, "output observer omitted application append");
+                    if let Some(trace) = &self.causal {
+                        if trace.sampled(round) {
+                            trace.mark(
+                                "payload_wait",
+                                round,
+                                json!({"requested_suffixes":self.requested.len()}),
+                            );
+                        }
+                    }
+                    break;
                 }
-                if let Some(clock) = self.output_clock {
-                    self.batch_observed_us
-                        .push(clock.elapsed().as_micros() as u64);
+                let checkpoints = self.store.range_checkpoints(base, target)?;
+                let overlap = (height - base.height) as usize;
+                if overlap > 0 && checkpoints[overlap - 1] != canonical[height as usize] {
+                    self.frozen[k] = true;
+                    self.next_output_chain += 1;
+                    continue;
                 }
+                let records = self.store.local_records(base, target)?;
+                if let Some(trace) = &self.causal {
+                    trace.mark("payload_ready", round, json!({"producer":k}));
+                }
+                self.canonical[k].extend_from_slice(&checkpoints[overlap..]);
+                self.cumulative_heights[k] = target.height;
+                self.next_output_chain += 1;
+                for record in records.into_iter().skip(overlap) {
+                    let digest = record_digest(record);
+                    // Decode only a previously unseen batch. A faulty producer's
+                    // malformed application payload remains in the common batch log
+                    // and executes as a no-op.
+                    let transactions: Vec<Transaction> =
+                        wire::decode(&record.payload).unwrap_or_default();
+                    self.materialized_batches.push(MaterializedBatch {
+                        round,
+                        header: record.header.body.clone(),
+                        payload: record.payload.clone(),
+                    });
+                    if let Some(trace) = &self.causal {
+                        trace.mark(
+                            "batch_materialized",
+                            round,
+                            json!({"exact_batch_id":digest,
+                        "producer":record.header.body.producer,"height":record.header.body.height}),
+                        );
+                    }
+                    for tx in transactions {
+                        // Application convention: unique transaction IDs execute once;
+                        // repeated IDs are deterministic no-ops, even in other batches.
+                        if !self.transaction_ids.insert(tx.id) {
+                            continue;
+                        }
+                        let mut appended = false;
+                        let mut append = || {
+                            assert!(!appended, "output observer attempted a second append");
+                            appended = true;
+                            self.state =
+                                wire::hash(&("execution-step", self.state, tx.id, &tx.bytes));
+                            self.executed.push(Executed {
+                                round,
+                                producer: record.header.body.producer,
+                                height: record.header.body.height,
+                                batch_digest: digest,
+                                transaction: tx.id,
+                                state_hash: self.state,
+                            });
+                            if let Some(clock) = self.output_clock {
+                                self.output_observed_us
+                                    .push(clock.elapsed().as_micros() as u64);
+                            }
+                        };
+                        if let Some(observer) = &self.output_receipt_observer {
+                            observer(&tx, &mut append);
+                        } else {
+                            append();
+                        }
+                        assert!(appended, "output observer omitted application append");
+                    }
+                    if let Some(clock) = self.output_clock {
+                        self.batch_observed_us
+                            .push(clock.elapsed().as_micros() as u64);
+                    }
+                }
+                continue;
             }
+            self.next_output_chain = 0;
             self.pending_ordered.pop_front();
             self.executed_rounds.push(round);
             self.executed_at.insert(round, now);
@@ -814,7 +804,7 @@ mod tests {
         .unwrap();
         let a = AvailabilityConfig::new(c.clone(), 4).unwrap();
         let mut node = Node::new(c, id, wire::fixture_key(id), 100, a, 4).unwrap();
-        node.set_opportunity_limit(4).unwrap();
+        node.set_construction_round_limit(4).unwrap();
         node
     }
     fn payload(tag: u8) -> Vec<u8> {
@@ -824,318 +814,130 @@ mod tests {
         }])
         .unwrap()
     }
-    fn pool_pair() -> [Node; 2] {
-        let indexed = node(0);
-        let mut legacy = node(0);
-        legacy.legacy_pool_scan = true;
-        [indexed, legacy]
-    }
-    fn assert_pool_pair(pair: &[Node; 2]) {
-        let [a, b] = pair;
-        assert_eq!(a.ordering.snapshot(), b.ordering.snapshot());
-        assert_eq!(a.collected, b.collected);
-        assert_eq!(a.pools, b.pools);
-        assert_eq!(a.bindings, b.bindings);
-        assert_eq!(a.observations, b.observations);
-        assert_eq!(a.report_sent, b.report_sent);
-        assert_eq!(a.input_ready, b.input_ready);
-        assert_eq!(a.pending_input_rounds, b.pending_input_rounds);
-        assert_eq!(a.ordered_at, b.ordered_at);
-        assert_eq!(a.executed_at, b.executed_at);
-        assert_eq!(a.delivered_descriptors, b.delivered_descriptors);
-        assert_eq!(a.pending_ordered, b.pending_ordered);
-        assert_eq!(a.pending_requests, b.pending_requests);
-        assert_eq!(a.requested, b.requested);
-        assert_eq!(a.served, b.served);
-        assert_eq!(a.executed, b.executed);
-        assert_eq!(a.executed_rounds, b.executed_rounds);
-        assert_eq!(a.materialized_batches, b.materialized_batches);
-        assert_eq!(a.cumulative_heights, b.cumulative_heights);
-        assert_eq!(a.batch_ids, b.batch_ids);
-        assert_eq!(a.transaction_ids, b.transaction_ids);
-        assert_eq!(a.state_hash(), b.state_hash());
-        assert_eq!(a.store.record_count(), b.store.record_count());
-        assert_eq!(a.store.custody_count(), b.store.custody_count());
-        for id in 0..4 {
-            assert_eq!(a.store.checkpoints(id), b.store.checkpoints(id));
-        }
-        for n in pair {
-            assert_eq!(
-                n.pending_input_rounds,
-                n.pools
-                    .keys()
-                    .copied()
-                    .filter(|r| !n.input_ready.contains_key(r))
-                    .collect()
-            );
-        }
-    }
-    fn observer_for(base: &NamedBase, signer: Id) -> Signed<Observation> {
-        let mut observer = node(signer);
-        observer
-            .availability
-            .observe(
-                base,
-                &mut observer.store,
-                &wire::fixture_key(signer),
-                signer,
-            )
+    fn obs(n: &mut Node, round: u64) -> Signed<Observation> {
+        n.availability
+            .observe(round, n.id, &n.key, &mut n.store)
             .unwrap()
     }
-    fn freeze_pool(n: &mut Node, round: u64) -> Vec<Effect> {
-        let base = genesis_binding(n.store.config(), round, 4);
-        let request = n.availability.report(&base, &n.key, n.id).unwrap();
-        let effects = n.answer_report(0, request, base.clone()).unwrap();
-        for signer in [1, 2] {
-            n.collect(observer_for(&base, signer)).unwrap();
-        }
-        assert!(n.pending_input_rounds.contains(&round));
-        effects
+    fn progress(round: u64, signer: Id, node: &Node) -> wire::Message {
+        wire::Message::Prog(wire::sign(
+            &wire::fixture_key(signer),
+            signer,
+            wire::Statement {
+                context: node.committee.context.clone(),
+                kind: wire::Kind::Prog,
+                round,
+                digest: None,
+            },
+        ))
     }
-    fn paired_retry(pair: &mut [Node; 2], now: u64) -> Result<Vec<Effect>, String> {
-        let a = pair[0].retry(now);
-        let b = pair[1].retry(now);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
-        assert_pool_pair(pair);
-        a
-    }
-    fn ready_rounds(effects: &[Effect]) -> Vec<u64> {
-        effects
-            .iter()
-            .filter_map(|e| match e {
-                Effect::Trace(value) if value["event"] == "ordering_input_ready" => {
-                    value["round"].as_u64()
-                }
-                _ => None,
-            })
-            .collect()
-    }
+
     #[test]
-    fn pending_pools_match_legacy_order_and_keep_frozen_observations() {
-        let mut pair = pool_pair();
-        for round in [9, 1, 5] {
-            let a = freeze_pool(&mut pair[0], round);
-            let b = freeze_pool(&mut pair[1], round);
-            assert_eq!(format!("{a:?}"), format!("{b:?}"));
-            assert_pool_pair(&pair);
-        }
-        let pools = pair[0].pools.clone();
-        let observations = pair[0].observations.clone();
-        assert_eq!(
-            ready_rounds(&paired_retry(&mut pair, 1).unwrap()),
-            [1, 5, 9]
-        );
-        for n in &mut pair {
-            // Later payload arrival and duplicate OBS must not reconstruct input
-            // or mutate the quorum/OBS snapshot that fixed it.
-            n.produce(2, payload(1)).unwrap();
-            n.collect(pools[&1][0].clone()).unwrap();
-            let mut malformed = pools[&1][0].clone();
-            malformed.signature[0] ^= 1;
-            assert!(n.collect(malformed).is_err());
-            assert_eq!(n.pools, pools);
-            assert_eq!(n.observations, observations);
-        }
-        assert!(paired_retry(&mut pair, 3).unwrap().is_empty());
-    }
-    #[test]
-    fn failed_pool_construction_retains_unfinished_suffix_for_retry() {
-        let mut pair = pool_pair();
-        for n in &mut pair {
-            for round in [9, 5, 1] {
-                freeze_pool(n, round);
-            }
-        }
-        let original = pair[0].pools[&5].clone();
-        for n in &mut pair {
-            // Test-only corruption of an immutable retained attachment forces
-            // failure after round 1 succeeds, without weakening ingress checks.
-            n.pools.get_mut(&5).unwrap()[0].signature[0] ^= 1;
-        }
-        assert!(paired_retry(&mut pair, 1).is_err());
-        assert_eq!(pair[0].input_ready.keys().copied().collect::<Vec<_>>(), [1]);
-        assert_eq!(pair[0].pending_input_rounds, BTreeSet::from([5, 9]));
-        for n in &mut pair {
-            n.pools.insert(5, original.clone());
-        }
-        assert_eq!(ready_rounds(&paired_retry(&mut pair, 2).unwrap()), [5, 9]);
-    }
-    #[test]
-    fn supply_input_failure_keeps_pool_pending_and_frozen() {
-        let mut pair = pool_pair();
-        for n in &mut pair {
-            freeze_pool(n, 5);
-            n.ordering.tick(10).unwrap();
-        }
-        let frozen = pair[0].pools.clone();
-        assert_eq!(
-            paired_retry(&mut pair, 9).unwrap_err(),
-            "local clock moved backwards"
-        );
-        assert!(pair[0].input_ready.is_empty());
-        assert_eq!(pair[0].pending_input_rounds, BTreeSet::from([5]));
-        assert_eq!(ready_rounds(&paired_retry(&mut pair, 10).unwrap()), [5]);
-        assert_eq!(pair[0].pools, frozen);
-    }
-    #[test]
-    fn retry_visits_unfinished_pools_independent_of_retained_history() {
-        let mut pair = pool_pair();
-        for n in &mut pair {
-            for index in 0..64 {
-                freeze_pool(n, 1 + 4 * index);
-            }
-        }
-        assert_eq!(ready_rounds(&paired_retry(&mut pair, 1).unwrap()).len(), 64);
-        for n in &mut pair {
-            n.retry_pool_checks = 0;
-        }
-        for now in 2..6 {
-            assert!(paired_retry(&mut pair, now).unwrap().is_empty());
-        }
-        assert_eq!(pair[0].retry_pool_checks, 0);
-        assert_eq!(pair[1].retry_pool_checks, 4 * 64);
-        for n in &mut pair {
-            freeze_pool(n, 257);
-            n.retry_pool_checks = 0;
-        }
-        assert_eq!(ready_rounds(&paired_retry(&mut pair, 6).unwrap()), [257]);
-        assert_eq!(pair[0].retry_pool_checks, 1);
-        assert_eq!(pair[1].retry_pool_checks, 65);
-    }
-    #[test]
-    fn nested_admission_reports_include_new_pools_in_each_retry_snapshot() {
-        let mut pair = pool_pair();
-        let mut admissions = Vec::new();
-        for n in &mut pair {
-            n.configure_report_schedule(ReportSchedule::Admission)
+    fn future_observations_buffer_until_own_entry_and_jumps_send_each_obs_once() {
+        let mut leader = node(0);
+        // A quorum can arrive before the leader enters the round.
+        for id in [1, 2, 3] {
+            let mut peer = node(id);
+            let observation = obs(&mut peer, 1);
+            leader
+                .receive(0, id, Message::Observation(observation))
                 .unwrap();
-            n.set_opportunity_limit(13).unwrap();
-            freeze_pool(n, 13);
-            freeze_pool(n, 1);
-            let mut effects = n.ordering.start(0).unwrap();
-            // Retain actual admission effects for accept_ordering below, while
-            // arranging two observations before each leader's own REPORT/OBS.
-            for signer in [1, 2] {
-                effects.extend(
-                    n.ordering
-                        .receive(
-                            0,
-                            wire::Message::Prog(wire::sign(
-                                &wire::fixture_key(signer),
-                                signer,
-                                wire::Statement {
-                                    context: n.committee.context.clone(),
-                                    kind: wire::Kind::Prog,
-                                    round: 9,
-                                    digest: None,
-                                },
-                            )),
-                        )
-                        .unwrap(),
-                );
-            }
-            assert!(n.ordering.current_round() >= 9);
-            effects.retain(|e| {
-                matches!(e,
-                    OrderingEffect::Notice { kind, round: 5 | 9 } if kind == "admission"
-                )
-            });
-            assert_eq!(effects.len(), 2);
-            admissions.push(effects);
-            for round in [5, 9] {
-                let base = genesis_binding(n.store.config(), round, 4);
-                n.bindings.insert(round, base.clone());
-                for signer in [1, 2] {
-                    n.collect(observer_for(&base, signer)).unwrap();
-                }
-                assert!(!n.pools.contains_key(&round));
-            }
         }
-        let a = pair[0].accept_ordering(1, admissions.remove(0)).unwrap();
-        let b = pair[1].accept_ordering(1, admissions.remove(0)).unwrap();
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
-        // First REPORT completes pool 5: its nested retry sees [1, 5, 13].
-        // The next REPORT completes pool 9 only after that snapshot has drained.
-        assert_eq!(ready_rounds(&a), [1, 5, 13, 9]);
-        assert_pool_pair(&pair);
-    }
-    #[test]
-    fn pending_pool_selection_preserves_public_completion_containment_check() {
-        let mut pair = pool_pair();
-        for n in &mut pair {
-            freeze_pool(n, 5);
-            // Pre-populated telemetry still skips a pending entry, as before.
-            // Removing actual completed entries is not a supported retry API.
-            n.input_ready.insert(5, 0);
-            assert!(n.retry(1).unwrap().is_empty());
-            assert!(n.pending_input_rounds.contains(&5));
-            n.input_ready.remove(&5);
+        assert_eq!(leader.collected[&1].len(), 3);
+        assert!(leader.bindings.is_empty() && leader.input_ready.is_empty());
+        let produced = leader.start(1).unwrap();
+        assert_eq!(leader.collected[&1].len(), 4);
+        assert_eq!(leader.input_ready[&1], 1);
+        assert!(produced
+            .iter()
+            .any(|e| matches!(e,Effect::Trace(t) if t["event"]=="ordering_input_ready")));
+        // Quorum at a future round enters all skipped indices in one handler.
+        for id in [1, 2, 3] {
+            let message = progress(5, id, &leader);
+            leader.receive_ordering(2, message).unwrap();
         }
-        assert_eq!(ready_rounds(&paired_retry(&mut pair, 2).unwrap()), [5]);
+        assert_eq!(
+            leader.observations.keys().copied().collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        let old = leader.observations.clone();
+        leader.tick(3).unwrap();
+        assert_eq!(leader.observations, old);
+        assert!(leader.input_ready.keys().all(|r| *r <= 4));
     }
+
     #[test]
-    fn exact_history_quorum_and_admission_open_one_report_in_either_arrival_order() {
-        for history_first in [true, false] {
-            let mut n = node(0);
-            n.set_opportunity_limit(9).unwrap();
-            n.start(0).unwrap();
-            let history = |n: &mut Node, horizon, signer| {
-                let report = crate::history::Report {
-                    header: wire::sign(
-                        &wire::fixture_key(signer),
-                        signer,
-                        crate::history::ReportHeader {
-                            context: n.committee.context.clone(),
-                            horizon,
-                            positives: vec![],
-                        },
-                    ),
-                    proofs: vec![],
-                };
-                n.receive_ordering(1, wire::Message::History3(report))
-                    .unwrap()
-            };
-            let admit = |n: &mut Node| {
-                for signer in [1, 2] {
-                    n.receive_ordering(
-                        1,
-                        wire::Message::Prog(wire::sign(
-                            &wire::fixture_key(signer),
-                            signer,
-                            wire::Statement {
-                                context: n.committee.context.clone(),
-                                kind: wire::Kind::Prog,
-                                round: 5,
-                                digest: None,
-                            },
-                        )),
-                    )
+    fn waiting_positive_base_keeps_collecting_and_retries_on_batch_or_obs() {
+        for finish_with_data in [true, false] {
+            let mut holders = [node(0), node(1), node(2)];
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            for producer in [2, 3] {
+                let mut p = node(producer);
+                let a = p
+                    .store
+                    .produce(&p.key, p.id, payload(producer as u8))
                     .unwrap();
+                let b = p
+                    .store
+                    .produce(&p.key, p.id, payload(producer as u8 + 10))
+                    .unwrap();
+                for h in &mut holders {
+                    h.store.receive(a.clone()).unwrap();
+                    h.store.receive(b.clone()).unwrap();
                 }
-            };
-            if !history_first {
-                admit(&mut n);
+                first.push(a);
+                second.push(b);
             }
-            // Wrong horizon and repeated signer cannot open opportunity 5.
-            for signer in [1, 2, 3] {
-                history(&mut n, 6, signer);
+            let pool: Vec<_> = holders.iter_mut().map(|n| obs(n, 1)).collect();
+            let base = genesis_binding(holders[0].store.config(), 1, 4);
+            let (x, pi, _) = holders[0]
+                .availability
+                .try_construct(&base, &pool, &holders[0].store, None)
+                .unwrap()
+                .unwrap();
+            let p = complete_proposal(1, x, pi);
+            let cert = base_certificate(&p);
+            let mut leader = node(1);
+            leader.start(0).unwrap();
+            leader
+                .receive_ordering(0, wire::Message::Propose(p))
+                .unwrap();
+            for c in cert.cers {
+                leader.receive_ordering(0, wire::Message::Cer(c)).unwrap();
             }
-            history(&mut n, 2, 1);
-            history(&mut n, 2, 1);
-            history(&mut n, 2, 2);
-            assert!(!n.report_sent.contains(&5));
-            history(&mut n, 2, 3);
-            if history_first {
-                assert!(!n.report_sent.contains(&5));
-                admit(&mut n);
+            let mut near = node(2);
+            for record in &first {
+                leader.store.receive(record.clone()).unwrap();
+                near.store.receive(record.clone()).unwrap();
             }
-            assert!(n.report_sent.contains(&5));
-            let original = n.observations[&5].clone();
-            assert!(n.report(2, 5).unwrap().is_empty());
-            assert_eq!(n.observations[&5], original);
-            assert!(n
-                .configure_report_schedule(ReportSchedule::Admission)
-                .is_err());
+            for id in [0, 2, 3] {
+                let m = progress(1, id, &leader);
+                leader.receive_ordering(1, m).unwrap();
+            }
+            let o = obs(&mut near, 2);
+            leader.receive(1, 2, Message::Observation(o)).unwrap();
+            let o = obs(&mut node(0), 2);
+            leader.receive(1, 0, Message::Observation(o)).unwrap();
+            assert_eq!(leader.bindings[&2].identity, 1);
+            assert!(!leader.input_ready.contains_key(&2));
+            leader.tick(900).unwrap();
+            assert_eq!(leader.bindings[&2].identity, 1);
+            assert!(!leader.input_ready.contains_key(&2));
+            if finish_with_data {
+                leader
+                    .receive(901, 2, Message::Batch(second[0].clone()))
+                    .unwrap();
+            } else {
+                let o = obs(&mut node(3), 2);
+                leader.receive(901, 3, Message::Observation(o)).unwrap();
+            }
+            assert_eq!(leader.input_ready[&2], 901);
+            assert_eq!(leader.bindings[&2].identity, 1);
+            assert_eq!(
+                leader.collected[&2].len(),
+                if finish_with_data { 3 } else { 4 }
+            );
         }
     }
     #[test]
@@ -1162,6 +964,7 @@ mod tests {
         let x = Descriptor {
             base: base.identity,
             frontier: base.frontier.clone(),
+            freezes: vec![false; targets.len()],
             targets,
         };
         node.accept_ordering(
@@ -1177,7 +980,6 @@ mod tests {
     fn causal_trace_does_not_change_both_layer_effects_or_fixed_inputs() {
         let mut traced = node(0);
         let mut plain = node(0);
-        plain.legacy_pool_scan = true;
         let trace = CausalTrace::for_test();
         traced.enable_causal_trace(trace.clone());
         let compare = |a: Vec<Effect>, b: Vec<Effect>| {
@@ -1198,16 +1000,6 @@ mod tests {
         );
         let a = traced.start(1).unwrap();
         let b = plain.start(1).unwrap();
-        let request = a
-            .iter()
-            .find_map(|e| match e {
-                Effect::Send {
-                    message: m @ Message::Report { .. },
-                    ..
-                } => Some(m.clone()),
-                _ => None,
-            })
-            .unwrap();
         compare(a, b);
         for signer in [1, 2] {
             let mut observer = node(signer);
@@ -1233,7 +1025,7 @@ mod tests {
                 assert!(stored["start_us"].as_u64() <= stored["at_us"].as_u64());
             }
             let observation = observer
-                .receive(2, 0, request.clone())
+                .start(2)
                 .unwrap()
                 .into_iter()
                 .find_map(|e| match e {
@@ -1283,14 +1075,6 @@ mod tests {
         assert_eq!(selection["local_heights"], json!([2, 0, 0, 0]));
         assert_eq!(selection["target_heights"], json!([1, 0, 0, 0]));
         assert_eq!(
-            selection["candidates"][0],
-            json!({"producer":0,"height":2,"base_proof":true,"usable_signers":[0]})
-        );
-        assert_eq!(
-            selection["candidates"][1],
-            json!({"producer":0,"height":1,"base_proof":true,"usable_signers":[0,1]})
-        );
-        assert_eq!(
             event("observation_fixed")["detail"]["heights"],
             json!([2, 0, 0, 0])
         );
@@ -1322,15 +1106,15 @@ mod tests {
     }
 
     #[test]
-    fn report_never_resigns_after_later_payload_and_keeps_custody() {
+    fn observation_never_resigns_after_later_payload() {
         let mut n = node(0);
         n.produce(0, payload(1)).unwrap();
         n.start(1).unwrap();
         let signed = n.observations[&1].clone();
         n.produce(2, payload(2)).unwrap();
-        assert!(n.report(3, 1).unwrap().is_empty());
+        assert!(n.observe_entry(3, 1).unwrap().is_empty());
         assert_eq!(n.observations[&1], signed);
-        assert_eq!(signed.body.coordinates[0].checkpoint.height, 1);
+        assert_eq!(signed.body.coordinates[0].height, 1);
         assert!(n.store.custody_count() > 0);
     }
     #[test]
@@ -1619,6 +1403,7 @@ mod tests {
         let descriptor = Descriptor {
             base,
             frontier,
+            freezes: vec![false; targets.len()],
             targets,
         };
         node.accept_ordering(
@@ -1646,19 +1431,20 @@ mod tests {
                 holder
                     .availability
                     .observe(
-                        base,
-                        &mut holder.store,
-                        &wire::fixture_key(holder.id),
+                        base.round,
                         holder.id,
+                        &wire::fixture_key(holder.id),
+                        &mut holder.store,
                     )
                     .unwrap(),
             );
         }
-        let (value, witness) = holders[0]
+        let (value, witness, _) = holders[0]
             .availability
-            .build_all_current(base, &pool, &holders[0].store)
+            .try_construct(base, &pool, &holders[0].store, None)
+            .unwrap()
             .unwrap();
-        assert!(source.availability.q(base.opportunity, &value, &witness));
+        assert!(source.availability.q(base.round, &value, &witness));
         let descriptor: Descriptor = wire::decode(&value).unwrap();
         assert_eq!(descriptor.targets[target.producer as usize], *target);
         (value, witness)
@@ -1705,6 +1491,32 @@ mod tests {
         }
     }
     #[test]
+    fn certificate_received_inside_a_valid_proposal_can_anchor_the_next_input() {
+        let mut producer = node(3);
+        producer.produce(0, payload(1)).unwrap();
+        let checkpoint = producer.store.checkpoints(3).pop().unwrap();
+        let genesis = genesis_binding(producer.store.config(), 1, 4);
+        let (x, pi) = valid_input(&genesis, &producer, &checkpoint);
+        let first = complete_proposal(1, x, pi);
+        let descriptor: Descriptor = wire::decode(&first.value).unwrap();
+        let base = NamedBase {
+            round: 2,
+            identity: 1,
+            frontier: descriptor.targets,
+            authentication: wire::encode(&base_certificate(&first)).unwrap(),
+        };
+        let (x, pi) = valid_input(&base, &producer, &checkpoint);
+        let mut receiver = node(2);
+        receiver
+            .receive_ordering(0, wire::Message::Propose(complete_proposal(2, x, pi)))
+            .unwrap();
+        assert_eq!(receiver.choose_base(1).unwrap().identity, 0);
+        let next = receiver.choose_base(3).unwrap();
+        assert_eq!(next.identity, 1);
+        assert_eq!(next.round, 3);
+        assert_eq!(next.authentication, base.authentication);
+    }
+    #[test]
     fn q_valid_forks_with_authenticated_base_materialize_same_log_everywhere() {
         let mut alpha = node(3);
         let mut beta = node(3);
@@ -1721,7 +1533,7 @@ mod tests {
         let first = complete_proposal(1, x1, pi1);
         let descriptor: Descriptor = wire::decode(&first.value).unwrap();
         let base2 = NamedBase {
-            opportunity: 2,
+            round: 2,
             identity: 1,
             frontier: descriptor.targets,
             authentication: wire::encode(&base_certificate(&first)).unwrap(),
@@ -1761,7 +1573,7 @@ mod tests {
                     .iter()
                     .map(|b| b.header.height)
                     .collect::<Vec<_>>(),
-                [1, 2, 3, 2]
+                [1, 2, 3]
             );
             assert_eq!(
                 replica
@@ -1769,7 +1581,7 @@ mod tests {
                     .iter()
                     .map(|e| e.transaction[0])
                     .collect::<Vec<_>>(),
-                [1, 2, 3, 4]
+                [1, 2, 3]
             );
             assert_eq!(replica.cumulative_heights()[3], 3);
         }
@@ -1780,6 +1592,63 @@ mod tests {
             );
             assert_eq!(replica.executed, replicas[0].executed);
             assert_eq!(replica.state_hash(), replicas[0].state_hash());
+        }
+    }
+    #[test]
+    fn fetch_contacts_the_selected_witnesses_or_all_on_descriptor_only_delivery() {
+        let mut producer = node(2);
+        producer.produce(0, payload(1)).unwrap();
+        let target = producer.store.observation_frontier()[2].clone();
+        let base = genesis_binding(producer.store.config(), 1, 4);
+        let (value, proof) = valid_input(&base, &producer, &target);
+        let p = complete_proposal(1, value.clone(), proof.clone());
+        let pi: AvailabilityProof = wire::decode(&proof).unwrap();
+        let mut ids = pi.witness_ids(2).unwrap();
+        ids.sort();
+        let digest = wire::proposal_digest(&p.header.body);
+        for knows_proof in [true, false] {
+            let mut voter = node(3);
+            if knows_proof {
+                voter
+                    .receive_ordering(0, wire::Message::Propose(p.clone()))
+                    .unwrap();
+            }
+            let event = OrderingEffect::Deliver(Delivery {
+                round: 1,
+                digest,
+                value: value.clone(),
+            });
+            let effects = voter.accept_ordering(1, vec![event]).unwrap();
+            let mut recipients: Vec<_> = effects
+                .iter()
+                .filter_map(|e| {
+                    if let Effect::Send {
+                        to,
+                        message: Message::Fetch { .. },
+                    } = e
+                    {
+                        Some(*to)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            recipients.sort();
+            assert_eq!(
+                recipients,
+                if knows_proof {
+                    ids.iter().copied().map(Some).collect()
+                } else {
+                    vec![None]
+                }
+            );
+            assert!(voter.tick(2).unwrap().iter().all(|e| !matches!(
+                e,
+                Effect::Send {
+                    message: Message::Fetch { .. },
+                    ..
+                }
+            )));
         }
     }
     #[test]
@@ -1811,21 +1680,13 @@ mod tests {
         assert_eq!(chosen.identity, 2);
         assert_eq!(chosen.frontier[3], target);
         receiver.availability.verify_named_base(&chosen).unwrap();
-        let request = receiver
-            .availability
-            .report(&chosen, &wire::fixture_key(2), 2)
-            .unwrap();
-        let effects = receiver.answer_report(1, request, chosen.clone()).unwrap();
-        assert!(effects.iter().any(|e| matches!(e, Effect::Trace(_))));
-        // Missing base payloads do not prevent empty-suffix observations.
-        assert_eq!(
-            receiver.observations[&3].body.coordinates[3].checkpoint,
-            target
-        );
+        // OBS is always rooted in the signer's own persisted prefix.
+        let signed = obs(&mut receiver, 3);
+        assert_eq!(signed.body.coordinates[3], genesis(&receiver)[3]);
         assert_eq!(receiver.store.record_count(), 0);
     }
     #[test]
-    fn byzantine_forks_overlap_and_lower_targets_emit_every_exact_batch_once() {
+    fn earlier_height_conflict_freezes_the_chain_and_preserves_the_original_branch() {
         let mut n = node(0);
         let mut alpha = node(3);
         let mut beta = node(3);
@@ -1857,25 +1718,26 @@ mod tests {
                 .iter()
                 .map(|e| e.transaction[0])
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 4]
+            [1, 2, 3]
         );
         assert_eq!(
             n.materialized_batches
                 .iter()
                 .map(|b| b.header.height)
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 2]
+            [1, 2, 3]
         );
         let before = n.state_hash();
         // Duplicate deliveries and overlapping already-emitted suffixes are no-ops.
         deliver(&mut n, 3, lower).unwrap();
         deliver(&mut n, 4, higher).unwrap();
-        assert_eq!(n.materialized_batches.len(), 4);
+        assert_eq!(n.materialized_batches.len(), 3);
+        assert!(n.frozen[3]);
         assert_eq!(n.state_hash(), before);
         assert_eq!(n.executed_rounds, [1, 2, 3, 4]);
     }
     #[test]
-    fn different_forks_with_repeated_transactions_are_batches_but_application_noops() {
+    fn equal_height_fork_freezes_even_with_repeated_transaction_ids() {
         let mut n = node(0);
         let mut alpha = node(3);
         let mut beta = node(3);
@@ -1893,13 +1755,10 @@ mod tests {
             targets[3] = target;
             deliver(&mut n, round, targets).unwrap();
         }
-        assert_eq!(n.materialized_batches.len(), 2);
+        assert_eq!(n.materialized_batches.len(), 1);
         assert_eq!(n.executed.len(), 1);
         assert_eq!(n.cumulative_heights()[3], 1);
-        assert_ne!(
-            n.materialized_batches[0].header,
-            n.materialized_batches[1].header
-        );
+        assert!(n.frozen[3]);
     }
     #[test]
     fn malformed_byzantine_payload_is_logged_and_honest_execution_continues() {
@@ -1922,100 +1781,148 @@ mod tests {
         assert_eq!(n.executed_rounds, [1, 2]);
     }
     #[test]
-    fn first_valid_report_is_answered_once_before_ordering_admission() {
+    fn longer_divergent_suffix_freezes_and_never_fetches_again() {
         let mut n = node(0);
-        n.produce(0, payload(1)).unwrap();
-        let base = genesis_binding(n.store.config(), 2, 4);
-        let request = n
-            .availability
-            .report(&base, &wire::fixture_key(1), 1)
-            .unwrap();
-        let mut bad = request.clone();
-        bad.signature[0] ^= 1;
-        assert!(n
-            .receive(
-                1,
-                1,
-                Message::Report {
-                    request: bad,
-                    base: base.clone()
+        let mut alpha = node(3);
+        let mut beta = node(3);
+        for i in [1, 2] {
+            alpha.produce(0, payload(i)).unwrap();
+        }
+        for i in [1, 3, 4] {
+            beta.produce(0, payload(i)).unwrap();
+        }
+        let mut a = genesis(&n);
+        a[3] = alpha.store.checkpoints(3).pop().unwrap();
+        let mut b = genesis(&n);
+        b[3] = beta.store.checkpoints(3).pop().unwrap();
+        copy_suffix(&mut n, &alpha, &a[3]);
+        deliver(&mut n, 1, a).unwrap();
+        // Above H, compare the reconstructed checkpoint at H after fetching.
+        assert!(deliver(&mut n, 2, b.clone())
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e,
+                Effect::Send {
+                    message: Message::Fetch { .. },
+                    ..
                 }
-            )
-            .is_err());
-        assert!(n.observations.is_empty());
-        let message = Message::Report { request, base };
-        let effects = n.receive(2, 1, message.clone()).unwrap();
-        assert_eq!(n.ordering.current_round(), 0);
-        assert_eq!(n.observations.len(), 1);
-        assert!(effects.iter().any(|e| matches!(
+            )));
+        assert!(!n.frozen[3]);
+        let data = beta.store.serve(&genesis(&n)[3], &b[3]).unwrap();
+        n.receive(2, 3, Message::Data(data)).unwrap();
+        assert!(n.frozen[3]);
+        assert_eq!(n.cumulative_heights()[3], 2);
+        assert_eq!(n.materialized_batches.len(), 2);
+        beta.produce(0, payload(5)).unwrap();
+        b[3] = beta.store.checkpoints(3).pop().unwrap();
+        assert!(!deliver(&mut n, 3, b).unwrap().iter().any(|e| matches!(
             e,
             Effect::Send {
-                to: Some(1),
-                message: Message::Observation(_)
+                message: Message::Fetch { .. },
+                ..
             }
         )));
-        let snapshot = n.observations[&2].clone();
-        n.produce(3, payload(2)).unwrap();
-        assert!(n.receive(4, 1, message).unwrap().is_empty());
-        assert_eq!(n.observations[&2], snapshot);
-        assert_eq!(snapshot.body.coordinates[0].checkpoint.height, 1);
+        assert_eq!(n.executed_rounds, [1, 2, 3]);
+    }
+
+    #[test]
+    fn ordered_freeze_skips_even_a_later_unavailable_target() {
+        let mut n = node(0);
+        let mut faulty = node(3);
+        faulty.produce(0, payload(2)).unwrap();
+        let desc = Descriptor {
+            base: 0,
+            frontier: genesis(&n),
+            targets: genesis(&n),
+            freezes: vec![false, false, false, true],
+        };
+        n.accept_ordering(
+            0,
+            vec![OrderingEffect::Deliver(Delivery {
+                round: 1,
+                digest: [1; 32],
+                value: wire::encode(&desc).unwrap(),
+            })],
+        )
+        .unwrap();
+        let mut targets = genesis(&n);
+        targets[3] = faulty.store.checkpoints(3).pop().unwrap();
+        deliver(&mut n, 2, targets).unwrap();
+        assert!(n.frozen[3] && n.materialized_batches.is_empty());
+        assert_eq!(n.requested_count(), 0);
+        assert_eq!(n.executed_rounds, [1, 2]);
     }
     #[test]
-    fn signed_report_freezes_pool_and_empty_input_without_waiting_for_payload() {
-        let mut leader = node(0);
-        let mut reporters = [node(1), node(2), node(3)];
+    fn ordered_freeze_does_not_stop_serving_an_earlier_exact_suffix() {
+        let mut holder = node(0);
+        let mut lagging = node(1);
         let mut producer = node(3);
-        producer.produce(0, payload(8)).unwrap();
-        let checkpoint = producer.store.checkpoints(3).pop().unwrap();
-        for reporter in &mut reporters {
-            copy_suffix(reporter, &producer, &checkpoint);
-        }
-        let effects = leader.start(0).unwrap();
-        let request = effects
+        let frontier = genesis(&holder);
+        let base = frontier[3].clone();
+        producer.produce(0, payload(1)).unwrap();
+        let target = producer.store.checkpoints(3).pop().unwrap();
+        let record = producer.store.serve(&base, &target).unwrap().records[0].clone();
+        holder.receive(0, 3, Message::Batch(record)).unwrap();
+
+        let mut targets = frontier.clone();
+        targets[3] = target.clone();
+        deliver(&mut holder, 1, targets.clone()).unwrap();
+        let fetch = deliver(&mut lagging, 1, targets.clone())
+            .unwrap()
             .into_iter()
-            .find_map(|e| match e {
+            .find_map(|effect| match effect {
                 Effect::Send {
-                    message: m @ Message::Report { .. },
+                    message: message @ Message::Fetch { .. },
                     ..
-                } => Some(m),
+                } => Some(message),
                 _ => None,
             })
+            .expect("lagging reader requests the earlier committed suffix");
+
+        let freeze = Descriptor {
+            base: 1,
+            frontier: targets.clone(),
+            targets,
+            freezes: vec![false, false, false, true],
+        };
+        let value = wire::encode(&freeze).unwrap();
+        for node in [&mut holder, &mut lagging] {
+            node.accept_ordering(
+                2,
+                vec![OrderingEffect::Deliver(Delivery {
+                    round: 2,
+                    digest: [2; 32],
+                    value: value.clone(),
+                })],
+            )
             .unwrap();
-        let mut proposal = None;
-        for reporter in &mut reporters {
-            let effects = reporter.receive(1, 0, request.clone()).unwrap();
-            let observation = effects
-                .into_iter()
-                .find_map(|e| match e {
-                    Effect::Send {
-                        message: m @ Message::Observation(_),
-                        ..
-                    } => Some(m),
-                    _ => None,
-                })
-                .unwrap();
-            for effect in leader.receive(2, reporter.id, observation).unwrap() {
-                if let Effect::Ordering(OrderingEffect::Send {
-                    message: wire::Message::Propose(p),
-                    ..
-                }) = effect
-                {
-                    proposal = Some(p);
-                }
+        }
+        assert!(holder.frozen[3]);
+        assert!(!lagging.frozen[3]);
+        assert!(lagging.materialized_batches.is_empty());
+
+        let mut served = 0;
+        for effect in holder.receive(3, 1, fetch).unwrap() {
+            if let Effect::Send {
+                to: Some(1),
+                message: Message::DataPart(part),
+            } = effect
+            {
+                assert_eq!(part.requested_from, base);
+                assert_eq!(part.requested_to, target);
+                lagging.receive(4, 0, Message::DataPart(part)).unwrap();
+                served += 1;
             }
         }
-        let proposal = proposal.unwrap();
-        let descriptor: Descriptor = wire::decode(&proposal.value).unwrap();
-        let proof: crate::availability::AvailabilityProof =
-            wire::decode(&proposal.witness).unwrap();
-        assert_eq!(descriptor.targets, descriptor.frontier);
-        assert!(proof.sources.is_empty());
-        assert_eq!(proof.pool.len(), 3);
-        assert_eq!(leader.pools[&1].len(), 3);
-        assert_eq!(leader.input_ready[&1], 2);
-        assert_eq!(leader.store.record_count(), 0);
-        assert!(reporters.iter().all(|r| r.ordering.current_round() == 0));
+        assert_eq!(served, 1);
+        assert!(lagging.frozen[3]);
+        assert_eq!(holder.materialized_batches.len(), 1);
+        assert_eq!(lagging.materialized_batches, holder.materialized_batches);
+        assert_eq!(lagging.executed, holder.executed);
+        assert_eq!(lagging.executed_rounds, [1, 2]);
     }
+
     #[test]
     fn output_order_and_state_ignore_record_signature_encoding() {
         // The compared log serializes unsigned headers and ordered payload only.
@@ -2130,7 +2037,7 @@ mod tests {
                 .iter()
                 .map(|b| b.header.height)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 4, 5]
+            vec![1, 2, 3, 4, 5, 6, 7]
         );
         assert_eq!(
             local
@@ -2138,7 +2045,7 @@ mod tests {
                 .iter()
                 .map(|tx| tx.transaction[0])
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7]
         );
         assert_eq!(local.cumulative_heights()[3], 7);
         assert_eq!(local.executed_rounds, vec![1, 2, 3]);

@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import statistics
 
+import delugi_trace as dt
 from cohort_metrics import identity
 from cohort_store import ShardedArchive, sha_file
 from latency_decomposition import analyze as request_decomposition
@@ -24,6 +25,13 @@ SPANS = {
     "pool_to_input_ms": ("pool_us", "input_us"),
     "input_to_proposal_ms": ("input_us", "proposal_us"),
     "proposal_to_direct_commit_ms": ("proposal_us", "direct_us"),
+}
+
+
+ENTRY_SPANS = {
+    "entry_to_quorum_ms": ("entry_us", "quorum_us"),
+    "quorum_to_input_ms": ("quorum_us", "input_us"),
+    **dict(list(SPANS.items())[2:]),
 }
 
 
@@ -76,6 +84,7 @@ def proxy_metrics(report):
 
 
 def leader_rows(replica, trace, ledger):
+    current = dt.entry_observations(trace)
     grouped = defaultdict(list)
     for event in sorted(trace["events"], key=lambda e: e["at_us"]):
         grouped[event["round"]].append(event)
@@ -94,6 +103,10 @@ def leader_rows(replica, trace, ledger):
                    "direct": first(events, "direct_commit"),
                    "admission": first(events, "admission"),
                    "history": first(events, "history_quorum")}
+        if current:
+            markers.pop("report")
+            markers.pop("pool")
+            markers.update(entry=markers["admission"], quorum=first(events, "observation_quorum"))
         validated = first(events, "proposal_validated")
         if markers["direct"] and (validated is None or
                 identity(validated["detail"]["digest"]) != identity(markers["direct"]["detail"]["digest"])):
@@ -101,10 +114,14 @@ def leader_rows(replica, trace, ledger):
         row = {"replica": replica, "round": round_number,
                **{name + "_us": event["at_us"] if event else None for name, event in markers.items()}}
         row["in_measurement_window"] = ledger["window_start_us"] <= proposal["at_us"] < ledger["window_end_us"]
-        row["report_detail"] = markers["report"]["detail"] if markers["report"] else None
-        row["pool_signers"] = markers["pool"]["detail"].get("signers") if markers["pool"] else None
+        if current:
+            row["first_quorum_signers"] = markers["quorum"]["detail"]["signers"] if markers["quorum"] else None
+            row["proof_pool_signers"] = markers["input"]["detail"]["signers"] if markers["input"] else None
+        else:
+            row["report_detail"] = markers["report"]["detail"] if markers["report"] else None
+            row["pool_signers"] = markers["pool"]["detail"].get("signers") if markers["pool"] else None
         row["missing_spans"] = []
-        for name, (start, end) in SPANS.items():
+        for name, (start, end) in (ENTRY_SPANS if current else SPANS).items():
             row[name] = None
             if row[start] is None or row[end] is None:
                 row["missing_spans"].append(name)
@@ -112,7 +129,7 @@ def leader_rows(replica, trace, ledger):
                 raise ValueError(f"nonsequential same-round leader markers: {replica}/{round_number}/{name}")
             else:
                 row[name] = (row[end] - row[start]) / 1000
-        if row["report_us"] is not None and row["history_us"] is not None:
+        if row.get("report_us") is not None and row["history_us"] is not None:
             row["report_before_history_quorum"] = row["report_us"] < row["history_us"]
             row["report_to_history_quorum_ms"] = (row["history_us"] - row["report_us"]) / 1000
         result.append(row)
@@ -164,9 +181,31 @@ def guard_evidence(replica, trace, config):
             raise ValueError("duplicate instrumented quorum signer")
         return len(values)
 
+    current = dt.entry_observations(trace)
+    first_quorums, admissions, observations, memberships = {}, set(), set(), {}
     for event in trace["events"]:
         detail, round_number = event["detail"], event["round"]
-        if event["event"] == "progress_quorum":
+        if current and event["event"] == "admission":
+            admissions.add(round_number)
+        elif current and event["event"] == "dissemination_outbox" and detail.get("kind") == "OBS":
+            if (round_number not in admissions or round_number in observations
+                    or detail["signer"] != replica or detail["to"] != (round_number-1) % n):
+                raise ValueError("OBS requires one snapshot on each local admission for its leader")
+            observations.add(round_number)
+        elif current and event["event"] == "observation_quorum":
+            first = detail["signers"]
+            dt.validate_pool(first, first, replica, n, True)
+            if replica != (round_number-1) % n or round_number in first_quorums:
+                raise ValueError("unexpected OBS quorum")
+            first_quorums[round_number] = first
+        elif current and event["event"] == "input_membership":
+            memberships[round_number] = [o["signer"] for o in detail["pool"]]
+            dt.validate_pool(first_quorums[round_number], memberships[round_number], replica, n, True)
+        elif current and event["event"] == "input_fixed":
+            if detail["signers"] != memberships.get(round_number):
+                raise ValueError("immutable input and proof pool disagree")
+            counts["inputs_with_valid_final_proof_pool"] += 1
+        elif event["event"] == "progress_quorum":
             if signers(detail["signers"]) < n - f or detail["admit"] != round_number + 1:
                 raise ValueError("progress quorum instrumentation violates admission guard")
             counts["progress_quorums_with_distinct_n_minus_f_signers"] += 1
@@ -195,6 +234,10 @@ def guard_evidence(replica, trace, config):
             for name, satisfied in branches.items():
                 if satisfied:
                     counts["report_branch_true_" + name] += 1
+    if current:
+        if admissions != observations:
+            raise ValueError("missing OBS for local round entry")
+        counts["entry_observations"] = len(observations)
     return counts
 
 
@@ -227,8 +270,11 @@ def analyze_run(root):
         replica = entry["replica"]
         path = trial / "causal-traces" / f"replica-{replica}.json"
         trace = read(path)
+        current = dt.entry_observations(trace)
+        if trace_meta and trace_meta[0]["schema"] != trace["schema"]:
+            raise ValueError("mixed Delugi trace schemas")
         if (sha_file(path) != entry["sha256"] or trace["replica"] != replica or
-                trace["schema"] != "delugi-causal-trace-v1" or trace["dropped"] or
+                trace["dropped"] or
                 trace["run_error"] is not None or trace["total"] != len(trace["events"])):
             raise ValueError("incomplete, changed, or mismatched causal trace")
         if dict(Counter(e["event"] for e in trace["events"])) != trace["counts"]:
@@ -247,7 +293,7 @@ def analyze_run(root):
         guard_counts.update(guard_evidence(replica, trace, config))
         timer_counts.update({name: trace["counts"].get(name, 0) for name in
                              ("main_timer_expiry", "catchup_timer_expiry", "no_cer")})
-        trace_meta.append({"replica": replica, "events": trace["total"], "dropped": trace["dropped"],
+        trace_meta.append({"schema":trace["schema"], "replica": replica, "events": trace["total"], "dropped": trace["dropped"],
                            "detail_stride": trace["detail_stride"], "run_bound": True})
     intervals = normalized_cadence(rows)
     window_rows = [row for row in rows if row["in_measurement_window"]]
@@ -288,7 +334,7 @@ def analyze_run(root):
         "leader_proposal_count": len(rows), "leader_proposals_in_window": len(window_rows),
         "complete_leader_chains_in_window": len(complete_rows),
         "leader_chain_exclusions": dict(Counter(reason for row in window_rows for reason in row["missing_spans"])),
-        "leader_stage_ms": {name: stats([row[name] for row in complete_rows]) for name in SPANS},
+        "leader_stage_ms": {name: stats([row[name] for row in complete_rows]) for name in (ENTRY_SPANS if current else SPANS)},
         "leader_stage_population": "same complete leader rounds with proposal outbox inside own measurement window; unweighted by transactions",
         "report_before_history_quorum": dict(Counter(row.get("report_before_history_quorum", "unobserved") for row in window_rows)),
         "normalized_proposal_cadence_ms": stats([row["normalized_ms_per_round"] for row in intervals]),
@@ -301,6 +347,11 @@ def analyze_run(root):
         "instrumented_guards_whole_trace": dict(guard_counts),
         "guard_evidence_scope": "Instrumentation reports distinct authenticated sender identities and preparation-state facts. This checks the reported predicates; it does not independently reverify every protocol-message signature. Report branch counts overlap.",
     }
+    if current:
+        summary["settings"].pop("report_schedule", None)
+        summary["settings"]["observation_trigger"] = "round_entry"
+        summary.pop("report_before_history_quorum", None)
+        summary["guard_evidence_scope"] = "Every local admission emits one OBS. Each fixed input retains the initial quorum, including the leader."
     return summary, {"leader_rounds": rows, "cadence_intervals": intervals}
 
 
@@ -311,7 +362,11 @@ def render(summary, details, output):
     from matplotlib.patches import Patch
     colors = ("#2a9d8f", "#e9c46a", "#9aa5b1", "#6b63a6")
     labels = ("REPORT → OBS pool", "OBS pool → input", "Input → PROPOSE", "PROPOSE → direct commit")
-    names = list(SPANS)
+    current = "entry_to_quorum_ms" in summary["leader_stage_ms"]
+    spans = ENTRY_SPANS if current else SPANS
+    if current:
+        labels = ("Leader entry → first OBS quorum", "First quorum → fixed input", *labels[2:])
+    names = list(spans)
     means = [summary["leader_stage_ms"][name]["mean"] for name in names]
     if any(value is None for value in means):
         raise ValueError("no complete leader chains available to plot")
@@ -337,7 +392,7 @@ def render(summary, details, output):
     selected = own[start:start + 3]
     zero = selected[0]["proposal_us"]
     for y, row in enumerate(selected):
-        for index, (start_name, end_name) in enumerate(SPANS.values()):
+        for index, (start_name, end_name) in enumerate(spans.values()):
             left, right = (row[start_name] - zero) / 1000, (row[end_name] - zero) / 1000
             axes[1].barh(y, right - left, left=left, height=.5, color=colors[index])
         axes[1].scatter([(row["proposal_us"] - zero) / 1000], [y], marker="v", color="#222222", zorder=4)

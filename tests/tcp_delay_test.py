@@ -86,7 +86,7 @@ class Harness(unittest.TestCase):
 
     def test_both_real_runner_adapters_forward_composed_pipeline_schedule(self):
         args = SimpleNamespace(bound_ms=100, ordering_batch=True, round_barrier_ms=None,
-                               progress_pacing_ms=None, ordering_mode="canonical", report_schedule="pipeline",
+                               progress_pacing_ms=None, ordering_mode="canonical",
                                rate=100, warmup=2, duration=20, transaction_size=64, ingress_batch_ms=1,
                                drain=30, silent_first_leader=True, causal_trace=True,
                                trace_stride=1, trace_max_events=200000)
@@ -96,7 +96,7 @@ class Harness(unittest.TestCase):
             runner.run_load(Path("binary"), Path("sustained"), args)
         for trial in (finite, sustained):
             self.assertEqual(trial.call_args.kwargs["ordering_mode"], "canonical")
-            self.assertEqual(trial.call_args.kwargs["report_schedule"], "pipeline")
+            self.assertNotIn("report_schedule", trial.call_args.kwargs)
         self.assertEqual(finite.call_args.args[2], {"silent": 0})
         self.assertTrue(sustained.call_args.kwargs["silent_first_leader"])
         self.assertEqual(sustained.call_args.kwargs["causal_trace"],
@@ -117,6 +117,10 @@ class Harness(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "original archived harness"):
                 runner.verify_archived_ordering_config(output)
             source.write_text("pub struct Config { pub ordering_mode: Option<OrderingMode> }")
+            with self.assertRaisesRegex(RuntimeError, "different wire profile"):
+                runner.verify_archived_ordering_config(output)
+            from spec_provenance import CURRENT_WIRE_PROFILE
+            source.with_name("wire.rs").write_text(f'const PROFILE: &str = "{CURRENT_WIRE_PROFILE}";')
             runner.verify_archived_ordering_config(output)
 
     def test_archived_binary_binds_original_source_and_rejects_tampering(self):

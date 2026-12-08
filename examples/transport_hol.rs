@@ -1,5 +1,5 @@
 //! Replay real signed Delugi frames across one rate-limited link to production receivers.
-use delugi_core::availability::{genesis_binding, AvailabilityConfig};
+use delugi_core::availability::AvailabilityConfig;
 use delugi_core::batch::{verify_record, BatchStore};
 use delugi_core::composed;
 use delugi_core::transport::{Layer, Received, Transport, TransportSettings};
@@ -239,36 +239,22 @@ fn snapshot_order() -> serde_json::Value {
     let payload = wire::encode(&delugi_core::end_to_end::transactions(0, 1, 1, 8)).unwrap();
     let batch =
         composed::Message::Batch(producer.produce(&wire::fixture_key(0), 0, payload).unwrap());
-    let base = genesis_binding(producer.config(), 1, 4);
-    let report = composed::Message::Report {
-        request: availability
-            .report(&base, &wire::fixture_key(0), 0)
-            .unwrap(),
-        base: base.clone(),
-    };
-    let apply = |first, second| {
+    let snapshot_height = |batch_first: bool| {
         let mut node = composed::Node::new(
-            c.clone(),
-            1,
-            wire::fixture_key(1),
-            100,
-            availability.clone(),
-            4,
-        )
-        .unwrap();
-        node.receive(10, 0, first).unwrap();
-        node.receive(20, 0, second).unwrap();
-        // Re-delivering REPORT after both bytes arrive cannot change a signed snapshot.
-        node.receive(30, 0, report.clone()).unwrap();
-        assert_eq!(node.observations.len(), 1);
+            c.clone(), 1, wire::fixture_key(1), 100, availability.clone(), 4,
+        ).unwrap();
+        if batch_first { node.receive(10, 0, batch.clone()).unwrap(); }
+        node.start(20).unwrap();
+        if !batch_first { node.receive(30, 0, batch.clone()).unwrap(); }
         let obs = &node.observations[&1];
-        availability.verify_observation(&base, obs).unwrap();
-        obs.body.coordinates[0].checkpoint.height
+        availability.verify_observation(1, obs).unwrap();
+        obs.body.coordinates[0].height
     };
-    let ordered = apply(batch.clone(), report.clone());
-    let reordered = apply(report.clone(), batch);
-    assert_eq!((ordered, reordered), (1, 0));
-    json!({"batch_then_report_signed_height":ordered,"report_then_batch_signed_height":reordered})
+    let before = snapshot_height(true);
+    let after = snapshot_height(false);
+    assert_eq!((before, after), (1, 0));
+    json!({"batch_before_entry_signed_height":before,"batch_after_entry_signed_height":after})
+
 }
 
 fn main() {

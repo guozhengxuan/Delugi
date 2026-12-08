@@ -261,6 +261,13 @@ pub fn verify_prefix(
     if a.producer != b.producer || a.height > b.height {
         return Err("incompatible checkpoint endpoints".into());
     }
+    if a.height == 0 {
+        return if *proof == PrefixProof::Empty {
+            Ok(())
+        } else {
+            Err("genesis prefix proof must be empty".into())
+        };
+    }
     if a.height == b.height {
         return if a == b && *proof == PrefixProof::Empty {
             Ok(())
@@ -698,7 +705,7 @@ impl State {
         {
             return Err("endpoints are not on this held branch".into());
         }
-        if a == b {
+        if a == b || a.height == 0 {
             return Ok(PrefixProof::Empty);
         }
         let cap = self.config.chunk_capacity;
@@ -834,6 +841,26 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn genesis_empty_proof_checks_context_without_opening_a_tip() {
+        let cfg = config();
+        let mut tip = state().checkpoint_at(3).unwrap().clone();
+        let base = genesis(&cfg, tip.producer);
+        tip.partial = [88; 32];
+        verify_prefix(&cfg, &base, &tip, &PrefixProof::Empty).unwrap();
+        assert!(verify_prefix(
+            &cfg,
+            &base,
+            &tip,
+            &PrefixProof::Within {
+                inner: BasicProof::Empty
+            }
+        )
+        .is_err());
+        assert!(verify_prefix(&cfg, &genesis(&cfg, 1), &tip, &PrefixProof::Empty).is_err());
+        tip.top = [77; 32];
+        assert!(verify_prefix(&cfg, &base, &tip, &PrefixProof::Empty).is_err());
+    }
+    #[test]
     fn partial_crossing_binds_explicit_first_chunk() {
         let s = state();
         let a = s.checkpoint_at(1).unwrap();
@@ -858,7 +885,7 @@ mod tests {
     #[test]
     fn missing_additional_and_malformed_nodes_reject() {
         let s = state();
-        let a = s.checkpoint_at(0).unwrap();
+        let a = s.checkpoint_at(1).unwrap();
         let b = s.checkpoint_at(3).unwrap();
         let mut p = s.proof(a, b).unwrap();
         if let PrefixProof::Within {

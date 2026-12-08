@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, MagicMock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from cohort_metrics import summarize_cohorts
+from cohort_metrics import DELUGI_BATCH_POSITION, summarize_cohorts
 from cohort_store import CohortDatabase, ShardedArchive, collect_sharded, MAX_PAGE_BYTES, safe_path
 from cohort_metrics_test import fixture
 from run_network import Controller, written_categories
@@ -26,6 +26,48 @@ def reduce_disk(data, **options):
 
 
 class DiskExactCohorts(unittest.TestCase):
+    def test_delugi_canonical_batch_positions_in_both_reducers(self):
+        data = fixture()
+        for ledger in data.values():
+            ledger["batch_output_identity"] = DELUGI_BATCH_POSITION
+            ledger["batches"][0].update(producer=0, height=1)
+        actual = reduce_disk(data)
+        self.assertEqual(actual, summarize_cohorts(data))
+        self.assertIn("producer-height", actual["window"]["m_out_boundary"])
+        # A reference replica can lag. A coordinate conflict between other correct replicas still invalidates a run.
+        data[0]["batches"] = []
+        data[2]["batches"][0]["exact_batch_id"] = "alternate"
+        for reducer in (reduce_disk, summarize_cohorts):
+            with self.assertRaisesRegex(ValueError, "disagree on batch digest"):
+                reducer(data)
+            reducer(data, correct_replicas=[0, 1, 3])
+        # Duplicate output within a single replica is invalid even with a different digest.
+        data[2]["batches"].append(dict(data[2]["batches"][0], exact_batch_id="third"))
+        for reducer in (reduce_disk, summarize_cohorts):
+            with self.assertRaisesRegex(ValueError, "producer-height"):
+                reducer(data, correct_replicas=[0, 2])
+        # Old archives and other protocols retain exact-digest accounting.
+        for ledger in data.values():
+            del ledger["batch_output_identity"]
+        self.assertEqual(reduce_disk(data, output_replica=2), summarize_cohorts(data, output_replica=2))
+        self.assertEqual(reduce_disk(data, output_replica=2)["window"]["m_out_bytes"], 336)
+
+    def test_current_batch_identity_cannot_silently_revert_to_legacy(self):
+        data = fixture()
+        data[0]["batch_output_identity"] = DELUGI_BATCH_POSITION
+        for reducer in (reduce_disk, summarize_cohorts):
+            with self.assertRaisesRegex(ValueError, "mixed Delugi"):
+                reducer(data)
+        for ledger in data.values():
+            ledger["batch_output_identity"] = DELUGI_BATCH_POSITION
+            ledger["batches"][0].update(producer=0, height=2**64-1)
+        self.assertEqual(reduce_disk(data), summarize_cohorts(data))
+        for height in (0, True, None, 2**64):
+            data[0]["batches"][0]["height"] = height
+            for reducer in (reduce_disk, summarize_cohorts):
+                with self.assertRaisesRegex(ValueError, "positive height"):
+                    reducer(data)
+
     def test_same_microsecond_requires_latched_local_completion(self):
         for eligible in (False, True):
             with self.subTest(eligible=eligible):
@@ -222,7 +264,7 @@ class StreamingControllerAndTraffic(unittest.TestCase):
 
 
 class ShardedCollection(unittest.TestCase):
-    def collect(self,directory):
+    def collect(self,directory,canonical=False):
         data=fixture();controller=Mock();records=[]
         def request(replica,kind,offset,limit):
             stream={"cohort":"requests","outputs":"outputs","batches":"batches"}[kind]
@@ -232,8 +274,23 @@ class ShardedCollection(unittest.TestCase):
             records.append(record);return record
         controller.request.side_effect=request
         snapshots={i:{"elapsed_us":20000,"executed_count":1,"load":{"start_elapsed_us":0}} for i in data}
+        if canonical:
+            for replica,ledger in data.items():
+                snapshots[replica]["batch_output_identity"] = ledger["batch_output_identity"] = DELUGI_BATCH_POSITION
+                ledger["batches"][0].update(producer=0, height=1)
         archive=collect_sharded(controller,snapshots,Path(directory)/"archive",0,.01)
         return archive,records,data
+
+    def test_current_delugi_identity_survives_archive_and_reduction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _, data = self.collect(directory, canonical=True)
+            self.assertTrue(all(ledger["batch_output_identity"] == DELUGI_BATCH_POSITION for ledger in archive.ledgers.values()))
+            store = CohortDatabase(Path(directory) / "cohort.sqlite", archive.ledgers)
+            try:
+                store.ingest(archive.rows)
+                self.assertEqual(store.summarize(), summarize_cohorts(data))
+            finally:
+                store.close()
 
     def test_pages_are_hashed_and_controller_retains_only_references(self):
         with tempfile.TemporaryDirectory() as directory:

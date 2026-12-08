@@ -2246,7 +2246,7 @@ impl Replica {
     pub fn enable_round_barrier(&mut self, release_delay_ms: u64) -> Result<(), String> {
         self.configure_ordering(OrderingSchedule::RoundBarrier { release_delay_ms })
     }
-    /// Configure the default origin-only pacing with an explicit delay.
+    /// Enable experimental origin-only pacing with an explicit delay.
     /// Entering k schedules PROG(k) for the
     /// first full valid proposal at k-1 or k, or the independent entry deadline.
     /// Initial PROG and f+1 amplification remain immediate. All VOTE, CER,
@@ -2256,7 +2256,7 @@ impl Replica {
     pub fn enable_progress_pacing(&mut self, release_delay_ms: u64) -> Result<(), String> {
         self.configure_ordering(OrderingSchedule::ProgressPacing { release_delay_ms })
     }
-    /// Override the constructor's progress-pacing default once before starting.
+    /// Select an ordering schedule once before starting. The constructor uses canonical ordering.
     /// No retained evidence or protocol guards change when selecting a policy.
     pub fn configure_ordering(&mut self, schedule: OrderingSchedule) -> Result<(), String> {
         if self.started || self.current != 0 || self.schedule_configured {
@@ -2309,9 +2309,7 @@ impl Replica {
     pub fn current_round(&self) -> u64 {
         self.current
     }
-    /// The composition layer may open its one reporting opportunity when the
-    /// scheduled leader is admitted and has the exact history needed to propose.
-    /// This is a readiness query, not a change to admission or outcome timers.
+    /// Whether the admitted leader has the exact history needed to propose.
     pub fn input_preparation_ready(&self, round: u64) -> bool {
         round > 0
             && round <= self.current
@@ -2319,50 +2317,20 @@ impl Replica {
             && (round <= 3
                 || self.reports.get(&(round - 3)).map_or(0, BTreeMap::len) >= self.quorum())
     }
-    /// Last locally completed, authenticated outcome prefix. HISTORY3 is sent
-    /// before this prefix becomes visible to the composition layer.
-    pub fn own_report_horizon(&self) -> u64 {
-        self.own_reports.keys().next_back().copied().unwrap_or(0)
+    /// Return the local leader's immutable input as originally supplied.
+    pub fn prepared_input(&self, round: u64) -> Option<(&[u8], &[u8])> {
+        self.inputs
+            .get(&round)
+            .map(|(x, pi)| (x.as_slice(), pi.as_slice()))
     }
-    /// Prepare two proposal positions ahead of the healthy send wave. At the
-    /// boundary emitting P(r-2), own CER/HISTORY3(r-4) and a fully validated
-    /// P(r-3) enable REPORT(r). Its two-message exchange completes alongside
-    /// history for P(r). Outcome progress alone can run ahead of that wave:
-    /// freezing without P(r-3) makes a silent predecessor's recovery anchor
-    /// miss all arrivals during its timeout. Round 4 uses the genesis prefix,
-    /// but still requires P(1); only rounds 1..=3 prepare unconditionally.
-    /// A completed own prefix r-3 also permits fresh recovery preparation.
-    /// f+1 CLOSED(r-3) or exact history readiness retain timely recovery when
-    /// local outcomes lag: each has at least one honest completed-prefix sender.
-    /// Thus every prepared round is at most the greatest correct prefix + 4.
-    pub fn pipeline_preparation_ready(&self, round: u64) -> bool {
-        round > 0
-            && round <= self.current
-            && self.leader(round) == self.id
-            && (round <= 3
-                || self.own_reports.contains_key(&(round - 3))
-                || ((round == 4 || self.own_reports.contains_key(&(round - 4)))
-                    && self.preparation_predecessor_validated(round))
-                || self.closed.get(&(round - 3)).map_or(0, BTreeMap::len) >= self.amplification()
-                || self.input_preparation_ready(round))
+    /// A complete, Q-validated proposal retains its original witness. The
+    /// header/descriptor attachment from a VOTE alone has no witness.
+    pub(crate) fn validated_proposal(&self, round: u64, digest: Digest) -> Option<&Proposal> {
+        self.proposals.get(&(round, digest))
     }
-    /// Only a full authenticated proposal that passed immutable Q supplies the
-    /// speculative wave evidence. A retained header, VOTE, or CER is insufficient.
-    pub fn preparation_predecessor_validated(&self, round: u64) -> bool {
-        round.checked_sub(3).filter(|h| *h > 0).is_some_and(|h| {
-            self.proposals
-                .range((h, [0; 32])..=(h, [u8::MAX; 32]))
-                .next()
-                .is_some()
-        })
-    }
-    /// Authenticated distinct CLOSED senders supporting preparation recovery.
-    pub fn preparation_closed_signers(&self, round: u64) -> Vec<Id> {
-        round
-            .checked_sub(3)
-            .and_then(|h| self.closed.get(&h))
-            .map(|s| s.keys().copied().collect())
-            .unwrap_or_default()
+    pub(crate) fn validated_witness(&self, round: u64, digest: Digest) -> Option<&[u8]> {
+        self.validated_proposal(round, digest)
+            .map(|p| p.witness.as_slice())
     }
     pub fn last_delivered(&self) -> u64 {
         self.cursor
@@ -2439,6 +2407,16 @@ impl Replica {
         value: Vec<u8>,
         witness: Vec<u8>,
     ) -> Result<Vec<Effect>, String> {
+        self.supply_observed_input(now, round, value, witness, None)
+    }
+    pub(crate) fn supply_observed_input(
+        &mut self,
+        now: u64,
+        round: u64,
+        value: Vec<u8>,
+        witness: Vec<u8>,
+        signers: Option<Vec<Id>>,
+    ) -> Result<Vec<Effect>, String> {
         let validation_start = self.causal.as_ref().map(CausalTrace::now_us);
         self.set_time(now)?;
         self.committee.validate_input_size(&value, &witness)?;
@@ -2450,7 +2428,12 @@ impl Replica {
         }
         self.inputs.insert(round, (value, witness));
         if let Some(trace) = &self.causal {
-            trace.span("input_fixed", round, validation_start.unwrap(), json!({}));
+            trace.span(
+                "input_fixed",
+                round,
+                validation_start.unwrap(),
+                json!({"signers":signers}),
+            );
         }
         if self.leader(round) == self.id {
             self.pending_proposals.insert(round);
@@ -2829,11 +2812,6 @@ impl Replica {
                 }
                 Kind::Closed => {
                     let count = self.closed[&r].len();
-                    if count == self.amplification() {
-                        if let Some(round) = r.checked_add(3).filter(|r| *r <= wire::MAX_ROUND) {
-                            self.notice("pipeline_preparation_ready", round);
-                        }
-                    }
                     if let Some(trace) = &self.causal {
                         if count == self.amplification() || count == self.quorum() {
                             trace.mark(
@@ -2954,11 +2932,6 @@ impl Replica {
             }
             self.version += 1;
             self.notice("full_validation", r);
-            // The prefix or admission may have arrived first. Wake the exact
-            // later opportunity when its missing speculative evidence arrives.
-            if let Some(round) = r.checked_add(3).filter(|r| *r <= wire::MAX_ROUND) {
-                self.notice("pipeline_preparation_ready", round);
-            }
         }
     }
     fn ingest(&mut self, message: Message) -> Result<(), String> {
@@ -3223,13 +3196,8 @@ impl Replica {
             let closed = self.signed(Kind::Closed, h, None);
             self.closed_sent.insert(h, closed.clone());
             self.send(None, Message::Closed(closed))?;
-            // Wake both resolved recovery and speculative wave opportunities,
+            // Wake both resolved recovery and eligible speculative waves,
             // including when admission or proposal validation arrived first.
-            for offset in [3, 4] {
-                if let Some(round) = h.checked_add(offset).filter(|r| *r <= wire::MAX_ROUND) {
-                    self.notice("pipeline_preparation_ready", round);
-                }
-            }
         }
         Ok(())
     }
@@ -3724,11 +3692,6 @@ impl Replica {
             let closed = self.signed(Kind::Closed, h, None);
             self.closed_sent.insert(h, closed.clone());
             self.send(None, Message::Closed(closed))?;
-            for offset in [3, 4] {
-                if let Some(round) = h.checked_add(offset).filter(|r| *r <= wire::MAX_ROUND) {
-                    self.notice("pipeline_preparation_ready", round);
-                }
-            }
         }
         Ok(())
     }

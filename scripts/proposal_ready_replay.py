@@ -1,4 +1,5 @@
 """Audit frozen-pool target selection and execution-associated milestones in healthy traces."""
+import delugi_trace as dt
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -25,6 +26,8 @@ def delugi_journal(root):
     for node in range(4):
         doc = phase.read(root / 'causal-traces' / f'replica-{node}.json')
         phase.require(doc['replica'] == node and doc['dropped'] == 0, 'incomplete trace')
+        current = dt.entry_observations(doc)
+        quorum_event = dt.quorum_event(current)
         arrivals = [[] for _ in range(4)]
         events = defaultdict(dict)
         seen = {}
@@ -38,7 +41,7 @@ def delugi_journal(root):
                     phase.require(node == k, 'batch sealed at wrong producer')
                     phase.unique(all_ids, (k, h), key, 'original batch')
                 arrivals[k].append((t, h))
-            elif name in ('observation_pool_fixed', 'input_membership', 'input_fixed', 'proposal_ready',
+            elif name in (quorum_event, 'input_membership', 'input_fixed', 'proposal_ready',
                           'direct_commit', 'prefix_release', 'admission', 'history_quorum'):
                 phase.unique(events[r], name, e, 'round event')
             elif name == 'ordering_outbox' and d['kind'] == 'PROPOSE':
@@ -60,13 +63,15 @@ def delugi_journal(root):
             input_event = row['input_membership']
             m = input_event['detail']
             pool = m['pool']
-            phase.require([o['signer'] for o in pool] == row['observation_pool_fixed']['detail']['signers']
-                          and len({o['signer'] for o in pool}) == 3, 'pool membership mismatch')
+            signers = [o['signer'] for o in pool]
+            dt.validate_pool(row[quorum_event]['detail']['signers'], signers, node, 4, current)
+            if current:
+                phase.require(row['input_fixed']['detail']['signers'] == signers, 'fixed input signers disagree')
             freeze, fixed, ready, emit = [row[k]['at_us'] for k in
-                ('observation_pool_fixed', 'input_fixed', 'proposal_ready', 'emit')]
+                (quorum_event, 'input_fixed', 'proposal_ready', 'emit')]
             phase.require(freeze <= input_event['start_us'] <= input_event['at_us'] <= fixed <= ready <= emit,
                           'proposal cutoffs out of order')
-            stages['freeze_to_propose_ready_ms'].append((ready-freeze)/1000)
+            stages['first_quorum_to_propose_ready_ms' if current else 'freeze_to_propose_ready_ms'].append((ready-freeze)/1000)
             stages['enter_to_fixed_input_ms'].append((fixed-row['admission']['at_us'])/1000)
             history_ready = row['admission']['at_us']
             if r > 3:
@@ -76,14 +81,14 @@ def delugi_journal(root):
             phase.require(history_ready <= ready, 'history was incomplete at proposal readiness')
             slack = max(0, history_ready-freeze)
             counts['proposals_with_positive_history_slack'] += int(slack > 0)
-            stages['positive_part_of_freeze_to_history_ready_ms'].append(slack/1000)
+            stages['positive_part_of_quorum_to_history_ready_ms' if current else 'positive_part_of_freeze_to_history_ready_ms'].append(slack/1000)
             for k, frontier in enumerate(m['frontier_heights']):
                 counts['coordinates'] += 1
                 endpoints = [o['heights'][k] for o in pool]
-                ticks = [freeze, ready, emit]
+                ticks = [input_event['start_us'] if current else freeze, ready, emit]
                 tips = [bisect_right(arrivals[k], (t, float('inf'))) for t in ticks]
                 actual = m['target_heights'][k]
-                phase.require(m['local_heights'][k] == max(tips[0], frontier) and
+                phase.require(m['local_heights'][k] == (tips[0] if current else max(tips[0], frontier)) and
                               available_target(frontier, endpoints, tips[0]) == actual,
                               'failed to reproduce original constructor cutoff')
                 if sorted(endpoints)[-2] > actual:
@@ -174,7 +179,8 @@ def analyze(delugi, raptr, samples):
         result[name] = {'requests': len(cohort), 'execution_associated_mean_ms_lower_estimate_upper': mean,
                         'center_additivity_residual_ms': round(residual, 4),
                         'release_preceded_own_certificate': sum(s.est < 0 for s in spans[legs[2]])}
-    result['delugi_frozen_pool_replay'] = {
+    current = validated['delugi'].get('entry_observations')
+    result['delugi_proof_pool_replay' if current else 'delugi_frozen_pool_replay'] = {
         'proposals':len(rounds), 'distinct_origin_batches':len(ids), **counts,
         'ready_improved_coordinates':counts['ready_improved_coordinates'],
         'emit_improved_coordinates':counts['emit_improved_coordinates'],

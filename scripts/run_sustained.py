@@ -20,7 +20,7 @@ from network_delay import configure_from_environment, clear_from_environment
 from cohort_metrics import cost_ratios, ENDPOINT
 from cohort_store import collect_sharded, CohortDatabase, sha_file
 import observer_receipts
-from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 
 
 def remote_load_schedule(start_records, replicas, now_monotonic_ns):
@@ -260,6 +260,8 @@ def replica_network_ports(config):
 def collect_ledger(controller, replica, snapshot, warmup_seconds, measurement_seconds):
     """Read bounded pages after quiescence, binding all pages to one total."""
     ledger = {"batch_ready_precedes_materialization": False, "output_index_base": 1, "output_prefix_count": snapshot["executed_count"]}
+    if "batch_output_identity" in snapshot:
+        ledger["batch_output_identity"] = snapshot["batch_output_identity"]
     observed = snapshot["elapsed_us"]
     for command, label in (("cohort", "requests"), ("outputs", "outputs"), ("batches", "batches")):
         entries, offset, total = [], 0, None
@@ -324,7 +326,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
               fault_replica=None, fault_scope="payload", fault_after=0, fault_duration=0, fault_peers=None,
               measure_costs=False, deployment=None, fault_batches=0, fault_batch_transactions=64, fault_payload_bytes=472,
               cohort_observer="full", storage_profile=STORAGE_PROFILES[0], global_arrivals=False,
-              silent_first_leader=False, transport=None, report_schedule="pipeline", causal_trace=None):
+              silent_first_leader=False, transport=None, causal_trace=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     if deployment is not None and storage_profile != STORAGE_PROFILES[0] and not getattr(deployment,'shared_storage',False):
@@ -371,7 +373,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                             "batch_ms": batch_ms, "warmup_ms": round(warmup_seconds * 1000),
                             "measurement_ms": round(measurement_seconds * 1000)},
               **ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode),
-              "report_schedule":report_schedule,"causal_trace":causal_trace}
+              "causal_trace":causal_trace}
     from evaluation_parameters import transport as validate_transport
     config["transport"] = validate_transport(transport or {})
     config["measure_costs"] = measure_costs
@@ -833,7 +835,7 @@ def main():
         manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository)
         sources = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "scripts/run_sustained.py", "scripts/evaluation_parameters.py", "scripts/run_network.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/spec_provenance.py", "scripts/remote_deployment.py", "scripts/remote_worker.py", "scripts/linux_netem.py", "tests/sustained_runner_test.py", "tests/cohort_metrics_test.py", "tests/cohort_store_test.py", "tests/shared_delugi_artifact_test.py")]
         from shared_core_conformance import source_inventory
-        sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py"]
+        sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})
         for source in sources:
             relative, data = source.relative_to(ROOT), source.read_bytes()
@@ -891,7 +893,6 @@ def main():
                                fault_batches=args.fault_batches, fault_batch_transactions=args.fault_batch_transactions,
                                fault_payload_bytes=args.fault_payload_bytes, storage_profile=args.storage_profile,
                                global_arrivals=args.global_arrivals,silent_first_leader=args.silent_first_leader,
-                               report_schedule=args.report_schedule,
                                causal_trace={"detail_stride":args.trace_stride,"max_events":args.trace_max_events} if args.causal_trace else None,
                                transport=args.transport_json if args.transport_json is not None else __import__('evaluation_parameters').load_transport(args.transport_config))
             manifest["trial"] = result

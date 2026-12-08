@@ -2,7 +2,7 @@
 //! advancing-source equality check in the production constructor.
 use super::*;
 use crate::batch::{payload_hash, record_digest, Record};
-use crate::composed::{self, Effect, Node, ReportSchedule};
+use crate::composed::{self, Effect, Node};
 use crate::end_to_end::transactions;
 use crate::replica::{Effect as OrderEffect, OrderingSchedule};
 use crate::wire::ResourceProfile;
@@ -69,7 +69,6 @@ struct Simulation {
     rounds: u64,
     events: BTreeMap<(u64, u64), Event>,
     proposals: BTreeMap<u64, (u64, Descriptor, AvailabilityProof)>,
-    reports: BTreeMap<u64, u64>,
     entries: BTreeMap<(Id, u64), u64>,
     commits: BTreeMap<(Id, u64), u64>,
     fetches: u64,
@@ -107,9 +106,7 @@ impl Simulation {
                 node.ordering
                     .configure_ordering(OrderingSchedule::Canonical)
                     .unwrap();
-                node.configure_report_schedule(ReportSchedule::Pipeline)
-                    .unwrap();
-                node.set_opportunity_limit(rounds).unwrap();
+                node.set_construction_round_limit(rounds).unwrap();
                 node
             })
             .collect();
@@ -125,7 +122,6 @@ impl Simulation {
             spoilers_per_epoch: 1,
             events: BTreeMap::new(),
             proposals: BTreeMap::new(),
-            reports: BTreeMap::new(),
             entries: BTreeMap::new(),
             commits: BTreeMap::new(),
             fetches: 0,
@@ -280,7 +276,7 @@ impl Simulation {
                         if self.compare_constructors {
                             let store = self.at_input.remove(&r).unwrap();
                             let base = NamedBase {
-                                opportunity: r,
+                                round: r,
                                 identity: x.base,
                                 frontier: x.frontier.clone(),
                                 authentication: pi.authentication.clone(),
@@ -304,9 +300,6 @@ impl Simulation {
                 }
                 Effect::Send { to, message } => {
                     match &message {
-                        composed::Message::Report { base, .. } => {
-                            self.reports.insert(base.opportunity, self.now);
-                        }
                         composed::Message::Fetch { .. } => {
                             self.fetches += 1;
                         }
@@ -360,20 +353,21 @@ impl Simulation {
     }
     fn assert_logs(&self, good: Id, heights: u64) {
         let reference = &self.nodes[good as usize].materialized_batches;
-        let ids: BTreeSet<_> = reference
-            .iter()
-            .map(|m| {
+        let mut tips = BTreeMap::<Id, (u64, Digest)>::new();
+        for batch in reference {
+            let header = &batch.header;
+            let tip = tips.entry(header.producer).or_insert_with(|| {
                 (
-                    m.header.producer,
-                    m.header.height,
-                    crate::batch::header_digest(&m.header),
+                    0,
+                    crate::batch::genesis_digest(&self.availability.mmr, header.producer),
                 )
-            })
-            .collect();
-        assert_eq!(ids.len(), reference.len());
-        assert!(ids
-            .iter()
-            .all(|(_, _, d)| !self.rejected_fork_ids.contains(d)));
+            });
+            assert_eq!(header.height, tip.0 + 1);
+            assert_eq!(header.previous, tip.1);
+            let digest = crate::batch::header_digest(header);
+            assert!(!self.rejected_fork_ids.contains(&digest));
+            *tip = (header.height, digest);
+        }
         for node in &self.nodes[good as usize..] {
             assert_eq!(&node.materialized_batches, reference);
             assert_eq!(node.executed, self.nodes[good as usize].executed);
@@ -409,7 +403,7 @@ fn paired_prefix_study(seed: u64, exact: bool) -> Value {
     sim.run_to(550_000);
     sim.assert_logs(0, heights);
     // Exclude startup and the final drain. Denominator = every producer in
-    // every such opportunity. A named base can lag the previous proposal;
+    // every such round. A named base can lag the previous proposal;
     // separate novel high-water advances from base-relative advances.
     let mut measured = 0;
     let mut unequal = 0;
@@ -421,11 +415,7 @@ fn paired_prefix_study(seed: u64, exact: bool) -> Value {
     let mut high = [0; 4];
     for (r, (at, x, pi)) in &sim.proposals {
         for (k, t) in x.targets.iter().enumerate() {
-            let endpoints: Vec<_> = pi
-                .pool
-                .iter()
-                .map(|o| &o.body.coordinates[k].checkpoint)
-                .collect();
+            let endpoints: Vec<_> = pi.pool.iter().map(|o| &o.body.coordinates[k]).collect();
             if *at >= first + 2 * DELAY && *at <= last {
                 measured += 1;
                 unequal += u64::from(endpoints.iter().any(|s| *s != endpoints[0]));
@@ -517,19 +507,16 @@ fn matrix() -> [[u64; 4]; 4] {
     })
 }
 
-fn healthy_scale(n: Id, links: Links, schedule: ReportSchedule) -> Value {
+fn healthy_scale(n: Id, links: Links) -> Value {
     let rounds = 8;
     let mut sim = Simulation::new(n, rounds, links, false, 0);
     let start = 2 * links.maximum();
     for id in 0..n {
-        sim.nodes[id as usize]
-            .configure_report_schedule(schedule)
-            .unwrap();
         sim.schedule(0, Event::Produce(id, 1));
         sim.schedule(start, Event::Start(id));
     }
     let mut stop = start;
-    // Finish the observations for precisely the finite opportunities supplied.
+    // Finish the observations for precisely the finite rounds supplied.
     while sim.commits.len() < n as usize * sim.rounds as usize
         || sim
             .nodes
@@ -552,12 +539,18 @@ fn healthy_scale(n: Id, links: Links, schedule: ReportSchedule) -> Value {
             .collect();
         let entry = sim.entries[&(leader, round)];
         let input = node.input_ready[&round];
-        if schedule == ReportSchedule::Admission {
-            assert_eq!(sim.reports[&round], entry);
-            assert!(input - entry <= 2 * links.maximum());
-        }
+        let synchronized = (0..n).all(|i| sim.entries[&(i, round)] == entry);
+        assert!(
+            input >= entry
+                && input - entry
+                    <= if synchronized {
+                        links.maximum()
+                    } else {
+                        3 * links.maximum()
+                    }
+        );
         rows.push(json!({"round":round,"leader":leader,"leader_entry_us":entry,
-            "report_us":sim.reports[&round],"input_ready_us":input,"proposal_us":proposal,
+            "synchronized_entry":synchronized,"input_ready_us":input,"proposal_us":proposal,
             "input_minus_entry_us":i128::from(input)-i128::from(entry),
             "aligned_at_proposal":(0..n).all(|i|sim.entries[&(i,round)]<=proposal),
             "min_direct_after_proposal_us":commits.iter().min(),"max_direct_after_proposal_us":commits.iter().max()}));
@@ -577,7 +570,7 @@ fn healthy_scale(n: Id, links: Links, schedule: ReportSchedule) -> Value {
         }
     }
     json!({"nodes":n,"link_model":if matches!(links,Links::Flat){"uniform_10ms"}else{"nov18_four_region"},
-        "report_policy":schedule,"unique_payloads":n,"bound_us":5*max_delay,"max_one_way_us":max_delay,"fetches":sim.fetches,"rounds":rows})
+        "observation_trigger":"round_entry","unique_payloads":n,"bound_us":5*max_delay,"max_one_way_us":max_delay,"fetches":sim.fetches,"rounds":rows})
 }
 
 fn save(name: &str, values: Value) {
@@ -610,8 +603,7 @@ fn report_scale() {
     let mut runs = Vec::new();
     for n in [16, 40] {
         for links in [Links::Flat, Links::Regions(matrix())] {
-            runs.push(healthy_scale(n, links, ReportSchedule::Pipeline));
-            runs.push(healthy_scale(n, links, ReportSchedule::Admission));
+            runs.push(healthy_scale(n, links));
         }
     }
     save(
@@ -640,7 +632,7 @@ fn advancing_exact_ablation_rejects_unequal_endpoints_but_keeps_current_empty_pr
             observer.receive(record.clone()).unwrap();
         }
         pool.push(
-            cfg.observe(&base, &mut observer, &wire::fixture_key(id), id)
+            cfg.observe(base.round, id, &wire::fixture_key(id), &mut observer)
                 .unwrap(),
         );
     }
@@ -651,10 +643,7 @@ fn advancing_exact_ablation_rejects_unequal_endpoints_but_keeps_current_empty_pr
         let pi: AvailabilityProof = committee.decode(&witness).unwrap();
         assert_eq!(x.targets[0].height, height);
         assert_eq!(pi.pool, pool);
-        assert!(pi
-            .coordinates
-            .iter()
-            .all(|wa| matches!(wa, WeakAvailability::Witnesses { .. })));
+        assert!(pi.coordinates.iter().all(Option::is_some));
         assert!(cfg.q(1, &value, &witness));
     }
 }

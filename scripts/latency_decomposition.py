@@ -6,6 +6,7 @@ leader history/report spans are a separate table, never added to request bars.
 """
 from __future__ import annotations
 
+import delugi_trace as dt
 import argparse
 from collections import Counter
 import hashlib
@@ -72,7 +73,10 @@ def request_stages(request, output, sealed, materialized, rounds):
     decision = next((e for e in events if e['event'] == 'classified'
                      and isinstance(e['detail']['status'], dict)
                      and identity(e['detail']['status'].get('Commit', 'missing')) == digest), None)
-    payload = first(events, 'payload_ready')
+    # v2 checks each chain before appending its range. v1 published one
+    # descriptor-wide barrier before any output.
+    payload = next((e for e in events if e['event'] == 'payload_ready' and (
+        'producer' not in e['detail'] or e['detail']['producer'] == materialized['detail'].get('producer'))), None)
     if proposal is None or decision is None or payload is None:
         raise ValueError('missing_proposal_decision_or_payload')
     points = [request['admitted_us'], sealed['at_us'], proposal['at_us'],
@@ -84,7 +88,7 @@ def request_stages(request, output, sealed, materialized, rounds):
     return stages
 
 
-def leader_rows(replica, rounds):
+def leader_rows(replica, rounds, current=False):
     rows = []
     for r, events in sorted(rounds.items()):
         sent = next((e for e in events if e['event'] == 'ordering_outbox'
@@ -96,12 +100,13 @@ def leader_rows(replica, rounds):
                    'input_fixed': first(events, 'input_fixed'), 'proposal': sent}
         report = next((e for e in events if e['event'] == 'dissemination_outbox'
                        and e['detail'].get('kind') == 'REPORT'), None)
-        markers['report'] = report
+        first_stage = 'entry' if current else 'report'
+        markers[first_stage] = markers['admission'] if current else report
         times = {k: v['at_us'] if v else None for k, v in markers.items()}
         row = {'replica': replica, 'round': r, **{k+'_us': v for k, v in times.items()}}
         for key, start, end in [('frozen_input_age_ms', 'input_fixed', 'proposal'),
                                 ('admission_to_proposal_ms', 'admission', 'proposal'),
-                                ('report_to_input_ms', 'report', 'input_fixed')]:
+                                (first_stage + '_to_input_ms', first_stage, 'input_fixed')]:
             row[key] = None if times[start] is None else (times[end]-times[start])/1000
         history = first(events, 'history_build')
         row['history_assembly_ms'] = (history['at_us']-history['start_us'])/1000 if history else None
@@ -132,7 +137,7 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
         file = Path(traces)/f'replica-{replica}.json'
         raw = file.read_bytes()
         trace = json.loads(raw)
-        if trace.get('schema') != 'delugi-causal-trace-v1' or trace.get('replica') != replica:
+        if trace.get('schema') not in (dt.LEGACY, dt.CURRENT) or trace.get('replica') != replica:
             raise ValueError('trace schema/replica mismatch')
         if trace.get('dropped') != 0 or trace.get('run_error') is not None:
             raise ValueError('incomplete or failed causal trace')
@@ -154,7 +159,7 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
             if event['event'] in ('main_timer_arm', 'main_timer_expiry', 'catchup_timer_arm',
                                    'catchup_timer_expiry', 'no_cer', 'history_ready', 'prefix_advance'):
                 timers.append({'replica': replica, **event})
-        leaders.extend(leader_rows(replica, rounds))
+        leaders.extend(leader_rows(replica, rounds, dt.entry_observations(trace)))
         for r, events in rounds.items():
             ready = first(events, 'history_ready')
             sent = next((e for e in events if e['event'] == 'ordering_outbox'
@@ -206,7 +211,7 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
                          'Agreement ends at the first final scanner classification; indirect commits remain identifiable in raw traces.',
                          'The agreement bar starts after local full validation, so proposal transit belongs to the preceding stage; leader outbox-to-direct spans separately measure the complete logical PROPOSE-to-CER-quorum cycle.',
                          'Unfinished or missing boundaries are counted separately, never converted to zero latency.',
-                         'Leader history/report spans are diagnostics and overlap the request stages.']}
+                         'Leader history and input preparation spans are diagnostics and overlap the request stages.']}
 
 
 def render(reports, output):

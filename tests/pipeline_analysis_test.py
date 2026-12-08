@@ -1,11 +1,15 @@
 """Measurement-boundary regressions for the saved-run pipeline audit."""
 import copy
+import json
+import tempfile
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import analyze_pipeline as audit
+import delugi_trace as dt
+import observation_quorum_timing as timing
 
 
 class MeasurementBoundaries(unittest.TestCase):
@@ -41,6 +45,39 @@ class MeasurementBoundaries(unittest.TestCase):
                   dict(event="direct_commit", round=1, at_us=30, detail={"digest": [2] * 32})]
         with self.assertRaisesRegex(ValueError, "different digests"):
             audit.leader_rows(0, {"events": events}, {"window_start_us": 0, "window_end_us": 100})
+
+    def test_round_entry_precedes_local_construction_but_can_follow_remote_obs(self):
+        def event(name, time, **detail):
+            return {"event":name, "round":1, "at_us":time, "start_us":time, "detail":detail}
+
+        signers = [0, 1, 2, 3]
+        events = [event("handler", 4, kind="OBS", accepted=True, peer=1),
+                  event("admission", 10),
+                  event("observation_fixed", 11),
+                  event("dissemination_outbox", 12, kind="OBS", signer=0, to=0),
+                  event("handler", 15, kind="OBS", accepted=True, peer=2),
+                  event("observation_quorum", 16, signers=[0, 1, 2]),
+                  event("handler", 18, kind="OBS", accepted=True, peer=3),
+                  event("input_membership", 21, pool=[{"signer":i} for i in signers]),
+                  event("input_fixed", 22, signers=signers),
+                  event("ordering_outbox", 23, kind="PROPOSE", signer=0)]
+        trace = dict(schema=dt.CURRENT, events=events, replica=0, dropped=0)
+        rows = audit.leader_rows(0, trace, dict(window_start_us=0, window_end_us=100))
+        self.assertEqual((rows[0]["entry_to_quorum_ms"], rows[0]["quorum_to_input_ms"]), (.006,.006))
+        self.assertEqual((rows[0]["first_quorum_signers"], rows[0]["proof_pool_signers"]),
+                         ([0,1,2], signers))
+        cfg = {"addresses": ["loopback"]*4}
+        self.assertEqual(audit.guard_evidence(0,trace,cfg)["inputs_with_valid_final_proof_pool"], 1)
+        with tempfile.TemporaryDirectory() as root:
+            for i in range(4):
+                doc = trace if not i else dict(schema=dt.CURRENT, replica=i, events=[], dropped=0)
+                (Path(root)/f"replica-{i}.json").write_text(json.dumps(doc))
+            rounds,_ = timing.round_timings(Path(root))
+        self.assertEqual(rounds[1]["entry_to_first_remote_obs_signed"], -6)
+        self.assertEqual(rounds[1]["first_quorum_to_fixed_input"], 6)
+        events[8]["detail"]["signers"] = [0,1,2]
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            audit.guard_evidence(0,trace,cfg)
 
     def test_duplicate_signers_and_unjustified_preparation_are_rejected(self):
         config = {"addresses": ["loopback"] * 4, "report_schedule": "pipeline"}

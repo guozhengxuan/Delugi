@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Clock-calibrated WAN phase measurements for the healthy four-replica trial pair."""
+import delugi_trace as dt
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -127,7 +128,7 @@ def next_launch(start, reports):
     durations = [elapsed(start, r) for r in reports]
     possible = [s for s in durations if s.hi >= 0]
     certain = [s for s in possible if s.lo >= 0]
-    phase.require(certain, 'no subsequent REPORT captured')
+    phase.require(certain, 'no subsequent leader round captured')
     return Span(min(max(0,s.lo) for s in possible), min(s.est for s in possible if s.est >= 0),
                 min(s.hi for s in certain))
 
@@ -148,6 +149,9 @@ class Trial:
         self.by_key = defaultdict(list)
         docs = [phase.read(root/(f'causal-traces/replica-{i}.json' if protocol == 'delugi'
                            else f'replicas/node-{i}/latency-trace.json')) for i in range(4)]
+        self.current = protocol == 'delugi' and dt.consistent_version(docs)
+        self.trigger = 'leader_entry' if self.current else 'report'
+        self.quorum = 'first_quorum' if self.current else 'pool'
         for i,d in enumerate(docs):
             phase.require(d['replica'] == i and d['dropped'] == 0,'incomplete trace')
             anchor = d['host_clock_anchor'] if protocol == 'delugi' else None
@@ -163,10 +167,14 @@ class Trial:
         point = self.clocks[host].point
         for e in events:
             kind, t, r, d = e['event'], e['at_us'], e['round'], e['detail']
-            if kind == 'dissemination_outbox' and d['kind'] == 'REPORT':
-                pieces[r]['report'] = point(t)
-                self.launches.append(point(t))
-            elif kind in ('input_membership','observation_pool_fixed'):
+            if dt.construction_start(e, self.current) and host == (r-1)%4:
+                start = point(t)
+                pieces[r]['start'] = start
+                if not self.current:
+                    # Legacy regional replay callers use the actual REPORT timestamp.
+                    pieces[r]['report'] = start
+                self.launches.append(start)
+            elif kind in ('input_membership', dt.quorum_event(self.current)):
                 if kind == 'input_membership':
                     pieces[r]['input'] = d
                 pieces[r]['construct' if kind == 'input_membership' else 'pool'] = point(t)
@@ -237,7 +245,7 @@ class Trial:
         output = clock.point(row['output_us'])
         if self.protocol=='delugi':
             h=row['height']
-            options=[c for c in self.props.values() if c['input']['target_heights'][i]>=h]
+            options=[c for c in self.props.values() if dt.selects_batch(c['input'], i, h, self.current)]
         else:
             key=tuple(key)
             options=self.by_key[key]
@@ -258,13 +266,13 @@ class Trial:
             first_send=self.first_batch_enqueue[i,h]
             phase.require(first_send>=row['seal_us'],'transport send precedes seal')
             d['seal_to_first_transport_enqueue_start']=elapsed(broadcast,clock.point(first_send))
-            d.update(broadcast_to_winning_report=chosen(lambda c:elapsed(broadcast,c['report'])),
-                     winning_report_to_emit=chosen(lambda c:elapsed(c['report'],c['emit'])),
-                     winning_report_to_pool=chosen(lambda c:elapsed(c['report'],c['pool'])),
-                     pool_to_construct=chosen(lambda c:elapsed(c['pool'],c['construct'])),
-                     construct_to_emit=chosen(lambda c:elapsed(c['construct'],c['emit'])),
-                     broadcast_to_next_any_report=next_launch(broadcast,self.launches))
-            # A batch may inherit membership through the authenticated base.
+            trigger, quorum = self.trigger, self.quorum
+            d[f'broadcast_to_winning_{trigger}'] = chosen(lambda c:elapsed(broadcast,c['start']))
+            d[f'winning_{trigger}_to_emit'] = chosen(lambda c:elapsed(c['start'],c['emit']))
+            d[f'winning_{trigger}_to_{quorum}'] = chosen(lambda c:elapsed(c['start'],c['pool']))
+            d[f'{quorum}_to_construct'] = chosen(lambda c:elapsed(c['pool'],c['construct']))
+            d['construct_to_emit'] = chosen(lambda c:elapsed(c['construct'],c['emit']))
+            d[f'broadcast_to_next_any_{trigger}'] = next_launch(broadcast,self.launches)
             # Existing observed proposal times remain fixed in this calculation.
             relaxed=[c for c in self.props.values() if c['input']['target_heights'][i]<h
                      and sum(obs['heights'][i]>=h for obs in c['input']['pool'])<2
@@ -403,7 +411,7 @@ def launch_residual(launches, loads):
     # exactly to the load period. Calendar values here are calibrated centers.
     times=sorted(p.utc.est for p in launches)
     a,b=min(loads),max(loads)
-    phase.require(times[0] <= a < b <= times[-1], 'REPORT schedule does not cover measurements')
+    phase.require(times[0] <= a < b <= times[-1], 'leader round schedule does not cover measurements')
     area=0
     gaps=[]
     for x,y in zip(times,times[1:]):
@@ -433,6 +441,8 @@ def main():
         cohort=[r for r in rows if r['protocol']==protocol]
         phase.require(cohort and len(cohort)==source_report[protocol]['validation']['covered'],'healthy cohort validation failed')
         trial=Trial(getattr(args,protocol),protocol,samples,cohort)
+        if protocol == 'delugi':
+            trigger, quorum = trial.trigger, trial.quorum
         metrics=defaultdict(list)
         ambiguous=0
         raptr_pairs=[]
@@ -449,7 +459,7 @@ def main():
                 'admit_to_output':('admit_to_broadcast','broadcast_to_first_emission',
                                    'first_emission_to_first_local_accept','first_local_accept_to_output'),
                 'broadcast_to_first_emission':(
-                    ('broadcast_to_winning_report','winning_report_to_pool','pool_to_construct','construct_to_emit')
+                    (f'broadcast_to_winning_{trigger}',f'winning_{trigger}_to_{quorum}',f'{quorum}_to_construct','construct_to_emit')
                     if protocol=='delugi' else
                     ('broadcast_to_winning_pull','winning_pull_to_select','select_to_emit'))}
             for whole,parts in groups.items():
@@ -483,12 +493,12 @@ def main():
             window_upper=max(s.hi for s in starts)-min(s.lo for s in starts)
             phase.require(certain>1,'too few in-window launches for cadence bound')
             loads=[trial.clocks[r['origin']].point(r['seal_us']).utc.est for r in cohort]
-            report[protocol]['report_schedule']=launch_residual(trial.launches,loads)
-            report[protocol]['report_schedule'].update(certainly_in_window_launches=certain,
+            report[protocol][f'{trigger}_schedule']=launch_residual(trial.launches,loads)
+            report[protocol][f'{trigger}_schedule'].update(certainly_in_window_launches=certain,
                 window_duration_upper_ms=window_upper/1000,
                 half_mean_complete_interval_upper_ms=window_upper/(2*(certain-1))/1000)
-            waits=metrics['broadcast_to_winning_report']
-            report[protocol]['winning_report_vs_broadcast']={
+            waits=metrics[f'broadcast_to_winning_{trigger}']
+            report[protocol][f'winning_{trigger}_vs_broadcast']={
                 'definitely_before':sum(x.hi<0 for x in waits),
                 'definitely_after':sum(x.lo>0 for x in waits),
                 'uncertain_or_simultaneous':sum(x.lo<=0<=x.hi for x in waits),
@@ -500,12 +510,12 @@ def main():
         report['comparison_ms'][k]=list(vars(d.minus(r)).values())
     # Cancel the shared Delugi broadcast and winning REPORT boundaries before
     # computing uncertainty. The remaining Delugi interval is on one leader.
-    report_emit=Span(*report['delugi']['stages']['winning_report_to_emit']['mean_ms'])
+    report_emit=Span(*report['delugi']['stages'][f'winning_{trigger}_to_emit']['mean_ms'])
     raptr_emit=Span(*report['raptr']['stages']['broadcast_to_first_emission']['mean_ms'])
     residual=report_emit.minus(raptr_emit)
-    report['comparison_ms']['broadcast_to_emit_gap_minus_winning_report_phase']=list(vars(residual).values())
+    report['comparison_ms'][f'broadcast_to_emit_gap_minus_winning_{trigger}_phase']=list(vars(residual).values())
     batching=Span(*report['comparison_ms']['admit_to_broadcast'])
-    report['comparison_ms']['admit_to_emit_gap_minus_winning_report_phase']=[
+    report['comparison_ms'][f'admit_to_emit_gap_minus_winning_{trigger}_phase']=[
         residual.lo+batching.lo,residual.est+batching.est,residual.hi+batching.hi]
     if 'broadcast_to_first_emission_paired_clock_mean' in report['raptr']:
         rpaired=Span(*report['raptr']['broadcast_to_first_emission_paired_clock_mean']['mean_ms'])
@@ -518,11 +528,11 @@ def main():
         tighter=lead_utc.minus(rpaired)
         batching_error_ms=sum(report[n]['stages']['admit_to_broadcast']['mean_ms'][2]*PPM/1e6+.002
                               for n in ('delugi','raptr'))
-        report['comparison_ms']['broadcast_to_emit_gap_minus_winning_report_phase_paired_clocks']=list(vars(tighter).values())
-        report['comparison_ms']['admit_to_emit_gap_minus_winning_report_phase_paired_clocks']=[
+        report['comparison_ms'][f'broadcast_to_emit_gap_minus_winning_{trigger}_phase_paired_clocks']=list(vars(tighter).values())
+        report['comparison_ms'][f'admit_to_emit_gap_minus_winning_{trigger}_phase_paired_clocks']=[
             tighter.lo+batching.lo-batching_error_ms,tighter.est+batching.est,tighter.hi+batching.hi+batching_error_ms]
-        report['local_duration_to_utc_allowance_ms']={'report_to_emit':lead_error_ms,'both_batching_legs':batching_error_ms}
-    observed_phase=Span(*report['delugi']['stages']['broadcast_to_winning_report']['mean_ms'])
+        report['local_duration_to_utc_allowance_ms']={f'{trigger}_to_emit':lead_error_ms,'both_batching_legs':batching_error_ms}
+    observed_phase=Span(*report['delugi']['stages'][f'broadcast_to_winning_{trigger}']['mean_ms'])
     raw_gap=Span(*report['comparison_ms']['broadcast_to_first_emission'])
     report['cancellation_estimate_residual_us']=(raw_gap.est-observed_phase.est-residual.est)*1000
     adjusted=Span(*report['delugi']['stages']['admit_to_emit_if_insufficient_obs_waived']['mean_ms'])
@@ -540,6 +550,8 @@ def main():
     report['bounds']='All three-valued durations are [lower, central estimate, upper]. Signed cross-host intervals include kernel maxerror, probe read width, per-process anchor uncertainty and assumed <=500 ppm drift. Bounds condition on synchronized Linux kernel time and no unseen clock steps. Same-host differences use the original monotonic clock. Message legs include protocol processing up to their recorded endpoints.'
     report['endpoints']={'delugi':'BATCH transport send start to peer mailbox (all), REPORT/OBS/PROPOSE/VOTE/CER transport send start to matching peer mailbox (sampled) by frame sequence/member. Request broadcast boundary is batch seal immediately before core BATCH effect.',
                          'raptr':'Native batch multicast call to validated QS receipt; consensus multicast call to verified protocol receive/retention. Winner-local payload arrival is the broadcast timestamp for an originating leader; for foreign payloads it is the native QS receipt if observed.'}
+    if trigger == 'leader_entry':
+        report['endpoints']['delugi'] = report['endpoints']['delugi'].replace('REPORT/OBS', 'OBS')
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(report,indent=2)+'\n')
     for path, records in ((args.rows, all_rows), (args.message_rows, message_rows)):

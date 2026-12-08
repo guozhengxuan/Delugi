@@ -2,9 +2,8 @@
 """Run independent replicas over real loopback TCP and archive finite workload measurements.
 
 This is a coordinated, non-saturating integration experiment. The harness
-preloads four batch waves before starting ordering. Leaders then issue signed
-REPORT requests and replicas answer automatically; the controller never asks
-for an observation. Preloading is fixture coordination, not a protocol rule.
+preloads four batch waves before starting ordering. Replicas send their own signed
+checkpoint vectors at round entry. Preloading is fixture coordination, not a protocol rule.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -28,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Also support the standalone importlib-based regression tests.
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
-from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
 
 STORAGE_PROFILES = ("memory-visible-v1", "shared-rocksdb-written-v1")
@@ -309,99 +308,64 @@ def verify_outputs(snapshots, live, rounds, silent, submitted, events):
 
 
 def verify_composition(snapshots, events, live, rounds, expected_rounds):
-    """Require automatic signed REPORT/OBS and inspect the actual input proofs.
-
-    Signature validity is checked by the native protocol. This archive check
-    binds each signed object's slot/signer/base and requires distinct current
-    sources for every coordinate, including empty suffixes.
-    """
+    """Cross-check the native verifier's accepted descriptors against emitted observations."""
     n = len(snapshots)
     f = (n - 1) // 3
-    reports, observations, inputs = {}, {}, {}
-    for node_id, node_events in events.items():
-        for event in node_events:
+    observations, inputs = {}, {}
+    for node_id, rows in events.items():
+        for event in rows:
             r = event.get("round")
-            if not isinstance(r, int) or not 1 <= r <= rounds:
+            if type(r) is not int or not 1 <= r <= rounds:
                 continue
             kind = event.get("event")
-            if kind not in {"report_broadcast", "observation_snapshot", "proposal"}:
-                continue
-            if r not in expected_rounds or node_id not in live:
-                raise AssertionError("silent slot or replica performed composition work")
             if kind == "report_broadcast":
-                key, target = r, reports
-                if node_id != (r - 1) % n:
-                    raise AssertionError("REPORT came from the wrong leader")
-                signed = event.get("report", {})
-                if signed.get("signer") != node_id or len(signed.get("signature", [])) != 64:
-                    raise AssertionError("REPORT lacks its leader signature")
-                if signed.get("body", {}).get("opportunity") != r:
-                    raise AssertionError("REPORT signed the wrong opportunity")
-            elif kind == "observation_snapshot":
-                key, target = (r, node_id), observations
-                signed = snapshots[node_id].get("observation_evidence", {}).get(str(r), {})
-                if signed.get("signer") != node_id or len(signed.get("signature", [])) != 64:
-                    raise AssertionError("OBS lacks its reporter signature")
-                if signed.get("body", {}).get("opportunity") != r:
-                    raise AssertionError("OBS signed the wrong opportunity")
-            else:
-                key, target = r, inputs
-                if node_id != (r - 1) % n:
-                    raise AssertionError("input constructed by the wrong leader")
-            if key in target:
-                raise AssertionError(f"duplicate {kind} event")
-            target[key] = signed if kind == "observation_snapshot" else event
-    if set(reports) != set(expected_rounds):
-        raise AssertionError("missing automatic signed REPORT")
-    if set(observations) != {(r, i) for r in expected_rounds for i in live}:
-        raise AssertionError("missing automatic signed OBS")
+                raise AssertionError("obsolete leader poll")
+            if kind == "observation_snapshot":
+                obs = snapshots[node_id]["observation_evidence"].get(str(r))
+                if obs is None:
+                    raise AssertionError("missing signed observation evidence")
+                if ((r, node_id) in observations or node_id not in live or obs["signer"] != node_id
+                        or len(obs["signature"]) != 64 or obs["body"]["round"] != r
+                        or len(obs["body"]["coordinates"]) != n):
+                    raise AssertionError("invalid or repeated entry observation")
+                observations[r, node_id] = obs
+            if kind == "proposal":
+                if r in inputs or node_id != (r - 1) % n:
+                    raise AssertionError("duplicate proposal or wrong leader")
+                inputs[r] = event
+    if set(observations) != {(r, i) for r in range(1, rounds + 1) for i in live}:
+        raise AssertionError("missing once-per-entry observation")
     if set(inputs) != set(expected_rounds):
-        raise AssertionError("missing inspected availability input")
-    empty_coordinates = 0
+        raise AssertionError("missing proposed input")
     for r, event in inputs.items():
-        descriptor, proof = event.get("descriptor", {}), event.get("availability_proof", {})
-        report_body = reports[r]["report"]["body"]
-        if descriptor.get("base") != report_body.get("base"):
-            raise AssertionError("input base differs from signed REPORT")
-        if len(descriptor.get("frontier", [])) != n or len(descriptor.get("targets", [])) != n:
-            raise AssertionError("input lacks its full descriptor")
-        if proof.get("sources") != []:
-            raise AssertionError("reference input contains historical sources")
-        pool, coordinates = proof.get("pool", []), proof.get("coordinates", [])
-        if len(pool) != n - f or len({o.get("signer") for o in pool}) != n - f:
-            raise AssertionError("input lacks a distinct current observation pool")
-        for observation in pool:
-            own = observations.get((r, observation.get("signer")))
-            if observation != own:
-                raise AssertionError("input pool does not match emitted current OBS")
-            if observation["body"].get("base") != descriptor["base"]:
-                raise AssertionError("current OBS names another base")
-        if len(coordinates) != n:
-            raise AssertionError("input lacks all current coordinates")
-        for k, coordinate in enumerate(coordinates):
-            if not isinstance(coordinate, dict) or "Witnesses" not in coordinate:
-                raise AssertionError("reference input has a noncurrent coordinate")
-            witnesses = coordinate["Witnesses"].get("witnesses", [])
-            if len(witnesses) != f + 1:
-                raise AssertionError("current coordinate lacks f+1 witnesses")
-            signers = []
-            for witness in witnesses:
-                source = witness.get("source")
-                if not isinstance(source, dict) or set(source) != {"Current"}:
-                    raise AssertionError("reference witness is historical")
-                index = source["Current"]
-                if not isinstance(index, int) or not 0 <= index < len(pool):
-                    raise AssertionError("current witness index is invalid")
-                signer = pool[index]["signer"]
-                if witness.get("reporter") != signer:
-                    raise AssertionError("current witness label differs from actual signer")
-                signers.append(signer)
-            if len(set(signers)) != f + 1:
-                raise AssertionError("current witnesses reuse an OBS signer")
-            empty_coordinates += descriptor["targets"][k] == descriptor["frontier"][k]
-    return {"construction": "all-current", "signed_reports": len(reports),
-            "signed_observations": len(observations), "inputs": len(inputs),
-            "historical_sources": 0, "empty_coordinates": empty_coordinates}
+        x, pi = event["descriptor"], event["availability_proof"]
+        pool = {o["signer"]: o for o in pi["pool"]}
+        if not n-f <= len(pool) == len(pi["pool"]) <= n or any(
+                o != observations.get((r, i)) for i, o in pool.items()):
+            raise AssertionError("invalid observation pool")
+        if not 0 <= x["base"] < r or any(len(v) != n for v in
+                (x["targets"], x["frontier"], x["freezes"], pi["coordinates"])):
+            raise AssertionError("invalid descriptor")
+        frozen = {k for k, flag in enumerate(x["freezes"]) if flag}
+        forks = [p["first"]["body"]["producer"] for p in pi["forks"]]
+        if len(forks) != len(set(forks)) or set(forks) != frozen:
+            raise AssertionError("freeze flags and fork proofs disagree")
+        proven = 0
+        for k, w in enumerate(pi["coordinates"]):
+            if w is None:
+                if x["targets"][k] != x["frontier"][k]:
+                    raise AssertionError("unsupported advance")
+                proven += int(x["freezes"][k])
+                continue
+            signers = [entry["signer"] for entry in w["witnesses"]]
+            if (x["freezes"][k] or len(signers) != f+1 or len(set(signers)) != f+1
+                    or not set(signers) <= pool.keys()):
+                raise AssertionError("invalid witnesses")
+            proven += 1
+        if proven < n-f:
+            raise AssertionError("under-supported frontier")
+    return {"construction": "timer-free-round-entry", "leader_polls": 0,
+            "signed_observations": len(observations), "inputs": len(inputs)}
 
 
 def collect_latency(live, submitted, events, first_submission_us, start_us, rounds):
@@ -750,8 +714,6 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
 
 
 def add_ordering_arguments(parser):
-    parser.add_argument("--report-schedule", choices=("pipeline", "history_ready", "admission"), default="pipeline",
-                        help="availability REPORT trigger; pipeline prepares two proposal positions ahead")
     parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier"),
                         help="ordering schedule (default: canonical; explicit deadlines select their comparison mode)")
     batching = parser.add_mutually_exclusive_group()
@@ -767,7 +729,7 @@ def add_ordering_arguments(parser):
 
 def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
               ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None, ordering_mode=None,
-              storage_profile=STORAGE_PROFILES[0], report_schedule="pipeline"):
+              storage_profile=STORAGE_PROFILES[0]):
     directory.mkdir(parents=True, exist_ok=False)
     result = {"label": directory.name, "scenario": scenario, "status": "incomplete", "pass": False}
     children = []
@@ -787,8 +749,7 @@ def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
                   "public_keys": key_data["public_keys"], "key_files": key_data["key_files"],
                   "bound_ms": bound_ms, "chunk_capacity": 4, "workload_rounds": 4,
                   "silent": scenario.get("silent"), "max_runtime_ms": int((timeout + 5) * 1000),
-                  **ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode),
-                  "report_schedule":report_schedule}
+                  **ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode)}
         config.update(storage_options(directory, storage_profile))
         config_path = directory / "config.json"
         config_path.write_text(json.dumps(config, indent=2) + "\n")
@@ -907,15 +868,15 @@ def main():
         parser.error("invalid bounded experiment arguments")
     run = (args.output or new_run_path("network")).resolve()
     run.mkdir(parents=True)
-    manifest = {"schema": 3, "classification": "real_process_loopback_tcp_option_a_integration",
+    manifest = {"schema": 3, "classification": "real_process_loopback_tcp_timer_free_integration",
                 "status": "incomplete", "started_utc": datetime.now(timezone.utc).isoformat(),
-                "scope": "Four independent replica processes, authenticated framed loopback TCP, real Ed25519/MMR/Option A availability/ordering/materialization; optional protocol-silent process; signed leader REPORT requests, authenticated earlier bases, all-current construction and exact-batch output. This network fixture uses nonforking producers; Byzantine forks and non-genesis base validation are exercised separately by Rust tests",
+                "scope": "Four independent replica processes, authenticated framed loopback TCP, ordinary signatures, MMR availability and single-branch output; optional protocol-silent process; entry-triggered observations, certified bases and ordered canonical batch output. This network fixture uses nonforking producers; Byzantine forks and non-genesis base validation are exercised separately by Rust tests",
                 "machine": machine_metadata(),
                 "gate": "real_process_correctness_integration_not_capacity",
                 "scheduling": scheduling_provenance({**ordering_options(args.bound_ms, args.ordering_batch,
-                    args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode), "report_schedule":args.report_schedule}),
+                    args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode)}),
                 "method": {"workload": "4 finite batch waves preloaded before ordering starts, 2 distinct transactions per honest producer per wave; no warmup; not saturation throughput",
-                           "preload_gate": "Prepare enables dissemination without ordering; harness waits until all correct replicas hold each wave, then starts ordering after wave four. Leaders issue signed REPORTs and replicas answer automatically. There are no controller report commands. Preload gates are fixture coordination, not protocol rules",
+                           "preload_gate": "Prepare enables dissemination without ordering; harness waits until all correct replicas hold each wave, then starts ordering after wave four. Each replica observes on round entry. Preload gates are fixture coordination, not protocol rules",
                            "traffic": "Separate logical protocol bytes, authenticated envelope/framing bytes, actual successful TCP stream reads/writes, and client control bytes; excludes TCP/IP/link overhead and kernel retransmissions",
                            "latency": "Headline: controller monotonic TCP submission start to post-handler stdout completion-event receipt; separate same-host server event timestamps minus submission/admission with realtime clock drift check. Includes all remaining preload gates, delayed ordering start and cryptographic work; stdout receipt overhead included in headline. This preloaded workload is not latency-comparable to the earlier interleaved controller-report fixture",
                            "storage": "Independent in-memory replica state; no crash recovery or persistent custody",
@@ -978,7 +939,7 @@ def main():
                 label = f"{scenario['label']}-repeat-{repeat}"
                 trial = run_trial(binary, run / label, scenario, args.bound_ms, args.timeout, args.transaction_bytes,
                                   args.ordering_batch, args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode,
-                                  storage_profile=args.storage_profile, report_schedule=args.report_schedule)
+                                  storage_profile=args.storage_profile)
                 manifest["trials"].append(trial)
                 print(json.dumps({"trial": label, "status": trial["status"], "error": trial.get("error")}), flush=True)
                 if not trial["pass"]:

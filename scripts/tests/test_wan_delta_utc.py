@@ -2,8 +2,9 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from wan_delta_utc import HostClock, Point, Span, earliest, elapsed, next_launch, to_first, launch_residual, paired_clock_mean
+from wan_delta_utc import HostClock, Point, Span, Trial, earliest, elapsed, next_launch, to_first, launch_residual, paired_clock_mean
 
 
 def sample(t, offset=10_000, error=10):
@@ -13,6 +14,29 @@ def sample(t, offset=10_000, error=10):
 
 def pt(host,tick,lo,est,hi):
     return Point(host,tick,Span(lo,est,hi))
+
+
+class TraceCompatibilityTest(unittest.TestCase):
+    def test_report_timestamp_is_preserved_only_for_legacy_traces(self):
+        for current in (False, True):
+            with self.subTest(current=current):
+                trial = Trial.__new__(Trial)
+                trial.current = current
+                trial.clocks = [SimpleNamespace(point=lambda tick: pt(0, tick, tick, tick, tick))]
+                trial.launches = []
+                trial.props = {}
+                trial.read_delugi(0, [
+                    dict(event='admission' if current else 'dissemination_outbox',
+                         at_us=10, round=1, detail={} if current else {'kind': 'REPORT'}),
+                    dict(event='ordering_outbox', at_us=20, round=1, detail={'kind': 'PROPOSE'}),
+                ])
+                proposal = trial.props[1]
+                self.assertEqual(proposal['start'].tick, 10)
+                self.assertEqual(trial.launches, [proposal['start']])
+                if current:
+                    self.assertNotIn('report', proposal)
+                else:
+                    self.assertEqual(proposal['report'], proposal['start'])
 
 
 class ClockTest(unittest.TestCase):

@@ -28,6 +28,7 @@ fn certified_base(
         base: 0,
         frontier: genesis.frontier,
         targets: targets.clone(),
+        freezes: vec![false; keys.len()],
     })
     .unwrap();
     let header = wire::sign(
@@ -52,7 +53,7 @@ fn certified_base(
         .map(|id| wire::sign(&keys[id], id as u32, cer.clone()))
         .collect();
     NamedBase {
-        opportunity: 3,
+        round: 3,
         identity: 1,
         frontier: targets,
         authentication: wire::encode(&BaseCertificate {
@@ -85,7 +86,7 @@ fn checkpoint_history_timing() {
         let pool: Vec<_> = (0..3)
             .map(|id| {
                 config
-                    .observe(&base, &mut store, &keys[id], id as u32)
+                    .observe(base.round, id as u32, &keys[id], &mut store)
                     .unwrap()
             })
             .collect();
@@ -94,7 +95,9 @@ fn checkpoint_history_timing() {
         let mut wa_ns = Vec::new();
         for rep in 0..410 {
             let start = Instant::now();
-            let obs = config.observe(&base, &mut store, &keys[0], 0).unwrap();
+            let obs = config
+                .observe(base.round, 0, &keys[0], &mut store)
+                .unwrap();
             let obs_elapsed = start.elapsed();
             let start = Instant::now();
             let wa = config.build_all_current(&base, &pool, &store).unwrap();
@@ -134,18 +137,20 @@ fn long_custody_suffix() {
         let pool: Vec<_> = (0..3)
             .map(|id| {
                 config
-                    .observe(&base, &mut store, &keys[id], id as u32)
+                    .observe(base.round, id as u32, &keys[id], &mut store)
                     .unwrap()
             })
             .collect();
         let expected = config.build_all_current(&base, &pool, &store).unwrap();
-        assert!(config.q(base.opportunity, &expected.0, &expected.1));
+        assert!(config.q(base.round, &expected.0, &expected.1));
         let x = config.decode_descriptor(&expected.0).unwrap();
         assert!(x.targets.iter().all(|cp| cp.height == height));
         let mut samples = Vec::new();
         for rep in 0..70 {
             let t = Instant::now();
-            let observation = config.observe(&base, &mut store, &keys[0], 0).unwrap();
+            let observation = config
+                .observe(base.round, 0, &keys[0], &mut store)
+                .unwrap();
             let obs = t.elapsed();
             let t = Instant::now();
             let input = config.build_all_current(&base, &pool, &store).unwrap();

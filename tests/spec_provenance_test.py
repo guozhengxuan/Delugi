@@ -129,6 +129,15 @@ class SpecificationSelection(unittest.TestCase):
         self.assertEqual(set(selected["claims"]["output_denominators"]), {"M_out", "U_out"})
         self.assertIn("empty fallback", selected["claims"]["input_readiness"])
 
+    def test_live_runner_rejects_an_older_wire_protocol_before_archiving(self):
+        with self.assertRaisesRegex(ValueError, "does not describe this binary"):
+            provenance.archive_current_spec(self.manifest, self.root / "archive")
+        self.assertFalse((self.root / "archive").exists())
+        self.spec["wire_profile"] = provenance.CURRENT_WIRE_PROFILE
+        self.save()
+        current = provenance.archive_current_spec(self.manifest, self.root / "archive")
+        self.assertEqual(current["wire_profile"], provenance.CURRENT_WIRE_PROFILE)
+
     def test_four_ablation_cells_are_distinct_and_share_transport(self):
         modes = [provenance.scheduling_provenance({"ordering_mode": mode, "ordering_batch": bundled})
                  for mode in ("canonical", "progress") for bundled in (False, True)]

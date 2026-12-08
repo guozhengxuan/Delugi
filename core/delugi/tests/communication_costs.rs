@@ -1,4 +1,4 @@
-//! Count production protocol messages and signed availability evidence by original opportunity.
+//! Count production protocol messages and signed availability evidence by round.
 use delugi_core::{
     availability::{AvailabilityConfig, AvailabilityProof},
     composed,
@@ -83,7 +83,7 @@ fn check_ordering_attachments(run: &Run, round: u64, proposal: &wire::Proposal) 
     assert_eq!(voters.len(), n);
 }
 
-fn opportunity(run: &Run, round: u64) -> Value {
+fn round_costs(run: &Run, round: u64) -> Value {
     let cfg = &run.config;
     let n = cfg.nodes as usize;
     let leader = (round as usize - 1) % n;
@@ -103,8 +103,8 @@ fn opportunity(run: &Run, round: u64) -> Value {
     let mut bytes_by_kind = BTreeMap::<&str, usize>::new();
     let mut descriptor_copies = 0;
     let mut witness_copies = 0;
-    // Each row is one actual non-self recipient. HISTORY3(h) and CLOSED(h)
-    // are already charged to opportunity h+3 in the composed simulator.
+    // Each row is one actual non-self recipient. HISTORY3(u) and CLOSED(u)
+    // are already charged to round u+3 in the composed simulator.
     for send in run
         .sends
         .iter()
@@ -117,7 +117,7 @@ fn opportunity(run: &Run, round: u64) -> Value {
         descriptor_copies += send.x_bytes;
         witness_copies += send.pi_bytes;
     }
-    let mut reports = Vec::new();
+    let mut chosen_base = None;
     let mut remote_observers = BTreeSet::new();
     let mut descriptor = 0;
     let mut witness = 0;
@@ -126,27 +126,8 @@ fn opportunity(run: &Run, round: u64) -> Value {
     for frame in &run.messages {
         let msg = &frame["message"];
         if msg
-            .get("Report")
-            .is_some_and(|r| r["base"]["opportunity"] == round)
-        {
-            let composed::Message::Report { base, request } =
-                serde_json::from_value(msg.clone()).unwrap()
-            else {
-                unreachable!()
-            };
-            collection_wire += (n - 1)
-                * wire::encode(&composed::Message::Report {
-                    base: base.clone(),
-                    request: request.clone(),
-                })
-                .unwrap()
-                .len();
-            availability.verify_report(&request, &base).unwrap();
-            assert_eq!(request.signer as usize, leader);
-            reports.push(base);
-        } else if msg
             .get("Observation")
-            .is_some_and(|o| o["body"]["opportunity"] == round)
+            .is_some_and(|o| o["body"]["round"] == round)
         {
             let composed::Message::Observation(obs) = serde_json::from_value(msg.clone()).unwrap()
             else {
@@ -172,13 +153,13 @@ fn opportunity(run: &Run, round: u64) -> Value {
             let x = availability.decode_descriptor(&p.value).unwrap();
             assert!(x.targets.iter().all(|cp| cp.height == cfg.rounds));
             let proof: AvailabilityProof = committee.decode(&p.witness).unwrap();
-            assert!(proof.sources.is_empty());
+            chosen_base = Some(x.base);
             let signers = proof
                 .pool
                 .iter()
                 .map(|obs| obs.signer)
                 .collect::<BTreeSet<_>>();
-            assert_eq!(signers.len(), n - (n - 1) / 3);
+            assert!((n - (n - 1) / 3..=n).contains(&signers.len()));
             assert!(proof
                 .pool
                 .iter()
@@ -190,22 +171,19 @@ fn opportunity(run: &Run, round: u64) -> Value {
         .iter()
         .filter_map(|node| node.observations.get(&round))
         .collect();
-    assert_eq!(
-        reports.len(),
-        usize::from(cfg.silent != Some(leader as u32))
-    );
-    if let Some(base) = reports.first() {
-        assert_eq!(observes.len(), live.len());
-        for o in &observes {
-            availability.verify_observation(base, o).unwrap();
-            assert!(o.signer as usize == leader || remote_observers.contains(&o.signer));
-        }
+    assert_eq!(observes.len(), live.len());
+    for obs in &observes {
+        availability.verify_observation(round, obs).unwrap();
+        assert!(obs.signer as usize == leader || remote_observers.contains(&obs.signer));
+    }
+    if cfg.silent != Some(leader as u32) {
         assert!(run.commits.contains_key(&(live[0].id, round)));
         assert_eq!(remote_observers.len() + 1, observes.len());
         assert_eq!(witness_copies, (n - 1) * witness);
         assert_eq!(descriptor_copies, (1 + live.len()) * (n - 1) * descriptor);
     } else {
-        assert!(observes.is_empty() && remote_observers.is_empty() && witness == 0);
+        assert_eq!(remote_observers.len(), observes.len());
+        assert_eq!(witness, 0);
     }
     let output: Vec<_> = live[0]
         .materialized_batches
@@ -227,7 +205,8 @@ fn opportunity(run: &Run, round: u64) -> Value {
     }
     let report_bytes = bytes_by_kind.get("REPORT").copied().unwrap_or_default();
     let obs_bytes = bytes_by_kind.get("OBS").copied().unwrap_or_default();
-    assert_eq!(report_bytes + obs_bytes, collection_wire);
+    assert_eq!(report_bytes, 0);
+    assert_eq!(obs_bytes, collection_wire);
     let snapshots = run
         .trace
         .iter()
@@ -245,14 +224,14 @@ fn opportunity(run: &Run, round: u64) -> Value {
         batch_sends.len(),
         live.len() * (cfg.rounds as usize) * (n - 1)
     );
-    if round == 1 && !reports.is_empty() {
+    if round == 1 && chosen_base.is_some() {
         assert_eq!(output.len(), live.len() * cfg.rounds as usize);
         assert_eq!(broadcast_payload, raw_payload_bytes * (n - 1));
     }
-    json!({"n":n,"producer_height":cfg.rounds,"opportunity":round,"silent":cfg.silent,
-        "base_identity":reports.first().map(|b| b.identity),"report_signatures":reports.len(),"obs_signatures_including_self":observes.len(),
-        "obs_remote_senders":remote_observers.len(),"frozen_pool":pool,
-        "report_plus_obs_bytes":report_bytes+obs_bytes,"descriptor_bytes":descriptor,"witness_bytes":witness,
+    json!({"n":n,"producer_height":cfg.rounds,"round":round,"silent":cfg.silent,
+        "base_identity":chosen_base,"leader_poll_signatures":0,"obs_signatures_including_self":observes.len(),
+        "obs_remote_senders":remote_observers.len(),"selected_pool":pool,
+        "observation_bytes":report_bytes+obs_bytes,"descriptor_bytes":descriptor,"witness_bytes":witness,
         "descriptor_copy_bytes":descriptor_copies,"witness_copy_bytes":witness_copies,
         "ordering_control_bytes":metadata-report_bytes-obs_bytes-descriptor_copies-witness_copies,
         "total_metadata_bytes":metadata,"wire_bytes_by_kind":bytes_by_kind,"output_batches":output.len(),
@@ -261,7 +240,7 @@ fn opportunity(run: &Run, round: u64) -> Value {
 }
 
 #[test]
-fn signed_costs_per_opportunity() {
+fn signed_costs_per_round() {
     let mut rows = Vec::new();
     for nodes in [4, 7] {
         for height in [1, 7, 31] {
@@ -274,9 +253,9 @@ fn signed_costs_per_opportunity() {
                 ..Config::default()
             })
             .unwrap();
-            rows.push(opportunity(&run, 1));
+            rows.push(round_costs(&run, 1));
             if height == 7 {
-                rows.push(opportunity(&run, 6));
+                rows.push(round_costs(&run, 6));
             }
         }
     }
@@ -289,7 +268,7 @@ fn signed_costs_per_opportunity() {
         ..Config::default()
     })
     .unwrap();
-    rows.push(opportunity(&failure, 1));
+    rows.push(round_costs(&failure, 1));
     if let Some(path) = std::env::var_os("DELUGI_COMMUNICATION_REPORT") {
         std::fs::write(path, serde_json::to_string_pretty(&rows).unwrap() + "\n").unwrap();
     }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare healthy four-node Delugi and Raptr trials at first origin-local proposal acceptance."""
+import delugi_trace as dt
 import argparse
 import bisect
 from collections import Counter, defaultdict
@@ -61,18 +62,18 @@ def observation_phase(times, seals):
             'actual_seal_to_next_own_obs_ms': fmean(times[bisect.bisect_left(times, t)]-t for t in seals)/1000}
 
 
-def check_input(detail, signers, snapshots, round_number):
+def check_input(detail, signers, snapshots, round_number, current=False):
     frontier, targets, local = (detail[k] for k in ('frontier_heights', 'target_heights', 'local_heights'))
     require(len(frontier) == len(targets) == len(local) == 4, 'invalid descriptor dimensions')
     pool = detail['pool']
-    require(len(pool) == len(set(signers)) == 3 and [o['signer'] for o in pool] == signers,
-            'frozen pool and construction differ')
+    dt.validate_pool(signers, [o['signer'] for o in pool], (round_number-1) % 4, 4, current)
     for obs in pool:
         fixed = snapshots[obs['signer'], round_number]
-        require(fixed['heights'] == obs['heights'] and fixed['base'] == detail['base'],
+        require(fixed['heights'] == obs['heights'] and (
+            fixed['checkpoints'] == obs['checkpoints'] if current else fixed['base'] == detail['base']),
                 'frozen observations differ from their producers')
     for k in range(4):
-        require(frontier[k] <= targets[k] <= local[k], 'invalid local/selected frontier')
+        require(frontier[k] <= targets[k] <= max(frontier[k], local[k]), 'invalid local/selected frontier')
     for c in detail['candidates']:
         k, h, usable = c['producer'], c['height'], c['usable_signers']
         require(frontier[k] < h <= local[k] and len(set(usable)) == len(usable), 'invalid candidate')
@@ -82,7 +83,7 @@ def check_input(detail, signers, snapshots, round_number):
                 'actual chosen target differs from traced selection')
 
 
-def inspect_cutoff(accepted, proposals, producer, height, start, execution_round):
+def inspect_cutoff(accepted, proposals, producer, height, start, execution_round, *, current=False):
     """Replay selection only, at observed origin acceptance times; no clock synchronization."""
     excluded = Counter()
     observed = Counter()
@@ -93,8 +94,12 @@ def inspect_cutoff(accepted, proposals, producer, height, start, execution_round
         p = proposals[r]
         require(digest == p['digest'], 'accepted proposal differs from leader emission')
         data = p['input']
-        if data['target_heights'][producer] >= height:
-            require(execution_round in proposals and proposals[execution_round]['input']['target_heights'][producer] >= height,
+        if current and height <= data["frontier_heights"][producer]:
+            # This proposal carries an inherited base. It cannot newly select this batch.
+            continue
+        if dt.selects_batch(data, producer, height, current):
+            require(execution_round in proposals and dt.selects_batch(
+                proposals[execution_round]["input"], producer, height, current),
                     'executing proposal lacks batch')
             return at, r, at if relaxed is None else relaxed, at if narrow is None else narrow, excluded, observed
         covering = sum(o['heights'][producer] >= height for o in data['pool'])
@@ -132,9 +137,13 @@ def delugi_trial(root):
     archive = ShardedArchive(root/'cohorts/index.json')
     validated = delugi.analyze(archive.path, root/'causal-traces')
     validate_cohort(validated)
-    traces = [read(root/f'causal-traces/replica-{i}.json')['events'] for i in range(4)]
+    docs = [read(root/f'causal-traces/replica-{i}.json') for i in range(4)]
+    current = dt.consistent_version(docs)
+    start_kind = 'leader_entry' if current else 'report'
+    quorum = dt.quorum_event(current)
+    traces = [doc['events'] for doc in docs]
     data = [e for trace in traces for e in trace if e['event'] == 'input_membership']
-    summary = {'validation': {k: validated[k] for k in ('covered', 'excluded','cohort_index_sha256','sources')},
+    summary = {'entry_observations': current, 'validation': {k: validated[k] for k in ('covered', 'excluded','cohort_index_sha256','sources')},
                'execution_associated_admission_to_accept_ms': sum(x['mean_ms'] for x in validated['stages'][:2]),
                'workload': (cfg['sustained']['total_rate'], cfg['sustained']['useful_bytes'],
                             cfg['sustained']['measurement_ms'], cfg['bound_ms'])}
@@ -154,23 +163,26 @@ def delugi_trial(root):
         rounds = defaultdict(dict)
         for e in events:
             name, r, d = e['event'], e['round'], e['detail']
-            if name == 'dissemination_outbox' and d['kind'] == 'REPORT':
-                name = 'report'
+            if dt.construction_start(e, current):
+                name = start_kind
             elif name == 'ordering_outbox' and d['kind'] == 'PROPOSE':
                 name = 'emit'
-            elif name not in ('input_membership', 'observation_pool_fixed'):
+            elif name not in ('input_membership', quorum, 'input_fixed'):
                 continue
             unique(rounds[r], name, e, f'Delugi round {r} breakpoint')
         for r, events_by_kind in rounds.items():
             if 'emit' not in events_by_kind:
                 continue
-            inp, pool, send = (events_by_kind[k] for k in ('input_membership','observation_pool_fixed','emit'))
+            inp, pool, send = (events_by_kind[k] for k in ('input_membership',quorum,'emit'))
             d = inp['detail']
             require(i == (r-1)%4 and d['value_hash'] == send['detail']['value_hash'], 'emitted value differs from observed input')
-            check_input(d, pool['detail']['signers'], snapshots, r)
+            check_input(d, pool['detail']['signers'], snapshots, r, current)
+            if current:
+                require([o['signer'] for o in d['pool']] == events_by_kind['input_fixed']['detail']['signers'],
+                        'fixed input signers differ from final proof pool')
             unique(proposals, r, {'leader':i, 'input':d, 'digest':identity(send['detail']['digest']),
                                   'all_reporters':[snapshots[j,r] for j in range(4) if (j,r) in snapshots],
-                                  'emit':send['at_us'], 'report':events_by_kind['report']['at_us'],
+                                  'emit':send['at_us'], 'start':events_by_kind[start_kind]['at_us'],
                                   'pool':pool['at_us'], 'construct':inp['at_us']}, 'emitted round')
     rows, phases, counts, support = [], [], Counter(), Counter()
     for i, ledger in archive.ledgers.items():
@@ -198,7 +210,7 @@ def delugi_trial(root):
             require(ledger_by_height[i,h] == key, 'producer chain differs from verified output')
             execution = mats[key]['round']
             if key not in batch_results:
-                batch_results[key] = inspect_cutoff(accepted, proposals, i, h, seal, execution)
+                batch_results[key] = inspect_cutoff(accepted, proposals, i, h, seal, execution, current=current)
                 counts.update(batch_results[key][4])
                 support.update(batch_results[key][5])
             first, r, relax, narrow, _, _ = batch_results[key]
@@ -213,10 +225,10 @@ def delugi_trial(root):
                          'execution_midpoint_shift_us':associated-first,
                          'fixed_schedule_base_proof_shift_us':first-relax,
                          'fixed_schedule_insufficient_observations_shift_us':first-narrow,
-                         'report_to_pool_leader_us':p['pool']-p['report'],
-                         'pool_to_constructed_leader_us':p['construct']-p['pool'],
+                         ('leader_entry_to_quorum_us' if current else 'report_to_pool_leader_us'):p['pool']-p['start'],
+                         ('quorum_to_constructed_leader_us' if current else 'pool_to_constructed_leader_us'):p['construct']-p['pool'],
                          'constructed_to_emit_leader_us':p['emit']-p['construct'],
-                         'seal_to_report_self_leader_us':p['report']-seal if i == p['leader'] else None})
+                         ('seal_to_entry_self_leader_us' if current else 'seal_to_report_self_leader_us'):p['start']-seal if i == p['leader'] else None})
             origin_seals.append(seal)
         phases.append({'origin': i, **observation_phase(
             [e['at_us'] for e in traces[i] if e['event']=='observation_fixed'], origin_seals)})
@@ -320,6 +332,8 @@ COMMON = ('batching_us','admit_to_first_local_us','seal_to_first_local_us','exec
 DELUGI = ('fixed_schedule_base_proof_shift_us','fixed_schedule_insufficient_observations_shift_us',
           'report_to_pool_leader_us','pool_to_constructed_leader_us','constructed_to_emit_leader_us',
           'seal_to_report_self_leader_us')
+DELUGI_ENTRY = (*DELUGI[:2], 'leader_entry_to_quorum_us', 'quorum_to_constructed_leader_us',
+                'constructed_to_emit_leader_us', 'seal_to_entry_self_leader_us')
 RAPTR = ('broadcast_to_first_local_us','received_to_queued_leader_us','eligible_to_selected_leader_us',
          'pull_to_selected_leader_us','selected_to_emit_leader_us')
 
@@ -328,7 +342,7 @@ def compare(droot, rroot):
     d, dr = delugi_trial(droot)
     r, rr = raptr_trial(rroot)
     require(d['workload'] == r['workload'], 'offered rate/useful bytes/duration/configured bound differ')
-    for result, rows, fields in [(d,dr,DELUGI),(r,rr,RAPTR)]:
+    for result, rows, fields in [(d,dr,DELUGI_ENTRY if d.get('entry_observations') else DELUGI),(r,rr,RAPTR)]:
         if result['instrumented']:
             require(len(rows) == result['validation']['covered'], 'request cohort differs from verified cohort')
             result['stages'] = summarize(rows, COMMON+fields)
@@ -343,8 +357,11 @@ def compare(droot, rroot):
             'A Delugi proposal includes a batch if the selected target covers its unique producer height on this healthy, fork-free chain. The earliest locally accepted such proposal can differ from the first one to execute.',
             'The base-proof counterfactual asks for the earliest actually accepted proposal whose leader could prove a local candidate covering the batch at construction, waiving witness requirements. It freezes actual proposal times, bases and origin acceptance times.',
             'The insufficient-observations variant allows substitution only when a covering candidate had a base proof and fewer than two frozen observations reached the batch height. These paired weights measure timing on the fixed observed schedule and do not predict a changed protocol or establish causal attribution.',
-            'Own-observation residuals measure the opportunity schedule; the origin need not be a selected witness. Leader-local spans are diagnostics that can overlap the origin intervals.',
+            'Own-observation residuals measure the round schedule; the origin need not be a selected witness. Leader-local spans are diagnostics that can overlap the origin intervals.',
             'Raptr eligibility time is the observed queue time of the selected proof or optimistic batch, with native minimum creation age applied for optimistic selection. Exclusions, author limits and work deadlines may delay selection further.']}
+    if d.get('entry_observations'):
+        report['interpretation'][0] = 'Seal-to-entry uses the producer clock when the producer leads the first locally accepted covering proposal. Its round may have started before the batch was sealed.'
+        report['interpretation'][3] = report['interpretation'][3].replace('frozen observations', 'observations in the final proof pool')
     if dr and rr:
         c=report['comparison']
         gap = d['stages']['admit_to_first_local']['mean_ms']-r['stages']['admit_to_first_local']['mean_ms']
