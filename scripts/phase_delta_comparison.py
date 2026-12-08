@@ -72,15 +72,40 @@ def check_input(detail, signers, snapshots, round_number, current=False):
         require(fixed['heights'] == obs['heights'] and (
             fixed['checkpoints'] == obs['checkpoints'] if current else fixed['base'] == detail['base']),
                 'frozen observations differ from their producers')
+    # Earlier traces searched only locally held payloads and recorded heights alone.
+    selected = detail.get('selected_checkpoints')
+    if selected is not None:
+        require(current and len(selected) == 4, 'invalid selected checkpoints')
+    witnessed_advances = set()
     for k in range(4):
-        require(frontier[k] <= targets[k] <= max(frontier[k], local[k]), 'invalid local/selected frontier')
+        require(frontier[k] <= targets[k], 'selected checkpoint below base')
+        if selected is None:
+            require(targets[k] <= max(frontier[k], local[k]), 'invalid local/selected frontier')
+        else:
+            require((selected[k]['producer'], selected[k]['height']) == (k, targets[k]),
+                    'selected checkpoint differs from target')
     for c in detail['candidates']:
         k, h, usable = c['producer'], c['height'], c['usable_signers']
-        require(frontier[k] < h <= local[k] and len(set(usable)) == len(usable), 'invalid candidate')
-        covering = {o['signer'] for o in pool if o['heights'][k] >= h}
+        require(0 <= k < 4 and frontier[k] < h and len(set(usable)) == len(usable), 'invalid candidate')
+        chosen = targets[k] == h
+        if selected is None:
+            require(h <= local[k], 'candidate exceeds local height')
+            covering = {o['signer'] for o in pool if o['heights'][k] >= h}
+        else:
+            checkpoint = c['checkpoint']
+            require((checkpoint['producer'], checkpoint['height']) == (k, h), 'invalid candidate checkpoint')
+            # At equal height, a prefix witness can establish only checkpoint equality.
+            covering = {o['signer'] for o in pool if o['heights'][k] > h
+                        or (o['heights'][k] == h and o['checkpoints'][k] == checkpoint)}
+            chosen = selected[k] == checkpoint
         require(set(usable) <= covering, 'usable witness does not cover target')
-        require((len(usable) >= 2) == (targets[k] == h and c['base_proof']),
+        require((len(usable) >= 2) == (chosen and c['base_proof']),
                 'actual chosen target differs from traced selection')
+        if len(usable) >= 2:
+            witnessed_advances.add(k)
+    if selected is not None:
+        require(witnessed_advances == {k for k in range(4) if targets[k] > frontier[k]},
+                'selected advance lacks a witnessed candidate')
 
 
 def inspect_cutoff(accepted, proposals, producer, height, start, execution_round, *, current=False):

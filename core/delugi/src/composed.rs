@@ -519,6 +519,7 @@ impl Node {
                 trace.at("input_membership", r, end, Some(start), json!({"base":base.identity,
                     "frontier_heights":base.frontier.iter().map(|c| c.height).collect::<Vec<_>>(),
                     "local_heights":membership.local_heights, "target_heights":membership.target_heights,
+                    "selected_checkpoints":membership.selected_checkpoints,
                     "value_hash":self.committee.hash(&x),
                     "pool":pool, "candidates":membership.candidates}));
                 if trace.sampled(r) {
@@ -1074,6 +1075,7 @@ mod tests {
         let selection = &event("input_membership")["detail"];
         assert_eq!(selection["local_heights"], json!([2, 0, 0, 0]));
         assert_eq!(selection["target_heights"], json!([1, 0, 0, 0]));
+        assert_eq!(selection["selected_checkpoints"][0]["height"], 1);
         assert_eq!(
             event("observation_fixed")["detail"]["heights"],
             json!([2, 0, 0, 0])
@@ -1341,6 +1343,86 @@ mod tests {
         assert_eq!(receiver.executed.len(), 1);
         assert_eq!(receiver.executed_rounds, [1]);
     }
+
+    #[test]
+    fn leader_proposes_a_witnessed_batch_before_fetching_its_payload() {
+        let mut leader = node(0);
+        let mut producer = node(1);
+        let mut witness = node(2);
+        let record = producer
+            .store
+            .produce(&producer.key, 1, payload(7))
+            .unwrap();
+        witness.store.receive(record.clone()).unwrap();
+        let target = producer.store.observation_frontier()[1].clone();
+
+        leader.start(0).unwrap();
+        let first = obs(&mut producer, 1);
+        leader.receive(1, 1, Message::Observation(first)).unwrap();
+        let second = obs(&mut witness, 1);
+        let proposal = leader
+            .receive(1, 2, Message::Observation(second))
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Ordering(OrderingEffect::Send {
+                    message: wire::Message::Propose(p),
+                    ..
+                }) => Some(p),
+                _ => None,
+            })
+            .expect("leader broadcasts the proposal after its third observation");
+        let descriptor = leader
+            .availability
+            .decode_descriptor(&proposal.value)
+            .unwrap();
+        assert_eq!(descriptor.targets[1], target);
+        assert_eq!(leader.store.record_count(), 0);
+
+        let mut requests = Vec::new();
+        for cer in base_certificate(&proposal).cers {
+            for effect in leader.receive_ordering(2, wire::Message::Cer(cer)).unwrap() {
+                if let Effect::Send {
+                    to: Some(id),
+                    message: fetch @ Message::Fetch { .. },
+                } = effect
+                {
+                    requests.push((id, fetch));
+                }
+            }
+        }
+        requests.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            requests.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(leader.materialized_batches.is_empty());
+        let (_, fetch) = requests.pop().unwrap();
+        let reply = witness
+            .receive(3, 0, fetch)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send {
+                    to: Some(0),
+                    message: reply @ Message::DataPart(_),
+                } => Some(reply),
+                _ => None,
+            })
+            .unwrap();
+        leader.receive(4, 2, reply).unwrap();
+        assert_eq!(
+            leader
+                .executed
+                .iter()
+                .map(|e| e.batch_digest)
+                .collect::<Vec<_>>(),
+            [record_digest(&record)]
+        );
+        assert_eq!(leader.materialized_batches.len(), 1);
+        assert_eq!(leader.materialized_batches[0].payload, record.payload);
+    }
+
     #[test]
     fn fetch_waits_for_payload_and_serves_once_even_with_duplicates() {
         let mut holder = node(0);

@@ -169,12 +169,12 @@ fn recurring_silent_leader_through_eight_keeps_distinct_cumulative_output() {
     }
 }
 
-fn delayed_config() -> Config {
+fn delayed_config(receiver: u32) -> Config {
     Config {
         until: 1200,
         delayed_payload: Some(PayloadDelay {
             producer: 2,
-            receiver: 0,
+            receiver,
             extra: 2000,
         }),
         data_delay: 120,
@@ -184,13 +184,13 @@ fn delayed_config() -> Config {
 
 #[test]
 fn missing_payload_does_not_block_q_or_ordering_but_delays_materialization() {
-    let run = end_to_end::run(delayed_config()).unwrap();
+    let run = end_to_end::run(delayed_config(0)).unwrap();
     assert_complete(&run);
     let slow = &run.nodes[0];
     assert!(slow.requested_count() > 0);
-    // Replica zero leads round one without producer two's source bytes, so
-    // honest construction leaves that coordinate at the base. Round two's
-    // leader includes it and exposes the actual execution retrieval wait.
+    // The round-one leader can include producer two's witnessed batch before
+    // its own copy arrives. Ordering completes while retrieval is pending.
+    assert!(slow.executed_at[&1] > slow.ordered_at[&1]);
     assert!(slow.executed_at[&2] > slow.ordered_at[&2]);
     assert!(run.commits[&(0, 4)] < slow.executed_at[&4]);
     assert!(run
@@ -210,43 +210,48 @@ fn missing_payload_does_not_block_q_or_ordering_but_delays_materialization() {
 
 #[test]
 fn vote_only_descriptor_recipient_retrieves_without_proposal_witness() {
+    // Replica three never leads in these rounds, so it has no local proposal
+    // witness either. It learns the descriptors solely from other replicas.
+    let receiver = 3;
     let run = end_to_end::run(Config {
-        proposal_delay_to: Some(0),
-        ..delayed_config()
+        rounds: 3,
+        proposal_delay_to: Some(receiver),
+        ..delayed_config(receiver)
     })
     .unwrap();
     assert_complete(&run);
     assert!(run
         .sends
         .iter()
-        .filter(|send| send.kind == "PROPOSE" && send.to == 0)
+        .filter(|send| send.kind == "PROPOSE" && send.to == receiver)
         .all(|send| send.arrives_at > run.config.until));
     assert!(run.sends.iter().any(|send| {
         send.kind == "VOTE"
-            && send.to == 0
+            && send.to == receiver
             && send.arrives_at <= run.config.until
             && send.x_bytes > 0
             && send.pi_bytes == 0
     }));
-    assert!(run.nodes[0].requested_count() > 0);
-    assert!(run.nodes[0].executed_at[&2] > run.nodes[0].ordered_at[&2]);
+    let slow = &run.nodes[receiver as usize];
+    assert!(slow.requested_count() > 0);
+    assert!(slow.executed_at[&2] > slow.ordered_at[&2]);
     for send in run
         .sends
         .iter()
-        .filter(|send| send.kind == "FETCH" && send.from == 0)
+        .filter(|send| send.kind == "FETCH" && send.from == receiver)
     {
         let recipients: BTreeSet<_> = run
             .sends
             .iter()
             .filter(|other| {
                 other.kind == "FETCH"
-                    && other.from == 0
+                    && other.from == receiver
                     && other.at == send.at
                     && other.index == send.index
             })
             .map(|other| other.to)
             .collect();
-        assert_eq!(recipients, BTreeSet::from([1, 2, 3]));
+        assert_eq!(recipients, BTreeSet::from([0, 1, 2]));
     }
 }
 

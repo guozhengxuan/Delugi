@@ -113,6 +113,7 @@ pub struct ConstructionMetrics {
     pub indexed_candidates: u64,
     pub examined_candidates: u64,
     pub base_proof_unavailable: u64,
+    /// Historical count of rejections by the former leader-custody check.
     pub source_suffix_unavailable: u64,
     pub target_proof_unavailable: u64,
     pub source_threshold_unmet: u64,
@@ -129,6 +130,7 @@ pub struct ConstructionMetrics {
 pub struct ConstructionTrace {
     pub local_heights: Vec<u64>,
     pub target_heights: Vec<u64>,
+    pub selected_checkpoints: Vec<Checkpoint>,
     pub candidates: Vec<CandidateTrace>,
 }
 
@@ -136,6 +138,7 @@ pub struct ConstructionTrace {
 pub struct CandidateTrace {
     producer: Id,
     height: u64,
+    checkpoint: Checkpoint,
     base_proof: bool,
     usable_signers: Vec<Id>,
 }
@@ -481,6 +484,7 @@ impl AvailabilityConfig {
             };
             if let Some(t) = trace.as_deref_mut() {
                 t.target_heights.push(target.height);
+                t.selected_checkpoints.push(target.clone());
             }
             targets.push(target);
             coordinates.push(witness);
@@ -549,21 +553,25 @@ impl AvailabilityConfig {
     ) -> Result<(Checkpoint, Option<PrefixAvailability>), String> {
         let threshold = (self.committee.keys.len() - 1) / 3 + 1;
         let mut candidates = store.checkpoints_above(k as Id, a.height);
+        let local_candidates = candidates.len();
+        // Signed tips can supply an exact target even before its payload
+        // arrives. Intermediate checkpoints still come from the MMR index.
+        candidates.extend(
+            pool.iter()
+                .map(|o| &o.body.coordinates[k])
+                .filter(|tip| tip.height > a.height)
+                .cloned(),
+        );
         sort_checkpoints(&mut candidates);
         if let Some(t) = trace.as_deref_mut() {
             t.local_heights.push(store.observation_frontier()[k].height);
         }
-        let local_candidates = candidates.len();
         metrics.indexed_candidates += local_candidates as u64;
         // Source ordering is independent of the candidate intermediate target.
         let mut observations: Vec<_> = pool.iter().collect();
         observations.sort_by_key(|o| (std::cmp::Reverse(o.body.coordinates[k].height), o.signer));
         for target in candidates {
             metrics.examined_candidates += 1;
-            if !store.holds(a, &target) {
-                metrics.base_proof_unavailable += 1;
-                continue;
-            }
             let Ok(base_to_target) = store.proof(a, &target) else {
                 metrics.base_proof_unavailable += 1;
                 continue;
@@ -576,10 +584,6 @@ impl AvailabilityConfig {
                 }
                 #[cfg(test)]
                 if self.horizontal_exact && tip != &target {
-                    continue;
-                }
-                if !store.holds(a, tip) {
-                    metrics.source_suffix_unavailable += 1;
                     continue;
                 }
                 let Ok(proof) = store.proof(&target, tip) else {
@@ -598,6 +602,7 @@ impl AvailabilityConfig {
                 t.candidates.push(CandidateTrace {
                     producer: k as Id,
                     height: target.height,
+                    checkpoint: target.clone(),
                     base_proof: true,
                     usable_signers: witnesses.iter().map(|w| w.signer).collect(),
                 });
@@ -1102,16 +1107,54 @@ mod tests {
     }
 
     #[test]
+    fn two_matching_tips_advance_only_with_a_provable_base_link() {
+        let (cfg, mut leader) = fixture();
+        let (_, mut first) = fixture();
+        let (_, mut second) = fixture();
+        let one = first.produce(&fixture_key(1), 1, vec![1]).unwrap();
+        let two = first.produce(&fixture_key(1), 1, vec![2]).unwrap();
+        second.receive(one.clone()).unwrap();
+        second.receive(two.clone()).unwrap();
+        let pool = vec![
+            cfg.observe(5, 0, &fixture_key(0), &mut leader).unwrap(),
+            cfg.observe(5, 1, &fixture_key(1), &mut first).unwrap(),
+            cfg.observe(5, 2, &fixture_key(2), &mut second).unwrap(),
+        ];
+        let genesis = base(&cfg, 5);
+        let tip = &pool[1].body.coordinates[1];
+        assert_eq!(tip, &pool[2].body.coordinates[1]);
+        assert!(!leader.holds(&genesis.frontier[1], tip));
+        let (x, pi) = decoded(&cfg, &genesis, &pool, &leader);
+        assert_eq!(&x.targets[1], tip);
+        assert_eq!(pi.witness_ids(1).unwrap(), [1, 2]);
+        assert!(cfg.verify_availability(5, &x, &pi).is_ok());
+
+        // The same signers establish custody of the target, but their equal
+        // tips cannot establish ancestry from a positive certified base.
+        let mut frontier = genesis.frontier.clone();
+        frontier[1] = first.checkpoints(1)[1].clone();
+        let positive = certified(&cfg, 1, 5, frontier);
+        let (waiting, _) = decoded(&cfg, &positive, &pool, &leader);
+        assert_eq!(waiting.targets[1], positive.frontier[1]);
+        leader.receive(one).unwrap();
+        leader.receive(two).unwrap();
+        let (ready, pi) = decoded(&cfg, &positive, &pool, &leader);
+        assert_eq!(&ready.targets[1], tip);
+        assert!(cfg.verify_availability(5, &ready, &pi).is_ok());
+    }
+
+    #[test]
     fn genesis_needs_no_inline_proofs_and_q_rejects_malformed_inputs() {
         let (cfg, mut store) = fixture();
         let b = base(&cfg, 1);
         let mut pool = observations(&cfg, &b, &mut store);
-        for o in &mut pool {
+        for o in &mut pool[1..] {
             let mut body = o.body.clone();
             // A canonical height-1 checkpoint is sufficient for an idle genesis
             // witness. No corresponding subtree or opening is held by the leader.
             body.coordinates[0].height = 1;
-            body.coordinates[0].partial = [42; 32];
+            // Different roots at the same height cannot jointly witness an advance.
+            body.coordinates[0].partial = [o.signer as u8; 32];
             *o = wire::sign(&fixture_key(o.signer), o.signer, body);
         }
         let (x, p) = decoded(&cfg, &b, &pool, &store);

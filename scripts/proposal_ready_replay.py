@@ -11,11 +11,17 @@ import phase_delta_comparison as phase
 import wan_delta_utc as wan
 
 
-def available_target(frontier, endpoints, tip):
-    # The reference requires the leader to hold the full signed source suffix even
-    # when the witness target is lower. All branches in this trace are fork-free.
+def available_target(frontier, endpoints, tip, *, observed_candidates=False):
+    """Reproduce a healthy four-node run with one contiguous branch per producer."""
     usable = sorted((h for h in endpoints if frontier < h <= tip), reverse=True)
-    return usable[1] if len(usable) >= 2 else frontier
+    target = usable[1] if len(usable) >= 2 else frontier
+    if observed_candidates and frontier == 0:
+        # Above the leader's contiguous tip the only constructible links are
+        # genesis-to-target and target-to-identical-tip, both with empty proofs.
+        for height, witnesses in Counter(endpoints).items():
+            if witnesses >= 2:
+                target = max(target, height)
+    return target
 
 
 def delugi_journal(root):
@@ -62,6 +68,7 @@ def delugi_journal(root):
             phase.unique(by_round, r, row, 'proposed round')
             input_event = row['input_membership']
             m = input_event['detail']
+            observed_candidates = 'selected_checkpoints' in m
             pool = m['pool']
             signers = [o['signer'] for o in pool]
             dt.validate_pool(row[quorum_event]['detail']['signers'], signers, node, 4, current)
@@ -89,14 +96,14 @@ def delugi_journal(root):
                 tips = [bisect_right(arrivals[k], (t, float('inf'))) for t in ticks]
                 actual = m['target_heights'][k]
                 phase.require(m['local_heights'][k] == (tips[0] if current else max(tips[0], frontier)) and
-                              available_target(frontier, endpoints, tips[0]) == actual,
+                              available_target(frontier, endpoints, tips[0], observed_candidates=observed_candidates) == actual,
                               'failed to reproduce original constructor cutoff')
                 if sorted(endpoints)[-2] > actual:
                     counts['coordinates_below_observation_ceiling'] += 1
                     for h in range(actual + 1, sorted(endpoints)[-2] + 1):
                         misses[k, h].append(r)
                 for label, tip in zip(('ready', 'emit'), tips[1:]):
-                    if available_target(frontier, endpoints, tip) > actual:
+                    if available_target(frontier, endpoints, tip, observed_candidates=observed_candidates) > actual:
                         counts[f'{label}_improved_coordinates'] += 1
                 counts['local_tip_advanced_before_ready'] += int(tips[1] > tips[0])
     phase.require(all(seen == all_ids for seen in receiver_ids), 'replicas disagree on exact batch identities')
@@ -150,7 +157,7 @@ def analyze(delugi, raptr, samples):
                 key = (node, row['height'])
                 phase.require(ids[key] == row['batch'], 'batch identity mismatch')
                 first = min(p['emit'].utc.est for p in trial.props.values()
-                            if p['input']['target_heights'][node] >= row['height'])
+                            if dt.selects_batch(p['input'], node, row['height'], validated['delugi']['entry_observations']))
                 num = sum(trial.props[rr]['emit'].utc.est < first for rr in misses[key])
                 missed_counts[num] += 1
                 if num:

@@ -20,6 +20,12 @@ class FrozenPoolTests(unittest.TestCase):
     def test_duplicate_endpoint_heights_count_separate_signers(self):
         self.assertEqual(available_target(3, [7, 7, 3], 7), 7)
 
+    def test_two_observed_tips_can_advance_from_genesis_before_payload_arrives(self):
+        self.assertEqual(available_target(0, [0, 7, 7], 0), 0)  # Archived constructor.
+        self.assertEqual(available_target(0, [0, 7, 7], 0, observed_candidates=True), 7)
+        self.assertEqual(available_target(0, [0, 6, 7], 0, observed_candidates=True), 0)
+        self.assertEqual(available_target(3, [3, 7, 7], 3, observed_candidates=True), 3)
+
     def test_metadata_only_base_remains_available_without_old_payloads(self):
         self.assertEqual(available_target(9, [9, 10, 10], 6), 9)
 
