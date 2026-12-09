@@ -1,5 +1,9 @@
 use super::*;
 use futures::{SinkExt, StreamExt};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::ReadBuf;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
@@ -12,7 +16,7 @@ async fn stalled_peer_leaves_healthy_peer_live_and_replays_in_order() {
         let late_address = late.local_addr().unwrap();
         let mut sender = ReliableSender::new();
 
-        // Hold the exact wait used for connect, backoff and writes. Release it only
+        // Hold the exact wait used for connect and backoff. Release it only
         // after the healthy peer has acknowledged a subsequent broadcast.
         let (tx, rx) = channel(CONNECTION_QUEUE_CAPACITY);
         sender.connections.insert(late_address, tx);
@@ -23,6 +27,7 @@ async fn stalled_peer_leaves_healthy_peer_live_and_replays_in_order() {
                 receiver: rx,
                 retry_delay: 1,
                 buffer: VecDeque::new(),
+                enqueues_since_prune: 0,
             };
             connection.wait_for_io(waiting).await.unwrap();
             connection.run().await;
@@ -75,4 +80,155 @@ async fn stalled_peer_leaves_healthy_peer_live_and_replays_in_order() {
     })
     .await
     .expect("a stalled peer blocked unrelated delivery or FIFO replay");
+}
+
+// Bytes can reach the peer while a local flush remains pending. Make the first
+// flush succeed and hold the second forever to exercise both ACK positions.
+struct HoldSecondFlush {
+    stream: TcpStream,
+    flushed_first: bool,
+}
+
+impl AsyncRead for HoldSecondFlush {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, out)
+    }
+}
+
+impl AsyncWrite for HoldSecondFlush {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flushed_first {
+            return Poll::Pending;
+        }
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.flushed_first = true;
+        }
+        result
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+fn connection() -> (Sender<InnerMessage>, Connection) {
+    let (tx, rx) = channel(CONNECTION_QUEUE_CAPACITY);
+    (
+        tx,
+        Connection {
+            address: "127.0.0.1:0".parse().unwrap(),
+            receiver: rx,
+            retry_delay: 1,
+            buffer: VecDeque::new(),
+            enqueues_since_prune: 0,
+        },
+    )
+}
+
+async fn enqueue(tx: &Sender<InnerMessage>, bytes: &'static [u8]) -> CancelHandler {
+    let (cancel_handler, ack) = oneshot::channel();
+    tx.send(InnerMessage {
+        data: Bytes::from_static(bytes),
+        cancel_handler,
+    })
+    .await
+    .unwrap();
+    ack
+}
+
+async fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (local, peer) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    (local.unwrap(), peer.unwrap().0)
+}
+
+#[tokio::test]
+async fn reads_acks_and_eof_while_a_frame_is_flushing() {
+    timeout(Duration::from_secs(5), async {
+        for ack_current in [false, true] {
+            let (tx, mut connection) = connection();
+            let (local, peer) = tcp_pair().await;
+            let (retry, second_peer) = tcp_pair().await;
+            let task = tokio::spawn(async move {
+                connection
+                    .keep_alive(HoldSecondFlush {
+                        stream: local,
+                        flushed_first: false,
+                    })
+                    .await;
+                connection.keep_alive(retry).await;
+            });
+            let first = enqueue(&tx, b"A").await;
+            let mut second = enqueue(&tx, b"B").await;
+            let third = enqueue(&tx, b"C").await;
+            let mut peer = Framed::new(peer, LengthDelimitedCodec::new());
+            assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"A");
+            assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"B");
+            peer.send(Bytes::from_static(b"ack-A")).await.unwrap();
+            assert_eq!(&first.await.unwrap()[..], b"ack-A");
+            if ack_current {
+                peer.send(Bytes::from_static(b"ack-B")).await.unwrap();
+                assert_eq!(&(&mut second).await.unwrap()[..], b"ack-B");
+            }
+            drop(peer);
+            let mut wire = Framed::new(second_peer, LengthDelimitedCodec::new());
+            if !ack_current {
+                assert_eq!(&wire.next().await.unwrap().unwrap()[..], b"B");
+                wire.send(Bytes::from_static(b"retry-B")).await.unwrap();
+                assert_eq!(&second.await.unwrap()[..], b"retry-B");
+            }
+            assert_eq!(&wire.next().await.unwrap().unwrap()[..], b"C");
+            wire.send(Bytes::from_static(b"ack-C")).await.unwrap();
+            assert_eq!(&third.await.unwrap()[..], b"ack-C");
+            drop(wire);
+            task.await.unwrap();
+        }
+    })
+    .await
+    .expect("stalled flush blocked ACK processing or EOF recovery");
+}
+
+#[tokio::test]
+async fn cancellation_pruning_spans_multiple_short_connection_attempts() {
+    timeout(Duration::from_secs(5), async {
+        let (tx, mut connection) = connection();
+        let burst = CONNECTION_QUEUE_CAPACITY / 4;
+        for _ in 0..8 {
+            let (release, wait) = oneshot::channel();
+            let producer = async {
+                let mut live = Vec::new();
+                for _ in 0..burst {
+                    live.push(enqueue(&tx, b"later cancelled").await);
+                }
+                while tx.capacity() != CONNECTION_QUEUE_CAPACITY {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+                live
+            };
+            let (result, live) = tokio::join!(connection.wait_for_io(wait), producer);
+            result.unwrap();
+            drop(live);
+        }
+        // The last burst was still live at the most recent pruning pass.
+        assert_eq!(connection.buffer.len(), burst);
+    })
+    .await
+    .expect("connection waiter did not accept a complete burst");
 }

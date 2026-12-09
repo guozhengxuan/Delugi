@@ -10,8 +10,9 @@ use rand::SeedableRng as _;
 use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::oneshot;
@@ -127,6 +128,7 @@ struct Connection {
     retry_delay: u64,
     /// Buffer keeping all messages that need to be re-transmitted.
     buffer: VecDeque<(Bytes, oneshot::Sender<Bytes>)>,
+    enqueues_since_prune: usize,
 }
 
 impl Connection {
@@ -137,6 +139,7 @@ impl Connection {
                 receiver,
                 retry_delay: 200,
                 buffer: VecDeque::new(),
+                enqueues_since_prune: 0,
             }
             .run()
             .await;
@@ -147,25 +150,21 @@ impl Connection {
         if !message.cancel_handler.is_closed() {
             self.buffer.push_back((message.data, message.cancel_handler));
         }
+        self.enqueues_since_prune += 1;
+        if self.enqueues_since_prune == CONNECTION_QUEUE_CAPACITY {
+            self.buffer.retain(|(_, handler)| !handler.is_closed());
+            self.enqueues_since_prune = 0;
+        }
     }
 
-    // Keep accepting commands for this peer while a connect, retry delay or frame write
-    // is pending. The existing FIFO owns unacknowledged messages until ACK or cancellation.
+    // Keep accepting commands for this peer while a connect or retry delay is pending. The existing FIFO owns unacknowledged messages until ACK or cancellation.
     async fn wait_for_io<F: Future>(&mut self, io: F) -> F::Output {
         tokio::pin!(io);
-        let mut received = 0;
         loop {
             tokio::select! {
                 biased;
                 result = &mut io => return result,
-                Some(message) = self.receiver.recv() => {
-                    self.enqueue(message);
-                    received += 1;
-                    if received == CONNECTION_QUEUE_CAPACITY {
-                        self.buffer.retain(|(_, handler)| !handler.is_closed());
-                        received = 0;
-                    }
-                }
+                Some(message) = self.receiver.recv() => self.enqueue(message),
             }
         }
     }
@@ -185,7 +184,7 @@ impl Connection {
 
                     // Try to transmit all messages in the buffer and keep transmitting incoming messages.
                     // The following function only returns if there is an error.
-                    let error = self.keep_alive(stream).await;
+                    let error = self.keep_alive(crate::observer::CountedStream(stream)).await;
                     warn!("{}", error);
                 }
                 Err(e) => {
@@ -198,48 +197,53 @@ impl Connection {
         }
     }
 
-    /// Transmit messages once we have established a connection.
-    async fn keep_alive(&mut self, stream: TcpStream) -> NetworkError {
-        // This buffer keeps all messages and handlers that we have successfully transmitted but for
-        // which we are still waiting to receive an ACK.
+    /// Drive the two directions independently, including during a partial frame flush.
+    async fn keep_alive<T: AsyncRead + AsyncWrite + Unpin>(&mut self, stream: T) -> NetworkError {
         let mut pending_replies: VecDeque<(Bytes, oneshot::Sender<Bytes>)> = VecDeque::new();
-
-        let (mut writer, mut reader) = Framed::new(crate::observer::CountedStream(stream), LengthDelimitedCodec::new()).split();
-        let error = 'connection: loop {
+        let (mut writer, mut reader) = Framed::new(stream, LengthDelimitedCodec::new()).split();
+        let mut flushing = false;
+        let error = loop {
+            // All partially written bytes stay in the sink between polls. A submitted
+            // frame enters pending_replies before polling flush: the peer can ACK it
+            // even if our local flush has not yet returned.
+            let write_ready = poll_fn(|cx| {
+                if flushing {
+                    writer.poll_flush_unpin(cx)
+                } else {
+                    writer.poll_ready_unpin(cx)
+                }
+            });
             tokio::select! {
-                // A ready ACK gets its turn between frames even during a long replay.
                 biased;
                 response = reader.next() => {
-                    let (data, handler) = match pending_replies.pop_front() {
-                        Some(message) => message,
-                        None => break 'connection NetworkError::UnexpectedAck(self.address)
+                    let ack = match response {
+                        Some(Ok(ack)) => ack,
+                        _ => break NetworkError::FailedToReceiveAck(self.address),
                     };
-                    match response {
-                        Some(Ok(bytes)) => {
-                            // Notify the handler that the message has been successfully sent.
-                            let _ = handler.send(bytes.freeze());
-                        },
-                        _ => {
-                            // Something has gone wrong (either the channel dropped or we failed to read from it).
-                            // Put the message back in the buffer, we will try to send it again.
-                            pending_replies.push_front((data, handler));
-                            break 'connection NetworkError::FailedToReceiveAck(self.address);
-                        }
+                    match pending_replies.pop_front() {
+                        Some((_, handler)) => { let _ = handler.send(ack.freeze()); }
+                        None => break NetworkError::UnexpectedAck(self.address),
                     }
-                },
-                _ = std::future::ready(()), if !self.buffer.is_empty() => {
+                }
+                result = write_ready, if flushing || !self.buffer.is_empty() => {
+                    if let Err(error) = result {
+                        break NetworkError::FailedToSendMessage(self.address, error);
+                    }
+                    if flushing {
+                        flushing = false;
+                        continue;
+                    }
                     let (data, handler) = self.buffer.pop_front().expect("buffer checked above");
                     if handler.is_closed() {
                         continue;
                     }
-                    match self.wait_for_io(writer.send(data.clone())).await {
-                        Ok(()) => pending_replies.push_back((data, handler)),
-                        Err(error) => {
-                            self.buffer.push_front((data, handler));
-                            break 'connection NetworkError::FailedToSendMessage(self.address, error);
-                        }
+                    if let Err(error) = writer.start_send_unpin(data.clone()) {
+                        self.buffer.push_front((data, handler));
+                        break NetworkError::FailedToSendMessage(self.address, error);
                     }
-                },
+                    pending_replies.push_back((data, handler));
+                    flushing = true;
+                }
                 Some(message) = self.receiver.recv() => self.enqueue(message),
             }
         };

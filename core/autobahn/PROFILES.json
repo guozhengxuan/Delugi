@@ -117,7 +117,7 @@
       },
       "recovery_overlays_sha256": {
         "primary/src/core.rs": "26f54c2ea2f9e5bbd645494e1dd9e77e936bdc9ed21c8bd43b48a8e0b6ef9414",
-        "network/src/reliable_sender.rs": "033b23c425f724ececc7d21e12d76e6f2b88ff91b453d203c7ca550a61319600"
+        "network/src/reliable_sender.rs": "3896cdf5188bd03dee3de3641acc4ca3c79e3a7051fc80f98bb2c8eb91a0d7d0"
       }
     },
     "blips": {
@@ -208,7 +208,7 @@
       },
       "recovery_overlays_sha256": {
         "primary/src/core.rs": "80fa5aaa3dac5d34ec6f183ee6a453ed4df66a33c035bfd07d5f18fa41f554ea",
-        "network/src/reliable_sender.rs": "033b23c425f724ececc7d21e12d76e6f2b88ff91b453d203c7ca550a61319600"
+        "network/src/reliable_sender.rs": "3896cdf5188bd03dee3de3641acc4ca3c79e3a7051fc80f98bb2c8eb91a0d7d0"
       }
     }
   }

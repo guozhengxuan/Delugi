@@ -32,7 +32,7 @@ from local_results import new_run_path
 import network_delay
 
 
-def allocate_base(count):
+def allocate_base(count, reservations=None):
     for _ in range(100):
         sock=socket.socket();sock.bind(("127.0.0.1",0));base=sock.getsockname()[1];sock.close()
         if base+count>=65535:continue
@@ -40,6 +40,9 @@ def allocate_base(count):
         try:
             for port in range(base,base+count):
                 listener=socket.socket();held.append(listener);listener.bind(("127.0.0.1",port))
+            if reservations is not None:
+                reservations.extend(held)
+                held=[]
             return base
         except OSError:pass
         finally:
@@ -60,6 +63,9 @@ def prefix_agreement(ledgers,correct):
 
 def argument_parser():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--local-replay",choices=("uniform","regional"),help="Use the signed four-node local replay preset (100 tx/s, 30 s, 15 s drain, one useful byte)")
+    p.add_argument("--replay-egress-mbps",type=int,default=20,help="Shared egress limit per emulated validator")
+    p.add_argument("--replay-stress-silent-proxy",action="store_true",help="Keep accepting TCP for the offline validator and retry its absent backend")
     p.add_argument("--build",action="store_true");p.add_argument("--build-only",action="store_true")
     p.add_argument("--disruption-artifact",action="store_true")
     p.add_argument("--counterpart-receipt","--source-build-receipt",type=Path,help="Use the in-tree profile build and common node CLI")
@@ -84,6 +90,18 @@ def argument_parser():
 
 def main():
     p=argument_parser();args=p.parse_args()
+    if args.local_replay:
+        p.set_defaults(rate=100,duration=30,drain=15,warmup=0,useful_bytes=1,population_profile='compact-n10-n50-v1',
+                       bound_ms=100 if args.local_replay=='uniform' else 1000)
+        args=p.parse_args()
+        if (not args.counterpart_receipt or args.nodes!=4 or args.pause_replica is not None
+                or args.omit_replica is not None or (args.faulty_replica and not args.silent_first_leader)
+                or args.cohort_observer!='full' or args.replay_egress_mbps<=0):
+            p.error("local replay requires a source build receipt, four validators, full output evidence and a healthy or silent-first-leader case")
+        if os.environ.get('DELUGI_SHAPER_CONTROL') or os.environ.get('DELUGI_NETWORK_DELAY_MS'):
+            p.error("disable the host shaper when using local replay")
+    if args.replay_stress_silent_proxy and not (args.local_replay and args.silent_first_leader):
+        p.error("replay-stress-silent-proxy requires local-replay and silent-first-leader")
     if args.silent_first_leader:
         if args.counterpart_receipt is None or args.omit_replica is not None or args.pause_replica is not None:
             p.error("silent-first-leader requires the in-tree receipt and its own fault scenario")
@@ -117,6 +135,15 @@ def main():
     target=artifact.ROOT/"benchmark/.cache"/("autobahn-blips-target" if args.disruption_artifact else "autobahn-target")
     output=(args.output or new_run_path("autobahn-native")).resolve();output.mkdir(parents=True,exist_ok=False)
     manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"counterpart_receipt":str(args.counterpart_receipt) if bundle else None,"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
+    runner_files=[Path(__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),
+                  Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",
+                  artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py"]
+    if args.local_replay:
+        import autobahn_replay, run_tcp_delay
+        runner_files.extend([Path(autobahn_replay.__file__),Path(run_tcp_delay.__file__),source/'benchmark/benchmark/config.py',
+                             artifact.ROOT/'scripts/counterpart_artifacts.py',artifact.ROOT/'scripts/compact_campaign.py'])
+    manifest["runner_dependencies"]=native_faults.dependency_hashes(runner_files)
+    replay=None;reservations=[]
     processes=[];streams=[];native_by_replica={i:[] for i in range(args.nodes)};shaped=False;usage_before=None
     try:
         if bundle is not None:
@@ -162,7 +189,7 @@ def main():
                 path=output/f"key-{index}.json"
                 subprocess.run([str(binary),"generate_keys","--filename",str(path)],check=True,capture_output=True)
                 path.chmod(0o600);keys.append(config.Key.from_file(str(path)))
-        base_port=allocate_base(6*args.nodes);committee=config.LocalCommittee([key.name for key in keys],base_port,1)
+        base_port=allocate_base(6*args.nodes,reservations if args.local_replay else None);committee=config.LocalCommittee([key.name for key in keys],base_port,1)
         committee.print(str(output/"committee.json"))
         parameters={"timeout_delay":args.bound_ms,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if args.disruption_artifact:
@@ -185,6 +212,13 @@ def main():
                 "fault_budget":(args.nodes-1)//3,"declared_faulty_ids":args.faulty_replica,"offline_validators":sorted(silent),
                 "requested_added_one_way_delay_ms":int(os.environ.get("DELUGI_NETWORK_DELAY_MS","0")),
                 "configured_added_one_way_delay_ms":0,"delay_scope":"host shaper configuration; actual one-way transit is unmeasured; bound_ms is a protocol timer"}
+        if args.local_replay:
+            replay=autobahn_replay.Replay(output,[k.name for k in keys],args.local_replay,silent,
+                                          args.replay_stress_silent_proxy,args.replay_egress_mbps).start()
+            manifest['local_replay']=replay.write_roles(correct,profile)
+            scalar=10 if args.local_replay=='uniform' else None
+            manifest['effective_parameters'].update(requested_added_one_way_delay_ms=scalar,
+                configured_added_one_way_delay_ms=scalar, delay_scope="directed local TCP proxy; matrix and routes in local_replay")
         # Explicit common host CLOCK_MONOTONIC epoch. Remote collectors must use
         # the shared deployment adapter's origin-local clock contract instead.
         epoch=time.clock_gettime_ns(time.CLOCK_MONOTONIC)+2_000_000_000
@@ -198,6 +232,9 @@ def main():
             process=subprocess.Popen(command,cwd=output,env=environment,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True);processes.append(process);return process
         usage_before=resource.getrusage(resource.RUSAGE_CHILDREN)
         for index in running:
+            if replay:
+                # Keep the silent replica's real backend ports bound without listen through teardown.
+                for reservation in reservations[6*index:6*index+6]:reservation.close()
             base=[str(binary),"-vv","run","--keys",str(output/f"key-{index}.json"),"--committee",str(output/"committee.json"),"--parameters",str(output/"parameters.json")]
             for role,tail in (("primary",["primary"]),("worker-0",["worker","--id","0"])):
                 local=env|{"BENCHMARK_OBSERVER_DIR":str(output/f"observer-{index}"/role)}
@@ -207,6 +244,7 @@ def main():
                 command=base+["--store",str(output/f"store-{index}-{role}"),*tail]
                 if bundle:
                     role_config="primary-config.json" if role=="primary" else "worker-config.json"
+                    if replay:role_config=f"replay-{index}/{role_config}"
                     command=[str(bundle["cli"]),"--protocol",profile,"--config",str(output/role_config),"--id",str(index)]
                 native_by_replica[index].append(launch(command,f"{role}-{index}",local))
         shaping=network_delay.configure_from_environment("autobahn",list(range(base_port,base_port+6*args.nodes)))
@@ -256,7 +294,6 @@ def main():
         time.sleep(0.03)  # allow aggregate IO snapshot after measurement boundary
         manifest["omission_observation"]=native_faults.collect_omissions(output)
         if args.crypto_meter=="on":manifest["crypto_cpu_ledger"]=native_faults.cpu_ledger(cpu_before or {},cpu_after or {},native_faults.cpu_snapshot(output))
-        manifest["runner_dependencies"]=native_faults.dependency_hashes([Path(__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py"])
         manifest["observer_control"]={"mode":args.cohort_observer,"scope":"Detailed cohort observer; identical native slot zipper, retained-payload digest/content validation and contiguous materialization in both modes; native payload-copy and slot-journal cost retained in both.","per_request_timestamps_and_rows":args.cohort_observer=="full","latency_available":args.cohort_observer=="full"}
         if args.cohort_observer=="compact":
             # Compact observer controls preserve the historical bitmap/checkpoint
@@ -302,6 +339,13 @@ def main():
             try:process.wait(timeout=5)
             except subprocess.TimeoutExpired:process.kill();process.wait()
         for stream in streams:stream.close()
+        try:
+            if replay:
+                replay.close()
+                (output/'proxy.json').write_text(json.dumps(replay.report())+'\n')
+        finally:
+            for reservation in reservations:reservation.close()
+
         if usage_before is not None:
             usage_after=resource.getrusage(resource.RUSAGE_CHILDREN)
             manifest["process_cpu"]={"scope":"Whole finite run through process shutdown; all native primary/worker and application child processes, excludes runner and prior build/genesis", "user_seconds":usage_after.ru_utime-usage_before.ru_utime,"system_seconds":usage_after.ru_stime-usage_before.ru_stime}
@@ -327,7 +371,9 @@ def main():
                 manifest["status"]="failed"
                 manifest["error"]="Offline Autobahn typed proof verification failed: "+(getattr(error,"stderr",None) or str(error))
         if shaped:manifest["network_shaping_cleanup"]=network_delay.clear_from_environment()
-        manifest["runner_sha256"]=artifact.sha256(__file__);manifest["finished_unix_ns"]=time.time_ns()
+        if args.local_replay and native_faults.dependency_hashes(runner_files)!=manifest["runner_dependencies"]:
+            manifest["status"]="failed";manifest["error"]="Autobahn replay sources changed during the run"
+        manifest["runner_sha256"]=manifest["runner_dependencies"][str(Path(__file__))];manifest["finished_unix_ns"]=time.time_ns()
         (output/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n");print(output)
     return 0 if manifest["status"] in ("completed","built") else 1
 

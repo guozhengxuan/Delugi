@@ -2,6 +2,8 @@
 import hashlib
 import importlib.util
 import json
+import errno
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 import struct
@@ -17,6 +19,59 @@ runner=importlib.util.module_from_spec(spec2);spec2.loader.exec_module(runner)
 
 def encoded(transactions):
     return struct.pack('<IQ',0,len(transactions))+b''.join(struct.pack('<Q',len(tx))+tx for tx in transactions)
+
+
+class ReplayTests(unittest.TestCase):
+    def test_replay_matrix_matches_mapped_regional_fixture(self):
+        from autobahn_replay import link_profile
+        self.assertEqual(link_profile('uniform')['matrix_ms'][2], [10,10,0,10])
+        model=link_profile('regional')
+        self.assertEqual(model['regions_by_native_id'], ['Frankfurt','Singapore','London','Seoul'])
+        self.assertEqual(model['matrix_ms'][0], [0,79.5,6.975,97.25])
+        self.assertEqual(model['matrix_ms'][2][3],111)
+
+    def test_local_routes_keep_real_listeners_and_isolate_offline_destination(self):
+        from autobahn_replay import Replay,endpoints
+        from run_tcp_delay import address_tuple
+        fields=(('consensus_to_consensus',),('primary_to_primary','worker_to_primary'),
+                ('primary_to_worker','transactions','worker_to_worker'))
+        for stress in (False,True):
+            with self.subTest(stress=stress),tempfile.TemporaryDirectory() as tmp,ExitStack() as cleanup:
+                root=Path(tmp);names=list('abcd')
+                held=[];base=runner.allocate_base(24,held)
+                for sk in held:cleanup.callback(sk.close)
+                backends={s.getsockname() for s in held}
+                authorities={}
+                for i,name in enumerate(names):
+                    ports=iter(range(base+6*i,base+6*i+6))
+                    groups=[{field:f'127.0.0.1:{next(ports)}' for field in group} for group in fields]
+                    authorities[name]={'stake':1,'consensus':groups[0],'primary':groups[1],'workers':{'0':groups[2]}}
+                (root/'committee.json').write_text(json.dumps({'authorities':authorities}))
+                (root/'keys').mkdir()
+                for i in range(4):(root/'keys'/f'key-{i}.json').write_text(f'fixture-{i}')
+                (root/'parameters.json').write_text('{}')
+                proxy=Replay(root,names,'uniform',{1},stress,20).start()
+                cleanup.callback(proxy.close)
+                meta=proxy.write_roles([0,2,3],'autobahn')
+                self.assertEqual(meta['silent_ids'],[1])
+                listeners={server.sockets[0].getsockname() for server in proxy.servers}
+                self.assertTrue(listeners.isdisjoint(backends))
+                held[6].setblocking(False)
+                with self.assertRaises(OSError) as rejected:held[6].accept()
+                self.assertEqual(rejected.exception.errno,errno.EINVAL)
+                for i,route in enumerate(proxy.routes):
+                    config_dir=root/f'replay-{i}'
+                    config=json.loads((config_dir/'primary-config.json').read_text())
+                    self.assertEqual(config['committee_sha256'],hashlib.sha256((config_dir/'committee.json').read_bytes()).hexdigest())
+                    self.assertEqual(Path(config['directory']),config_dir)
+                    self.assertEqual(sorted(k.name for k in (config_dir/'keys').iterdir()),[f'key-{i}.json'])
+                    for item in (f'keys/key-{i}.json','parameters.json',f'observer-{i}',f'store-{i}-primary',f'store-{i}-worker-0'):
+                        self.assertTrue((config_dir/item).samefile(root/item))
+                    for j,name in enumerate(names):
+                        authority=route['authorities'][name]
+                        if i==j or (j==1 and not stress):self.assertEqual(authority,authorities[name])
+                        else:self.assertTrue(all(address_tuple(addr) in listeners for role in endpoints(authority) for addr in role.values()))
+                self.assertEqual(len(listeners),72 if stress else 54)
 
 
 class NativeBatchTests(unittest.TestCase):
