@@ -10,6 +10,7 @@ use rand::SeedableRng as _;
 use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
+use std::future::Future;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -20,6 +21,12 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 #[cfg(test)]
 #[path = "tests/reliable_sender_tests.rs"]
 pub mod reliable_sender_tests;
+
+#[cfg(test)]
+#[path = "../../../../peer_backpressure_tests.rs"]
+mod peer_backpressure_tests;
+
+const CONNECTION_QUEUE_CAPACITY: usize = 1_000;
 
 /// Convenient alias for cancel handlers returned to the caller task.
 pub type CancelHandler = oneshot::Receiver<Bytes>;
@@ -51,7 +58,7 @@ impl ReliableSender {
 
     /// Helper function to spawn a new connection.
     fn spawn_connection(address: SocketAddr) -> Sender<InnerMessage> {
-        let (tx, rx) = channel(1_000);
+        let (tx, rx) = channel(CONNECTION_QUEUE_CAPACITY);
         Connection::spawn(address, rx);
         tx
     }
@@ -136,12 +143,39 @@ impl Connection {
         });
     }
 
+    fn enqueue(&mut self, message: InnerMessage) {
+        if !message.cancel_handler.is_closed() {
+            self.buffer.push_back((message.data, message.cancel_handler));
+        }
+    }
+
+    // Keep accepting commands for this peer while a connect, retry delay or frame write
+    // is pending. The existing FIFO owns unacknowledged messages until ACK or cancellation.
+    async fn wait_for_io<F: Future>(&mut self, io: F) -> F::Output {
+        tokio::pin!(io);
+        let mut received = 0;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut io => return result,
+                Some(message) = self.receiver.recv() => {
+                    self.enqueue(message);
+                    received += 1;
+                    if received == CONNECTION_QUEUE_CAPACITY {
+                        self.buffer.retain(|(_, handler)| !handler.is_closed());
+                        received = 0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Main loop trying to connect to the peer and transmit messages.
     async fn run(&mut self) {
         let mut delay = self.retry_delay;
         let mut retry = 0;
         loop {
-            match TcpStream::connect(self.address).await {
+            match self.wait_for_io(TcpStream::connect(self.address)).await {
                 Ok(stream) => {
                     info!("Outgoing connection established with {}", self.address);
 
@@ -156,26 +190,9 @@ impl Connection {
                 }
                 Err(e) => {
                     warn!("{}", NetworkError::FailedToConnect(self.address, retry, e));
-                    let timer = sleep(Duration::from_millis(delay));
-                    tokio::pin!(timer);
-
-                    'waiter: loop {
-                        tokio::select! {
-                            // Wait an increasing delay before attempting to reconnect.
-                            () = &mut timer => {
-                                delay = min(2*delay, 60_000);
-                                retry +=1;
-                                break 'waiter;
-                            },
-
-                            // Drain the channel into the buffer to not saturate the channel and block the caller task.
-                            // The caller is responsible to cleanup the buffer through the cancel handlers.
-                            Some(InnerMessage{data, cancel_handler}) = self.receiver.recv() => {
-                                self.buffer.push_back((data, cancel_handler));
-                                self.buffer.retain(|(_, handler)| !handler.is_closed());
-                            }
-                        }
-                    }
+                    self.wait_for_io(sleep(Duration::from_millis(delay))).await;
+                    delay = min(2 * delay, 60_000);
+                    retry += 1;
                 }
             }
         }
@@ -185,38 +202,13 @@ impl Connection {
     async fn keep_alive(&mut self, stream: TcpStream) -> NetworkError {
         // This buffer keeps all messages and handlers that we have successfully transmitted but for
         // which we are still waiting to receive an ACK.
-        let mut pending_replies = VecDeque::new();
+        let mut pending_replies: VecDeque<(Bytes, oneshot::Sender<Bytes>)> = VecDeque::new();
 
         let (mut writer, mut reader) = Framed::new(crate::observer::CountedStream(stream), LengthDelimitedCodec::new()).split();
         let error = 'connection: loop {
-            // Try to send all messages of the buffer.
-            while let Some((data, handler)) = self.buffer.pop_front() {
-                // Skip messages that have been cancelled.
-                if handler.is_closed() {
-                    continue;
-                }
-
-                // Try to send the message.
-                match writer.send(data.clone()).await {
-                    Ok(()) => {
-                        // The message has been sent, we remove it from the buffer and add it to
-                        // `pending_replies` while we wait for an ACK.
-                        pending_replies.push_back((data, handler));
-                    }
-                    Err(e) => {
-                        // We failed to send the message, we put it back into the buffer.
-                        self.buffer.push_front((data, handler));
-                        break 'connection NetworkError::FailedToSendMessage(self.address, e);
-                    }
-                }
-            }
-
-            // Check if there are any new messages to send or if we get an ACK for messages we already sent.
             tokio::select! {
-                Some(InnerMessage{data, cancel_handler}) = self.receiver.recv() => {
-                    // Add the message to the buffer of messages to send.
-                    self.buffer.push_back((data, cancel_handler));
-                },
+                // A ready ACK gets its turn between frames even during a long replay.
+                biased;
                 response = reader.next() => {
                     let (data, handler) = match pending_replies.pop_front() {
                         Some(message) => message,
@@ -235,6 +227,20 @@ impl Connection {
                         }
                     }
                 },
+                _ = std::future::ready(()), if !self.buffer.is_empty() => {
+                    let (data, handler) = self.buffer.pop_front().expect("buffer checked above");
+                    if handler.is_closed() {
+                        continue;
+                    }
+                    match self.wait_for_io(writer.send(data.clone())).await {
+                        Ok(()) => pending_replies.push_back((data, handler)),
+                        Err(error) => {
+                            self.buffer.push_front((data, handler));
+                            break 'connection NetworkError::FailedToSendMessage(self.address, error);
+                        }
+                    }
+                },
+                Some(message) = self.receiver.recv() => self.enqueue(message),
             }
         };
 

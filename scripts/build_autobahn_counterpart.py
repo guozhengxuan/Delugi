@@ -28,7 +28,7 @@ def build(profile, output, cache=None, jobs=2):
         if file not in overlay and digest(native/file) != expected:
             raise ValueError(f"unreviewed change to native {name}/{file}")
     owned = [*native_files,package/"PROFILES.json",package/"verify_native.rs",package/"commit_evidence.rs",
-             package/"first_view_timer.rs",
+             package/"first_view_timer.rs",package/"peer_backpressure_tests.rs",
              Path(__file__),ROOT/"scripts/counterpart_artifacts.py"]
     sources = {p.relative_to(ROOT).as_posix():p for p in owned}
     sources.update(cargo_package_inputs(package, ["autobahn-node"], embedded=[package / "src/verify_output.py"]))
