@@ -117,17 +117,18 @@ def verify_spec_unchanged(record):
 def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated_tcp"):
     """Label a resolved schedule without conflating conformance and timing claims."""
     mode = options["ordering_mode"]
-    if mode not in ("canonical", "progress", "barrier"):
+    origin = {"canonical": "immediate", "progress": "paced",
+              "barrier": "full_round_barrier", "cutoff_paced": "cutoff_paced"}
+    if mode not in origin:
         raise ValueError("unknown ordering schedule")
     bundling = bool(options.get("ordering_batch", False))
-    return {"ordering_mode": mode, "originating_prog": "immediate" if mode == "canonical" else
-            ("paced" if mode == "progress" else "full_round_barrier"),
+    return {"ordering_mode": mode, "originating_prog": origin[mode],
             "bundling": "immediate_no_fill_timer" if bundling else "off",
             "transport": transport, "release_deadline_ms": options.get("progress_pacing_ms", options.get("round_barrier_ms")),
             "observation_trigger": "round_entry",
             "observation_policy": "Unicast once per entered round. The leader selects its greatest earlier certified base after quorum and waits for n-f proven chains.",
-            "required_ablation_cell": ("immediate" if mode == "canonical" else "paced") +
-                ("/bundle-on" if bundling else "/bundle-off") if mode != "barrier" else None,
+            "required_ablation_cell": origin[mode] + ("/bundle-on" if bundling else "/bundle-off")
+                if mode in ("canonical", "progress") else None,
             "theorem_scope": ("Canonical ordering. Readiness is measured from correct-leader entry for r > r_GST; "
                               "direct commit is measured from complete proposal broadcast for r > r_GST+3.")
                 if mode == "canonical" else

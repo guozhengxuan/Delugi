@@ -708,14 +708,14 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
         options["progress_pacing_ms"] = progress_pacing_ms if progress_pacing_ms is not None else bound_ms
     elif mode == "barrier" and progress_pacing_ms is None:
         options["round_barrier_ms"] = round_barrier_ms if round_barrier_ms is not None else bound_ms
-    elif mode != "canonical" or round_barrier_ms is not None or progress_pacing_ms is not None:
+    elif mode not in ("canonical", "cutoff_paced") or round_barrier_ms is not None or progress_pacing_ms is not None:
         raise ValueError("ordering mode and release deadline options conflict")
     return options
 
 
 def add_ordering_arguments(parser):
-    parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier"),
-                        help="ordering schedule (default: canonical; explicit deadlines select their comparison mode)")
+    parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier", "cutoff_paced"),
+                        help="ordering schedule (default: canonical). cutoff_paced releases PROG on proposal or CLOSED evidence")
     batching = parser.add_mutually_exclusive_group()
     batching.add_argument("--ordering-batch", action="store_true", default=True,
                           help="immediately bundle enabled ordering messages (default)")

@@ -68,6 +68,7 @@ struct Harness {
     nodes: Vec<Node>,
     silent: Option<Id>,
     delta: u64,
+    extra_closed_delay: u64,
     now: u64,
     serial: u64,
     events: BTreeMap<(u64, u64), Event>,
@@ -85,6 +86,10 @@ fn leader(round: u64) -> Id {
 
 impl Harness {
     fn new(silent: Option<Id>, rounds: u64) -> Self {
+        Self::with_schedule(silent, rounds, OrderingSchedule::Canonical)
+    }
+
+    fn with_schedule(silent: Option<Id>, rounds: u64, schedule: OrderingSchedule) -> Self {
         let committee = Committee::new(
             [91; 32],
             (0..N).map(|id| wire::fixture_key(id).public).collect(),
@@ -102,9 +107,7 @@ impl Harness {
                     4,
                 )
                 .unwrap();
-                node.ordering
-                    .configure_ordering(OrderingSchedule::Canonical)
-                    .unwrap();
+                node.ordering.configure_ordering(schedule).unwrap();
                 node.set_construction_round_limit(rounds).unwrap();
                 node
             })
@@ -115,6 +118,7 @@ impl Harness {
             nodes,
             silent,
             delta: DELTA,
+            extra_closed_delay: 0,
             now: 0,
             serial: 0,
             events: BTreeMap::new(),
@@ -160,10 +164,15 @@ impl Harness {
                 packet: packet.clone(),
             });
         }
+        let delay = if matches!(&packet, Packet::Ordering(Message::Closed(_))) {
+            self.delta + self.extra_closed_delay
+        } else {
+            self.delta
+        };
         for recipient in to.map_or_else(|| (0..N).collect::<Vec<_>>(), |id| vec![id]) {
             if recipient != from {
                 self.schedule(
-                    self.now + self.delta,
+                    self.now + delay,
                     Event::Deliver {
                         from,
                         to: recipient,
@@ -471,7 +480,16 @@ impl Harness {
 
 #[test]
 fn healthy_pipeline_emits_the_complete_signed_wave_every_delta() {
-    let mut run = Harness::new(None, 12);
+    assert_healthy_wave(OrderingSchedule::Canonical);
+}
+
+#[test]
+fn cutoff_paced_healthy_pipeline_keeps_the_same_delta_cadence() {
+    assert_healthy_wave(OrderingSchedule::CutoffPaced);
+}
+
+fn assert_healthy_wave(schedule: OrderingSchedule) {
+    let mut run = Harness::with_schedule(None, 12, schedule);
     // Keep batches arriving across the measured waves, so equality-only inputs
     // cannot accidentally satisfy the pipeline regression.
     run.workload(12, DELTA);
@@ -567,6 +585,63 @@ fn silent_leader_pipeline_keeps_three_anchors_and_finishes_late_streamed_batches
             .any(|e| e.height == 12));
     }
     run.assert_typed_causality();
+}
+
+#[test]
+fn cutoff_paced_pipelines_across_silent_rounds_and_releases_on_closure() {
+    let mut run = Harness::with_schedule(Some(0), 12, OrderingSchedule::CutoffPaced);
+    run.workload(12, DELTA / 2);
+    run.run_until(3500);
+    let expected = (1..N)
+        .flat_map(|id| (1..=12).map(move |height| transactions(id, height, 1, 8)[0].id))
+        .collect::<BTreeSet<_>>();
+    for id in 1..N {
+        let node = &run.nodes[id as usize];
+        assert_eq!(node.executed, run.nodes[1].executed);
+        assert_eq!(node.executed.len(), expected.len());
+        assert_eq!(
+            node.executed
+                .iter()
+                .map(|e| e.transaction)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        for silent in [1, 5, 9] {
+            let timeout = run.notices[&(id, "no_cer".into(), silent)];
+            assert_eq!(node.ordering.statuses()[&silent], Status::Skip);
+            assert!(run.notices[&(id, "admission".into(), silent + 4)] < timeout);
+            assert!(run.notices[&(id, "admission".into(), silent + 5)] >= timeout);
+            for r in [silent + 1, silent + 2] {
+                let proposed = run.only_send_time(leader(r), "PROPOSE", r);
+                let commit = run.commits[&(id, r)].0;
+                assert!(commit <= proposed + 3 * DELTA && commit < timeout);
+            }
+            let third_anchor = silent + 3;
+            assert!(run.only_send_time(leader(third_anchor), "PROPOSE", third_anchor) >= timeout);
+            assert!(node.executed_at[&(silent + 1)] >= run.commits[&(id, third_anchor)].0);
+        }
+    }
+    run.assert_typed_causality();
+}
+
+#[test]
+fn cutoff_paced_full_proposals_enable_progress_before_remote_closed_arrives() {
+    let mut run = Harness::with_schedule(None, 12, OrderingSchedule::CutoffPaced);
+    run.extra_closed_delay = 7 * BOUND;
+    run.workload(12, DELTA);
+    run.run_until(40 * DELTA);
+    for round in 5..=12 {
+        let proposed = run.only_send_time(leader(round), "PROPOSE", round);
+        for id in 0..N {
+            let commit = run.commits[&(id, round)].0;
+            assert!(commit <= proposed + 5 * DELTA);
+            assert!(
+                run.statement_signers(id, Kind::Closed, round - 4, None, commit)
+                    .len()
+                    < 3
+            );
+        }
+    }
 }
 
 fn fork_proposals(run: &Harness) -> (Proposal, Proposal, Record, Record) {

@@ -77,6 +77,8 @@ class OutputValidation(unittest.TestCase):
                          {"ordering_batch": False, "ordering_mode": "barrier", "round_barrier_ms": 50})
         self.assertEqual(runner.ordering_options(100, False, ordering_mode="canonical"),
                          {"ordering_batch": False, "ordering_mode": "canonical"})
+        self.assertEqual(runner.ordering_options(100, ordering_mode="cutoff_paced"),
+                         {"ordering_batch": True, "ordering_mode": "cutoff_paced"})
         for deadline in (0, -1, 101):
             with self.assertRaisesRegex(ValueError, "deadline"):
                 runner.ordering_options(100, True, deadline)
@@ -87,6 +89,7 @@ class OutputValidation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
             runner.ordering_options(100, True, 100, 100)
         for mode, barrier, progress in [("canonical", 50, None), ("canonical", None, 50),
+                                        ("cutoff_paced", 50, None), ("cutoff_paced", None, 50),
                                         ("progress", 50, None), ("barrier", None, 50),
                                         ("unknown", None, None)]:
             with self.assertRaisesRegex(ValueError, "conflict"):
@@ -102,6 +105,7 @@ class OutputValidation(unittest.TestCase):
         reference = parser.parse_args(["--ordering-mode", "canonical", "--no-ordering-batch"])
         self.assertEqual(reference.ordering_mode, "canonical")
         self.assertFalse(reference.ordering_batch)
+        self.assertEqual(parser.parse_args(["--ordering-mode", "cutoff_paced"]).ordering_mode, "cutoff_paced")
 
     def test_honest_output_is_complete(self):
         snapshots, live, submitted, events = fixture()

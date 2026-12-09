@@ -69,8 +69,25 @@ mod round_barrier_tests {
     }
 
     fn proposal(n: &Replica, round: u64, value: &[u8]) -> Proposal {
-        assert!(round <= 3);
-        let history = History::Empty;
+        let history = if round <= 3 {
+            History::Empty
+        } else {
+            let reports: Vec<_> = (0..3)
+                .map(|id| Report {
+                    header: wire::sign(
+                        &wire::fixture_key(id),
+                        id,
+                        ReportHeader {
+                            context: n.committee.context.clone(),
+                            horizon: round - 3,
+                            positives: vec![],
+                        },
+                    ),
+                    proofs: vec![],
+                })
+                .collect();
+            history::build_history(&n.committee, round, &reports, &[]).unwrap()
+        };
         let header = Header {
             context: n.committee.context.clone(),
             round,
@@ -555,6 +572,82 @@ mod round_barrier_tests {
         assert!(n.proposals.is_empty());
         assert!(n.own_reports.is_empty());
         assert_eq!(sent(&n.tick(100).unwrap(), "PROG", 2), 0);
+    }
+
+    #[test]
+    fn cutoff_pacing_checks_stored_closed_and_releases_late_quorums_independently() {
+        let mut n = unconfigured_replica(0, Inputs::new());
+        n.configure_ordering(OrderingSchedule::CutoffPaced).unwrap();
+        n.start(0).unwrap();
+        for signer in 1..=3 {
+            let closed = statement(&n, signer, Kind::Closed, 4, None);
+            n.receive(0, Message::Closed(closed)).unwrap();
+        }
+        // Jump over 5 and 6 via a PROG(7) quorum. CLOSED(4) was already
+        // present when 8 was entered. Neither jump nor deadline frees 5/6.
+        let effects = enter(&mut n, 1, 8);
+        for r in [2, 3, 4, 7, 8] {
+            assert_eq!(sent(&effects, "PROG", r), 1);
+        }
+        assert_eq!(n.snapshot()["ordering_schedule"], "cutoff_paced");
+        assert!(!n.progress_sent.contains(&5) && !n.progress_sent.contains(&6));
+        n.tick(101).unwrap();
+        assert!(!n.progress_sent.contains(&5) && !n.progress_sent.contains(&6));
+        for signer in [1, 1, 2, 3] {
+            let closed = statement(&n, signer, Kind::Closed, 2, None);
+            let effects = n.receive(101, Message::Closed(closed)).unwrap();
+            assert_eq!(sent(&effects, "PROG", 6), usize::from(signer == 3));
+        }
+        assert!(!n.progress_sent.contains(&5));
+        for signer in [1, 1, 2] {
+            let progress = statement(&n, signer, Kind::Prog, 5, None);
+            let effects = n.receive(102, Message::Prog(progress)).unwrap();
+            assert_eq!(sent(&effects, "PROG", 5), usize::from(signer == 2));
+        }
+        assert_eq!(n.current_round(), 8);
+    }
+
+    #[test]
+    fn cutoff_pacing_requires_a_complete_proposal_and_reuses_it_on_entry() {
+        let mut n = unconfigured_replica(0, Inputs::new());
+        n.configure_ordering(OrderingSchedule::CutoffPaced).unwrap();
+        n.start(0).unwrap();
+        enter(&mut n, 0, 8);
+        let p = proposal(&n, 9, b"future");
+        let vote = statement(
+            &n,
+            1,
+            Kind::Vote,
+            9,
+            Some(wire::proposal_digest(&p.header.body)),
+        );
+        n.receive(
+            1,
+            Message::Vote {
+                vote,
+                header: Some(p.header.clone()),
+                value: Some(p.value.clone()),
+            },
+        )
+        .unwrap();
+        let invalid = proposal(&n, 9, b"invalid");
+        assert!(n.receive(1, Message::Propose(invalid)).is_err());
+        assert!([5, 6, 8].iter().all(|r| !n.progress_sent.contains(r)));
+        let effects = n.receive(2, Message::Propose(p)).unwrap();
+        for r in [5, 6, 8] {
+            assert_eq!(sent(&effects, "PROG", r), 1);
+        }
+        assert_eq!(sent(&effects, "PROG", 9), 0, "origin requires admission");
+        let effects = enter(&mut n, 3, 9);
+        assert_eq!(sent(&effects, "PROG", 9), 1);
+        let effects = enter(&mut n, 4, 10);
+        assert_eq!(sent(&effects, "PROG", 10), 1);
+        let effects = enter(&mut n, 5, 11);
+        assert_eq!(
+            sent(&effects, "PROG", 11),
+            0,
+            "proposal 9 only covers through PROG(10)"
+        );
     }
 
     enum Event {
@@ -2010,6 +2103,8 @@ struct Timer {
 pub enum OrderingSchedule {
     /// Immediate PROG emission from the reference ordering algorithm (default).
     Canonical,
+    /// Originate PROG using a validated proposal or an exact CLOSED quorum.
+    CutoffPaced,
     /// Delay only originating PROG until a full neighboring proposal or deadline.
     ProgressPacing { release_delay_ms: u64 },
     /// Experimental joint-message barrier; positive messages can also wait.
@@ -2028,6 +2123,14 @@ struct RoundBarrier {
 enum PacingMode {
     RoundBarrier,
     ProgressOnly,
+}
+
+/// Admitted rounds still lacking origin evidence, and exact rounds woken by
+/// CLOSED or amplification. A gap in one cutoff must not block a later one.
+#[derive(Default)]
+struct CutoffPacing {
+    pending: BTreeSet<u64>,
+    ready: BTreeSet<u64>,
 }
 
 struct RoundBarriers {
@@ -2107,6 +2210,7 @@ pub struct Replica {
     closed: BTreeMap<u64, BTreeMap<Id, Signed<Statement>>>,
     progress_sent: BTreeSet<u64>,
     round_barriers: Option<RoundBarriers>,
+    cutoff_pacing: Option<CutoffPacing>,
     schedule_configured: bool,
     closed_sent: BTreeMap<u64, Signed<Statement>>,
     proposal_sent: BTreeSet<u64>,
@@ -2198,6 +2302,7 @@ impl Replica {
             closed: BTreeMap::new(),
             progress_sent: BTreeSet::new(),
             round_barriers: None,
+            cutoff_pacing: None,
             schedule_configured: false,
             closed_sent: BTreeMap::new(),
             proposal_sent: BTreeSet::new(),
@@ -2264,6 +2369,10 @@ impl Replica {
         }
         self.round_barriers = match schedule {
             OrderingSchedule::Canonical => None,
+            OrderingSchedule::CutoffPaced => {
+                self.cutoff_pacing = Some(CutoffPacing::default());
+                None
+            }
             OrderingSchedule::ProgressPacing { release_delay_ms }
             | OrderingSchedule::RoundBarrier { release_delay_ms } => {
                 if release_delay_ms == 0 || release_delay_ms > self.bound {
@@ -2289,6 +2398,7 @@ impl Replica {
     }
     pub fn ordering_schedule(&self) -> OrderingSchedule {
         match &self.round_barriers {
+            None if self.cutoff_pacing.is_some() => OrderingSchedule::CutoffPaced,
             None => OrderingSchedule::Canonical,
             Some(gates) if gates.mode == PacingMode::ProgressOnly => {
                 OrderingSchedule::ProgressPacing {
@@ -2576,6 +2686,26 @@ impl Replica {
     }
     fn send_progress(&mut self, r: u64) -> Result<(), String> {
         if self.progress_sent.insert(r) {
+            if let Some(pacing) = &mut self.cutoff_pacing {
+                pacing.pending.remove(&r);
+                if let Some(trace) = &self.causal {
+                    let reason = if self.progress.get(&r).map_or(0, BTreeMap::len)
+                        >= self.amplification()
+                    {
+                        "amplification"
+                    } else if r <= 4 {
+                        "bootstrap"
+                    } else if self.closed.get(&(r - 4)).map_or(0, BTreeMap::len) >= self.quorum() {
+                        "closed_quorum"
+                    } else {
+                        "validated_proposal"
+                    };
+                    trace.mark("cutoff_progress_release", r, json!({
+                        "reason":reason, "admitted":self.current,
+                        "highest_validated_proposal":self.proposals.keys().next_back().map(|(s, _)| *s)
+                    }));
+                }
+            }
             self.version += 1;
             self.send(None, Message::Prog(self.signed(Kind::Prog, r, None)))?;
         }
@@ -2707,7 +2837,15 @@ impl Replica {
                     trace.mark("admission", r, json!({}));
                 }
                 self.notice("admission", r);
-                if r == 1 || release_deadline.is_none() {
+                if self.cutoff_pacing.is_some() {
+                    let closed = r > 4
+                        && self.closed.get(&(r - 4)).map_or(0, BTreeMap::len) >= self.quorum();
+                    if r <= 4 || closed {
+                        self.send_progress(r)?;
+                    } else if !self.progress_sent.contains(&r) {
+                        self.cutoff_pacing.as_mut().unwrap().pending.insert(r);
+                    }
+                } else if r == 1 || release_deadline.is_none() {
                     self.send_progress(r)?;
                 } else {
                     let deadline = release_deadline.unwrap();
@@ -2822,6 +2960,15 @@ impl Replica {
                             );
                         }
                     }
+                    if count == self.quorum() {
+                        if let (Some(pacing), Some(next)) =
+                            (&mut self.cutoff_pacing, r.checked_add(4))
+                        {
+                            if pacing.pending.contains(&next) {
+                                pacing.ready.insert(next);
+                            }
+                        }
+                    }
                     if count >= self.quorum() && !self.main_timers.contains_key(&(r + 3)) {
                         self.main_arm_ready.insert(r + 3);
                     }
@@ -2838,6 +2985,8 @@ impl Replica {
                             // held. It must still amplify immediately even
                             // though drive_progress scans only current onward.
                             barriers.amplify.insert(r);
+                        } else if let Some(pacing) = &mut self.cutoff_pacing {
+                            pacing.ready.insert(r);
                         }
                     }
                 }
@@ -3104,7 +3253,24 @@ impl Replica {
         }
         Ok(())
     }
+    fn drive_cutoff_progress(&mut self) -> Result<(), String> {
+        let Some(pacing) = &mut self.cutoff_pacing else {
+            return Ok(());
+        };
+        // Only complete, verified proposals enter this map. A proposal for s
+        // can release any admitted origin through s+1, even after an entry jump.
+        if let Some(((s, _), _)) = self.proposals.last_key_value() {
+            while pacing.pending.first().is_some_and(|r| *r <= s + 1) {
+                pacing.ready.insert(pacing.pending.pop_first().unwrap());
+            }
+        }
+        for r in std::mem::take(&mut pacing.ready) {
+            self.send_progress(r)?;
+        }
+        Ok(())
+    }
     fn drive_progress(&mut self) -> Result<(), String> {
+        self.drive_cutoff_progress()?;
         #[cfg(test)]
         if self.legacy_sweeps {
             return self.legacy_drive_progress();
@@ -3114,8 +3280,8 @@ impl Replica {
             .range(self.current..)
             .map(|(r, v)| (*r, v.len()))
             .collect();
-        // Earlier rounds already sent PROG during EnterRound and cannot
-        // advance admission. Snapshot counts before processing future rounds.
+        // Older quorums cannot advance admission. Policies holding an older
+        // origin handle amplification on the exact threshold event above.
         for (r, n) in counts {
             #[cfg(test)]
             {
@@ -3833,6 +3999,7 @@ impl Replica {
             "headers":self.headers.values().collect::<Vec<_>>()});
         snapshot["ordering_schedule"] = json!(match self.ordering_schedule() {
             OrderingSchedule::Canonical => "canonical",
+            OrderingSchedule::CutoffPaced => "cutoff_paced",
             OrderingSchedule::ProgressPacing { .. } => "progress_pacing",
             OrderingSchedule::RoundBarrier { .. } => "round_barrier",
         });

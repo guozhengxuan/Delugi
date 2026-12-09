@@ -147,6 +147,11 @@ class SpecificationSelection(unittest.TestCase):
         for mode in modes[2:]:
             self.assertIn("do not establish", mode["theorem_scope"])
         self.assertIsNone(provenance.scheduling_provenance({"ordering_mode": "barrier"})["required_ablation_cell"])
+        cutoff = provenance.scheduling_provenance({"ordering_mode": "cutoff_paced"})
+        self.assertEqual(cutoff["originating_prog"], "cutoff_paced")
+        self.assertIsNone(cutoff["release_deadline_ms"])
+        self.assertIsNone(cutoff["required_ablation_cell"])
+        self.assertIn("implementation variant", cutoff["theorem_scope"])
 
 
 if __name__ == "__main__":

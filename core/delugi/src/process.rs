@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[serde(rename_all = "snake_case")]
 pub enum OrderingMode {
     Canonical,
+    CutoffPaced,
     Progress,
     Barrier,
 }
@@ -271,6 +272,11 @@ impl Config {
                 if self.round_barrier_ms.is_none() && self.progress_pacing_ms.is_none() =>
             {
                 Ok(OrderingSchedule::Canonical)
+            }
+            OrderingMode::CutoffPaced
+                if self.round_barrier_ms.is_none() && self.progress_pacing_ms.is_none() =>
+            {
+                Ok(OrderingSchedule::CutoffPaced)
             }
             OrderingMode::Progress if self.round_barrier_ms.is_none() => {
                 Ok(OrderingSchedule::ProgressPacing {
@@ -1959,6 +1965,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     let schedule = config.ordering_schedule()?;
     match schedule {
         OrderingSchedule::Canonical => config.ordering_mode = Some(OrderingMode::Canonical),
+        OrderingSchedule::CutoffPaced => config.ordering_mode = Some(OrderingMode::CutoffPaced),
         OrderingSchedule::ProgressPacing { release_delay_ms } => {
             config.ordering_mode = Some(OrderingMode::Progress);
             config.progress_pacing_ms = Some(release_delay_ms);
@@ -2677,6 +2684,22 @@ mod tests {
         config.progress_pacing_ms = Some(50);
         assert!(config.validate(0).is_err());
         config.progress_pacing_ms = None;
+        config.ordering_mode = Some(serde_json::from_value(json!("cutoff_paced")).unwrap());
+        assert_eq!(
+            config.ordering_schedule().unwrap(),
+            OrderingSchedule::CutoffPaced
+        );
+        config.validate(0).unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["ordering_mode"],
+            "cutoff_paced"
+        );
+        config.progress_pacing_ms = Some(50);
+        assert!(config.validate(0).is_err());
+        config.progress_pacing_ms = None;
+        config.round_barrier_ms = Some(50);
+        assert!(config.validate(0).is_err());
+        config.round_barrier_ms = None;
         config.ordering_mode = Some(OrderingMode::Barrier);
         assert_eq!(
             config.ordering_schedule().unwrap(),
