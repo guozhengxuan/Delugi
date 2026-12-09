@@ -216,6 +216,8 @@ class NativePlacement(unittest.TestCase):
         files=remote.native.generate("autobahn",root,[f"10.0.0.{i+1}" for i in range(4)],{"node":"/fixed/node"},cfg,"a"*32,run=run)
         for i,row in enumerate(files):
             self.assertEqual([p.name for p in row if p.name.startswith("key-")],[f"key-{i}.json"])
+        params=json.loads((root/"fixture/parameters.json").read_text())
+        self.assertEqual((params['timeout_delay'],params['fast_path_timeout']), (100,25))
         committee=json.loads((root/"fixture/committee.json").read_text())["authorities"]
         self.assertEqual(committee[names[0]]["workers"]["0"]["transactions"],"127.0.0.1:9004")
         self.assertEqual(committee[names[2]]["workers"]["0"]["worker_to_worker"],"10.0.0.2:9011")

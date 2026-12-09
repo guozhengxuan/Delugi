@@ -322,7 +322,8 @@ def prepare(work, upstream, simpleit_checkout, sources):
             author = json.loads((workspace / "core/autobahn/PROFILES.json").read_bytes())["profiles"]
             overlays = {"node/Cargo.toml", "primary/src/committer.rs", "primary/src/lib.rs"}
             for profile, variant in (("autobahn", "normal"), ("autobahn-blips", "blips")):
-                base = author[variant]["base_files_before_port_overlays"]
+                base = dict(author[variant]["base_files_before_port_overlays"],
+                            **author[variant]["recovery_overlays_sha256"])
                 if (base.keys() != before[profile].keys()
                         or any(base[n] != before[profile][n] for n in base if n not in overlays)):
                     raise ValueError(f"unrecognized native source change in {profile}")

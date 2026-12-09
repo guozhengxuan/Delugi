@@ -17,7 +17,7 @@ import campaign_resources
 TUNABLE = {
     "delugi": {"ingress_batch_ms", "max_batch_transactions", "arrival_queue_capacity", "ordering_mode", "resource_profile"},
     "mysticeti": {"ingress_batch_ms"},
-    "autobahn": {"ingress_batch_ms", "batch_bytes"},
+    "autobahn": {"ingress_batch_ms", "batch_bytes", "fast_path_timeout_ms"},
     "shoal": {"ingress_batch_ms", "batch_bytes"},
     "raptr": {"ingress_batch_ms"},
 }

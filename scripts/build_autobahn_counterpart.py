@@ -19,15 +19,16 @@ def build(profile, output, cache=None, jobs=2):
     package = ROOT / "core/autobahn"
     native = package / "profiles" / name
     identities = json.loads((package / "PROFILES.json").read_bytes())["profiles"][name]
-    baseline = identities["base_files_before_port_overlays"]
+    baseline = dict(identities["base_files_before_port_overlays"], **identities["recovery_overlays_sha256"])
     native_files = [native / file for file in baseline]
-    # The observer hook, verifier registration and module declaration are the
-    # only changes to upstream files. Their exact post-overlay bytes enter the receipt.
+    # These three observation/build hooks predate the recovery overlay.
+    # The native recovery changes above must match their reviewed hashes.
     overlay = {"node/Cargo.toml","primary/src/lib.rs","primary/src/committer.rs"}
     for file, expected in baseline.items():
         if file not in overlay and digest(native/file) != expected:
             raise ValueError(f"unreviewed change to native {name}/{file}")
     owned = [*native_files,package/"PROFILES.json",package/"verify_native.rs",package/"commit_evidence.rs",
+             package/"first_view_timer.rs",
              Path(__file__),ROOT/"scripts/counterpart_artifacts.py"]
     sources = {p.relative_to(ROOT).as_posix():p for p in owned}
     sources.update(cargo_package_inputs(package, ["autobahn-node"], embedded=[package / "src/verify_output.py"]))

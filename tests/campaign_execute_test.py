@@ -109,12 +109,20 @@ class Execution(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'changed'):
             campaign.execute(self.plan,{},self.root/'campaign',backend_factory=self.factory,validate=lambda p,a:{'test':'changed'})
         self.assertEqual(self.events,[])
+    def test_autobahn_explicit_grace_reaches_native_settings(self):
+        c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        c['protocol_options']['autobahn']['fast_path_timeout_ms']=19
+        cell=campaign.adapters.resolve(c,'autobahn',4,100,'silent-first-leader')
+        self.assertEqual(campaign.native_settings(cell)['fast_path_timeout_ms'],19)
     def test_native_settings_bind_all_roles_and_named_faults(self):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         for p in campaign.NATIVE:
             for n in (10,50):
                 for case in ('healthy','missing-data','silent-first-leader'):
                     r=campaign.adapters.resolve(c,p,n,1001,case);s=campaign.native_settings(r)
+                    if p=='autobahn':
+                        self.assertEqual((s['bound_ms'],s['fast_path_timeout_ms']),(100,25))
+                    else:self.assertNotIn('fast_path_timeout_ms',s)
                     self.assertEqual(s['network'],{'delay_ms':10,'rate_mbps':100})
                     self.assertEqual(s['rate'],1001);self.assertEqual(s['duration'],60)
                     self.assertEqual(s['faulty'],[] if case=='healthy' else [0 if case=='missing-data' else 1])

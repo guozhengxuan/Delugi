@@ -334,6 +334,8 @@ def adapter_command(case, config, directory, inventory_path=None):
                         command += ["--publish-to-replica", str(recipient)]
             if protocol == "autobahn" and fault.get("omit_repair", False):
                 command += ["--omit-repair"]
+        if protocol == "autobahn" and "fast_path_timeout_ms" in tuning:
+            command += ["--fast-path-timeout-ms", str(tuning["fast_path_timeout_ms"])]
         if protocol in ("autobahn", "shoal") and "batch_bytes" in tuning:
             command += ["--batch-bytes", str(tuning["batch_bytes"])]
     return command

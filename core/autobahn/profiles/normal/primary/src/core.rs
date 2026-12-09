@@ -39,6 +39,10 @@ use std::cmp::max;
 #[path = "tests/core_tests.rs"]
 pub mod core_tests;
 
+#[path = "../../../../first_view_timer.rs"]
+mod first_view_timer;
+use self::first_view_timer::{FirstViewTickets, TicketEvent};
+
 pub struct Core {
     /// The public key of this primary.
     name: PublicKey,
@@ -95,7 +99,7 @@ pub struct Core {
     consensus_instances: HashMap<(Slot, Digest), ConsensusMessage>,
     views: HashMap<Slot, View>,
     timers: HashSet<(Slot, View)>,
-    last_voted_consensus: HashSet<(Slot, View)>,
+    first_view_tickets: FirstViewTickets,
     timer_futures: FuturesUnordered<Pin<Box<dyn Future<Output = (Slot, View)> + Send>>>,
     // TODO: Add garbage collection, related to how deep pipeline (parameter k)
     high_proposals: HashMap<Slot, ConsensusMessage>,
@@ -142,6 +146,16 @@ pub struct Core {
 }
 
 impl Core {
+    fn observe_first_view_ticket(&mut self, event: TicketEvent) {
+        let slots = self.first_view_tickets.observe(
+            event, self.k, &self.views, &self.committed_slots, &mut self.timers,
+        );
+        for &slot in slots.iter().flatten() {
+            debug!("start timer for slot {}", slot);
+            self.timer_futures.push(Box::pin(Timer::new(slot, 1, self.timeout_delay)));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: PublicKey,
@@ -207,7 +221,7 @@ impl Core {
                 consensus_instances: HashMap::with_capacity(2 * gc_depth as usize),
                 views: HashMap::with_capacity(2 * gc_depth as usize),
                 timers: HashSet::with_capacity(2 * gc_depth as usize),
-                last_voted_consensus: HashSet::with_capacity(2 * gc_depth as usize),
+                first_view_tickets: FirstViewTickets::default(),
                 high_qcs: HashMap::with_capacity(2 * gc_depth as usize),
                 high_proposals: HashMap::with_capacity(2 * gc_depth as usize),
                 qc_makers: HashMap::with_capacity(2 * gc_depth as usize),
@@ -1162,7 +1176,7 @@ impl Core {
 
                 // Ensure that we haven't already voted in this slot, view, that the ticket is
                 // valid, and we are in the same view
-                !self.last_voted_consensus.contains(&(*slot, *view)) && ticket_valid && self.views.get(slot).unwrap() == view
+                !self.first_view_tickets.has_voted(*slot, *view) && ticket_valid && self.views.get(slot).unwrap() == view
             },
             ConsensusMessage::Confirm { slot, view, qc, proposals: _ } => {
                 debug!("try to unwrap slot");
@@ -1427,25 +1441,13 @@ impl Core {
                 // }
                     //TODO: WE could start timers only locally after checking our local coverage as well.
 
-                // If we haven't already started the timer for the next slot, start it
-                // TODO:Can implement different forwarding methods (can be random, can forward to f+1, current one is the most pessimisstic)
-              
-                if self.k > 1 { //check whether a) we have already committed; and if not b) whether ticket is ready (prepare and QC)
-                    if !self.committed_slots.contains_key(&(slot+1)) && !self.timers.contains(&(slot + 1, 1)) && self.committed_slots.contains_key(&(slot+1 - self.k))  { 
-                        debug!("start timer for slot {}", slot +1);
-                        let timer = Timer::new(slot + 1, 1, self.timeout_delay);
-                        self.timer_futures.push(Box::pin(timer));
-                        self.timers.insert((slot + 1, 1));
-                    }
-                }
-
                 for (pk, proposal) in proposals {
                     debug!("prepare slot {:?}, proposal height {:?}", slot, proposal.height);
                 }
                 debug!("prepare vote in slot {:?}", slot);
 
                 // Ensure that we don't vote for another prepare in this slot, view
-                self.last_voted_consensus.insert((*slot, *view));
+                self.observe_first_view_ticket(TicketEvent::AcceptedPrepare { slot: *slot, view: *view });
 
                 if self.use_fast_path {
                       // Already checked that we were in the right view from validity checks, so just insert into our local high_proposals map
@@ -1546,22 +1548,7 @@ impl Core {
 
                 //self.begin_slot_from_commit(&commit_message).await.expect("Failed to start next consensus");
 
-                if self.k == 1 { //Start timer for next slot
-                    if !self.timers.contains(&(slot + self.k, 1)) {
-                        debug!("start timer for slot {}", slot +1);
-                        let timer = Timer::new(slot + self.k, 1, self.timeout_delay);
-                        self.timer_futures.push(Box::pin(timer));
-                        self.timers.insert((slot + self.k, 1));
-                    }
-                }
-                else{ //If slot + k has ticket ready (Prepare from s+k-1 + QC in s)
-                    if !self.timers.contains(&(slot + self.k, 1)) && self.views.contains_key(&(slot+self.k -1)) {
-                        debug!("start timer for slot {}", slot +1);
-                        let timer = Timer::new(slot + self.k, 1, self.timeout_delay);
-                        self.timer_futures.push(Box::pin(timer));
-                        self.timers.insert((slot + self.k, 1));
-                    }
-                }
+                self.observe_first_view_ticket(TicketEvent::Committed { slot: *slot });
 
                 // Only send to committer if proposals and all ancestors are stored locally,
                 // otherwise sync will be triggered, and this commit message will be reprocessed
@@ -1632,7 +1619,7 @@ impl Core {
                     self.process_header(header, false).await?;
                 }
                 else{
-                    if self.last_voted_consensus.contains(&(*slot, *view)){ //Don't prepare twice
+                    if self.first_view_tickets.has_voted(*slot, *view){ //Don't prepare twice
                         return Ok(());
                     }
                     self.process_consensus_message(consensus_message, header.author).await? 

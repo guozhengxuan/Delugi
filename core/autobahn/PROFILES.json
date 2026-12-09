@@ -114,6 +114,9 @@
         "worker/src/tests/worker_tests.rs": "5d576b21732e8211e08d33b47ad92c4bbc13471abd85691b18c89a95fa58e7cf",
         "worker/src/worker.rs": "58a8572059a7f1573fa3987849d0900ee6af874521cc396a6397fbdd017528cd",
         "Cargo.lock": "1271a945958ec5e1d28058b7cbb553a9482f435366e392987164c9fcec5721b3"
+      },
+      "recovery_overlays_sha256": {
+        "primary/src/core.rs": "26f54c2ea2f9e5bbd645494e1dd9e77e936bdc9ed21c8bd43b48a8e0b6ef9414"
       }
     },
     "blips": {
@@ -201,6 +204,9 @@
         "worker/src/tests/worker_tests.rs": "5d576b21732e8211e08d33b47ad92c4bbc13471abd85691b18c89a95fa58e7cf",
         "worker/src/worker.rs": "1d8945e1500aff496d9e2371e6ec9fa68a610dcae6c875e915bc167626862481",
         "Cargo.lock": "1271a945958ec5e1d28058b7cbb553a9482f435366e392987164c9fcec5721b3"
+      },
+      "recovery_overlays_sha256": {
+        "primary/src/core.rs": "80fa5aaa3dac5d34ec6f183ee6a453ed4df66a33c035bfd07d5f18fa41f554ea"
       }
     }
   }

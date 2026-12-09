@@ -50,8 +50,9 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
         allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
-    if local_ports and protocol in ('autobahn','autobahn-blips'):
-        allowed=allowed | {'leader_pause'}
+    if protocol in ('autobahn','autobahn-blips'):
+        allowed.add('fast_path_timeout_ms')
+        if local_ports: allowed.add('leader_pause')
     if local_ports and protocol=='mysticeti-c':
         allowed=allowed | {'data_omission','enable_synchronizer'}
     if case=='finite-missing-data' and (protocol!='mysticeti-c' or 'data_omission' not in options):
@@ -59,7 +60,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if case=='pause-first-leader' and (protocol not in ('autobahn','autobahn-blips') or 'leader_pause' not in options):
         raise ValueError('finite leader pause requires explicit Autobahn pause timing')
     if set(options)-allowed:raise ValueError('unreviewed or unsupported protocol option: '+str(sorted(set(options)-allowed)))
-    from evaluation_parameters import transport
+    from evaluation_parameters import autobahn_fast_path_timeout, transport
     if 'batching' in options:
         if not isinstance(options['batching'],dict) or set(options['batching'])-{'useful_bytes_target','max_wait_ms'}:raise ValueError('unknown batching override')
         batch=dict(batch,**options['batching'])
@@ -143,7 +144,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if count==0:raise ValueError('batch target cannot hold a useful transaction')
         effective['batching']={'native_batch_bytes':count*(useful+40) if count else 500000,
             'useful_bytes_target':count*useful if count else None,'max_wait_ms':batch['max_wait_ms'] or 10}
-        effective['timing'].update(timeout_ms=delta,fast_path_ms=delta,car_ms=delta,repair_retry_ms=delta)
+        effective['timing'].update(timeout_ms=delta,fast_path_ms=autobahn_fast_path_timeout(delta,options.get('fast_path_timeout_ms')),car_ms=delta,repair_retry_ms=delta)
     elif protocol=='commit-moonshot':
         maximum=contract.integer(options.get('max_block_txs'),1,1_000_000,'Moonshot max_block_txs')
         f=(nodes-1)//3
@@ -237,7 +238,9 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
     if integrated:
         args+=['--source-build-receipt',artifacts['source_build_receipt']]
         if p=='autobahn-blips': args+=['--disruption-artifact']
-    if p in ('autobahn','autobahn-blips'):args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms'])]
+    if p in ('autobahn','autobahn-blips'):
+        args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms']),
+               '--fast-path-timeout-ms',str(e['timing']['fast_path_ms'])]
     else:
         args+=['--ingress-batch-ms','5']
         if e['native_block_fetch']['enable_synchronizer']:

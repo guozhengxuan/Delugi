@@ -13,6 +13,15 @@ TRANSPORT_TIMERS = ('connect_timeout_ms','ack_timeout_ms','io_timeout_ms',
 WAN_TRANSPORT = {'connect_timeout_ms':5000,'ack_timeout_ms':30000,
     'io_timeout_ms':1000,'frame_read_timeout_ms':30000,'reconnect_delay_ms':100}
 
+def autobahn_fast_path_timeout(bound_ms, override=None):
+    """Resolve the prepare-quorum grace period independently of the view timeout."""
+    if override is None:
+        return max(1, bound_ms // 4)
+    if type(override) is not int or not 1 <= override <= 60000:
+        raise ValueError('Autobahn fast_path_timeout_ms must be an integer in 1..60000')
+    return override
+
+
 def transport(value):
     if not isinstance(value,dict) or set(value)-set(TRANSPORT_COUNTS+TRANSPORT_TIMERS):
         raise ValueError('unknown shared transport parameter; use explicit *_ms timer names')

@@ -273,6 +273,7 @@ def settings(args, value):
         "omit_replica": args.omit_replica, "omission_after": args.omission_after,
         "omission_seconds": args.omission_seconds, "publish_to_replica": args.publish_to_replica,
         "attacker_rate": args.attacker_rate, "omit_repair": args.omit_repair, "crypto_meter": args.crypto_meter,
+        **({"fast_path_timeout_ms": args.fast_path_timeout_ms} if args.fast_path_timeout_ms is not None else {}),
         **({"network": {key: network[key] for key in ("delay_ms", "loss_percent")}} if network is not None else {})}
 
 
@@ -281,6 +282,7 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True); parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--nodes", type=int, required=True); parser.add_argument("--rate", type=int, required=True)
     parser.add_argument("--useful-bytes", type=int, required=True)
+    parser.add_argument("--fast-path-timeout-ms", type=int, help="Autobahn prepare quorum grace in milliseconds")
     for name, default in (("warmup", 1), ("duration", 3), ("drain", 5), ("deadline-ms", 1000),
                           ("pause-after", 1), ("pause-seconds", .5), ("omission-after", 1), ("omission-seconds", .5)):
         parser.add_argument("--" + name, type=float, default=default)

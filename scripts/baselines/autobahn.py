@@ -27,6 +27,7 @@ import native_receipts
 import native_cohort_store
 sys.path.insert(0,str(artifact.ROOT/"scripts"))
 import cohort_metrics
+from evaluation_parameters import autobahn_fast_path_timeout
 from local_results import new_run_path
 import network_delay
 
@@ -67,6 +68,7 @@ def argument_parser():
     p.add_argument("--drain",type=float,default=2);p.add_argument("--deadline-ms",type=float,default=1000)
     p.add_argument("--rate",type=int,default=400);p.add_argument("--useful-bytes",type=int,default=472)
     p.add_argument("--ingress-batch-ms",type=int,default=10);p.add_argument("--batch-bytes",type=int,default=500_000)
+    p.add_argument("--fast-path-timeout-ms",type=int,help="Grace after a prepare quorum before taking the slow path (default: max(1, bound_ms // 4))")
     p.add_argument("--bound-ms",type=int,default=100);p.add_argument("--nodes",type=int,default=4)
     p.add_argument('--population-profile',choices=('compact-n10-n50-v1',))
     p.add_argument("--workers",type=int,choices=[1],default=1,help="One native worker per validator in current application adapter")
@@ -89,7 +91,9 @@ def main():
         args.faulty_replica=[1]
     if args.counterpart_receipt and (args.build or args.build_only):
         p.error("build the selected in-tree bundle with scripts/build_autobahn_counterpart.py")
-    try:native_faults.validate(args,protocol="autobahn")
+    try:
+        native_faults.validate(args,protocol="autobahn")
+        fast_path_timeout_ms=autobahn_fast_path_timeout(args.bound_ms,args.fast_path_timeout_ms)
     except ValueError as error:p.error(str(error))
     compact=args.population_profile=='compact-n10-n50-v1'
     if compact and (args.nodes not in (4,10,50) or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
@@ -160,7 +164,7 @@ def main():
                 path.chmod(0o600);keys.append(config.Key.from_file(str(path)))
         base_port=allocate_base(6*args.nodes);committee=config.LocalCommittee([key.name for key in keys],base_port,1)
         committee.print(str(output/"committee.json"))
-        parameters={"timeout_delay":args.bound_ms,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":args.bound_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
+        parameters={"timeout_delay":args.bound_ms,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if args.disruption_artifact:
             parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         config.NodeParameters(parameters).print(str(output/"parameters.json"))
@@ -252,7 +256,7 @@ def main():
         time.sleep(0.03)  # allow aggregate IO snapshot after measurement boundary
         manifest["omission_observation"]=native_faults.collect_omissions(output)
         if args.crypto_meter=="on":manifest["crypto_cpu_ledger"]=native_faults.cpu_ledger(cpu_before or {},cpu_after or {},native_faults.cpu_snapshot(output))
-        manifest["runner_dependencies"]=native_faults.dependency_hashes([Path(__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py"])
+        manifest["runner_dependencies"]=native_faults.dependency_hashes([Path(__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py"])
         manifest["observer_control"]={"mode":args.cohort_observer,"scope":"Detailed cohort observer; identical native slot zipper, retained-payload digest/content validation and contiguous materialization in both modes; native payload-copy and slot-journal cost retained in both.","per_request_timestamps_and_rows":args.cohort_observer=="full","latency_available":args.cohort_observer=="full"}
         if args.cohort_observer=="compact":
             # Compact observer controls preserve the historical bitmap/checkpoint

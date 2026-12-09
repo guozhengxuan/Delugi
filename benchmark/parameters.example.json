@@ -55,6 +55,7 @@
         "startup_seconds": 10
       },
       "autobahn": {
+        "fast_path_timeout_ms": null,
         "startup_seconds": 10
       },
       "mysticeti-c": {

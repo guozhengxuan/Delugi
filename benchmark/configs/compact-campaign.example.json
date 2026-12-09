@@ -18,5 +18,5 @@
     "manifest": "provenance/spec-2026-12-08.json",
     "paper_repository": "../delugi-paper"
   },
-  "protocol_options": {"delugi": {}, "raptr": {}, "simpleit-mempool": {}, "simpleit-dispersed": {}, "autobahn": {}, "mysticeti-c": {}}
+  "protocol_options": {"delugi": {}, "raptr": {}, "simpleit-mempool": {}, "simpleit-dispersed": {}, "autobahn": {"fast_path_timeout_ms": null}, "mysticeti-c": {}}
 }

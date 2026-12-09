@@ -109,13 +109,15 @@ class Settings:
 
 def example_parameters():
     old=read(ROOT/'benchmark/configs/compact-campaign.native-services.json')
+    options={p:({} if p in ('delugi','raptr') else {'startup_seconds':10}) for p in campaign.PROTOCOLS}
+    options['autobahn']['fast_path_timeout_ms']=None
     return {'bench':{'protocols':list(campaign.PROTOCOLS),'nodes':[4],'rate':[100],
         'tx_size':1,'duration':60,'drain':15,'runs':1,'faults':1,
         'cases':['healthy','silent-first-leader'],'fault_rate':100,'seed':1},
         'node':{'Delta_ms':1000,'delay_ms':0,'egress_mbps':20,
             'batching':{'useful_bytes_target':None,'max_wait_ms':None},
             'proposal_budget':{'useful_bytes':None,'max_payload_refs':None},
-            'transport':dict(WAN_TRANSPORT),'protocol_options':{p:({} if p in ('delugi','raptr') else {'startup_seconds':10}) for p in campaign.PROTOCOLS}},
+            'transport':dict(WAN_TRANSPORT),'protocol_options':options},
         'specification':old['specification']}
 
 

@@ -36,6 +36,27 @@ class Adapters(unittest.TestCase):
             self.assertIn('--source-build-receipt',command)
         self.assertEqual(resolved['source'][1], '9e8ab2f79ab1c4509620347bcd122c878981168d')
 
+    def test_autobahn_fast_grace_maps_to_both_native_profiles(self):
+        config=copy.deepcopy(self.config)
+        config['protocols']=['autobahn','autobahn-blips']
+        config['protocol_options']={profile:{} for profile in config['protocols']}
+        receipt={'source_build_receipt':'/archive/build.json'}
+        for profile in config['protocols']:
+            for case in ('healthy','silent-first-leader'):
+                for bound,override,expected in ((100,None,25),(1000,None,250),(1,None,1),(100,100,100),(100,17,17)):
+                    with self.subTest(profile=profile,case=case,bound=bound,override=override):
+                        config['timing']['Delta_ms']=bound
+                        config['protocol_options'][profile]={} if override is None else {'fast_path_timeout_ms':override}
+                        resolved=adapters.resolve(config,profile,4,100,case,local_ports=True)
+                        timing=resolved['effective']['timing']
+                        self.assertEqual((timing['timeout_ms'],timing['fast_path_ms']),(bound,expected))
+                        command=adapters.local_command(resolved,receipt,'/tmp/out')
+                        self.assertEqual(command[command.index('--fast-path-timeout-ms')+1],str(expected))
+            for invalid in (False, 0, -1, 60001, 1.5):
+                config['protocol_options'][profile]={'fast_path_timeout_ms':invalid}
+                with self.assertRaisesRegex(ValueError,'fast_path_timeout_ms'):
+                    adapters.resolve(config,profile,4,100,local_ports=True)
+
     def test_local_moonshot_uses_paper_committee_and_leader_zero(self):
         conf=copy.deepcopy(self.config)
         conf['protocols']=['commit-moonshot']

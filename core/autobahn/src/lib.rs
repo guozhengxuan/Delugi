@@ -210,6 +210,10 @@ impl ProtocolFactory for Autobahn {
 }
 
 #[cfg(test)]
+#[path = "../first_view_timer.rs"]
+mod first_view_timer;
+
+#[cfg(test)]
 mod tests {
     use super::BlipSchedule;
 
