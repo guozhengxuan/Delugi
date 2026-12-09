@@ -343,6 +343,8 @@ def main():
             if replay:
                 replay.close()
                 (output/'proxy.json').write_text(json.dumps(replay.report())+'\n')
+        except Exception as error:
+            manifest['replay_cleanup_error']=f'{type(error).__name__}: {error}'
         finally:
             for reservation in reservations:reservation.close()
 
@@ -371,6 +373,9 @@ def main():
                 manifest["status"]="failed"
                 manifest["error"]="Offline Autobahn typed proof verification failed: "+(getattr(error,"stderr",None) or str(error))
         if shaped:manifest["network_shaping_cleanup"]=network_delay.clear_from_environment()
+        if 'replay_cleanup_error' in manifest:
+            manifest["status"]="failed"
+            manifest.setdefault("error","Autobahn replay cleanup failed: "+manifest['replay_cleanup_error'])
         if args.local_replay and native_faults.dependency_hashes(runner_files)!=manifest["runner_dependencies"]:
             manifest["status"]="failed";manifest["error"]="Autobahn replay sources changed during the run"
         manifest["runner_sha256"]=manifest["runner_dependencies"][str(Path(__file__))];manifest["finished_unix_ns"]=time.time_ns()

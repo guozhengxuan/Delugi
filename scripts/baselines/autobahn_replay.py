@@ -39,6 +39,8 @@ class Replay(DelayProxy):
         self.inactive = set(inactive)
         self.stress_proxy = stress_proxy
         self.routes = []
+        self.accepted_transports = set()
+        self.stopping = False
         self.profile = link_profile(links)
         authorities = self.committee['authorities']
         targets = [authorities[name]['primary']['primary_to_primary'] for name in names]
@@ -54,11 +56,36 @@ class Replay(DelayProxy):
                     for field, addr in group.items():
                         backend = address_tuple(addr)
                         async def accept(reader, writer, dest=dest, backend=backend, source=source):
-                            await self._connection(dest, backend, reader, writer, source)
+                            if self.stopping:
+                                writer.transport.abort()
+                                return
+                            self.accepted_transports.add(writer.transport)
+                            try:
+                                await self._connection(dest, backend, reader, writer, source)
+                            finally:
+                                self.accepted_transports.discard(writer.transport)
                         server = await asyncio.start_server(accept, '127.0.0.1', 0)
                         self.servers.append(server)
                         group[field] = f'127.0.0.1:{server.sockets[0].getsockname()[1]}'
             self.routes.append(routed)
+
+    async def _close(self):
+        self.stopping = True
+        for server in self.servers:
+            server.close()
+        # Python 3.13 waits for accepted clients as well as the listening socket.
+        # Finish or cancel pending backend connects before waiting on those listeners.
+        if self.connections:
+            _, pending = await asyncio.wait(tuple(self.connections), timeout=1)
+            for transport in list(self.accepted_transports):
+                transport.abort()
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=4)
+        await asyncio.wait_for(asyncio.gather(*(s.wait_closed() for s in self.servers)), timeout=3)
+        if self.connections or self.accepted_transports or any(not r['closed'] for r in self.records):
+            raise RuntimeError('Autobahn proxy retained open connections after teardown')
 
     def report(self):
         report = super().report()

@@ -3,6 +3,10 @@ import hashlib
 import importlib.util
 import json
 import errno
+import asyncio
+import socket
+import threading
+from unittest.mock import patch
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -72,6 +76,20 @@ class ReplayTests(unittest.TestCase):
                         if i==j or (j==1 and not stress):self.assertEqual(authority,authorities[name])
                         else:self.assertTrue(all(address_tuple(addr) in listeners for role in endpoints(authority) for addr in role.values()))
                 self.assertEqual(len(listeners),72 if stress else 54)
+                if stress:
+                    # Hold a real accepted client at an indefinitely pending backend connect.
+                    connecting=threading.Event()
+                    async def held_connect(*args,**kwargs):
+                        connecting.set()
+                        await asyncio.Future()
+                    address=proxy.routes[0]['authorities'][names[1]]['primary']['primary_to_primary']
+                    with patch.object(asyncio,'open_connection',new=held_connect),socket.create_connection(address_tuple(address)) as client:
+                        self.assertTrue(connecting.wait(2))
+                        proxy.close()
+                        report=proxy.report()
+                        self.assertTrue(report['thread_stopped'])
+                        self.assertTrue(report['connections'][0]['cancelled_at_cleanup'])
+                        self.assertTrue(report['connections'][0]['closed'])
 
 
 class NativeBatchTests(unittest.TestCase):
