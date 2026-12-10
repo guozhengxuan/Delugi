@@ -75,6 +75,7 @@ def argument_parser():
     p.add_argument("--rate",type=int,default=400);p.add_argument("--useful-bytes",type=int,default=472)
     p.add_argument("--ingress-batch-ms",type=int,default=10);p.add_argument("--batch-bytes",type=int,default=500_000)
     p.add_argument("--fast-path-timeout-ms",type=int,help="Grace after a prepare quorum before taking the slow path (default: max(1, bound_ms // 4))")
+    p.add_argument("--view-timeout-ms",type=int,help="Native view-change timer in milliseconds (default: bound_ms). Set to 10 times the one-way delay bound for the paper's Lemma 8 setting.")
     p.add_argument("--bound-ms",type=int,default=100);p.add_argument("--nodes",type=int,default=4)
     p.add_argument('--population-profile',choices=('compact-n10-n50-v1',))
     p.add_argument("--workers",type=int,choices=[1],default=1,help="One native worker per validator in current application adapter")
@@ -86,6 +87,13 @@ def argument_parser():
     p.add_argument("--cohort-observer",choices=("full","compact"),default="full")
     native_faults.add_arguments(p)
     return p
+
+
+def view_timeout_ms(args):
+    value = args.bound_ms if args.view_timeout_ms is None else args.view_timeout_ms
+    if not 0 < value < 2**64:
+        raise ValueError("Autobahn view timeout must be a positive u64 millisecond value")
+    return value
 
 
 def main():
@@ -112,6 +120,7 @@ def main():
     try:
         native_faults.validate(args,protocol="autobahn")
         fast_path_timeout_ms=autobahn_fast_path_timeout(args.bound_ms,args.fast_path_timeout_ms)
+        view_timeout=view_timeout_ms(args)
     except ValueError as error:p.error(str(error))
     compact=args.population_profile=='compact-n10-n50-v1'
     if compact and (args.nodes not in (4,10,50) or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
@@ -191,7 +200,7 @@ def main():
                 path.chmod(0o600);keys.append(config.Key.from_file(str(path)))
         base_port=allocate_base(6*args.nodes,reservations if args.local_replay else None);committee=config.LocalCommittee([key.name for key in keys],base_port,1)
         committee.print(str(output/"committee.json"))
-        parameters={"timeout_delay":args.bound_ms,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
+        parameters={"timeout_delay":view_timeout,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if args.disruption_artifact:
             parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         config.NodeParameters(parameters).print(str(output/"parameters.json"))

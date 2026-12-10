@@ -24,32 +24,39 @@ from run_raptr_sustained import journal
 from run_raptr_shared_local import atomic_json, unused_addresses, clock_us
 
 
-def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms):
+def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_multiplier=1):
     if variant not in ('simpleit-mempool','simpleit-dispersed') or nodes not in (4,10,50):
         raise ValueError('explicit supported Simple-IT variant and committee required')
     for v,lo,hi,name in ((useful_bytes,1,4096,'useful bytes'),(batch_bytes,useful_bytes,16*1024**2,'batch bytes'),(delta_ms,1,60000,'Delta ms')):
         compact_campaign.integer(v,lo,hi,name)
+    # Both pinned branches use Opt-RBC. The paper's round timer is 8Δ.
+    # A multiplier of 1 reproduces earlier local qualification runs.
+    compact_campaign.integer(round_timeout_multiplier,1,(2**64-1)//delta_ms,'round timeout multiplier')
+    round_timeout_ms=round_timeout_multiplier*delta_ms
     wire_size=useful_bytes+52
     cfg={'header_size':(batch_bytes//useful_bytes)*wire_size,'max_header_delay':delta_ms,
          'gc_depth':10000,'sync_retry_delay':delta_ms,'sync_retry_nodes':min(3,nodes-1),
          'batch_size':(batch_bytes//useful_bytes)*wire_size,'tx_size':wire_size,
          'max_batch_delay':5,'f_num':(nodes-1)//3}
     if variant=='simpleit-mempool':
-        cfg.update(timeout_delay=delta_ms,use_optimistic_tips=True,use_parallel_proposals=True,k=4,
+        cfg.update(timeout_delay=round_timeout_ms,use_optimistic_tips=True,use_parallel_proposals=True,k=4,
             use_fast_path=True,fast_path_timeout=max(1,delta_ms//2),use_ride_share=False,
             car_timeout=2*delta_ms,simulate_asynchrony=False,asynchrony_start=20000,
             asynchrony_duration=10000,crash_on_proposal=0,crash_duration=0)
-    else:cfg.update(consensus_only=True,rs_block_size=16384,rs_block_threads=2,crash_on_proposal=0)
+    else:
+        # The Dispersed proposer uses max_header_delay for round expiration.
+        cfg.update(max_header_delay=round_timeout_ms,consensus_only=True,rs_block_size=16384,rs_block_threads=2,crash_on_proposal=0)
     return cfg
 
 
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
-            useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None):
+            useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None,
+            round_timeout_multiplier=1):
     directory=Path(directory).resolve()
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
-    params=parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms)
+    params=parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,round_timeout_multiplier=round_timeout_multiplier)
     keys=directory/'private-keys'
     if public_cli:
         subprocess.run([str(public_cli),'--protocol',variant,'--keygen',str(keys),'--nodes',str(nodes)],
@@ -99,7 +106,7 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
             'case':case,'parameters':params,'allocation':allocation,'configurations':list(map(str,configs)),
             'tls_configurations':{str(k):str(v) for k,v in tls['configs'].items()},
             'ca_sha256':tls['ca_sha256'],'native_keys':[str(path) for _,path in members],
-            'timer_mapping':{'Delta_ms':delta_ms,'native_round_timeout_ms':delta_ms},
+            'timer_mapping':{'Delta_ms':delta_ms,'native_round_timeout_ms':round_timeout_multiplier*delta_ms},
             'wire_transaction_bytes':useful_bytes+52,'useful_transaction_bytes':useful_bytes}
 
 
@@ -277,6 +284,8 @@ def main():
     p.add_argument('--duration-ms',type=int,default=2000);p.add_argument('--drain-ms',type=int,default=2000)
     p.add_argument('--useful-bytes',type=int,default=128);p.add_argument('--batch-bytes',type=int,default=65536)
     p.add_argument('--delta-ms',type=int,default=100);p.add_argument('--case',choices=('healthy','empty','silent-first-leader','missing-data'),default='healthy')
+    p.add_argument('--round-timeout-multiplier',type=int,default=1,
+                   help='Round timeout in multiples of Δ (8 for the pinned Opt-RBC paper profile, 1 for legacy replay)')
     a=vars(p.parse_args());source=a.pop('source_build_receipt');receipt=a.pop('build_receipt') or source;variant=a.pop('variant');directory=a.pop('output')
     result=execute(receipt,variant,directory,source_build=bool(source),**a)
     print(json.dumps({'status':result['status'],'error':result.get('error'),'manifest':str(directory/'manifest.json')}))

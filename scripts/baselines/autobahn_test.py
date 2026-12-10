@@ -26,6 +26,19 @@ def encoded(transactions):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_view_timer_override_keeps_network_bound_and_fast_grace(self):
+        parser = runner.argument_parser()
+        for bound in (100, 1000):
+            options = ['--bound-ms', str(bound)]
+            self.assertEqual(runner.view_timeout_ms(parser.parse_args(options)), bound)
+            args = parser.parse_args(options + ['--view-timeout-ms', str(10 * bound)])
+            self.assertEqual(runner.view_timeout_ms(args), 10 * bound)
+            self.assertEqual(args.bound_ms, bound)
+            self.assertEqual(runner.autobahn_fast_path_timeout(args.bound_ms, args.fast_path_timeout_ms), bound // 4)
+        for invalid in (0, -1, 2**64):
+            with self.assertRaises(ValueError):
+                runner.view_timeout_ms(parser.parse_args(['--view-timeout-ms', str(invalid)]))
+
     def test_replay_matrix_matches_mapped_regional_fixture(self):
         from autobahn_replay import link_profile
         self.assertEqual(link_profile('uniform')['matrix_ms'][2], [10,10,0,10])

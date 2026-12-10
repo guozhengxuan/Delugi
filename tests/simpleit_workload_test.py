@@ -16,6 +16,18 @@ import run_simpleit_local as runner
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_opt_rbc_scales_only_the_round_timer(self):
+        for variant, field in (('simpleit-mempool', 'timeout_delay'),
+                               ('simpleit-dispersed', 'max_header_delay')):
+            for delta in (100, 1000):
+                legacy = runner.parameters(variant, 4, 1, 65536, delta)
+                self.assertEqual(legacy[field], delta)
+                aligned = runner.parameters(variant, 4, 1, 65536, delta, round_timeout_multiplier=8)
+                self.assertEqual(aligned, {**legacy, field: 8 * delta})
+            for invalid in (0, True, 1.5, 2**64):
+                with self.assertRaises(ValueError):
+                    runner.parameters(variant, 4, 1, 65536, 100, round_timeout_multiplier=invalid)
+
     def test_exact_committee_and_payload_budget_mapping(self):
         for variant in ('simpleit-mempool','simpleit-dispersed'):
             for n,f,q in ((4,1,3),(10,3,7),(50,16,34)):
@@ -40,6 +52,10 @@ class NativeArchiveTests(unittest.TestCase):
         self.root=Path(self.tmp.name)/'observer';self.root.mkdir()
         for name in ('requests.jsonl','output.jsonl','final.json'):
             shutil.copyfile(self.archive/'observer-0'/name,self.root/name)
+        # The unified build includes the decision journal in the signed receipt.
+        journal=self.archive/'observer-0'/'decisions.jsonl'
+        if journal.is_file():
+            shutil.copyfile(journal,self.root/journal.name)
 
     def verify(self):
         return subprocess.run([str(self.binary),'verify_evaluation','--configuration',str(self.config),
