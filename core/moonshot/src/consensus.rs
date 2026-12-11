@@ -214,12 +214,15 @@ pub struct MoonshotEngine {
 
     pub blocks: HashMap<Digest, Block>,
     children_index: HashMap<Digest, HashSet<Digest>>,
-    pending_txs: VecDeque<Vec<u8>>,
+    // Keep local requests in admission order until a block actually commits.
+    // The reverse index permits out-of-order removal without scanning the backlog.
+    pending_txs: BTreeMap<u64, (Digest, Vec<u8>)>,
+    pending_positions: HashMap<Digest, u64>,
     committed_tx_hashes: HashSet<Digest>,
 
     /// Blocks proposed by `self` per `(view, parent_id)` so optimistic + normal proposals reuse the same block.
     own_blocks_by_view_parent: HashMap<(View, Digest), Block>,
-    sent_opt_proposal_views: HashSet<View>,
+    own_optimistic_blocks: HashMap<View, Digest>,
     sent_norm_or_fb_proposal_views: HashSet<View>,
 
     /// Vote guards per view (Fig. 3 Rule 2).
@@ -284,10 +287,11 @@ impl MoonshotEngine {
             max_block_txs: max_block_txs.max(1),
             blocks,
             children_index: HashMap::new(),
-            pending_txs: VecDeque::new(),
+            pending_txs: BTreeMap::new(),
+            pending_positions: HashMap::new(),
             committed_tx_hashes: HashSet::new(),
             own_blocks_by_view_parent: HashMap::new(),
-            sent_opt_proposal_views: HashSet::new(),
+            own_optimistic_blocks: HashMap::new(),
             sent_norm_or_fb_proposal_views: HashSet::new(),
             voted_opt_in_view: HashMap::new(),
             voted_non_opt_in_view: HashSet::new(),
@@ -313,9 +317,15 @@ impl MoonshotEngine {
 
     pub fn enqueue_transaction(&mut self, tx_bytes: Vec<u8>) {
         let h = crate::types::sha256(&tx_bytes);
-        if !self.committed_tx_hashes.contains(&h) {
-            self.pending_txs.push_back(tx_bytes);
+        if self.committed_tx_hashes.contains(&h) || self.pending_positions.contains_key(&h) {
+            return;
         }
+        let position = self
+            .pending_txs
+            .last_key_value()
+            .map_or(0, |(pos, _)| pos + 1);
+        self.pending_positions.insert(h, position);
+        self.pending_txs.insert(position, (h, tx_bytes));
     }
 
     /// Supply an externally fixed payload for `(view, parent_id)` (used by deterministic fixture schedules).
@@ -394,9 +404,46 @@ impl MoonshotEngine {
         out
     }
 
-    /// If `self` is leader of `current_view == 1` and hasn't proposed yet (or if ingress arrived),
-    /// note: in LCO Moonshot, view 1 proposes immediately on start; if `pending_txs` is non-empty
-    /// before `start_view_1`, `build_or_reuse_own_block` packs up to `max_block_txs`.
+    /// A draft reserves requests only on its own branch. A later leader turn
+    /// can retry them if that branch was abandoned, even after a view jump.
+    fn proposal_payload(&self, view: View, mut parent_id: Digest) -> Vec<Vec<u8>> {
+        if self.pending_txs.is_empty() {
+            return Vec::new();
+        }
+        let mut in_branch = HashSet::new();
+        while !self.committed_blocks.contains(&parent_id) {
+            let parent = &self.blocks[&parent_id];
+            in_branch.extend(
+                parent
+                    .transactions
+                    .iter()
+                    .map(|tx| crate::types::sha256(tx)),
+            );
+            parent_id = parent.parent_id;
+        }
+
+        if let Some(id) = self.own_optimistic_blocks.get(&view) {
+            // A new parent changes the block ID, not the view's payload.
+            // Omit requests already covered by the new chain or a commit.
+            return self.blocks[id]
+                .transactions
+                .iter()
+                .filter(|tx| {
+                    let h = crate::types::sha256(tx);
+                    self.pending_positions.contains_key(&h) && !in_branch.contains(&h)
+                })
+                .cloned()
+                .collect();
+        }
+
+        self.pending_txs
+            .values()
+            .filter(|(h, _)| !in_branch.contains(h))
+            .take(self.max_block_txs)
+            .map(|(_, tx)| tx.clone())
+            .collect()
+    }
+
     fn build_or_reuse_own_block(&mut self, view: View, parent_id: Digest) -> Block {
         if let Some(existing) = self.own_blocks_by_view_parent.get(&(view, parent_id)) {
             return existing.clone();
@@ -406,16 +453,7 @@ impl MoonshotEngine {
             .get(&parent_id)
             .expect("parent block must exist locally when building own block")
             .height;
-        let mut txs = Vec::new();
-        while txs.len() < self.max_block_txs {
-            let Some(cand) = self.pending_txs.pop_front() else {
-                break;
-            };
-            let h = crate::types::sha256(&cand);
-            if !self.committed_tx_hashes.contains(&h) {
-                txs.push(cand);
-            }
-        }
+        let txs = self.proposal_payload(view, parent_id);
         let blk = Block::new(view, parent_height + 1, parent_id, self.id, txs);
         self.store_block(blk.clone());
         self.own_blocks_by_view_parent
@@ -728,10 +766,10 @@ impl MoonshotEngine {
         // Fig. 3 Rule 3: Upon voting for B_k in view v, if P_i is L_{v+1}, multicast <opt-propose, B_{k+1}, v+1>
         let next_view = voted_view + 1;
         if self.id == self.committee.leader(next_view)
-            && !self.sent_opt_proposal_views.contains(&next_view)
+            && !self.own_optimistic_blocks.contains_key(&next_view)
         {
-            self.sent_opt_proposal_views.insert(next_view);
             let child = self.build_or_reuse_own_block(next_view, voted_block.id);
+            self.own_optimistic_blocks.insert(next_view, child.id);
             let opt_prop = Proposal::new_optimistic(next_view, child.clone(), &self.keypair);
             out.outbound.push(OutboundEnvelope {
                 target: OutboundTarget::Broadcast,
@@ -1137,7 +1175,11 @@ impl MoonshotEngine {
         for (idx, blk) in chain.iter().enumerate() {
             self.committed_blocks.insert(blk.id);
             for tx in &blk.transactions {
-                self.committed_tx_hashes.insert(crate::types::sha256(tx));
+                let h = crate::types::sha256(tx);
+                self.committed_tx_hashes.insert(h);
+                if let Some(position) = self.pending_positions.remove(&h) {
+                    self.pending_txs.remove(&position);
+                }
             }
             let proof = if blk.id == anchor_id {
                 anchor_proof.clone()

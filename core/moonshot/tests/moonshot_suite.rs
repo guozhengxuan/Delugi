@@ -4,7 +4,7 @@
 
 use core_api::ProtocolFactory;
 use delugi_moonshot::{
-    consensus::{CommitProof, MoonshotEngine},
+    consensus::{CommitProof, MoonshotEngine, StepOutcome},
     process::{
         keygen, monotonic_us, run, run_in_memory_cluster, verify_workload_archive,
         verify_workload_ledger, ArchiveVerifyIndex, ArmFile, CommittedEvidenceRecord,
@@ -88,6 +88,75 @@ fn make_qc(
         block_id,
         votes,
     }
+}
+
+fn proposed_block(step: StepOutcome) -> Block {
+    step.outbound
+        .into_iter()
+        .find_map(|e| match e.message {
+            WireMessage::Proposal(p) => Some(p.block().clone()),
+            _ => None,
+        })
+        .expect("leader should send a proposal")
+}
+
+#[test]
+fn replacement_excludes_requests_already_in_its_new_parent() {
+    let (committee, keys) = test_committee(4);
+    let mut node = MoonshotEngine::new(1, committee, keys[1].clone(), 2);
+    node.enqueue_transaction(vec![1]);
+    node.enqueue_transaction(vec![2]);
+    let x = Block::new(1, 1, node.genesis.id, 0, vec![]);
+    let p = Proposal::new_normal(1, x, node.lock_qc.clone(), &keys[0]);
+    let draft = proposed_block(node.on_message(0, WireMessage::Proposal(p)).unwrap());
+    assert_eq!(draft.transactions, [vec![1], vec![2]]);
+
+    // A different parent certifies after a fresh request has arrived.
+    node.enqueue_transaction(vec![3]);
+    let y = Block::new(1, 1, node.genesis.id, 0, vec![vec![1]]);
+    let qc = make_qc(VoteKind::Normal, 1, y.id, &[0, 2, 3], &keys);
+    node.store_block(y.clone());
+    let replacement = proposed_block(node.on_message(2, WireMessage::PrepareQC(qc)).unwrap());
+    assert_eq!(replacement.view, draft.view);
+    assert_eq!(replacement.parent_id, y.id);
+    assert_eq!(replacement.transactions, [vec![2]]);
+}
+
+#[test]
+fn view_jump_retries_only_requests_missing_from_the_new_branch() {
+    let (committee, keys) = test_committee(4);
+    let mut node = MoonshotEngine::new(0, committee, keys[0].clone(), 2);
+    for tx in [1, 1, 2, 3] {
+        node.enqueue_transaction(vec![tx]);
+    }
+    let first = proposed_block(node.start_view_1());
+    assert_eq!(first.transactions, [vec![1], vec![2]]);
+
+    // View 1 never certified. View 4 extends a different, uncommitted
+    // branch which already includes request 2 in its grandparent.
+    let b2 = Block::new(2, 1, node.genesis.id, 1, vec![vec![2]]);
+    let b3 = Block::new(3, 2, b2.id, 2, vec![]);
+    let b4 = Block::new(4, 3, b3.id, 3, vec![]);
+    for block in [b2, b3, b4.clone()] {
+        node.store_block(block);
+    }
+    let qc4 = make_qc(VoteKind::Normal, 4, b4.id, &[1, 2, 3], &keys);
+    let fifth = proposed_block(node.on_message(3, WireMessage::PrepareQC(qc4)).unwrap());
+    assert_eq!(fifth.view, 5);
+    assert_eq!(fifth.transactions, [vec![1], vec![3]]);
+
+    // A chained commit retires request 2 but not the uncommitted child.
+    let qc5 = make_qc(VoteKind::Normal, 5, fifth.id, &[0, 1, 2], &keys);
+    let step = node.on_message(1, WireMessage::PrepareQC(qc5)).unwrap();
+    assert_eq!(step.committed.len(), 3);
+    for tx in [2, 3, 4] {
+        node.enqueue_transaction(vec![tx]);
+    }
+    let b8 = Block::new(8, 5, fifth.id, 3, vec![]);
+    let qc8 = make_qc(VoteKind::Fallback, 8, b8.id, &[1, 2, 3], &keys);
+    node.store_block(b8);
+    let ninth = proposed_block(node.on_message(3, WireMessage::PrepareQC(qc8)).unwrap());
+    assert_eq!(ninth.transactions, [vec![4]]);
 }
 
 #[test]
