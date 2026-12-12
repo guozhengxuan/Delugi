@@ -31,7 +31,7 @@ QS = {"sender_max_batch_txns": 450, "sender_max_total_txns": 450,
       "receiver_max_batch_txns": 450, "batch_generation_poll_interval_ms": 150}
 
 
-def config_for(directory, addresses, rate, duration, drain):
+def config_for(directory, addresses, rate, duration, drain, qs_memory_quota=None):
     """Constrain this separate native profile to the measured local setting."""
     if not (len(addresses) == len(set(addresses)) == len(MEMBERS) == 20
             and all(delay.address_tuple(a)[0] == "127.0.0.1" for a in addresses)
@@ -39,6 +39,12 @@ def config_for(directory, addresses, rate, duration, drain):
             and 0 < duration <= 100 and 0 < drain <= 21):
         raise ValueError("invalid Figure 4 load or local process configuration")
     per_origin = rate * duration // 20
+    qs = QS.copy()
+    if qs_memory_quota is not None:
+        # The pinned QuotaManager requires memory <= the native DB quota.
+        if type(qs_memory_quota) is not int or not 0 < qs_memory_quota <= 300_000_000:
+            raise ValueError("invalid per-author QS memory quota")
+        qs["memory_quota"] = qs_memory_quota
     settings = native.bounded_json(FIXTURE / "parameters.json")
     return {
         "schema": 2, "epoch": 1, "run_id": secrets.token_hex(32),
@@ -52,7 +58,7 @@ def config_for(directory, addresses, rate, duration, drain):
                                "spool_limit_bytes": max(64 * 1024**2, per_origin * (3 * 30 + 8192))},
         "limits": dict(native.DEFAULT_LIMITS, **native.EXECUTOR_LIMITS, max_journal_bytes=4 * 1024**3),
         "materialization_delay_ms": 0, "payload_fault": None,
-        "transport": transport(settings["node"]["transport"]), **raptr_options({"quorum_store": QS}),
+        "transport": transport(settings["node"]["transport"]), **raptr_options({"quorum_store": qs}),
     }
 
 
@@ -231,7 +237,7 @@ def payload_amplification(directory):
             "scope": "through shutdown, including retries, relative to one send per admitted tx per peer"}
 
 
-def collect_origin(writer, directory, member, epoch, deadline, planned):
+def collect_origin(writer, directory, member, epoch, deadline, planned, qs_memory_quota=None):
     """Preserve one row per scheduled transaction, including missing outputs."""
     body = native.bounded_json(directory / "final.json")["body"]
     if (body["id"] != member or body["status"] != "completed" or body["epoch_us"] != epoch
@@ -240,6 +246,8 @@ def collect_origin(writer, directory, member, epoch, deadline, planned):
     qs = native.bounded_json(directory / "effective-profile.json")["quorum_store"]
     if any(qs.get(k) != v for k, v in dict(QS, opt_qs_minimum_batch_age_usecs=30_000).items()):
         raise ValueError("unexpected native Quorum Store settings")
+    if qs_memory_quota is not None and qs.get("memory_quota") != qs_memory_quota:
+        raise ValueError("unexpected native Quorum Store memory quota")
     prefix, credited = output_prefix(directory, member, epoch, deadline)
     count = admitted = completed = latency = 0
     for tx, row in zip(journal(directory / "planned.jsonl"), journal(directory / "requests.jsonl"),
@@ -289,7 +297,9 @@ def run(args):
                            loss=args.loss, seed=args.seed, sender=0)
         with ExitStack() as stack:
             addresses = [reserve(stack) for _ in MEMBERS]
-            config = config_for(directory, addresses, args.rate, args.duration, args.drain)
+            config = config_for(directory, addresses, args.rate, args.duration, args.drain,
+                                args.qs_memory_quota)
+            result["qs_memory_quota_override_bytes_per_author"] = args.qs_memory_quota
             if args.trace:
                 config["latency_trace"] = {"max_events": 250_000}
             proxy = delay.DelayProxy(addresses, 0, matrix, EGRESS_MBPS).start()
@@ -323,7 +333,8 @@ def run(args):
             writer.writerow(("origin", "admitted_us", "materialized_us"))
             for i in MEMBERS:
                 prefixes[i], stats = collect_origin(writer, directory / f"replicas/node-{i}", i, epoch,
-                                                     end, config["finite_workload"]["counts"][i])
+                                                     end, config["finite_workload"]["counts"][i],
+                                                     args.qs_memory_quota)
                 populations.append(stats)
         result["origins"] = populations
         pools = [item["counts"]["benchmark_mempool"] for item in result["authentication"]["replicas"]]
@@ -359,6 +370,9 @@ def main():
     parser.add_argument("--drain", type=int, default=21)
     parser.add_argument("--rate", type=int, default=RATE)
     parser.add_argument("--loss", action="store_true")
+    parser.add_argument("--qs-memory-quota", type=int,
+                        help="Override native in-memory QS payload bytes per author per replica. "
+                             "Overflow uses the existing persistent store.")
     parser.add_argument("--trace", action="store_true",
                         help="save native per-replica batch, proposal, commit and output timestamps")
     parser.add_argument("--seed", type=int, default=91)

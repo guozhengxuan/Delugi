@@ -40,6 +40,17 @@ class Figure4Raptr(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run.config_for(self.directory, peers, rate, duration, drain)
 
+    def test_optional_per_author_memory_quota(self):
+        args = self.directory, self.peers, 3600, 20, 8
+        before = run.config_for(*args)["quorum_store"]
+        self.assertNotIn("memory_quota", before)
+        self.assertEqual(run.config_for(*args, 131072)["quorum_store"],
+                         dict(before, memory_quota=131072))
+        self.assertEqual(run.config_for(*args)["quorum_store"], before)
+        for invalid in (True, 0, -1, 300_000_001):
+            with self.assertRaisesRegex(ValueError, "memory quota"):
+                run.config_for(*args, invalid)
+
     def test_build_binding(self):
         node = self.directory / "raptr-shared-node"
         verifier = self.directory / "raptr-local-figure4-verify"
@@ -92,6 +103,8 @@ class Figure4Raptr(unittest.TestCase):
         rows, stats = reduce()
         self.assertEqual(rows, [["5", "10", "50"], ["5", "15", ""], ["5", "", ""]])
         self.assertEqual(stats, {"planned": 3, "admitted": 2, "completed": 1, "mean_latency_ms": .04})
+        with self.assertRaisesRegex(ValueError, "memory quota"):
+            run.collect_origin(None, self.directory, 5, 100, 200, 3, 131072)
         section["append_us"] = 151
         with self.assertRaisesRegex(ValueError, "origin credit"):
             reduce()
