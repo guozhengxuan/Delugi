@@ -11,6 +11,7 @@ use aptos_consensus_types::proof_of_store::ProofCache;
 use aptos_types::ledger_info::LedgerInfoWithSignatures;
 use core_api::ProtocolFactory;
 use delugi_raptr_core::Limits as OutputLimits;
+use futures::StreamExt;
 use raptr::{
     framework::{module_network::ModuleNetwork, Protocol},
     raptr::Metrics,
@@ -231,7 +232,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let network_tasks = executor.group("network")?;
     let dl_group = executor.group("dissemination")?;
     let qs_group = executor.group("quorum-store")?;
-    let (pool_tx, pool_rx) = futures_channel::mpsc::channel(limits.ingress_capacity);
+    let (pool_tx, mut pool_rx) = futures_channel::mpsc::channel(limits.ingress_capacity);
     let cache = ProofCache::new(10_000);
     fs::create_dir(directory.join("db"))?;
     let storage = Arc::new(QuorumStoreDB::open(directory.join("db"))?);
@@ -343,9 +344,29 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         &json!({"schema":1,"profile":PROFILE,"run_id":config.run_id,"configuration_sha256":configuration_sha256,"id":id,"pid":std::process::id(),"ready_us":clock()?}),
         false,
     )?;
-    let arm = wait_arm(&config, &configuration_sha256).await?;
-    shared_network::omission::arm(arm.epoch_us);
-    until(arm.epoch_us).await?;
+    let start = async {
+        let arm = wait_arm(&config, &configuration_sha256).await?;
+        shared_network::omission::arm(arm.epoch_us);
+        until(arm.epoch_us).await?;
+        Ok::<_, anyhow::Error>(arm)
+    };
+    let arm = if config.deployment_profile.as_deref() == Some(config::FIGURE4_PROFILE) {
+        // Assembly::start already drives periodic QS pulls. Serve the empty
+        // FIFO while other nodes prepare, before the timed ingress begins.
+        tokio::pin!(start);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut start => break result?,
+                request = pool_rx.next() => {
+                    let request = request.ok_or_else(|| anyhow!("QS closed before arm"))?;
+                    workload.handle_pool_request(request)?;
+                }
+            }
+        }
+    } else {
+        start.await?
+    };
     let sample_transport = |target_us: u64| -> Result<Value> {
         let started_us = clock()?;
         let counters = sender.shared().snapshot().transport;

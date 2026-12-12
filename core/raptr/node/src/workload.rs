@@ -81,6 +81,10 @@ struct BenchmarkPool {
     ready: VecDeque<SignedTransaction>,
     pending: BTreeSet<(Author, u64)>,
     pulled: u64,
+    pre_epoch_pulls: u64,
+    cancelled_pulls: u64,
+    returned_transactions: u64,
+    requeued_transactions: u64,
 }
 
 enum Pool {
@@ -534,6 +538,52 @@ impl Workload {
     pub fn planned_file(&self) -> Option<Value> {
         self.planned_file.clone()
     }
+    /// Serve native QS from readiness onward. A timed-out oneshot returns
+    /// ownership of the unsent batch. Restore it before releasing the lock so
+    /// no other pull or commit can observe an intermediate pending state.
+    pub(crate) fn handle_pool_request(&self, request: QuorumStoreRequest) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        match request {
+            QuorumStoreRequest::GetBatchRequest(max_txns, max_bytes, non_full, exclude, reply) => {
+                if state.epoch_us == 0 {
+                    if let Pool::Figure4(pool) = &mut state.pool {
+                        pool.pre_epoch_pulls += 1;
+                    }
+                }
+                let batch = state.pool.pull(max_txns, max_bytes, non_full, &exclude)?;
+                let response = reply.send(Ok(QuorumStoreResponse::GetBatchResponse(batch)));
+                if let (Pool::Figure4(pool), Err(Ok(QuorumStoreResponse::GetBatchResponse(batch)))) =
+                    (&mut state.pool, response)
+                {
+                    pool.cancelled_pulls += 1;
+                    pool.returned_transactions += batch.len() as u64;
+                    pool.pulled -= batch.len() as u64;
+                    for tx in batch.into_iter().rev() {
+                        ensure!(
+                            pool.pending.remove(&(tx.sender(), tx.sequence_number())),
+                            "cancelled admission missing from pending tracker"
+                        );
+                        pool.ready.push_front(tx);
+                        pool.requeued_transactions += 1;
+                    }
+                }
+            }
+            QuorumStoreRequest::RejectNotification(rejected, reply) => {
+                for rejected in rejected {
+                    let key = TransactionSummary::new(
+                        rejected.sender,
+                        rejected.sequence_number,
+                        rejected.hash,
+                    );
+                    if state.pool.settle(&key) {
+                        state.retained -= 1;
+                    }
+                }
+                let _ = reply.send(Ok(QuorumStoreResponse::CommitResponse()));
+            }
+        }
+        Ok(())
+    }
     /// Arm the independent shared ingress worker only after every process is ready.
     pub fn start(
         &self,
@@ -627,23 +677,7 @@ impl Workload {
                     _=tick.tick()=>{},
                     req=requests.next()=>match req {
                         None=>break,
-                        Some(QuorumStoreRequest::GetBatchRequest(max_txns,max_bytes,return_non_full,exclude,reply))=>{
-                            let mut state = owner.state.lock().unwrap();
-                            let batch = state.pool.pull(max_txns, max_bytes, return_non_full, &exclude)?;
-                            if reply.send(Ok(QuorumStoreResponse::GetBatchResponse(batch))).is_err()
-                                && matches!(state.pool, Pool::Figure4(_))
-                            {
-                                state.error = Some("benchmark FIFO pull receiver closed".into());
-                            }
-                        }
-                        Some(QuorumStoreRequest::RejectNotification(rejected,reply))=>{
-                            let mut state=owner.state.lock().unwrap();
-                            for rejected in rejected {
-                                let key=TransactionSummary::new(rejected.sender,rejected.sequence_number,rejected.hash);
-                                if state.pool.settle(&key){state.retained-=1;}
-                            }
-                            let _=reply.send(Ok(QuorumStoreResponse::CommitResponse()));
-                        }
+                        Some(request) => owner.handle_pool_request(request)?,
                     }
                 }
             }
@@ -790,7 +824,10 @@ impl Workload {
         if let Pool::Figure4(pool) = &state.pool {
             counts["benchmark_mempool"] = json!({
                 "adapter": "aptos-node-simple-mempool-fifo-v1",
-                "queued": pool.ready.len(), "pulled": pool.pulled, "pending": pool.pending.len()
+                "queued": pool.ready.len(), "pulled": pool.pulled, "pending": pool.pending.len(),
+                "pre_epoch_pulls": pool.pre_epoch_pulls, "cancelled_pulls": pool.cancelled_pulls,
+                "returned_transactions": pool.returned_transactions,
+                "requeued_transactions": pool.requeued_transactions
             });
         }
         Ok((
@@ -1124,6 +1161,61 @@ mod endpoint_tests {
         assert!(!pool.settle(&first));
         let Pool::Figure4(state) = pool else { panic!("expected benchmark FIFO") };
         assert_eq!((state.ready.len(), state.pulled, state.pending.len()), (0, 3, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn figure4_cancelled_pulls_restore_the_fifo_without_poisoning_ingress() -> Result<()> {
+        fn request(
+            limit: u64,
+        ) -> (QuorumStoreRequest, futures::channel::oneshot::Receiver<Result<QuorumStoreResponse>>) {
+            let (reply, rx) = futures::channel::oneshot::channel();
+            (QuorumStoreRequest::GetBatchRequest(
+                limit, u64::MAX, true, BTreeMap::new(), reply,
+            ), rx)
+        }
+        let fixture = PublicationFixture::with_count(4)?;
+        let workload = &fixture.workload;
+        workload.state.lock().unwrap().pool = Pool::Figure4(BenchmarkPool::default());
+        // A stale empty request must not stop the first admission.
+        let (empty, cancelled) = request(450);
+        drop(cancelled);
+        workload.handle_pool_request(empty)?;
+        let (warm, mut live) = request(450);
+        workload.handle_pool_request(warm)?;
+        let response = live.try_recv()?.unwrap()?;
+        assert!(matches!(response, QuorumStoreResponse::GetBatchResponse(v) if v.is_empty()));
+        {
+            let mut state = workload.state.lock().unwrap();
+            assert!(state.error.is_none());
+            state.epoch_us = 1;
+            for seq in 0..4 {
+                admit(&mut state, 4, seq, || Ok(()), || 10)?;
+                state.pool.insert(workload.transactions.get(seq as usize)?);
+            }
+        }
+        let (first, mut rx) = request(1);
+        workload.handle_pool_request(first)?;
+        let response = rx.try_recv()?.unwrap()?;
+        assert!(matches!(response, QuorumStoreResponse::GetBatchResponse(v) if v.len() == 1));
+        let (unsent, cancelled) = request(2);
+        drop(cancelled);
+        workload.handle_pool_request(unsent)?;
+        {
+            let state = workload.state.lock().unwrap();
+            assert!(state.error.is_none());
+            assert_eq!(state.retained, 4);
+            let Pool::Figure4(pool) = &state.pool else { unreachable!() };
+            assert_eq!((pool.pre_epoch_pulls, pool.cancelled_pulls), (2, 2));
+            assert_eq!((pool.returned_transactions, pool.requeued_transactions), (2, 2));
+            assert_eq!((pool.ready.len(), pool.pending.len(), pool.pulled), (3, 1, 1));
+        }
+        let (retry, mut rx) = request(450);
+        workload.handle_pool_request(retry)?;
+        let QuorumStoreResponse::GetBatchResponse(v) = rx.try_recv()?.unwrap()? else {
+            panic!("missing FIFO response")
+        };
+        assert_eq!(v.iter().map(|tx| tx.sequence_number()).collect::<Vec<_>>(), vec![1, 2, 3]);
         Ok(())
     }
 

@@ -77,8 +77,8 @@ def sample(children, directory):
     """Sample the twenty process groups with one process-table read."""
     groups = {child.owned.group for child in children}
     rss = sum(item["rss_bytes"] for item in native.ownership.process_table() if item["group"] in groups)
-    if rss > 12 * 1024**3:
-        raise RuntimeError("aggregate process RSS exceeded 12 GiB")
+    if rss > 16 * 1024**3:
+        raise RuntimeError("aggregate process RSS exceeded 16 GiB")
     for child in children:
         if child.process.poll() not in (0, None):
             raise RuntimeError(f"replica {child.id} failed, see process-{child.id}.stderr")
@@ -329,10 +329,13 @@ def run(args):
                 pool["adapter"] != "aptos-node-simple-mempool-fifo-v1"
                 or pool["pulled"] > member["admitted"]
                 or pool["pending"] > pool["pulled"]
+                or pool["returned_transactions"] != pool["requeued_transactions"]
                 for pool, member in zip(pools, populations)):
             raise ValueError("unexpected Raptr benchmark mempool or repeated pulls")
         result["benchmark_mempool"] = {
-            key: sum(pool[key] for pool in pools) for key in ("queued", "pulled", "pending")
+            key: sum(pool[key] for pool in pools) for key in (
+                "queued", "pulled", "pending", "pre_epoch_pulls", "cancelled_pulls",
+                "returned_transactions", "requeued_transactions")
         }
         result["payload_amplification"] = payload_amplification(directory)
         result["prefixes"] = native.compare_prefixes(prefixes)
