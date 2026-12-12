@@ -53,7 +53,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
     if protocol in ('autobahn','autobahn-blips'):
-        allowed.add('fast_path_timeout_ms')
+        allowed.update(('fast_path_timeout_ms','view_timeout_ms'))
         if local_ports: allowed.add('leader_pause')
     if local_ports and protocol=='mysticeti-c':
         allowed=allowed | {'data_omission','enable_synchronizer'}
@@ -156,7 +156,11 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if count==0:raise ValueError('batch target cannot hold a useful transaction')
         effective['batching']={'native_batch_bytes':count*(useful+40) if count else 500000,
             'useful_bytes_target':count*useful if count else None,'max_wait_ms':batch['max_wait_ms'] or 10}
-        effective['timing'].update(timeout_ms=delta,fast_path_ms=autobahn_fast_path_timeout(delta,options.get('fast_path_timeout_ms')),car_ms=delta,repair_retry_ms=delta)
+        view=options.get('view_timeout_ms')
+        effective['timing'].update(
+            timeout_ms=contract.integer(delta if view is None else view,1,2**64-1,'Autobahn view_timeout_ms'),
+            fast_path_ms=autobahn_fast_path_timeout(delta,options.get('fast_path_timeout_ms')),
+            car_ms=delta,repair_retry_ms=delta)
     elif protocol=='commit-moonshot':
         maximum=contract.integer(options.get('max_block_txs'),1,1_000_000,'Moonshot max_block_txs')
         f=(nodes-1)//3
@@ -255,6 +259,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         if p=='autobahn-blips': args+=['--disruption-artifact']
     if p in ('autobahn','autobahn-blips'):
         args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms']),
+               '--view-timeout-ms',str(e['timing']['timeout_ms']),
                '--fast-path-timeout-ms',str(e['timing']['fast_path_ms'])]
     else:
         args+=['--ingress-batch-ms','5']

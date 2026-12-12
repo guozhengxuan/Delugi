@@ -60,6 +60,7 @@ def native_settings(resolved):
         result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
                       round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
     elif p=='autobahn':result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
+                                    view_timeout_ms=e['timing']['timeout_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
     else:result['batch_ms']=e['batching']['ingress_wakeup_ms']
     if case=='silent-first-leader':result['case']=case

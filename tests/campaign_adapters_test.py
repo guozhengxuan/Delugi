@@ -76,6 +76,73 @@ class Adapters(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'fast_path_timeout_ms'):
                     adapters.resolve(config,profile,4,100,local_ports=True)
 
+    def test_autobahn_view_timer_is_independent_in_both_local_runners(self):
+        from baselines import autobahn
+        config=self.config
+        config['timing']['Delta_ms']=200
+        config['protocols']=['autobahn','autobahn-blips']
+        config['protocol_options']={p:{} for p in config['protocols']}
+        receipt={'source_build_receipt':'/archive/build.json'}
+        for profile in config['protocols']:
+            for case in ('healthy','silent-first-leader'):
+                for options,expected,grace in (({},200,50),({'view_timeout_ms':2000},2000,50),
+                        ({'view_timeout_ms':1,'fast_path_timeout_ms':17},1,17),
+                        ({'view_timeout_ms':2**64-1},2**64-1,50)):
+                    with self.subTest(profile=profile,case=case,options=options):
+                        config['protocol_options'][profile]=options
+                        resolved=adapters.resolve(config,profile,4,100,case,local_ports=True)
+                        self.assertEqual(resolved['effective']['timing'],{
+                            'Delta_ms':200,'timeout_ms':expected,'fast_path_ms':grace,
+                            'repair_retry_ms':200,'car_ms':200})
+                        command=adapters.local_command(resolved,receipt,'/tmp/out')
+                        args=autobahn.argument_parser().parse_args(command[2:])
+                        self.assertEqual((args.bound_ms,autobahn.view_timeout_ms(args),
+                                          args.fast_path_timeout_ms),(200,expected,grace))
+
+    def test_autobahn_view_timer_reaches_native_parameters(self):
+        import base64
+        import campaign_execute
+        import tempfile
+        native=campaign_execute.remote_native.native
+        def generate_key(argv,**kwargs):
+            path=Path(argv[-1])
+            index=int(path.stem.split('-')[-1])
+            path.write_text(json.dumps({'name':base64.b64encode(bytes([index])*32).decode()}))
+            return subprocess.CompletedProcess(argv,0,'','')
+        for profile in ('autobahn','autobahn-blips'):
+            for options,expected in (({},100),({'view_timeout_ms':1000},1000)):
+                with self.subTest(profile=profile,options=options),tempfile.TemporaryDirectory() as root:
+                    if profile=='autobahn':
+                        self.config['protocol_options'][profile]=options
+                        resolved=adapters.resolve(self.config,profile,10,100,'silent-first-leader')
+                        values=campaign_execute.native_settings(resolved)
+                        values.pop('network')
+                        self.assertEqual(values['view_timeout_ms'],expected)
+                    else:
+                        # BLIP is available for direct placement outside compact remote campaigns.
+                        values=dict(options,bound_ms=100)
+                    cfg=native.settings(values,10,profile)
+                    native.generate(profile,root,[f'10.0.0.{i+1}' for i in range(10)],
+                                    {'node':'/fixed/node'},cfg,'a'*32,run=generate_key)
+                    params=json.loads((Path(root)/'fixture/parameters.json').read_text())
+                    self.assertEqual((params['timeout_delay'],params['fast_path_timeout'],
+                                      params['car_timeout'],params['sync_retry_delay']),(expected,25,100,100))
+
+    def test_autobahn_view_timer_requires_positive_u64_milliseconds(self):
+        import campaign_execute
+        native=campaign_execute.remote_native.native
+        self.config['protocols']=['autobahn','autobahn-blips']
+        self.config['protocol_options']={p:{} for p in self.config['protocols']}
+        for profile in self.config['protocols']:
+            for value in (True,False,0,-1,2**64,1.5,'100'):
+                with self.subTest(profile=profile,value=value):
+                    options={'view_timeout_ms':value}
+                    self.config['protocol_options'][profile]=options
+                    with self.assertRaisesRegex(ValueError,'view_timeout_ms'):
+                        adapters.resolve(self.config,profile,4,100,local_ports=True)
+                    with self.assertRaisesRegex(ValueError,'view_timeout_ms'):
+                        native.settings(options,4,profile)
+
     def test_local_moonshot_uses_paper_committee_and_leader_zero(self):
         conf=copy.deepcopy(self.config)
         conf['protocols']=['commit-moonshot']
