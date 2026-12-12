@@ -57,7 +57,8 @@ def native_settings(resolved):
         'population_profile':adapters.NATIVE,'faulty':e['faulty_identities'],
         'network':{'delay_ms':e['network']['added_one_way_delay_ms'],'rate_mbps':e['network']['validator_egress_mbps']}}
     if p.startswith('simpleit'):
-        result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'])
+        result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
+                      round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
     elif p=='autobahn':result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
     else:result['batch_ms']=e['batching']['ingress_wakeup_ms']

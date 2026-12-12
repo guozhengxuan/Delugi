@@ -9,10 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import run_simpleit_local as runner
+import campaign_execute as campaign
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -27,6 +29,78 @@ class ConfigurationTests(unittest.TestCase):
             for invalid in (0, True, 1.5, 2**64):
                 with self.assertRaises(ValueError):
                     runner.parameters(variant, 4, 1, 65536, 100, round_timeout_multiplier=invalid)
+
+    def test_campaign_round_timer_reaches_local_cli_and_remote_settings(self):
+        config = json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        for variant, field in (('simpleit-mempool', 'timeout_delay'),
+                               ('simpleit-dispersed', 'max_header_delay')):
+            for case, multiplier in (('healthy', 1), ('silent-first-leader', 8), ('missing-data', 3)):
+                with self.subTest(variant=variant, case=case):
+                    config['protocol_options'][variant] = {} if multiplier == 1 else {'round_timeout_multiplier':multiplier}
+                    cell = campaign.adapters.resolve(config, variant, 4, 100, case)
+                    timing = cell['effective']['timing']
+                    native = cell['effective']['native_parameters']
+                    self.assertEqual(timing['paper_round_timeout_multiplier'], 8)
+                    self.assertEqual(timing['round_timeout_multiplier'], multiplier)
+                    self.assertEqual(timing['round_timeout_field'], field)
+                    self.assertEqual(timing['round_timeout_ms'], native[field])
+                    self.assertEqual(native[field], 100 * multiplier)
+                    self.assertEqual(native['sync_retry_delay'], 100)
+                    if variant == 'simpleit-mempool':
+                        self.assertEqual(native['max_header_delay'], 100)
+                    command = campaign.adapters.local_command(cell, {'source_build_receipt':'/fixture/receipt'}, '/fixture/out')
+                    with patch.object(sys, 'argv', command[1:]), patch.object(runner, 'execute', return_value={'status':'completed'}) as run, patch('builtins.print'):
+                        self.assertEqual(runner.main(), 0)
+                    self.assertEqual(run.call_args.kwargs['delta_ms'], 100)
+                    self.assertEqual(run.call_args.kwargs['round_timeout_multiplier'], multiplier)
+                    settings = campaign.native_settings(cell)
+                    self.assertEqual(settings['round_timeout_multiplier'], multiplier)
+                    self.assertEqual(settings['bound_ms'], 100)
+
+    def test_remote_fixture_matches_native_parameters(self):
+        # Stub key generation only. Exercise the actual remote fixture writer.
+        def keygen(argv, **kwargs):
+            if argv[1] == 'generate_keys':
+                path = Path(argv[argv.index('--filename')+1])
+                member = int(path.stem.split('-')[1])
+                path.write_text(json.dumps({'name':base64.b64encode(bytes([member])*32).decode()}))
+            else:
+                self.assertEqual(argv[1], 'generate_bls_keys')
+                for member in range(4):
+                    (Path(kwargs['cwd'])/f'bls-{member}.json').write_text(json.dumps({'nameg2':str(member)}))
+
+        config = json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        config['timing']['Delta_ms'] = 1000
+        native = campaign.remote_native.native
+        for variant in ('simpleit-mempool', 'simpleit-dispersed'):
+            config['protocol_options'][variant] = {'round_timeout_multiplier':8}
+            cell = campaign.adapters.resolve(config, variant, 4, 100, 'silent-first-leader')
+            values = campaign.native_settings(cell)
+            values.pop('network')
+            cfg = native.settings(values, 4, variant)
+            with tempfile.TemporaryDirectory() as root, patch.object(runner.subprocess, 'run', side_effect=keygen), \
+                    patch.object(runner.simpleit_auth, 'certificates', return_value={'ca_sha256':'fixture','configs':{}}):
+                native.generate(variant, root, ['127.0.0.1']*4, {'node':'fixture'}, cfg, '1'*32)
+                fixture = Path(root)/'fixture'
+                self.assertEqual(json.loads((fixture/'parameters.json').read_text()), cell['effective']['native_parameters'])
+                mapping = json.loads((fixture/'remote-run.json').read_text())['timer_mapping']
+                self.assertEqual(mapping['round_timeout_multiplier'], 8)
+                self.assertEqual(mapping['native_round_timeout_ms'], 8000)
+                self.assertEqual(mapping['round_timeout_field'], cell['effective']['timing']['round_timeout_field'])
+
+    def test_round_multiplier_validation_precedes_launch(self):
+        config = json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        placement = campaign.remote_native.native.settings
+        for variant in ('simpleit-mempool', 'simpleit-dispersed'):
+            self.assertEqual(placement({'warmup':0}, 4, variant)['round_timeout_multiplier'], 1)
+            for invalid in (None, 0, -1, True, 1.5, '8', (2**64-1)//100+1):
+                config['protocol_options'][variant] = {'round_timeout_multiplier':invalid}
+                with self.assertRaisesRegex(ValueError, 'round timeout multiplier'):
+                    campaign.adapters.resolve(config, variant, 4, 100)
+                with self.assertRaisesRegex(ValueError, 'round timeout multiplier'):
+                    placement({'warmup':0, 'round_timeout_multiplier':invalid}, 4, variant)
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            placement({'round_timeout_multiplier':8}, 4, 'autobahn')
 
     def test_exact_committee_and_payload_budget_mapping(self):
         for variant in ('simpleit-mempool','simpleit-dispersed'):

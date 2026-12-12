@@ -9,13 +9,14 @@ import time
 
 
 def generate(protocol,root,ips,binaries,cfg,run_id):
-    from run_simpleit_local import prepare
+    from run_simpleit_local import DEFAULT_ROUND_TIMEOUT_MULTIPLIER, prepare
     from run_raptr_shared_local import atomic_json
     root=Path(root);fixture=root/'fixture';fixture.mkdir(mode=0o700)
     addresses=[f'{ip}:{9000+6*i+j}' for i,ip in enumerate(ips) for j in range(6)]
     run=prepare(Path(binaries['node']),protocol,fixture,nodes=len(ips),rate=cfg['rate'],
         duration_ms=round(cfg['duration']*1000),drain_ms=round(cfg['drain']*1000),
         useful_bytes=cfg['useful_bytes'],batch_bytes=cfg['batch_bytes'],delta_ms=cfg['bound_ms'],
+        round_timeout_multiplier=cfg.get('round_timeout_multiplier',DEFAULT_ROUND_TIMEOUT_MULTIPLIER),
         case=cfg['case'],addresses=addresses,run_id=run_id+run_id)
     atomic_json(fixture/'remote-run.json',run)
     selected=[]

@@ -33,6 +33,9 @@ def settings(value, nodes, protocol="autobahn"):
               "population_profile":None,"case":"healthy"}
     if protocol in ("autobahn", "autobahn-blips"):
         result["fast_path_timeout_ms"] = None
+    if protocol.startswith('simpleit'):
+        import run_simpleit_local as simpleit
+        result['round_timeout_multiplier'] = simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER
     if set(value) - set(result): raise ValueError("unsupported native placement setting")
     result.update(value)
     compact=result['population_profile']=='compact-n10-n50-v1'
@@ -57,6 +60,7 @@ def settings(value, nodes, protocol="autobahn"):
         raise ValueError("bounded finite native run required")
     faulty = result["faulty"]
     if protocol.startswith('simpleit'):
+        simpleit.round_timeout_ms(result['bound_ms'],result['round_timeout_multiplier'])
         if (result['case'] not in ('healthy','missing-data','silent-first-leader') or result['warmup']!=0
                 or result['crypto_meter']!='off' or result['pause_replica'] is not None or result['omit_replica'] is not None):
             raise ValueError('Simple-IT uses explicit native case hooks and no offered warmup')

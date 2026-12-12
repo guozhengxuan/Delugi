@@ -50,6 +50,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
         allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
+    if protocol.startswith('simpleit'):
+        allowed.add('round_timeout_multiplier')
     if protocol in ('autobahn','autobahn-blips'):
         allowed.add('fast_path_timeout_ms')
         if local_ports: allowed.add('leader_pause')
@@ -135,13 +137,17 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['node_options']=raptr_options({k:options[k] for k in ('limits','consensus','quorum_store','latency_trace') if k in options})
     elif protocol.startswith('simpleit'):
         effective['storage']='native RocksDB; fresh database'
-        from run_simpleit_local import parameters
+        import run_simpleit_local as simpleit
         target=batch['useful_bytes_target'] or 65536
-        native=parameters(protocol,nodes,useful,target,delta)
+        multiplier=options.get('round_timeout_multiplier',simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER)
+        field=simpleit.ROUND_TIMEOUT_FIELDS[protocol]
+        native=simpleit.parameters(protocol,nodes,useful,target,delta,round_timeout_multiplier=multiplier)
         effective['batching']={'useful_bytes_target':target//useful*useful,'native_header_bytes':native['header_size'],
-            'max_wait_ms':None,'policy':'native proposal production; header timer is a round timeout'}
+            'max_wait_ms':None,'policy':'native proposal production'}
         effective['native_parameters']=native
-        effective['timing'].update(round_timeout_ms=delta,repair_retry_ms=delta)
+        effective['timing'].update(round_timeout_multiplier=multiplier,round_timeout_field=field,
+            round_timeout_ms=native[field],paper_round_timeout_multiplier=simpleit.OPT_RBC_ROUND_TIMEOUT_MULTIPLIER,
+            repair_retry_ms=delta)
         if protocol=='simpleit-mempool':effective['timing'].update(fast_path_ms=max(1,delta//2),car_ms=2*delta)
     elif protocol in ('autobahn','autobahn-blips'):
         effective['storage']='native primary and worker RocksDB; fresh databases'
@@ -235,7 +241,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         key=next(iter(artifacts))
         return base+['--variant',p,'--'+key.replace('_','-'),artifacts[key],'--output',out,'--case',case,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
-            '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d)]
+            '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d),
+            '--round-timeout-multiplier',str(e['timing']['round_timeout_multiplier'])]
     integrated = p in ('autobahn','autobahn-blips','mysticeti-c') and set(artifacts)=={'source_build_receipt'}
     if artifacts and not integrated:
         raise ValueError('native runner verifies its pinned cache build provenance; no artifact overrides')
