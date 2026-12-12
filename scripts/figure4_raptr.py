@@ -324,6 +324,16 @@ def run(args):
                                                      end, config["finite_workload"]["counts"][i])
                 populations.append(stats)
         result["origins"] = populations
+        pools = [item["counts"]["benchmark_mempool"] for item in result["authentication"]["replicas"]]
+        if len(pools) != len(MEMBERS) or any(
+                pool["adapter"] != "aptos-node-simple-mempool-fifo-v1"
+                or pool["pulled"] > member["admitted"]
+                or pool["pending"] > pool["pulled"]
+                for pool, member in zip(pools, populations)):
+            raise ValueError("unexpected Raptr benchmark mempool or repeated pulls")
+        result["benchmark_mempool"] = {
+            key: sum(pool[key] for pool in pools) for key in ("queued", "pulled", "pending")
+        }
         result["payload_amplification"] = payload_amplification(directory)
         result["prefixes"] = native.compare_prefixes(prefixes)
         result["prefixes"]["scope"] = "block, section, batch and ordered request identifiers"
