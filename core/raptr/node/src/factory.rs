@@ -129,6 +129,11 @@ fn file_record(path: &Path, name: &str) -> Result<Value> {
     Ok(json!({"name":name,"sha256":config::hex(hash.finalize().as_slice()),"bytes":bytes,"rows":1}))
 }
 async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
+    shared_network::omission::init(
+        id as usize,
+        config.addresses.iter().all(|address| address.ip().is_loopback()),
+    )
+    .map_err(anyhow::Error::msg)?;
     let configuration_sha256 = config::digest(raw);
     let keys = Keys::load(&config.key_directory, id)?;
     ensure!(
@@ -339,6 +344,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         false,
     )?;
     let arm = wait_arm(&config, &configuration_sha256).await?;
+    shared_network::omission::arm(arm.epoch_us);
     until(arm.epoch_us).await?;
     let sample_transport = |target_us: u64| -> Result<Value> {
         let started_us = clock()?;
@@ -442,6 +448,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     }
     let executor_at_cleanup = executor.snapshot();
     service.shutdown();
+    shared_network::omission::flush().map_err(anyhow::Error::msg)?;
     if let Some(windows) = traffic_windows.as_mut() {
         windows["after_shutdown"] = sample_transport(deadline_us)?;
     }

@@ -55,7 +55,7 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// Create a non-genesis slot for n = 3f + 1, or the selected n=50 case.
+    /// Create a non-genesis slot for n = 3f + 1, or a selected n=20 or n=50 profile.
     /// All thresholds use f=floor((n-1)/3), n-f and f+1; at fifty they are
     /// 16, 34 and 17 respectively, never the unsafe high quorum 2f+1=33.
     ///
@@ -63,7 +63,10 @@ impl Slot {
     /// a round whose phase-admission indices cannot be represented.
     pub fn new(round: u64, n: usize, own: u32) -> Self {
         assert!(round >= 1 && round <= u64::MAX - 2, "invalid slot round");
-        assert!(n >= 4 && ((n - 1) % 3 == 0 || n == 50), "requires n = 3f + 1 or n=50, f >= 1");
+        assert!(
+            n >= 4 && ((n - 1) % 3 == 0 || matches!(n, 20 | 50)),
+            "requires n = 3f + 1 or n=20/50, f >= 1"
+        );
         assert!(n <= u32::MAX as usize, "membership exceeds signer ID range");
         assert!((own as usize) < n, "own signer is not a member");
         let f = (n - 1) / 3;
@@ -201,6 +204,32 @@ mod tests {
 
     fn slot() -> Slot {
         Slot::new(1, 4, 0)
+    }
+
+    #[test]
+    fn twenty_needs_fourteen_votes_or_cers_and_seven_to_amplify() {
+        let mut s = Slot::new(1, 20, 19);
+        for id in 0..13 {
+            s.observe_vote(id, A);
+        }
+        assert!(s.drive(3).is_empty());
+        s.observe_vote(13, A);
+        assert_eq!(s.drive(3), vec![Action::Cer(A)]);
+
+        let mut s = Slot::new(1, 20, 19);
+        for id in 0..6 {
+            s.observe_cer(id, A);
+        }
+        assert!(s.drive(3).is_empty());
+        s.observe_cer(6, A);
+        assert_eq!(s.drive(3), vec![Action::Cer(A)]);
+        for id in 7..12 {
+            s.observe_cer(id, A);
+        }
+        // Twelve peers and our own CER still fall one short.
+        assert!(s.drive(3).is_empty());
+        s.observe_cer(12, A);
+        assert_eq!(s.drive(3), vec![Action::DirectCommit(A)]);
     }
 
     #[test]

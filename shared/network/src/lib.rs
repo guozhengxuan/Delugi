@@ -1,6 +1,7 @@
 //! Bounded TCP mechanism extracted from the audited Delugi transport.
 //! Authentication, wire encoding, channel identity and accounting interpretation
 //! are supplied by the core. Scheduling, FIFO, replay and byte leases are shared.
+pub mod omission;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};

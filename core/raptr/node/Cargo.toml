@@ -12,6 +12,10 @@ autobins = false
 name = "raptr-shared-node"
 path = "../../../node/src/shared_main.rs"
 
+[[bin]]
+name = "raptr-local-figure4-verify"
+path = "src/figure4_verify.rs"
+
 [dependencies]
 delugi-core = { path = "../../delugi", features = ["rocksdb-records"] }
 raptr = { path = "../native" }

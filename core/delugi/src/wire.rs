@@ -33,6 +33,9 @@ pub enum ResourceProfile {
     Complete32MibN31V1,
     #[serde(rename = "complete-64mib-n50-v1")]
     Complete64MibN50V1,
+    /// Opt-in local comparison, n=20, f=6, quorum=14.
+    #[serde(rename = "local-figure4-n20-v1")]
+    LocalFigure4N20V1,
 }
 
 impl ResourceProfile {
@@ -41,13 +44,14 @@ impl ResourceProfile {
             Self::Legacy1MibV1 => "legacy-1mib-v1",
             Self::Complete32MibN31V1 => "complete-32mib-n31-v1",
             Self::Complete64MibN50V1 => "complete-64mib-n50-v1",
+            Self::LocalFigure4N20V1 => "local-figure4-n20-v1",
         }
     }
 
     pub fn max_wire_bytes(self) -> usize {
         match self {
             Self::Legacy1MibV1 => MAX_WIRE_BYTES,
-            Self::Complete32MibN31V1 => 32 * 1024 * 1024,
+            Self::Complete32MibN31V1 | Self::LocalFigure4N20V1 => 32 * 1024 * 1024,
             Self::Complete64MibN50V1 => 64 * 1024 * 1024,
         }
     }
@@ -59,6 +63,7 @@ impl ResourceProfile {
             Self::Legacy1MibV1 => 1024,
             Self::Complete32MibN31V1 => 31,
             Self::Complete64MibN50V1 => 50,
+            Self::LocalFigure4N20V1 => 20,
         }
     }
 }
@@ -631,8 +636,13 @@ impl Committee {
     ) -> Result<Self, String> {
         let n = keys.len();
         let selected_fifty = n == 50 && resource_profile == ResourceProfile::Complete64MibN50V1;
-        if n < 4 || ((n - 1) % 3 != 0 && !selected_fifty) || n > Id::MAX as usize {
-            return Err("committee requires n = 3f + 1 >= 4, or the explicit n=50 profile".into());
+        let local_twenty = resource_profile == ResourceProfile::LocalFigure4N20V1;
+        if n < 4
+            || (local_twenty && n != 20)
+            || ((n - 1) % 3 != 0 && !selected_fifty && !local_twenty)
+            || n > Id::MAX as usize
+        {
+            return Err("committee requires n = 3f + 1 >= 4, or the explicit n=20 or n=50 profile".into());
         }
         if n > resource_profile.max_committee_members() {
             return Err("committee exceeds the selected resource profile".into());
@@ -883,6 +893,19 @@ mod tests {
 
     fn committee() -> Committee {
         Committee::new([7; 32], (0..4).map(|i| fixture_key(i).public).collect()).unwrap()
+    }
+
+    #[test]
+    fn twenty_requires_the_dedicated_local_profile() {
+        let keys = |n| (0..n).map(|i| fixture_key(i).public).collect();
+        let local = ResourceProfile::LocalFigure4N20V1;
+        assert!(Committee::new([7; 32], keys(20)).is_err());
+        for n in [4, 19, 21, 22] {
+            assert!(Committee::with_profile([7; 32], keys(n), local).is_err());
+        }
+        let c = Committee::with_profile([7; 32], keys(20), local).unwrap();
+        assert_eq!(c.resource_profile(), local);
+        assert!(c.input_budget() > 0);
     }
 
     #[test]

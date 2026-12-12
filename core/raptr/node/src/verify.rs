@@ -319,7 +319,67 @@ fn event(events: &mut BTreeMap<u64, u64>, id: Option<u64>, time: Option<u64>) ->
         _ => Err(anyhow!("stage event/time presence mismatch")),
     }
 }
-fn verify_inner(raw: &[u8], path: &Path) -> Result<Verified> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Full,
+    LocalFigure4Digests,
+}
+
+/// Bounded streaming authentication of the original journal bytes. This does
+/// not validate transaction semantics, recompute timings or compare prefixes.
+fn journal_digest(path: &Path, record: &FileRecord) -> Result<()> {
+    ensure!(record.bytes <= JOURNAL_LIMIT, "oversized journal");
+    let mut reader = open(path, record.bytes)?.take(record.bytes + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut bytes = 0;
+    let mut rows = 0;
+    let mut ends_with_newline = true;
+    loop {
+        let len = reader.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        let chunk = &buffer[..len];
+        bytes += len as u64;
+        rows += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        ends_with_newline = chunk.ends_with(b"\n");
+        hash.update(chunk);
+    }
+    ensure!(ends_with_newline, "truncated journal");
+    check_record(record, &config::hex(hash.finalize().as_slice()), bytes, rows)
+}
+
+#[cfg(test)]
+#[test]
+fn figure4_journal_checks_bytes_rows_and_digest() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("raptr-digest-{}", rand::random::<u64>()));
+    fs::create_dir(&dir)?;
+    let path = dir.join("requests.jsonl");
+    let mut bytes = b"{}\n".repeat(25_000);
+    let mut record = FileRecord {
+        name: "requests.jsonl".into(),
+        bytes: bytes.len() as u64,
+        rows: 25_000,
+        sha256: config::digest(&bytes),
+    };
+    fs::write(&path, &bytes)?;
+    journal_digest(&path, &record)?;
+    bytes[0] = b'[';
+    fs::write(&path, &bytes)?;
+    assert!(journal_digest(&path, &record).is_err());
+    record.sha256 = config::digest(&bytes);
+    record.rows += 1;
+    assert!(journal_digest(&path, &record).is_err());
+    record.rows -= 1;
+    record.bytes += 1;
+    assert!(journal_digest(&path, &record).is_err());
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     let (envelope, receipt_hash, _) = json_file(path, RECEIPT_LIMIT)?;
     let signer = u32::try_from(uint(&envelope, "signer")?)?;
     let config = Config::parse(raw, signer)?;
@@ -495,6 +555,24 @@ fn verify_inner(raw: &[u8], path: &Path) -> Result<Verified> {
         "workload manifest binding mismatch"
     );
     let planned = config.finite_workload.counts[signer as usize];
+    if scope == Scope::LocalFigure4Digests {
+        ensure!(
+            config.deployment_profile.as_deref() == Some(config::FIGURE4_PROFILE)
+                && manifest["planned_file"] == serde_json::to_value(&records["planned.jsonl"])?
+                && records["planned.jsonl"].rows == planned
+                && records["requests.jsonl"].rows == planned,
+            "expected a complete Figure 4 workload manifest"
+        );
+        for name in ["planned.jsonl", "requests.jsonl", "output.jsonl"] {
+            journal_digest(&relative(root, name)?, &records[name])?;
+        }
+        return Ok(Verified {
+            signer,
+            sections: Vec::new(),
+            summary: json!({"signer":signer, "receipt_sha256":receipt_hash,
+                            "epoch_us":epoch, "counts":body["counts"]}),
+        });
+    }
     let mut identities = Vec::with_capacity(planned as usize);
     let mut verify_planned = |request: Value| -> Result<()> {
         let sequence = identities.len();
@@ -885,9 +963,15 @@ fn verify_inner(raw: &[u8], path: &Path) -> Result<Verified> {
 }
 
 pub fn verify_receipt(config_bytes: &[u8], path: &Path) -> Result<String> {
-    Ok(verify_inner(config_bytes, path)?.summary.to_string())
+    Ok(verify_inner(config_bytes, path, Scope::Full)?.summary.to_string())
 }
 pub fn verify_archive(config_bytes: &[u8], path: &Path) -> Result<String> {
+    verify_archive_scope(config_bytes, path, Scope::Full)
+}
+pub fn verify_local_figure4_archive(config_bytes: &[u8], path: &Path) -> Result<String> {
+    verify_archive_scope(config_bytes, path, Scope::LocalFigure4Digests)
+}
+fn verify_archive_scope(config_bytes: &[u8], path: &Path, scope: Scope) -> Result<String> {
     let config = Config::parse(config_bytes, 0)?;
     let (index, index_hash, _) = json_file(path, RECEIPT_LIMIT)?;
     ensure!(
@@ -897,6 +981,13 @@ pub fn verify_archive(config_bytes: &[u8], path: &Path) -> Result<String> {
         "archive index binding mismatch"
     );
     let names = array(&index, "receipts")?;
+    if scope == Scope::LocalFigure4Digests {
+        ensure!(
+            config.deployment_profile.as_deref() == Some(config::FIGURE4_PROFILE)
+                && names.len() == config.addresses.len(),
+            "Figure 4 requires all 20 loopback receipts"
+        );
+    }
     ensure!(
         !names.is_empty() && names.len() <= config.addresses.len(),
         "invalid archive receipt count"
@@ -911,6 +1002,7 @@ pub fn verify_archive(config_bytes: &[u8], path: &Path) -> Result<String> {
                 path.parent().context("index parent")?,
                 name.as_str().context("receipt path must be string")?,
             )?,
+            scope,
         )?;
         ensure!(signers.insert(item.signer), "duplicate archive signer");
         ensure!(
@@ -921,6 +1013,18 @@ pub fn verify_archive(config_bytes: &[u8], path: &Path) -> Result<String> {
             longest = item.sections;
         }
         reports.push(item.summary);
+    }
+    if scope == Scope::LocalFigure4Digests {
+        ensure!(
+            reports.iter().all(|r| r["epoch_us"] == reports[0]["epoch_us"]),
+            "Figure 4 replicas used different measurement epochs"
+        );
+        return Ok(json!({
+            "schema":1, "verified":true, "verified_signers":signers, "index_sha256":index_hash,
+            "replicas":reports, "verification_scope":"signed-receipts-and-file-digests-only",
+            "native_qc_reverification":false, "transaction_replay":false,
+            "native_output_prefix_check":false
+        }).to_string());
     }
     Ok(json!({"schema":1,"verified":true,"verified_signers":signers,"index_sha256":index_hash,"replicas":reports,"native_output_overlapping_prefixes_agree":true,"native_qc_reverification":false}).to_string())
 }

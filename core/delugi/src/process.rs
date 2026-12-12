@@ -290,6 +290,14 @@ impl Config {
         })
     }
 
+    fn loopback_only(&self) -> bool {
+        self.addresses
+            .iter()
+            .chain(&self.control_addresses)
+            .chain(self.bind_addresses.iter().flatten())
+            .all(|a| a.ip().is_loopback())
+    }
+
     pub fn validate(&self, id: Id) -> Result<Committee, String> {
         if let Some(settings) = &self.causal_trace {
             settings.validate()?;
@@ -324,7 +332,12 @@ impl Config {
             }
         }
         let n = self.public_keys.len();
-        if schedule.is_recovery() && (n < 4 || (n - 1) % 3 != 0) {
+        let local20 = self.resource_profile == wire::ResourceProfile::LocalFigure4N20V1;
+        if local20 && (n != 20 || !self.loopback_only() || self.sustained.is_none()
+            || self.fault.is_some() || self.silent.is_some()) {
+            return Err("the Figure 4 profile requires 20 local sustained replicas without other faults".into());
+        }
+        if schedule.is_recovery() && !local20 && (n < 4 || (n - 1) % 3 != 0) {
             return Err("recovery requires n = 3f + 1 with f >= 1".into());
         }
         if let Some(load) = &self.sustained {
@@ -363,7 +376,7 @@ impl Config {
         }
         if n < 4
             || (n > 31 && n != 50)
-            || ((n - 1) % 3 != 0 && n != 50)
+            || ((n - 1) % 3 != 0 && n != 50 && !local20)
             || id as usize >= n
             || self.addresses.len() != n
             || self
@@ -447,9 +460,9 @@ impl Config {
 }
 
 pub fn keygen(directory: &Path, n: usize) -> Result<Value, String> {
-    if n != 50 && (n < 4 || n > 31 || (n - 1) % 3 != 0) {
+    if n != 20 && n != 50 && (n < 4 || n > 31 || (n - 1) % 3 != 0) {
         return Err(
-            "key generation supports n = 3f + 1 in 4..=31 or n=50; select a compatible resource profile"
+            "key generation supports n = 3f + 1 in 4..=31 or n=20/50; select a compatible resource profile"
                 .into(),
         );
     }
@@ -953,7 +966,9 @@ impl Runtime {
                     .fault
                     .as_ref()
                     .is_some_and(|fault| fault.omits(self.id, peer, kind, (now - start) / 1000))
-        });
+        }) || shared_network::omission::omit(
+            self.origin.elapsed().as_micros() as u64, peer as usize, kind, bytes,
+        );
         if omit {
             self.fault_dropped
                 .entry(kind.into())
@@ -1276,8 +1291,24 @@ impl Runtime {
         pi: usize,
         payload: usize,
     ) -> Result<(), String> {
+        self.send_inner(to, layer, bytes, kind, index, x, pi, payload, false)
+    }
+    // Filtering a bundle can leave a singleton. Never sample that member twice.
+    #[allow(clippy::too_many_arguments)]
+    fn send_inner(
+        &mut self,
+        to: Option<Id>,
+        layer: Layer,
+        bytes: Vec<u8>,
+        kind: &str,
+        index: u64,
+        x: usize,
+        pi: usize,
+        payload: usize,
+        already_filtered: bool,
+    ) -> Result<(), String> {
         for peer in recipients(to, self.id, self.config.addresses.len()) {
-            if self.omit_message(peer, kind, bytes.len(), x, pi, payload) {
+            if !already_filtered && self.omit_message(peer, kind, bytes.len(), x, pi, payload) {
                 continue;
             }
             let round = if matches!(kind, "HISTORY3" | "CLOSED") {
@@ -1359,7 +1390,7 @@ impl Runtime {
         }
         if messages.len() == 1 {
             let message = messages.into_iter().next().unwrap();
-            return self.send(
+            return self.send_inner(
                 Some(peer),
                 Layer::Ordering,
                 message.bytes,
@@ -1368,6 +1399,7 @@ impl Runtime {
                 message.x,
                 message.pi,
                 0,
+                true,
             );
         }
         let payload = encode_ordering_bundle_with_limit(
@@ -1644,6 +1676,7 @@ impl Runtime {
                 self.load.start_us =
                     Some(self.origin.elapsed().as_micros() as u64 + requested - wall);
                 let config = self.config.sustained.as_ref().unwrap();
+                shared_network::omission::arm(self.load.start_us.unwrap() + config.warmup_ms * 1000);
                 self.load.next_batch_us = config.batch_ms * 1000;
                 if config.is_origin(self.id) {
                     let manifest = config.manifest(
@@ -1971,6 +2004,11 @@ impl Runtime {
 pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     crate::meter::configure(config.measure_costs);
     let committee = config.validate(id)?;
+    shared_network::omission::init(
+        id as usize,
+        config.loopback_only() && config.sustained.is_some()
+            && config.silent.is_none() && config.fault.is_none(),
+    )?;
     let schedule = config.ordering_schedule()?;
     match schedule {
         OrderingSchedule::Canonical => config.ordering_mode = Some(OrderingMode::Canonical),
@@ -2292,6 +2330,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
         let _ = rt.log(json!({"event":"fatal","error":error,"snapshot":rt.snapshot()}));
     }
     rt.transport.shutdown();
+    shared_network::omission::flush()?;
     if let Some((trace, path)) = causal_output {
         if let Err(error) = trace.write(&path, &outcome) {
             return Err(match outcome {

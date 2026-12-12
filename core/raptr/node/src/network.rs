@@ -169,6 +169,21 @@ impl NativeSender {
             bytes.len() <= self.maximum_bytes,
             "native encoded payload exceeds configured envelope"
         );
+        // One trial per remote logical message, before transport sequence
+        // allocation. A missing QS RPC must time out in the native protocol.
+        if target != self.own_id
+            && shared_network::omission::omit(
+                shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?,
+                target,
+                match channel {
+                    Channel::Consensus => "consensus",
+                    Channel::QuorumStore => "quorum_store",
+                },
+                bytes.len(),
+            )
+        {
+            return Ok(());
+        }
         self.shared
             .send(u32::try_from(target)?, channel, bytes, accounting)
             .await

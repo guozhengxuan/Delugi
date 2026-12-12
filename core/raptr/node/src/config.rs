@@ -20,6 +20,7 @@ use std::{
 };
 
 pub const PROFILE: &str = "raptr-shared-consensus-only-v1";
+pub const FIGURE4_PROFILE: &str = "loopback-figure4-n20-v1";
 
 /// Optional bounded observer; it never changes native protocol decisions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,7 +127,7 @@ pub struct Config {
     pub run_id: String,
     pub key_directory: PathBuf,
     pub addresses: Vec<SocketAddr>,
-    /// Explicit opt-in for the four-host private-network deployment pilot.
+    /// Explicit opt-in for private deployments or the 20-node loopback experiment.
     /// Omitted configurations retain the accepted localhost-only contract.
     #[serde(default)]
     pub deployment_profile: Option<String>,
@@ -160,6 +161,15 @@ impl Config {
         let config: Self = serde_json::from_slice(bytes)?;
         let n = config.addresses.len();
         let l = &config.limits;
+        let figure4 = config.deployment_profile.as_deref() == Some(FIGURE4_PROFILE);
+        if figure4 {
+            ensure!(
+                config.schema == 2
+                    && config.payload_fault.is_none()
+                    && config.rotating_omission.is_none(),
+                "Figure 4 requires sustained load without other fault injectors"
+            );
+        }
         if let Some(schedule) = &config.rotating_omission {
             let distinct: BTreeSet<_> = schedule.creators.iter().copied().collect();
             ensure!(
@@ -182,7 +192,7 @@ impl Config {
                 || (config.schema == 2 && config.sustained_workload.is_some()))
                 && config.epoch == 1
                 && n >= 4
-                && ((n <= 31 && (n - 1) % 3 == 0) || n == 50)
+                && ((n <= 31 && (n - 1) % 3 == 0) || n == 50 || (figure4 && n == 20))
                 && (id as usize) < n,
             "invalid finite replica membership/epoch/schema"
         );
@@ -227,8 +237,8 @@ impl Config {
             config.delta_ms > 0
                 && config.delta_ms <= 60_000
                 && config.measurement_duration_ms > 0
-                && config.measurement_duration_ms <= 60_000
-                && config.drain_ms <= 60_000
+                && config.measurement_duration_ms <= (if figure4 { 100_000 } else { 60_000 })
+                && config.drain_ms <= (if figure4 { 21_000 } else { 60_000 })
                 && config.materialization_delay_ms <= 60_000,
             "invalid finite timing bounds"
         );
@@ -372,6 +382,10 @@ fn validate_addresses(addresses: &[SocketAddr], profile: Option<&str>) -> Result
         None => addresses
             .iter()
             .all(|a| a.ip().is_loopback() && a.port() > 0),
+        Some(FIGURE4_PROFILE) => {
+            addresses.len() == 20
+                && addresses.iter().all(|a| a.ip().is_loopback() && a.port() > 0)
+        }
         Some("private-ipv4-n4-v1") => {
             addresses.len() == 4
                 && addresses
@@ -410,6 +424,52 @@ fn validate_addresses(addresses: &[SocketAddr], profile: Option<&str>) -> Result
 #[cfg(test)]
 mod deployment_tests {
     use super::*;
+    #[test]
+    fn figure4_is_local_and_preserves_native_thresholds() {
+        let mut peers: Vec<SocketAddr> = (0..20)
+            .map(|i| format!("127.0.0.1:{}", 8000 + i).parse().unwrap())
+            .collect();
+        assert!(validate_addresses(&peers, Some(FIGURE4_PROFILE)).is_ok());
+        assert!(validate_addresses(&peers[1..], Some(FIGURE4_PROFILE)).is_err());
+        peers[0] = "10.1.0.1:8000".parse().unwrap();
+        assert!(validate_addresses(&peers, Some(FIGURE4_PROFILE)).is_err());
+        let config = raptr::rehost::native_config(
+            20,
+            std::time::Duration::from_millis(100),
+            shared_runtime_async::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            (config.f, config.quorum(), config.poa_quorum, config.storage_requirement),
+            (6, 14, 14, 7)
+        );
+    }
+    #[test]
+    fn figure4_accepts_exact_run_bounds_only_with_explicit_profile() {
+        use serde_json::json;
+        let valid = json!({
+            "schema": 2, "epoch": 1, "run_id": "00".repeat(32),
+            "addresses": (8000..8020).map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>(),
+            "deployment_profile": FIGURE4_PROFILE,
+            "key_directory": "keys", "output_directory": "out", "arm_path": "arm.json",
+            "measurement_duration_ms": 100_000, "drain_ms": 21_000, "delta_ms": 200,
+            "finite_workload": {"counts": vec![18_000; 20], "useful_bytes": 30,
+                                "interval_us": 0, "start_delay_ms": 0},
+            "sustained_workload": {"total_honest_input_tps": 3600,
+                                   "honest_origins": (0..20).collect::<Vec<_>>(),
+                                   "spool_limit_bytes": 200_000_000}
+        });
+        Config::parse(&serde_json::to_vec(&valid).unwrap(), 19).unwrap();
+        for (name, bad) in [
+            ("deployment_profile", json!(null)),
+            ("measurement_duration_ms", json!(100_001)),
+            ("drain_ms", json!(21_001)),
+        ] {
+            let mut changed = valid.clone();
+            changed[name] = bad;
+            assert!(Config::parse(&serde_json::to_vec(&changed).unwrap(), 0).is_err());
+        }
+    }
     #[test]
     fn private_placement_is_explicit_and_has_distinct_hosts() {
         let peers: Vec<SocketAddr> = (1..=4)
@@ -585,8 +645,8 @@ impl Keys {
 }
 pub fn generate_keys(directory: &Path, n: usize) -> Result<String> {
     ensure!(
-        (n >= 4 && n <= 31 && (n - 1) % 3 == 0) || n == 50,
-        "keys require n=3f+1 in4..31 or exactly n=50"
+        (n >= 4 && n <= 31 && (n - 1) % 3 == 0) || matches!(n, 20 | 50),
+        "keys require n=3f+1 in4..31 or exactly n=20 or n=50"
     );
     fs::create_dir_all(directory)?;
     ensure!(

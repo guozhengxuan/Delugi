@@ -2400,7 +2400,9 @@ impl Replica {
             return Err("ordering profile or delay differs from signed committee context".into());
         }
         if schedule.is_recovery() {
-            if (self.committee.keys.len() - 1) % 3 != 0 {
+            if (self.committee.keys.len() - 1) % 3 != 0
+                && self.committee.resource_profile() != crate::wire::ResourceProfile::LocalFigure4N20V1
+            {
                 return Err("recovery requires n = 3f + 1".into());
             }
             self.recovery = Some(recovery::Recovery::new(schedule));
