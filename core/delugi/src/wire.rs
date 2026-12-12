@@ -9,8 +9,8 @@
 
 use crate::history::{self, Entries, History, Report};
 use bincode::Options;
-use shared_crypto::{Keypair, PublicKey, SecretKey, Signature};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use shared_crypto::{Keypair, PublicKey, SecretKey, Signature};
 use std::collections::{HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,6 +82,8 @@ pub enum Kind {
     Cer,
     Prog,
     Closed,
+    /// Prefix closure plus an irreversible promise never to vote in this round.
+    ClosedNoVote,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -215,7 +217,12 @@ pub fn hash<T: Serialize>(value: &T) -> Digest {
 
 fn hash_encoded(encoded: &[u8]) -> Digest {
     shared_crypto::sha256(
-        &[PROFILE.as_bytes(), b"\0content-hash\0", &(encoded.len() as u64).to_le_bytes(), encoded],
+        &[
+            PROFILE.as_bytes(),
+            b"\0content-hash\0",
+            &(encoded.len() as u64).to_le_bytes(),
+            encoded,
+        ],
         Some(crate::meter::Operation::ContentHash),
     )
 }
@@ -252,7 +259,9 @@ fn signing_bytes<T: Serialize + SigningDomain>(signer: Id, body: &T) -> Result<V
 pub fn sign<T: Serialize + Clone + SigningDomain>(key: &Keypair, signer: Id, body: T) -> Signed<T> {
     let bytes = signing_bytes(signer, &body).expect("signed input must be bounded");
     let signature = shared_crypto::sign_ed25519(
-        key, &bytes, crate::meter::Operation::signature(T::DOMAIN, true),
+        key,
+        &bytes,
+        crate::meter::Operation::signature(T::DOMAIN, true),
     );
     Signed {
         signer,
@@ -585,6 +594,7 @@ impl SignatureCache {
 pub struct Committee {
     pub context: Context,
     pub keys: Vec<PublicKey>,
+    recovery: Option<(&'static str, u64, u64)>,
     resource_profile: ResourceProfile,
     input_budget: usize,
     signature_cache: Arc<Mutex<SignatureCache>>,
@@ -593,6 +603,23 @@ pub struct Committee {
 }
 
 impl Committee {
+    /// Bind the revision before constructing the availability and ordering layers.
+    /// Keep the existing workload instance and the legacy membership/limits digest.
+    pub fn bind_recovery(&mut self, tag: &'static str, bound_ms: u64, chunk_capacity: u64) {
+        self.context.configuration = hash(&(
+            "delugi/reference/ordering/v5-recovery-2026-12-12",
+            self.context.configuration,
+            tag,
+            bound_ms,
+            chunk_capacity,
+        ));
+        self.recovery = Some((tag, bound_ms, chunk_capacity));
+    }
+
+    pub fn recovery_binding(&self) -> Option<(&'static str, u64, u64)> {
+        self.recovery
+    }
+
     pub fn new(instance: Digest, keys: Vec<PublicKey>) -> Result<Self, String> {
         Self::with_profile(instance, keys, ResourceProfile::Legacy1MibV1)
     }
@@ -649,6 +676,7 @@ impl Committee {
                 configuration,
             },
             keys,
+            recovery: None,
             resource_profile,
             input_budget,
             signature_cache: Arc::new(Mutex::new(SignatureCache::new(
@@ -759,7 +787,9 @@ impl Committee {
         #[cfg(test)]
         self.strict_verifications.fetch_add(1, Ordering::Relaxed);
         shared_crypto::verify_ed25519_strict(
-            key, &cache_key.preimage, &signature,
+            key,
+            &cache_key.preimage,
+            &signature,
             crate::meter::Operation::signature(T::DOMAIN, false),
         )?;
         if let Ok(mut cache) = self.signature_cache.lock() {
@@ -859,16 +889,25 @@ mod tests {
     fn fifty_is_explicitly_bound_to_its_complete_resource_profile() {
         let keys = || (0..50).map(|i| fixture_key(i).public).collect();
         assert!(Committee::new([7; 32], keys()).is_err());
-        assert!(Committee::with_profile([7; 32], keys(), ResourceProfile::Complete32MibN31V1).is_err());
-        let c = Committee::with_profile([7; 32], keys(), ResourceProfile::Complete64MibN50V1).unwrap();
+        assert!(
+            Committee::with_profile([7; 32], keys(), ResourceProfile::Complete32MibN31V1).is_err()
+        );
+        let c =
+            Committee::with_profile([7; 32], keys(), ResourceProfile::Complete64MibN50V1).unwrap();
         assert!(c.input_budget() > 0);
         for frame in maximum_control_frames(50) {
             assert!(encode(&frame).unwrap().len() < c.max_wire_bytes());
         }
         let small = (0..4).map(|i| fixture_key(i).public).collect();
-        let changed = Committee::with_profile([7; 32], small, ResourceProfile::Complete64MibN50V1).unwrap();
+        let changed =
+            Committee::with_profile([7; 32], small, ResourceProfile::Complete64MibN50V1).unwrap();
         assert_ne!(committee().context, changed.context);
-        assert!(Committee::with_profile([7; 32], (0..51).map(|i| fixture_key(i).public).collect(), ResourceProfile::Complete64MibN50V1).is_err());
+        assert!(Committee::with_profile(
+            [7; 32],
+            (0..51).map(|i| fixture_key(i).public).collect(),
+            ResourceProfile::Complete64MibN50V1
+        )
+        .is_err());
     }
 
     fn proposal(committee: &Committee, round: u64) -> Proposal {
@@ -964,7 +1003,13 @@ mod tests {
         let committee = committee();
         let mut corpus = Vec::new();
         for signer in 0..4 {
-            for kind in [Kind::Vote, Kind::Cer, Kind::Prog, Kind::Closed] {
+            for kind in [
+                Kind::Vote,
+                Kind::Cer,
+                Kind::Prog,
+                Kind::Closed,
+                Kind::ClosedNoVote,
+            ] {
                 let mut body = statement(&committee, kind).body;
                 body.round = 11 + signer as u64;
                 let valid = sign(&fixture_key(signer), signer, body);
@@ -1000,7 +1045,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(cache_stats(&committee).0, 16);
+        assert_eq!(cache_stats(&committee).0, 4 * 5); // Four signers, five statement tags.
     }
 
     #[test]
@@ -1247,6 +1292,7 @@ mod tests {
             Message::Cer(statement(&c, Kind::Cer)),
             Message::Prog(statement(&c, Kind::Prog)),
             Message::Closed(statement(&c, Kind::Closed)),
+            Message::Closed(statement(&c, Kind::ClosedNoVote)),
         ]);
         let original = proposal(&c, 1);
         let overhead =
@@ -1494,7 +1540,13 @@ mod tests {
     #[test]
     fn all_statement_kinds_validate_without_attachments() {
         let committee = committee();
-        for kind in [Kind::Vote, Kind::Cer, Kind::Prog, Kind::Closed] {
+        for kind in [
+            Kind::Vote,
+            Kind::Cer,
+            Kind::Prog,
+            Kind::Closed,
+            Kind::ClosedNoVote,
+        ] {
             committee
                 .verify_statement(&statement(&committee, kind))
                 .unwrap();
@@ -1515,7 +1567,13 @@ mod tests {
     #[test]
     fn statement_shape_and_round_boundaries_are_checked_even_when_signed() {
         let committee = committee();
-        for kind in [Kind::Vote, Kind::Cer, Kind::Prog, Kind::Closed] {
+        for kind in [
+            Kind::Vote,
+            Kind::Cer,
+            Kind::Prog,
+            Kind::Closed,
+            Kind::ClosedNoVote,
+        ] {
             let mut body = statement(&committee, kind).body;
             body.digest = if body.digest.is_some() {
                 None

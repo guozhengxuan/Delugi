@@ -16,6 +16,9 @@ use ed25519_dalek::Keypair;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod recovery;
+pub use recovery::Exclusion;
+
 #[cfg(test)]
 mod round_barrier_tests {
     use super::*;
@@ -49,7 +52,7 @@ mod round_barrier_tests {
         n
     }
 
-    fn statement(
+    pub(super) fn statement(
         n: &Replica,
         signer: Id,
         kind: Kind,
@@ -68,7 +71,7 @@ mod round_barrier_tests {
         )
     }
 
-    fn proposal(n: &Replica, round: u64, value: &[u8]) -> Proposal {
+    pub(super) fn proposal(n: &Replica, round: u64, value: &[u8]) -> Proposal {
         let history = if round <= 3 {
             History::Empty
         } else {
@@ -1580,7 +1583,7 @@ mod tests {
             },
             Kind::Cer => Message::Cer(s),
             Kind::Prog => Message::Prog(s),
-            Kind::Closed => Message::Closed(s),
+            Kind::Closed | Kind::ClosedNoVote => Message::Closed(s),
         };
         replay_step(pair, ReplayEvent::Receive(now, message))
     }
@@ -2105,10 +2108,31 @@ pub enum OrderingSchedule {
     Canonical,
     /// Originate PROG using a validated proposal or an exact CLOSED quorum.
     CutoffPaced,
+    /// December 12 timers and first-quorum frontier selection, ordinary release.
+    RecoveryTimers,
+    /// Revised timers plus strict non-voting certificates.
+    RecoveryStrict,
+    /// Complete December 12 profile, including mixed exclusion after equivocation.
+    Recovery,
     /// Delay only originating PROG until a full neighboring proposal or deadline.
     ProgressPacing { release_delay_ms: u64 },
     /// Experimental joint-message barrier; positive messages can also wait.
     RoundBarrier { release_delay_ms: u64 },
+}
+
+impl OrderingSchedule {
+    pub fn recovery_tag(self) -> Option<&'static str> {
+        match self {
+            Self::RecoveryTimers => Some("recovery_timers"),
+            Self::RecoveryStrict => Some("recovery_strict"),
+            Self::Recovery => Some("recovery"),
+            _ => None,
+        }
+    }
+
+    pub fn is_recovery(self) -> bool {
+        self.recovery_tag().is_some()
+    }
 }
 
 /// Output scheduling gate, separate from both canonical outcome timers.
@@ -2211,6 +2235,7 @@ pub struct Replica {
     progress_sent: BTreeSet<u64>,
     round_barriers: Option<RoundBarriers>,
     cutoff_pacing: Option<CutoffPacing>,
+    recovery: Option<recovery::Recovery>,
     schedule_configured: bool,
     closed_sent: BTreeMap<u64, Signed<Statement>>,
     proposal_sent: BTreeSet<u64>,
@@ -2303,6 +2328,7 @@ impl Replica {
             progress_sent: BTreeSet::new(),
             round_barriers: None,
             cutoff_pacing: None,
+            recovery: None,
             schedule_configured: false,
             closed_sent: BTreeMap::new(),
             proposal_sent: BTreeSet::new(),
@@ -2362,14 +2388,29 @@ impl Replica {
         self.configure_ordering(OrderingSchedule::ProgressPacing { release_delay_ms })
     }
     /// Select an ordering schedule once before starting. The constructor uses canonical ordering.
-    /// No retained evidence or protocol guards change when selecting a policy.
+    /// Recovery variants require the corresponding domain-bound committee.
     pub fn configure_ordering(&mut self, schedule: OrderingSchedule) -> Result<(), String> {
         if self.started || self.current != 0 || self.schedule_configured {
             return Err("ordering schedule must be configured once before start".into());
         }
+        let binding = self.committee.recovery_binding();
+        if schedule.recovery_tag().map(|tag| (tag, self.bound))
+            != binding.map(|(tag, bound, _)| (tag, bound))
+        {
+            return Err("ordering profile or delay differs from signed committee context".into());
+        }
+        if schedule.is_recovery() {
+            if (self.committee.keys.len() - 1) % 3 != 0 {
+                return Err("recovery requires n = 3f + 1".into());
+            }
+            self.recovery = Some(recovery::Recovery::new(schedule));
+        }
         self.round_barriers = match schedule {
             OrderingSchedule::Canonical => None,
-            OrderingSchedule::CutoffPaced => {
+            OrderingSchedule::CutoffPaced
+            | OrderingSchedule::RecoveryTimers
+            | OrderingSchedule::RecoveryStrict
+            | OrderingSchedule::Recovery => {
                 self.cutoff_pacing = Some(CutoffPacing::default());
                 None
             }
@@ -2397,6 +2438,9 @@ impl Replica {
         Ok(())
     }
     pub fn ordering_schedule(&self) -> OrderingSchedule {
+        if let Some(state) = &self.recovery {
+            return state.schedule;
+        }
         match &self.round_barriers {
             None if self.cutoff_pacing.is_some() => OrderingSchedule::CutoffPaced,
             None => OrderingSchedule::Canonical,
@@ -2497,11 +2541,38 @@ impl Replica {
         self.settle()
     }
     pub fn receive(&mut self, now: u64, message: Message) -> Result<Vec<Effect>, String> {
+        self.receive_with_base(now, message, |_| Ok(None))
+    }
+    /// The composed Q predicate verifies the named base, including its exact
+    /// CER quorum. Import that evidence before settling any due deadlines.
+    pub(crate) fn receive_with_base(
+        &mut self,
+        now: u64,
+        message: Message,
+        extract: impl FnOnce(&Proposal) -> Result<Option<crate::availability::BaseCertificate>, String>,
+    ) -> Result<Vec<Effect>, String> {
         self.set_time(now)?;
         // Check an entire bounded frame before any state mutation from its fields.
         self.committee
             .encoded_size(&wire::MessageRef::from(&message))?;
+        let new_proposal = match &message {
+            Message::Propose(p) => {
+                let key = (p.header.body.round, wire::proposal_digest(&p.header.body));
+                (!self.proposals.contains_key(&key)).then_some(key)
+            }
+            _ => None,
+        };
         self.ingest(message)?;
+        if let Some(p) = new_proposal.and_then(|key| self.proposals.get(&key)) {
+            if let Some(base) = extract(p)? {
+                let r = base.header.body.round;
+                let digest = wire::proposal_digest(&base.header.body);
+                self.retain_header(r, digest, base.header, Some(base.value));
+                for cer in base.cers {
+                    self.retain_statement(cer);
+                }
+            }
+        }
         self.settle()
     }
     pub fn tick(&mut self, now: u64) -> Result<Vec<Effect>, String> {
@@ -2552,6 +2623,9 @@ impl Replica {
         self.settle()
     }
     fn set_time(&mut self, now: u64) -> Result<(), String> {
+        if self.committee.recovery_binding().is_some() && self.recovery.is_none() {
+            return Err("configure the signed recovery schedule before processing events".into());
+        }
         if now < self.now {
             return Err("local clock moved backwards".into());
         }
@@ -2571,6 +2645,16 @@ impl Replica {
         if let Some(trace) = &self.causal {
             match kind {
                 "no_cer" => trace.mark("no_cer", round, json!({})),
+                "no_vote_skip" => trace.mark("no_vote_skip", round, json!({})),
+                "equivocation_exclusion" => trace.mark("equivocation_exclusion", round, json!({})),
+                "progress_catchup_expiry"
+                | "mute_expiry"
+                | "equivocation_finish"
+                | "missing_proposal_expiry"
+                | "missing_body_expiry"
+                | "full_body_expiry" => {
+                    trace.mark("recovery_trigger", round, json!({"reason":kind}));
+                }
                 "main_timer_expiry" => trace.mark("main_timer_expiry", round, json!({})),
                 "catchup_timer_expiry" => trace.mark("catchup_timer_expiry", round, json!({})),
                 _ => {}
@@ -2606,6 +2690,9 @@ impl Replica {
             if matches!(kind, "PROPOSE" | "VOTE" | "CER" | "HISTORY3") || trace.sampled(round) {
                 let mut detail = json!({"kind":kind,"signer":signer,"to":to,
                     "encoded_message_bytes":self.committee.encoded_size(&wire::MessageRef::from(message)).ok()});
+                if let Message::Closed(s) = message {
+                    detail["no_vote"] = json!(s.body.kind == Kind::ClosedNoVote);
+                }
                 if let Message::Propose(p) = message {
                     detail["digest"] = json!(wire::proposal_digest(&p.header.body));
                     detail["value_hash"] = json!(p.header.body.value_hash);
@@ -2837,6 +2924,7 @@ impl Replica {
                     trace.mark("admission", r, json!({}));
                 }
                 self.notice("admission", r);
+                self.recovery_entry(r, k - 1)?;
                 if self.cutoff_pacing.is_some() {
                     let closed = r > 4
                         && self.closed.get(&(r - 4)).map_or(0, BTreeMap::len) >= self.quorum();
@@ -2881,6 +2969,29 @@ impl Replica {
         let r = s.round;
         let kind = s.kind;
         let digest = s.digest;
+        if kind == Kind::ClosedNoVote {
+            // An ordinary closure can arrive before a promise or after it.
+            // Only the stronger tag may replace the weaker one.
+            if let Some(old) = self
+                .closed
+                .get_mut(&r)
+                .and_then(|m| m.get_mut(&signed.signer))
+            {
+                if old.body.kind == Kind::Closed {
+                    *old = signed;
+                    self.version += 1;
+                    self.scanned_inputs = None;
+                }
+                return;
+            }
+        } else if kind == Kind::Closed
+            && self
+                .closed
+                .get(&r)
+                .is_some_and(|m| m.contains_key(&signed.signer))
+        {
+            return;
+        }
         if kind == Kind::Closed && signed.signer != self.id {
             // Called only for authenticated evidence. A remote hint weakens
             // send pacing, never creates a signature, outcome or admission.
@@ -2911,7 +3022,7 @@ impl Replica {
                 .or_default()
                 .insert(signed.signer, signed)
                 .is_none(),
-            Kind::Closed => self
+            Kind::Closed | Kind::ClosedNoVote => self
                 .closed
                 .entry(r)
                 .or_default()
@@ -2920,6 +3031,21 @@ impl Replica {
         };
         if changed {
             self.version += 1;
+            if r == self.cursor + 1
+                && (kind == Kind::ClosedNoVote
+                    || (kind == Kind::Vote
+                        && self
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|s| s.schedule == OrderingSchedule::Recovery)
+                        && self
+                            .headers
+                            .range((r, [0; 32])..=(r, [u8::MAX; 32]))
+                            .nth(1)
+                            .is_some()))
+            {
+                self.scanned_inputs = None;
+            }
             match kind {
                 Kind::Vote | Kind::Cer => {
                     self.dirty_slots.insert(r);
@@ -2948,7 +3074,7 @@ impl Replica {
                         }
                     }
                 }
-                Kind::Closed => {
+                Kind::Closed | Kind::ClosedNoVote => {
                     let count = self.closed[&r].len();
                     if let Some(trace) = &self.causal {
                         if count == self.amplification() || count == self.quorum() {
@@ -2969,7 +3095,7 @@ impl Replica {
                             }
                         }
                     }
-                    if count >= self.quorum() && !self.main_timers.contains_key(&(r + 3)) {
+                    if count == self.quorum() {
                         self.main_arm_ready.insert(r + 3);
                     }
                     if count >= self.amplification() && !self.catchup_timers.contains_key(&r) {
@@ -2977,6 +3103,11 @@ impl Replica {
                     }
                 }
                 Kind::Prog => {
+                    if self.progress[&r].len() == self.amplification() {
+                        if let Some(state) = &mut self.recovery {
+                            state.progress_threshold(r);
+                        }
+                    }
                     if self.progress[&r].len() >= self.amplification()
                         && !self.progress_sent.contains(&r)
                     {
@@ -3037,6 +3168,9 @@ impl Replica {
         }
         if let std::collections::btree_map::Entry::Vacant(e) = self.headers.entry((r, d)) {
             e.insert(header);
+            if let Some(state) = &mut self.recovery {
+                state.header(r, self.now, self.current);
+            }
             self.version += 1;
         }
     }
@@ -3091,8 +3225,18 @@ impl Replica {
                     .as_ref()
                     .filter(|t| t.sampled(p.header.body.round))
                     .map(CausalTrace::now_us);
-                self.committee.verify_proposal(&p, &self.q)?;
                 let r = p.header.body.round;
+                if let Err(error) = self.committee.verify_proposal(&p, &self.q) {
+                    // A faulty leader can sign a canonical header but omit or
+                    // corrupt the body. Retain only independently verified
+                    // header evidence. This never enables a vote or PROG.
+                    if self.recovery.is_none() || self.committee.verify_header(&p.header).is_err() {
+                        return Err(error);
+                    }
+                    self.retain_header(r, wire::proposal_digest(&p.header.body), p.header, None);
+                    self.notice("rejected_proposal_body", r);
+                    return Ok(());
+                }
                 if let Some(start) = verification_start {
                     self.causal.as_ref().unwrap().span(
                         "proposal_verify",
@@ -3114,7 +3258,14 @@ impl Replica {
                 self.retain_statement(vote);
                 // A missing or invalid attachment never suppresses a valid vote.
                 if let Some(header) = header {
-                    self.retain_header(r, d, header, value);
+                    // In recovery a leader signature is independent evidence,
+                    // even when the voter paired it with an unrelated digest.
+                    let (round, digest) = if self.recovery.is_some() {
+                        (header.body.round, wire::proposal_digest(&header.body))
+                    } else {
+                        (r, d)
+                    };
+                    self.retain_header(round, digest, header, value);
                 }
             }
             Message::Cer(s) => {
@@ -3126,7 +3277,17 @@ impl Replica {
                 self.retain_statement(s);
             }
             Message::Closed(s) => {
-                self.checked_statement(&s, Kind::Closed)?;
+                let expected = if s.body.kind == Kind::ClosedNoVote
+                    && self
+                        .recovery
+                        .as_ref()
+                        .is_some_and(recovery::Recovery::promises)
+                {
+                    Kind::ClosedNoVote
+                } else {
+                    Kind::Closed
+                };
+                self.checked_statement(&s, expected)?;
                 self.retain_statement(s);
             }
             Message::History3(report) => {
@@ -3359,7 +3520,18 @@ impl Replica {
             self.send(Some(self.leader(h + 3)), Message::History3(report.clone()))?;
             self.own_reports.insert(h, report);
             self.version += 1;
-            let closed = self.signed(Kind::Closed, h, None);
+            let kind = if self
+                .recovery
+                .as_ref()
+                .is_some_and(recovery::Recovery::promises)
+                && self.terminal(h) == Terminal::NoCer
+                && self.slots[&h].voted().is_none()
+            {
+                Kind::ClosedNoVote
+            } else {
+                Kind::Closed
+            };
+            let closed = self.signed(kind, h, None);
             self.closed_sent.insert(h, closed.clone());
             self.send(None, Message::Closed(closed))?;
             // Wake both resolved recovery and eligible speculative waves,
@@ -3479,6 +3651,38 @@ impl Replica {
         }
         Ok(())
     }
+    fn arm_main(&mut self, r: u64, multiplier: u64) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.work.main_arms += 1;
+        }
+        let duration = multiplier * self.bound;
+        let deadline = self
+            .now
+            .checked_add(duration)
+            .ok_or("timer clock overflow")?;
+        debug_assert!(!self.main_timers.contains_key(&r));
+        self.main_timers.insert(
+            r,
+            Timer {
+                deadline,
+                acted: false,
+            },
+        );
+        self.main_deadlines.insert((deadline, r));
+        self.outbox.push(Effect::Wake { at: deadline });
+        self.notice("main_timer_arm", r);
+        if let Some(trace) = &self.causal {
+            trace.mark(
+                "main_timer_arm",
+                r,
+                json!({"protocol_now_ms":self.now,
+                "deadline_ms":deadline,"duration_ms":duration}),
+            );
+        }
+        self.version += 1;
+        Ok(())
+    }
     fn arm_timers(&mut self) -> Result<(), String> {
         #[cfg(test)]
         if self.legacy_sweeps {
@@ -3489,36 +3693,13 @@ impl Replica {
             .range(..=self.current.saturating_sub(2))
             .copied()
             .collect();
-        for r in rounds {
-            #[cfg(test)]
-            {
-                self.work.main_arms += 1;
-            }
-            if !self.main_timers.contains_key(&r) {
-                let deadline = self
-                    .now
-                    .checked_add(7 * self.bound)
-                    .ok_or("timer clock overflow")?;
-                self.main_timers.insert(
-                    r,
-                    Timer {
-                        deadline,
-                        acted: false,
-                    },
-                );
-                self.main_deadlines.insert((deadline, r));
+        if self.recovery.is_some() {
+            // In the paper profile closure readiness arms only the mute check.
+            self.arm_recovery(rounds)?;
+        } else {
+            for r in rounds {
                 self.main_arm_ready.remove(&r);
-                self.outbox.push(Effect::Wake { at: deadline });
-                self.notice("main_timer_arm", r);
-                if let Some(trace) = &self.causal {
-                    trace.mark(
-                        "main_timer_arm",
-                        r,
-                        json!({"protocol_now_ms":self.now,
-                        "deadline_ms":deadline,"duration_ms":7*self.bound}),
-                    );
-                }
-                self.version += 1;
+                self.arm_main(r, 7)?;
             }
         }
         // Catch-up arms independently of admission; each exact endpoint has
@@ -3583,6 +3764,7 @@ impl Replica {
         if self.legacy_sweeps {
             return self.legacy_expire_timers();
         }
+        self.expire_recovery()?;
         // Deadlines discover due timers, but effect order remains round order
         // (not deadline order), with all main expiries before catch-up expiries.
         let mut rounds = BTreeSet::new();
@@ -3631,10 +3813,7 @@ impl Replica {
             // Positive transitions reached their fixed point before this phase.
             // FinishRound on a terminal outcome is therefore a no-op; earlier
             // negative finishes cannot enable votes, CERs, or direct commits.
-            let rounds: Vec<_> = self.open_outcomes.range(..=h).copied().collect();
-            for r in rounds {
-                self.finish(r)?;
-            }
+            self.finish_prefix(h)?;
         }
         Ok(())
     }
@@ -3675,6 +3854,7 @@ impl Replica {
             }
             break;
         }
+        // Votes and promises at the cursor also invalidate scanned_inputs.
         // All three maps are insert-only, with immutable entries. Equal lengths
         // and admission therefore identify exactly the same scanner/release
         // inputs. Late headers or values invalidate this key even if no new
@@ -3727,7 +3907,12 @@ impl Replica {
         };
         #[cfg(not(test))]
         let direct = &self.direct;
-        let first = self.cursor + 1; // cursor <= current <= MAX_ROUND leaves room.
+        // A proof may have advanced the cursor ahead of ordinary anchor
+        // resolution. Recompute that suffix until the backward scan catches up.
+        let first = self
+            .recovery
+            .as_ref()
+            .map_or(self.cursor + 1, |s| s.scan_from(self.cursor + 1));
         #[cfg(test)]
         let first = if self.legacy_sweeps { 1 } else { first };
         let statuses = if first == 1 {
@@ -3769,20 +3954,7 @@ impl Replica {
         }
         self.statuses.extend(statuses);
         let previous_cursor = self.cursor;
-        let delivered = scanner::release_with_committee(
-            &self.committee,
-            &self.statuses,
-            &self.headers,
-            &self.values,
-            &mut self.cursor,
-        );
-        for d in delivered {
-            if let Some(trace) = &self.causal {
-                trace.mark("prefix_release", d.round, json!({"digest":d.digest}));
-            }
-            self.deliveries.push(d.clone());
-            self.outbox.push(Effect::Deliver(d));
-        }
+        self.release_prefix();
         if self.cursor != previous_cursor {
             if let Some(trace) = &self.causal {
                 trace.mark(
@@ -4000,9 +4172,15 @@ impl Replica {
         snapshot["ordering_schedule"] = json!(match self.ordering_schedule() {
             OrderingSchedule::Canonical => "canonical",
             OrderingSchedule::CutoffPaced => "cutoff_paced",
+            s @ (OrderingSchedule::RecoveryTimers
+            | OrderingSchedule::RecoveryStrict
+            | OrderingSchedule::Recovery) => s.recovery_tag().unwrap(),
             OrderingSchedule::ProgressPacing { .. } => "progress_pacing",
             OrderingSchedule::RoundBarrier { .. } => "round_barrier",
         });
+        if let Some(recovery) = &self.recovery {
+            snapshot["recovery"] = recovery.snapshot();
+        }
         if let Some(barriers) = &self.round_barriers {
             let key = if barriers.mode == PacingMode::ProgressOnly {
                 "progress_pacing"

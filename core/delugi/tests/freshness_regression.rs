@@ -42,13 +42,19 @@ fn leader(round: u64, members: Id) -> Id {
 }
 impl Network {
     fn new(members: Id, silent: &[Id], rounds: u64) -> Self {
-        let committee = Committee::new(
+        Self::with_schedule(members, silent, rounds, OrderingSchedule::Canonical)
+    }
+    fn with_schedule(members: Id, silent: &[Id], rounds: u64, schedule: OrderingSchedule) -> Self {
+        let mut committee = Committee::new(
             [103; 32],
             (0..members)
                 .map(|id| wire::fixture_key(id).public)
                 .collect(),
         )
         .unwrap();
+        if let Some(tag) = schedule.recovery_tag() {
+            committee.bind_recovery(tag, BOUND, 4);
+        }
         let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
         let nodes = (0..members)
             .map(|id| {
@@ -61,9 +67,7 @@ impl Network {
                     4,
                 )
                 .unwrap();
-                node.ordering
-                    .configure_ordering(OrderingSchedule::Canonical)
-                    .unwrap();
+                node.ordering.configure_ordering(schedule).unwrap();
                 node.set_construction_round_limit(rounds).unwrap();
                 node
             })
@@ -380,6 +384,110 @@ fn two_silent_validators_in_seven_replicas_resolve_with_three_honest_anchors() {
         for producer in correct {
             net.output(id, producer, 1);
         }
+    }
+}
+
+#[test]
+fn consecutive_silent_leaders_in_seven_require_independent_evidence_for_each_gap() {
+    use delugi_core::{replica::Exclusion, wire::Kind};
+    let correct = [2, 3, 4, 5, 6];
+    for schedule in [
+        OrderingSchedule::RecoveryTimers,
+        OrderingSchedule::RecoveryStrict,
+        OrderingSchedule::Recovery,
+    ] {
+        let mut net = Network::with_schedule(7, &[0, 1], 7, schedule);
+        for id in correct {
+            net.schedule(0, Event::Produce(id, 1));
+            net.schedule(2 * DELTA, Event::Start(id));
+        }
+        let first_close = 4 * DELTA + 2 * BOUND;
+        net.run(first_close);
+        // Deliver one closure in 30 ms instead of 10 ms, still below Δ.
+        // Replica 2 receives all five closures for round 2 before its fifth
+        // for round 1. A later closure cannot replace a round-1 promise.
+        let key = net
+            .events
+            .iter()
+            .find_map(|(key, event)| match event {
+                Event::Receive(3, 2, Packet::Ordering(Message::Closed(s))) if s.body.round == 1 => {
+                    Some(*key)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let delayed = net.events.remove(&key).unwrap();
+        let late = first_close + 3 * DELTA;
+        net.schedule(late, delayed);
+        let strict = schedule != OrderingSchedule::RecoveryTimers;
+        net.run(first_close + DELTA);
+        for id in correct {
+            let cursor = net.nodes[id as usize].ordering.last_delivered();
+            assert_eq!(cursor, u64::from(strict && id != 2));
+        }
+        net.run(late - 1);
+        assert_eq!(net.nodes[2].ordering.last_delivered(), 0);
+        assert!(net.nodes[2].executed.is_empty());
+        assert!(net.nodes[2].ordering.exclusion_proof(2).is_none());
+        for id in correct {
+            assert_eq!(net.committed[&(id, 3)], 8 * DELTA);
+            if strict && id != 2 {
+                assert_eq!(
+                    net.nodes[id as usize].ordered_at[&3],
+                    first_close + 2 * DELTA
+                );
+            }
+        }
+        net.run(late);
+        assert_eq!(
+            net.nodes[2].ordering.last_delivered(),
+            if strict { 3 } else { 0 }
+        );
+        net.run(4 * BOUND);
+        net.assert_agreement();
+        for id in correct {
+            let node = &net.nodes[id as usize];
+            assert_eq!(
+                node.ordering.deliveries(),
+                net.nodes[2].ordering.deliveries()
+            );
+            assert_eq!(node.executed_rounds, [3, 4, 5, 6, 7]);
+            for r in 3..=7 {
+                assert_eq!(net.committed[&(id, r)], net.proposed[&r] + 3 * DELTA);
+            }
+            if !strict {
+                assert_eq!(node.ordered_at[&3], net.committed[&(id, 5)]);
+            }
+            for gap in [1, 2] {
+                assert_eq!(node.ordering.statuses()[&gap], Status::Skip);
+                if strict {
+                    let Some(Exclusion::Strict(proof)) = node.ordering.exclusion_proof(gap) else {
+                        panic!("missing strict proof for {gap}");
+                    };
+                    let signers = proof
+                        .iter()
+                        .map(|s| {
+                            net.committee.verify_statement(s).unwrap();
+                            assert_eq!((s.body.kind, s.body.round), (Kind::ClosedNoVote, gap));
+                            s.signer
+                        })
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(signers, BTreeSet::from(correct));
+                } else {
+                    assert!(node.ordering.exclusion_proof(gap).is_none());
+                }
+            }
+            for producer in correct {
+                assert_eq!(net.output(id, producer, 1), (3, node.ordered_at[&3]));
+            }
+        }
+        println!(
+            "{schedule:?} commit3={} release3_late={} release3_others={} commit5={}",
+            net.committed[&(2, 3)],
+            net.nodes[2].ordered_at[&3],
+            net.nodes[3].ordered_at[&3],
+            net.committed[&(2, 5)]
+        );
     }
 }
 

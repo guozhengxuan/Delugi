@@ -104,6 +104,12 @@ impl AvailabilityProof {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConstructionMetrics {
     pub completed_constructions: u64,
+    /// Positive bases that lacked enough constructible chains at the fixed quorum.
+    pub rejected_bases: u64,
+    /// Inputs built on an earlier base after at least one such rejection.
+    pub base_fallbacks: u64,
+    /// Of those fallbacks, inputs that needed genesis.
+    pub genesis_fallbacks: u64,
     pub observations: u64,
     pub idle_coordinates: u64,
     pub unproven_coordinates: u64,
@@ -146,6 +152,9 @@ pub struct CandidateTrace {
 impl ConstructionMetrics {
     pub fn add(&mut self, other: &Self) {
         self.completed_constructions += other.completed_constructions;
+        self.rejected_bases += other.rejected_bases;
+        self.base_fallbacks += other.base_fallbacks;
+        self.genesis_fallbacks += other.genesis_fallbacks;
         self.observations += other.observations;
         self.idle_coordinates += other.idle_coordinates;
         self.unproven_coordinates += other.unproven_coordinates;
@@ -188,6 +197,12 @@ pub struct AvailabilityConfig {
 
 impl AvailabilityConfig {
     pub fn new(committee: Committee, chunk_capacity: u64) -> Result<Self, String> {
+        if committee
+            .recovery_binding()
+            .is_some_and(|(_, _, chunk)| chunk != chunk_capacity)
+        {
+            return Err("recovery committee and MMR chunk capacity differ".into());
+        }
         let mmr = MmrConfig {
             context: committee.context.clone(),
             chunk_capacity,

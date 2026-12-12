@@ -33,6 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub enum OrderingMode {
     Canonical,
     CutoffPaced,
+    RecoveryTimers,
+    RecoveryStrict,
+    Recovery,
     Progress,
     Barrier,
 }
@@ -81,7 +84,7 @@ pub struct Config {
     /// Zero-wait, per-effect-drain ordering packet aggregation, enabled by default.
     #[serde(default = "default_ordering_batch")]
     pub ordering_batch: bool,
-    /// Defaults to immediate PROG. Pacing and the round barrier are opt-in comparisons.
+    /// Defaults to immediate PROG. Recovery requires all replicas to select the same mode.
     #[serde(default)]
     pub ordering_mode: Option<OrderingMode>,
     /// Experimental ordering send barrier; its fallback begins at round entry.
@@ -267,36 +270,31 @@ impl Config {
             } else {
                 OrderingMode::Canonical
             });
-        match mode {
-            OrderingMode::Canonical
-                if self.round_barrier_ms.is_none() && self.progress_pacing_ms.is_none() =>
-            {
-                Ok(OrderingSchedule::Canonical)
-            }
-            OrderingMode::CutoffPaced
-                if self.round_barrier_ms.is_none() && self.progress_pacing_ms.is_none() =>
-            {
-                Ok(OrderingSchedule::CutoffPaced)
-            }
-            OrderingMode::Progress if self.round_barrier_ms.is_none() => {
-                Ok(OrderingSchedule::ProgressPacing {
-                    release_delay_ms: self.progress_pacing_ms.unwrap_or(self.bound_ms),
-                })
-            }
-            OrderingMode::Barrier if self.progress_pacing_ms.is_none() => {
-                Ok(OrderingSchedule::RoundBarrier {
-                    release_delay_ms: self.round_barrier_ms.unwrap_or(self.bound_ms),
-                })
-            }
-            _ => Err("ordering mode and release deadline options conflict".into()),
+        if (self.round_barrier_ms.is_some() && mode != OrderingMode::Barrier)
+            || (self.progress_pacing_ms.is_some() && mode != OrderingMode::Progress)
+        {
+            return Err("ordering mode and release deadline options conflict".into());
         }
+        Ok(match mode {
+            OrderingMode::Canonical => OrderingSchedule::Canonical,
+            OrderingMode::CutoffPaced => OrderingSchedule::CutoffPaced,
+            OrderingMode::RecoveryTimers => OrderingSchedule::RecoveryTimers,
+            OrderingMode::RecoveryStrict => OrderingSchedule::RecoveryStrict,
+            OrderingMode::Recovery => OrderingSchedule::Recovery,
+            OrderingMode::Progress => OrderingSchedule::ProgressPacing {
+                release_delay_ms: self.progress_pacing_ms.unwrap_or(self.bound_ms),
+            },
+            OrderingMode::Barrier => OrderingSchedule::RoundBarrier {
+                release_delay_ms: self.round_barrier_ms.unwrap_or(self.bound_ms),
+            },
+        })
     }
 
     pub fn validate(&self, id: Id) -> Result<Committee, String> {
         if let Some(settings) = &self.causal_trace {
             settings.validate()?;
         }
-        self.ordering_schedule()?;
+        let schedule = self.ordering_schedule()?;
         match (self.storage_profile, &self.storage_directory) {
             (StorageProfile::MemoryVisible, None) => {}
             (StorageProfile::SharedRocksdbWritten, Some(path)) if path.is_absolute() => {
@@ -326,6 +324,9 @@ impl Config {
             }
         }
         let n = self.public_keys.len();
+        if schedule.is_recovery() && (n < 4 || (n - 1) % 3 != 0) {
+            return Err("recovery requires n = 3f + 1 with f >= 1".into());
+        }
         if let Some(load) = &self.sustained {
             if load
                 .total_rate
@@ -429,7 +430,12 @@ impl Config {
             .iter()
             .map(|bytes| PublicKey::from_bytes(bytes).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        let c = Committee::with_profile(self.instance, keys, self.resource_profile)?;
+        let mut c = Committee::with_profile(self.instance, keys, self.resource_profile)?;
+        if let Some(tag) = schedule.recovery_tag() {
+            // Derive once before constructing transport, ordering, MMR or availability
+            // verifiers. Ledger verification uses this same configuration path.
+            c.bind_recovery(tag, self.bound_ms, self.chunk_capacity);
+        }
         mmr::Config {
             context: c.context.clone(),
             chunk_capacity: self.chunk_capacity,
@@ -1471,6 +1477,7 @@ impl Runtime {
             "output_rows":self.load.outputs.len(),"batch_rows":self.load.batches.len(),"pending_timestamps":self.load.pending.len(),
             "output_timestamps":self.node.output_observed_us.len(),"batch_timestamps":self.node.batch_observed_us.len()});
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
+        snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         snapshot["observation_trigger"] = json!("round_entry");
         snapshot["batch_output_identity"] = json!("delugi-producer-height-v1");
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
@@ -1506,8 +1513,10 @@ impl Runtime {
             "protocol":{"by_kind":self.by_kind,"by_peer":self.by_peer,"by_index":self.by_index},
             "elapsed_us":self.origin.elapsed().as_micros() as u64,"observed_unix_us":unix_us(),"wall_origin_unix_us":self.wall_origin});
         snapshot["storage"] = json!(self.node.store.storage_snapshot());
+        snapshot["construction"] = json!(self.node.construction_metrics);
         snapshot["progress_pacing_ms"] = json!(self.config.progress_pacing_ms);
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
+        snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
         snapshot
     }
@@ -1966,6 +1975,13 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     match schedule {
         OrderingSchedule::Canonical => config.ordering_mode = Some(OrderingMode::Canonical),
         OrderingSchedule::CutoffPaced => config.ordering_mode = Some(OrderingMode::CutoffPaced),
+        OrderingSchedule::RecoveryTimers => {
+            config.ordering_mode = Some(OrderingMode::RecoveryTimers)
+        }
+        OrderingSchedule::RecoveryStrict => {
+            config.ordering_mode = Some(OrderingMode::RecoveryStrict)
+        }
+        OrderingSchedule::Recovery => config.ordering_mode = Some(OrderingMode::Recovery),
         OrderingSchedule::ProgressPacing { release_delay_ms } => {
             config.ordering_mode = Some(OrderingMode::Progress);
             config.progress_pacing_ms = Some(release_delay_ms);
@@ -2083,6 +2099,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             "run_context",
             0,
             json!({"instance":rt.config.instance,
+            "ordering_mode":rt.config.ordering_mode,"configuration_digest":rt.committee.context.configuration,
             "bound_ms":rt.config.bound_ms,"silent":rt.config.silent,"observation_trigger":"round_entry",
             "protocol":"delugi","endpoint":"origin-local verified contiguous append"}),
         );
@@ -2645,15 +2662,81 @@ mod tests {
         assert!(members.is_empty());
     }
 
-    #[test]
-    fn bundled_canonical_is_default_and_comparison_modes_are_explicit_and_bounded() {
+    fn ordering_config() -> Config {
         let value = json!({"instance":(vec![1u8;32]), "addresses":["127.0.0.1:12001","127.0.0.1:12002","127.0.0.1:12003","127.0.0.1:12004"],
             "control_addresses":["127.0.0.1:12005","127.0.0.1:12006","127.0.0.1:12007","127.0.0.1:12008"],
             "control_token":"01234567890123456789012345678901",
             "public_keys":(0..4).map(|id|wire::fixture_key(id).public.to_bytes().to_vec()).collect::<Vec<_>>(),
             "key_files":["0.key","1.key","2.key","3.key"],"bound_ms":100,"chunk_capacity":4,
             "workload_rounds":4,"silent":null,"max_runtime_ms":5000});
-        let mut config: Config = serde_json::from_value(value).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn recovery_context_is_shared_by_members_and_separates_profiles_and_timing() {
+        let mut config = ordering_config();
+        let legacy = config.validate(0).unwrap();
+        let mut contexts = BTreeSet::from([legacy.context.configuration]);
+        config.ordering_mode = Some(OrderingMode::CutoffPaced);
+        assert_eq!(config.validate(0).unwrap().context, legacy.context);
+        for schedule in [
+            OrderingSchedule::RecoveryTimers,
+            OrderingSchedule::RecoveryStrict,
+            OrderingSchedule::Recovery,
+        ] {
+            let name = schedule.recovery_tag().unwrap();
+            config.ordering_mode = Some(serde_json::from_value(json!(name)).unwrap());
+            assert_eq!(config.ordering_schedule().unwrap(), schedule);
+            assert_eq!(
+                serde_json::to_value(&config).unwrap()["ordering_mode"],
+                name
+            );
+            let committee = config.validate(0).unwrap();
+            assert!(contexts.insert(committee.context.configuration));
+            assert_eq!(committee.context.instance, config.instance);
+            assert_eq!(config.validate(3).unwrap().context, committee.context);
+            let statement = wire::sign(
+                &wire::fixture_key(0),
+                0,
+                wire::Statement {
+                    context: committee.context.clone(),
+                    kind: wire::Kind::Prog,
+                    round: 5,
+                    digest: None,
+                },
+            );
+            committee.verify_statement(&statement).unwrap();
+            assert!(legacy.verify_statement(&statement).is_err());
+            let mut changed = config.clone();
+            changed.bound_ms += 1;
+            assert!(changed
+                .validate(1)
+                .unwrap()
+                .verify_statement(&statement)
+                .is_err());
+            let mut changed = config.clone();
+            changed.chunk_capacity *= 2;
+            assert!(changed
+                .validate(1)
+                .unwrap()
+                .verify_statement(&statement)
+                .is_err());
+            let mut changed = config.clone();
+            changed.progress_pacing_ms = Some(50);
+            assert!(changed.validate(0).is_err());
+            changed.progress_pacing_ms = None;
+            changed.round_barrier_ms = Some(50);
+            assert!(changed.validate(0).is_err());
+            let mut changed = config.clone();
+            changed.public_keys.resize(50, Vec::new());
+            changed.resource_profile = wire::ResourceProfile::Complete64MibN50V1;
+            assert!(changed.validate(0).unwrap_err().contains("3f + 1"));
+        }
+    }
+
+    #[test]
+    fn bundled_canonical_is_default_and_comparison_modes_are_explicit_and_bounded() {
+        let mut config = ordering_config();
         assert!(config.ordering_batch);
         assert_eq!(
             config.ordering_schedule().unwrap(),

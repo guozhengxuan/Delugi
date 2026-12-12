@@ -106,7 +106,15 @@ pub struct Run {
 }
 
 pub fn run(config: Config) -> Result<Run, String> {
-    run_with_production_interval(config, 0)
+    run_with_ordering(config, crate::replica::OrderingSchedule::Canonical)
+}
+
+/// Signed, virtual-time composition using a named ordering profile.
+pub fn run_with_ordering(
+    config: Config,
+    ordering: crate::replica::OrderingSchedule,
+) -> Result<Run, String> {
+    run_with_schedules(config, 0, ordering)
 }
 
 #[cfg(test)]
@@ -116,9 +124,18 @@ mod streaming_regression {
     #[test]
     fn round_entry_observations_are_independent_of_history_and_leader_silence() {
         let run = run_with_schedules(
-            Config { rounds: 12, silent: Some(0), until: 3000, ..Config::default() },
-            100, crate::replica::OrderingSchedule::ProgressPacing { release_delay_ms: 100 },
-        ).unwrap();
+            Config {
+                rounds: 12,
+                silent: Some(0),
+                until: 3000,
+                ..Config::default()
+            },
+            100,
+            crate::replica::OrderingSchedule::ProgressPacing {
+                release_delay_ms: 100,
+            },
+        )
+        .unwrap();
         for replica in run.nodes.iter().filter(|node| node.id != 0) {
             for round in 1..=12 {
                 let obs = &replica.observations[&round];
@@ -130,13 +147,11 @@ mod streaming_regression {
     }
 }
 
-fn run_with_production_interval(config: Config, production_interval: u64) -> Result<Run, String> {
-    run_with_schedules(config, production_interval,
-        crate::replica::OrderingSchedule::Canonical)
-}
-
-fn run_with_schedules(config: Config, production_interval: u64,
-    ordering: crate::replica::OrderingSchedule) -> Result<Run, String> {
+fn run_with_schedules(
+    config: Config,
+    production_interval: u64,
+    ordering: crate::replica::OrderingSchedule,
+) -> Result<Run, String> {
     if !matches!(config.nodes, 4 | 7)
         || config.rounds == 0
         || config.rounds > 32
@@ -169,12 +184,15 @@ fn run_with_schedules(config: Config, production_interval: u64,
     {
         return Err("configured transactions exceed the per-batch payload limit".into());
     }
-    let committee = Committee::new(
+    let mut committee = Committee::new(
         [23; 32],
         (0..config.nodes)
             .map(|id| wire::fixture_key(id).public)
             .collect(),
     )?;
+    if let Some(tag) = ordering.recovery_tag() {
+        committee.bind_recovery(tag, config.bound, config.chunk_capacity);
+    }
     let mmr_config = mmr::Config {
         context: committee.context.clone(),
         chunk_capacity: config.chunk_capacity,
@@ -463,6 +481,8 @@ impl Run {
                 && (1..=self.config.rounds).all(|r| {
                     self.config.silent != Some(((r - 1) % u64::from(self.config.nodes)) as Id)
                         || n.ordering.statuses().get(&r) == Some(&Status::Skip)
+                        || (n.ordering.last_delivered() >= r
+                            && n.ordering.exclusion_proof(r).is_some())
                 })
         });
         let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
@@ -477,11 +497,17 @@ impl Run {
             "pass":pass,"config":self.config,"proposal_times":self.proposals,"expected_rounds":expected_rounds,
             "expected_distinct_transactions":expected_transactions,
             "scope":"Timer-free frontier construction from unilateral OBS and canonical single-branch output; correct producers plus optional silent replica",
-            "base_contract":"leader chooses greatest locally held earlier direct certificate or genesis; Q checks supplied immutable evidence; verified fork conflicts freeze the ordered producer chain",
+            "base_contract":if first.ordering.ordering_schedule().is_recovery() {
+                "first quorum including self, greatest locally constructible certified base or genesis"
+            } else {
+                "leader chooses greatest locally held earlier direct certificate or genesis; Q checks supplied immutable evidence; verified fork conflicts freeze the ordered producer chain"
+            },
             "readiness":"finite workload emitted at tick 0; ordering begins at 2delta; each correct replica signs OBS on round entry; ordering_input_ready and proposal emission are recorded separately",
             "execution":"ordering round, producer index, height, transaction position; one batch per producer and height; repeated transaction IDs deterministic no-op; zero modeled CPU/service time; indefinite in-memory custody",
             "network_contract":"authenticated scheduler peer IDs; real bounded canonical messages, Ed25519 and SHA-256; eventual old packets; no real transport or wall-clock performance claims",
             "replicas":correct.iter().map(|n|json!({"replica":n.id,"input_ready":n.input_ready,
+                "direct_at":self.commits.range((n.id,0)..=(n.id,u64::MAX)).map(|(&(_,r),&at)|(r,at)).collect::<BTreeMap<_,_>>(),
+                "construction":n.construction_metrics,
                 "ordered_at":n.ordered_at,"materialized_at":n.executed_at,"executed_rounds":n.executed_rounds,
                 "executed":n.executed,"materialized_batches":n.materialized_batches,"cumulative_heights":n.cumulative_heights(),"state_hash":n.state_hash(),"requested_suffixes":n.requested_count(),
                 "served_suffixes":n.served_count(),"pending_materialization":n.pending_materialization(),

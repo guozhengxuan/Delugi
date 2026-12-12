@@ -90,11 +90,14 @@ impl Harness {
     }
 
     fn with_schedule(silent: Option<Id>, rounds: u64, schedule: OrderingSchedule) -> Self {
-        let committee = Committee::new(
+        let mut committee = Committee::new(
             [91; 32],
             (0..N).map(|id| wire::fixture_key(id).public).collect(),
         )
         .unwrap();
+        if let Some(tag) = schedule.recovery_tag() {
+            committee.bind_recovery(tag, BOUND, 4);
+        }
         let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
         let nodes = (0..N)
             .map(|id| {
@@ -134,6 +137,18 @@ impl Harness {
     fn schedule(&mut self, at: u64, event: Event) {
         self.events.insert((at, self.serial), event);
         self.serial += 1;
+    }
+
+    fn from_faulty_leader(&mut self, at: u64, to: Id, message: Message) {
+        self.schedule(
+            at,
+            Event::Deliver {
+                from: 0,
+                to,
+                packet: Packet::Ordering(message),
+                reject: false,
+            },
+        );
     }
 
     fn workload(&mut self, batches: u64, interval: u64) {
@@ -311,6 +326,20 @@ impl Harness {
         sends[0].at
     }
 
+    fn report_first_successor(&self, case: &str) {
+        let node = &self.nodes[1];
+        println!(
+            "{case} {:?} delta={} admission={} close={} commit2={} release2={} commit4={}",
+            node.ordering.ordering_schedule(),
+            self.delta,
+            self.notices[&(1, "admission".into(), 3)],
+            self.notices[&(1, "no_cer".into(), 1)],
+            self.commits[&(1, 2)].0,
+            node.ordered_at[&2],
+            self.commits[&(1, 4)].0
+        );
+    }
+
     fn statement_signers(
         &self,
         to: Id,
@@ -416,6 +445,14 @@ impl Harness {
                         }
                     }
                     Message::Closed(closed) => {
+                        self.committee.verify_statement(closed).unwrap();
+                        if closed.body.kind == Kind::ClosedNoVote {
+                            assert!(self.sends(sent.from, "VOTE", closed.body.round).is_empty());
+                            assert!(
+                                self.notices[&(sent.from, "no_cer".into(), closed.body.round)]
+                                    <= sent.at
+                            );
+                        }
                         assert!(
                             self.only_send_time(sent.from, "HISTORY3", closed.body.round)
                                 <= sent.at
@@ -430,6 +467,14 @@ impl Harness {
                             .unwrap();
                         let proof: AvailabilityProof =
                             self.committee.decode(&proposal.witness).unwrap();
+                        if self.nodes[sent.from as usize]
+                            .ordering
+                            .ordering_schedule()
+                            .is_recovery()
+                        {
+                            assert_eq!(proof.pool.len(), 3);
+                            assert!(proof.pool.iter().any(|o| o.signer == sent.from));
+                        }
                         assert!((3..=N as usize).contains(
                             &proof
                                 .pool
@@ -486,6 +531,17 @@ fn healthy_pipeline_emits_the_complete_signed_wave_every_delta() {
 #[test]
 fn cutoff_paced_healthy_pipeline_keeps_the_same_delta_cadence() {
     assert_healthy_wave(OrderingSchedule::CutoffPaced);
+}
+
+#[test]
+fn recovery_preserves_healthy_cadence_and_batch_output() {
+    for schedule in [
+        OrderingSchedule::RecoveryTimers,
+        OrderingSchedule::RecoveryStrict,
+        OrderingSchedule::Recovery,
+    ] {
+        assert_healthy_wave(schedule);
+    }
 }
 
 fn assert_healthy_wave(schedule: OrderingSchedule) {
@@ -589,9 +645,32 @@ fn silent_leader_pipeline_keeps_three_anchors_and_finishes_late_streamed_batches
 
 #[test]
 fn cutoff_paced_pipelines_across_silent_rounds_and_releases_on_closure() {
-    let mut run = Harness::with_schedule(Some(0), 12, OrderingSchedule::CutoffPaced);
+    assert_silent_pipeline(OrderingSchedule::CutoffPaced, DELTA);
+}
+
+#[test]
+fn recovery_releases_muted_rounds_on_verified_promises_without_waiting_for_an_anchor() {
+    for schedule in [
+        OrderingSchedule::RecoveryTimers,
+        OrderingSchedule::RecoveryStrict,
+        OrderingSchedule::Recovery,
+    ] {
+        assert_silent_pipeline(schedule, DELTA);
+    }
+    assert_silent_pipeline(OrderingSchedule::Recovery, BOUND - 1);
+}
+
+fn assert_silent_pipeline(schedule: OrderingSchedule, delta: u64) {
+    let mut run = Harness::with_schedule(Some(0), 12, schedule);
+    run.delta = delta;
     run.workload(12, DELTA / 2);
-    run.run_until(3500);
+    // Stop when the last tested anchor commits, before synthetic rounds
+    // beyond the finite workload can affect the delivery cursor.
+    while (1..N).any(|id| !run.commits.contains_key(&(id, 12))) {
+        let (&(at, _), _) = run.events.first_key_value().unwrap();
+        assert!(at < 5000, "stalled at {schedule:?}, delta={delta}");
+        run.run_until(at);
+    }
     let expected = (1..N)
         .flat_map(|id| (1..=12).map(move |height| transactions(id, height, 1, 8)[0].id))
         .collect::<BTreeSet<_>>();
@@ -609,18 +688,43 @@ fn cutoff_paced_pipelines_across_silent_rounds_and_releases_on_closure() {
         for silent in [1, 5, 9] {
             let timeout = run.notices[&(id, "no_cer".into(), silent)];
             assert_eq!(node.ordering.statuses()[&silent], Status::Skip);
-            assert!(run.notices[&(id, "admission".into(), silent + 4)] < timeout);
+            let admitted = run.notices[&(id, "admission".into(), silent + 2)];
+            let multiplier = if schedule.is_recovery() { 2 } else { 7 };
+            assert_eq!(timeout, admitted + multiplier * BOUND);
+            assert!(run.notices[&(id, "admission".into(), silent + 4)] <= timeout);
             assert!(run.notices[&(id, "admission".into(), silent + 5)] >= timeout);
             for r in [silent + 1, silent + 2] {
                 let proposed = run.only_send_time(leader(r), "PROPOSE", r);
                 let commit = run.commits[&(id, r)].0;
-                assert!(commit <= proposed + 3 * DELTA && commit < timeout);
+                assert!(commit <= proposed + 3 * delta);
+                if delta == DELTA {
+                    assert!(commit < timeout);
+                }
             }
             let third_anchor = silent + 3;
             assert!(run.only_send_time(leader(third_anchor), "PROPOSE", third_anchor) >= timeout);
-            assert!(node.executed_at[&(silent + 1)] >= run.commits[&(id, third_anchor)].0);
+            let anchor_commit = run.commits[&(id, third_anchor)].0;
+            let release = node.ordered_at[&(silent + 1)];
+            if matches!(
+                schedule,
+                OrderingSchedule::RecoveryStrict | OrderingSchedule::Recovery
+            ) {
+                let proof_at = run.notices[&(id, "no_vote_skip".into(), silent)];
+                assert!(node.ordering.exclusion_proof(silent).is_some());
+                assert_eq!(
+                    run.statement_signers(id, Kind::ClosedNoVote, silent, None, proof_at)
+                        .len(),
+                    3
+                );
+                assert_eq!(release, proof_at.max(run.commits[&(id, silent + 1)].0));
+                assert!(release < anchor_commit);
+            } else {
+                assert_eq!(release, anchor_commit);
+            }
+            assert_eq!(node.executed_at[&(silent + 1)], release);
         }
     }
+    run.report_first_successor("mute");
     run.assert_typed_causality();
 }
 
@@ -642,6 +746,205 @@ fn cutoff_paced_full_proposals_enable_progress_before_remote_closed_arrives() {
             );
         }
     }
+}
+
+// Run the leader through its first signed proposal, then let it choose which
+// recipients see the proposal or vote. Its original PROG(2) stays in flight.
+fn withholding_leader(schedule: OrderingSchedule) -> (Harness, Proposal, Proposal) {
+    let mut run = Harness::with_schedule(None, 4, schedule);
+    run.workload(1, 0);
+    run.run_until(3 * DELTA);
+    run.silent = Some(0);
+    run.events.retain(|_, event| {
+        !matches!(
+            event,
+            Event::Deliver {
+                from: 0,
+                packet: Packet::Ordering(Message::Propose(_) | Message::Vote { .. }),
+                ..
+            }
+        )
+    });
+    let Packet::Ordering(Message::Propose(a)) = run.sends(0, "PROPOSE", 1)[0].packet.clone() else {
+        unreachable!()
+    };
+    // Use a different valid set of real signed observations. No correct
+    // observer needs to equivocate for the leader to sign two headers.
+    let mut b = a.clone();
+    let mut witness: AvailabilityProof = run.committee.decode(&a.witness).unwrap();
+    let extra = run
+        .nodes
+        .iter()
+        .find(|node| !witness.pool.iter().any(|s| s.signer == node.id))
+        .unwrap();
+    witness.pool.push(extra.observations[&1].clone());
+    b.witness = run.committee.encode(&witness).unwrap();
+    b.header.body.witness_hash = run.committee.hash(&b.witness);
+    b.header = wire::sign(&wire::fixture_key(0), 0, b.header.body);
+    run.committee
+        .verify_proposal(&b, |r, x, w| run.availability.q(r, x, w))
+        .unwrap();
+    (run, a, b)
+}
+
+#[test]
+fn recovery_leader_progress_disables_only_the_mute_check() {
+    let (mut run, _, _) = withholding_leader(OrderingSchedule::Recovery);
+    run.run_until(5 * BOUND);
+    for id in 1..N {
+        let admitted = run.notices[&(id, "admission".into(), 3)];
+        assert_eq!(run.notices[&(id, "no_cer".into(), 1)], admitted + 4 * BOUND);
+        assert_eq!(
+            run.nodes[id as usize].ordered_at[&2],
+            admitted + 4 * BOUND + DELTA
+        );
+    }
+    run.report_first_successor("progress-only");
+    run.assert_typed_causality();
+}
+
+#[test]
+fn recovery_selective_proposal_without_equivocation_still_needs_an_anchor() {
+    let (mut run, a, _) = withholding_leader(OrderingSchedule::Recovery);
+    for id in [1, 2] {
+        run.from_faulty_leader(4 * DELTA, id, Message::Propose(a.clone()));
+    }
+    run.run_until(5 * BOUND);
+    for node in &run.nodes[1..] {
+        let id = node.id;
+        // Two full recipients must wait through max(p+2Δ,e+3Δ). The third
+        // sees only a voter's header one hop later and waits through p+Δ.
+        let expiry = if id == 3 {
+            5 * DELTA + BOUND
+        } else {
+            3 * DELTA + 3 * BOUND
+        };
+        assert_eq!(run.notices[&(id, "no_cer".into(), 1)], expiry);
+        assert!(node.ordering.exclusion_proof(1).is_none());
+        assert_eq!(node.ordered_at[&2], run.commits[&(id, 4)].0);
+        assert_eq!(node.executed_rounds, [2, 3, 4]);
+        assert_eq!(node.executed, run.nodes[1].executed);
+    }
+    run.report_first_successor("selective");
+    run.assert_typed_causality();
+}
+
+#[test]
+fn recovery_split_votes_and_one_promise_release_the_successor_only_with_mixed_proof() {
+    for schedule in [OrderingSchedule::RecoveryStrict, OrderingSchedule::Recovery] {
+        let (mut run, a, b) = withholding_leader(schedule);
+        run.from_faulty_leader(4 * DELTA, 1, Message::Propose(a));
+        run.from_faulty_leader(4 * DELTA, 2, Message::Propose(b));
+        run.run_until(7 * DELTA);
+        for id in 1..N {
+            let node = &run.nodes[id as usize];
+            assert_eq!(run.commits[&(id, 2)].0, 7 * DELTA);
+            assert_eq!(
+                run.statement_signers(id, Kind::ClosedNoVote, 1, None, run.now),
+                BTreeSet::from([3])
+            );
+            assert_eq!(node.ordering.statuses()[&1], Status::Undecided);
+            if schedule == OrderingSchedule::Recovery {
+                assert!(run.notices[&(id, "equivocation_exclusion".into(), 1)] < run.now);
+                assert_eq!(node.ordered_at[&2], run.now);
+            } else {
+                assert_eq!(node.ordering.last_delivered(), 0);
+            }
+        }
+        run.run_until(12 * DELTA);
+        for node in &run.nodes[1..] {
+            assert_eq!(node.executed_rounds, [2, 3, 4]);
+            assert_eq!(node.executed, run.nodes[1].executed);
+            assert_eq!(node.ordering.statuses()[&1], Status::Skip);
+            assert_eq!(
+                node.ordering.exclusion_proof(1).is_some(),
+                schedule == OrderingSchedule::Recovery
+            );
+            if schedule == OrderingSchedule::RecoveryStrict {
+                assert_eq!(node.ordered_at[&2], run.commits[&(node.id, 4)].0);
+            }
+        }
+        run.report_first_successor("split");
+        run.assert_typed_causality();
+    }
+}
+
+#[test]
+fn recovery_two_matching_votes_survive_equivocation_and_late_private_proof() {
+    let (mut run, a, b) = withholding_leader(OrderingSchedule::Recovery);
+    let digest = wire::proposal_digest(&a.header.body);
+    let signed = |kind, digest| {
+        wire::sign(
+            &wire::fixture_key(0),
+            0,
+            Statement {
+                context: a.header.body.context.clone(),
+                kind,
+                round: 1,
+                digest: Some(digest),
+            },
+        )
+    };
+    for id in [1, 2] {
+        run.from_faulty_leader(4 * DELTA, id, Message::Propose(a.clone()));
+    }
+    // Everyone sees the conflicting header through a leader vote, but no
+    // correct voter ever receives B's complete proposal.
+    let fork_at = 6 * DELTA;
+    for id in 1..N {
+        run.from_faulty_leader(
+            fork_at,
+            id,
+            Message::Vote {
+                vote: signed(Kind::Vote, wire::proposal_digest(&b.header.body)),
+                header: Some(b.header.clone()),
+                value: Some(b.value.clone()),
+            },
+        );
+    }
+    run.run_until(fork_at);
+    for id in 1..N {
+        assert_eq!(run.notices[&(id, "no_cer".into(), 1)], fork_at);
+        assert_eq!(run.nodes[id as usize].ordering.last_delivered(), 0);
+    }
+    // A,A,promise still allows the withheld A vote to complete a quorum.
+    // Disclose the positive proof privately to L(4) after honest reports.
+    let triggers = (0..=2)
+        .map(|id| {
+            let Packet::Ordering(Message::Vote { vote, .. }) = &run.sends(id, "VOTE", 1)[0].packet
+            else {
+                unreachable!()
+            };
+            vote.clone()
+        })
+        .collect();
+    let report = history::Report {
+        header: wire::sign(
+            &wire::fixture_key(0),
+            0,
+            history::ReportHeader {
+                context: run.committee.context.clone(),
+                horizon: 1,
+                positives: vec![(1, digest)],
+            },
+        ),
+        proofs: vec![history::CerProof {
+            cer: signed(Kind::Cer, digest),
+            triggers,
+        }],
+    };
+    run.from_faulty_leader(fork_at + 1, leader(4), Message::History3(report));
+    run.run_until(12 * DELTA);
+    for node in &run.nodes[1..] {
+        assert!(!run.commits.contains_key(&(node.id, 1)));
+        assert!(node.ordering.exclusion_proof(1).is_none());
+        assert_eq!(node.ordering.statuses()[&1], Status::Commit(digest));
+        assert_eq!(node.ordered_at[&1], run.commits[&(node.id, 4)].0);
+        assert_eq!(node.executed_rounds, [1, 2, 3, 4]);
+        assert_eq!(node.executed, run.nodes[1].executed);
+    }
+    run.report_first_successor("private-proof");
+    run.assert_typed_causality();
 }
 
 fn fork_proposals(run: &Harness) -> (Proposal, Proposal, Record, Record) {

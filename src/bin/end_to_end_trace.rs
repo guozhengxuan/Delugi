@@ -6,10 +6,22 @@ fn main() {
     }
 }
 fn execute() -> Result<(), String> {
+    use delugi::replica::OrderingSchedule;
+    let mut ordering = OrderingSchedule::Canonical;
     let mut c = Config::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--ordering-mode" => {
+                ordering = match args.next().as_deref() {
+                    Some("canonical") => OrderingSchedule::Canonical,
+                    Some("cutoff_paced") => OrderingSchedule::CutoffPaced,
+                    Some("recovery_timers") => OrderingSchedule::RecoveryTimers,
+                    Some("recovery_strict") => OrderingSchedule::RecoveryStrict,
+                    Some("recovery") => OrderingSchedule::Recovery,
+                    _ => return Err("unknown or missing ordering mode".into()),
+                }
+            }
             "--silent" => c.silent = Some(number(&mut args, &arg)?),
             "--nodes" => c.nodes = number(&mut args, &arg)?,
             "--rounds" => c.rounds = number(&mut args, &arg)?,
@@ -27,13 +39,13 @@ fn execute() -> Result<(), String> {
             "--data-delay" => c.data_delay = number(&mut args, &arg)?,
             "--descriptor-only" => c.proposal_delay_to = Some(0),
             "--help" => {
-                println!("end-to-end-trace [--nodes 4|7] [--rounds 4] [--delta 10] [--bound 100] [--until 900] [--silent ID] [--duplicates] [--delay-payload] [--data-delay TICKS] [--descriptor-only]");
+                println!("end-to-end-trace [--ordering-mode canonical|cutoff_paced|recovery_timers|recovery_strict|recovery] [--nodes 4|7] [--rounds 4] [--delta 10] [--bound 100] [--until 900] [--silent ID] [--duplicates] [--delay-payload] [--data-delay TICKS] [--descriptor-only]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    let run = end_to_end::run(c)?;
+    let run = end_to_end::run_with_ordering(c, ordering)?;
     let summary = run.summary();
     println!(
         "{}",

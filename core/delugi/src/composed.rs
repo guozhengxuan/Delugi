@@ -84,7 +84,8 @@ pub struct Node {
     pending_input_rounds: BTreeSet<u64>,
     dirty_inputs: BTreeSet<u64>,
     inherited_bases: BTreeMap<u64, NamedBase>,
-    // The leader fixes the base once, when Step 1 completes locally.
+    // A recovery leader tries the newest base first, then fixes the first
+    // constructible choice in the same handler as the observation quorum.
     bindings: BTreeMap<u64, NamedBase>,
     construction_limit: u64,
     delivered_descriptors: BTreeMap<u64, Digest>,
@@ -219,37 +220,37 @@ impl Node {
             .as_ref()
             .filter(|t| t.sampled(round))
             .map(CausalTrace::now_us);
-        let new_proposal = if let wire::Message::Propose(p) = &message {
-            let r = p.header.body.round;
-            let d = wire::proposal_digest(&p.header.body);
-            self.ordering
-                .validated_witness(r, d)
-                .is_none()
-                .then_some((r, d))
-        } else {
-            None
-        };
-        let effects = self.ordering.receive(now, message)?;
-        if let Some((r, d)) = new_proposal {
-            if let Some(proposal) = self.ordering.validated_proposal(r, d) {
-                let proof: AvailabilityProof = self.committee.decode(&proposal.witness)?;
-                let descriptor = self.availability.decode_descriptor(&proposal.value)?;
-                if descriptor.base > 0 {
-                    self.inherited_bases
-                        .entry(descriptor.base)
-                        .or_insert(NamedBase {
-                            round: r,
-                            identity: descriptor.base,
-                            frontier: descriptor.frontier,
-                            authentication: proof.authentication,
-                        });
-                }
-                for fork in &proof.forks {
-                    self.store.remember_fork(fork)?;
-                }
-                if !proof.forks.is_empty() {
-                    self.dirty_inputs.extend(&self.pending_input_rounds);
-                }
+        let recovery = self.ordering.ordering_schedule().is_recovery();
+        let mut verified = None;
+        let effects = self.ordering.receive_with_base(now, message, |proposal| {
+            // Called only on first full validation. Q has checked this exact
+            // certificate, including its descriptor, signer set and context.
+            let proof: AvailabilityProof = self.committee.decode(&proposal.witness)?;
+            let descriptor = self.availability.decode_descriptor(&proposal.value)?;
+            let base = if recovery && descriptor.base > 0 {
+                Some(wire::decode(&proof.authentication)?)
+            } else {
+                None
+            };
+            verified = Some((proposal.header.body.round, descriptor, proof));
+            Ok(base)
+        })?;
+        if let Some((r, descriptor, proof)) = verified {
+            if descriptor.base > 0 {
+                self.inherited_bases
+                    .entry(descriptor.base)
+                    .or_insert(NamedBase {
+                        round: r,
+                        identity: descriptor.base,
+                        frontier: descriptor.frontier,
+                        authentication: proof.authentication,
+                    });
+            }
+            for fork in &proof.forks {
+                self.store.remember_fork(fork)?;
+            }
+            if !proof.forks.is_empty() {
+                self.dirty_inputs.extend(&self.pending_input_rounds);
             }
         }
         if let Some(start) = ordering_start {
@@ -289,8 +290,13 @@ impl Node {
         ((round - 1) % self.committee.keys.len() as u64) as Id
     }
     fn choose_base(&self, round: u64) -> Result<NamedBase, String> {
-        let direct = self.ordering.direct_certificates_before(round).next();
-        if let Some((&b, inherited)) = self.inherited_bases.range(..round).next_back() {
+        self.latest_base_before(round, round)
+    }
+    // Merge direct and inherited certificates in descending round order.
+    // Reusing a round as the exclusive bound also deduplicates certificates.
+    fn latest_base_before(&self, round: u64, before: u64) -> Result<NamedBase, String> {
+        let direct = self.ordering.direct_certificates_before(before).next();
+        if let Some((&b, inherited)) = self.inherited_bases.range(..before).next_back() {
             if direct
                 .as_ref()
                 .is_none_or(|(header, _, _)| header.body.round <= b)
@@ -377,8 +383,18 @@ impl Node {
             return Ok(());
         }
         let quorum = self.committee.keys.len() - (self.committee.keys.len() - 1) / 3;
+        let recovery = self.ordering.ordering_schedule().is_recovery();
         let received = self.collected.entry(round).or_default();
         if received.contains_key(&observation.signer) {
+            return Ok(());
+        }
+        // Reserve one seat for the leader even if a complete remote quorum
+        // arrives before entry. Retain the first distinct arrivals, not the
+        // smallest signer IDs. Sorting for serialization does not change them.
+        if recovery
+            && observation.signer != self.id
+            && received.len() - usize::from(received.contains_key(&self.id)) >= quorum - 1
+        {
             return Ok(());
         }
         received.insert(observation.signer, observation);
@@ -386,14 +402,18 @@ impl Node {
             && received.contains_key(&self.id)
             && !self.bindings.contains_key(&round)
         {
-            let signers: Vec<_> = received.keys().copied().collect();
+            let signers = self
+                .causal
+                .as_ref()
+                .map(|_| received.keys().copied().collect::<Vec<_>>());
             let base = self.choose_base(round)?;
             if let Some(trace) = &self.causal {
-                trace.mark(
-                    "observation_quorum",
-                    round,
-                    json!({"signers":signers, "base":base.identity}),
-                );
+                let detail = if recovery {
+                    json!({"signers":signers, "first_candidate":base.identity})
+                } else {
+                    json!({"signers":signers, "base":base.identity})
+                };
+                trace.mark("observation_quorum", round, detail);
             }
             self.bindings.insert(round, base);
             self.pending_input_rounds.insert(round);
@@ -488,21 +508,44 @@ impl Node {
     }
     fn retry(&mut self, now: u64) -> Result<Vec<Effect>, String> {
         let mut effects = Vec::new();
-        // Step 2 wakes on new proof state or observations. Ordering timers
-        // alone cannot change constructibility.
+        // Legacy leaders retry the same base on new proof state. Recovery
+        // leaders use the fixed quorum and finish in this handler, even if
+        // a newer certificate still lacks enough local MMR nodes.
         while let Some(r) = self.dirty_inputs.pop_first() {
             let construction_start = self.causal.as_ref().map(CausalTrace::now_us);
             let mut membership = self.causal.as_ref().map(|_| ConstructionTrace::default());
             let pool: Vec<_> = self.collected[&r].values().cloned().collect();
-            let Some((x, pi, construction)) = self.availability.try_construct(
-                &self.bindings[&r],
-                &pool,
-                &self.store,
-                membership.as_mut(),
-            )?
-            else {
+            let mut rejected = 0;
+            let result = loop {
+                let base = &self.bindings[&r];
+                let result = self.availability.try_construct(
+                    base,
+                    &pool,
+                    &self.store,
+                    membership.as_mut(),
+                )?;
+                if result.is_some() || !self.ordering.ordering_schedule().is_recovery() {
+                    break result;
+                }
+                if base.identity == 0 {
+                    return Err(
+                        "genesis construction failed with a valid observation quorum".into(),
+                    );
+                }
+                let earlier = self.latest_base_before(r, base.identity)?;
+                self.bindings.insert(r, earlier);
+                rejected += 1;
+                // Membership describes the selected input, never a rejected attempt.
+                membership = self.causal.as_ref().map(|_| ConstructionTrace::default());
+            };
+            let Some((x, pi, mut construction)) = result else {
                 continue;
             };
+            if rejected > 0 {
+                construction.rejected_bases = rejected;
+                construction.base_fallbacks = 1;
+                construction.genesis_fallbacks = u64::from(self.bindings[&r].identity == 0);
+            }
             let (value_bytes, witness_bytes) = (x.len(), pi.len());
             if let (Some(trace), Some(start), Some(membership)) =
                 (&self.causal, construction_start, membership)
@@ -795,6 +838,7 @@ fn suffix_key(base: &Checkpoint, target: &Checkpoint) -> Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replica::OrderingSchedule;
     use crate::scanner::Delivery;
 
     fn node(id: Id) -> Node {
@@ -939,6 +983,213 @@ mod tests {
                 leader.collected[&2].len(),
                 if finish_with_data { 3 } else { 4 }
             );
+        }
+    }
+
+    #[test]
+    fn authenticated_base_settles_before_same_event_mute_expiry() {
+        let schedule = OrderingSchedule::Recovery;
+        let mut committee = node(0).committee;
+        committee.bind_recovery(schedule.recovery_tag().unwrap(), 100, 4);
+        let config = AvailabilityConfig::new(committee.clone(), 4).unwrap();
+        let make_node = |id| {
+            let mut n = Node::new(
+                committee.clone(),
+                id,
+                wire::fixture_key(id),
+                100,
+                config.clone(),
+                4,
+            )
+            .unwrap();
+            n.ordering.configure_ordering(schedule).unwrap();
+            n
+        };
+        let mut peers = [make_node(0), make_node(1), make_node(2)];
+        let mut prepare = |base: &NamedBase| {
+            let pool = peers
+                .iter_mut()
+                .map(|n| obs(n, base.round))
+                .collect::<Vec<_>>();
+            let (value, witness) = config
+                .build_all_current(base, &pool, &peers[0].store)
+                .unwrap();
+            proposal_for(committee.context.clone(), base.round, value, witness)
+        };
+        let first = prepare(&genesis_binding(&config.mmr, 1, 4));
+        let second = prepare(&NamedBase {
+            round: 2,
+            identity: 1,
+            frontier: config.decode_descriptor(&first.value).unwrap().targets,
+            authentication: wire::encode(&base_certificate(&first)).unwrap(),
+        });
+        let mut receiver = make_node(3);
+        receiver.start(0).unwrap();
+        for id in [1, 2] {
+            receiver
+                .receive_ordering(0, progress(2, id, &receiver))
+                .unwrap();
+        }
+        // Leave the signed base certificate intact but corrupt the outer
+        // value. Nothing from the invalid body may be imported.
+        let mut bad = second.clone();
+        bad.value.push(0);
+        receiver
+            .receive_ordering(199, wire::Message::Propose(bad))
+            .unwrap();
+        assert_eq!(receiver.ordering.committed(1), None);
+        assert!(receiver.inherited_bases.is_empty());
+        receiver
+            .receive_ordering(200, wire::Message::Propose(second))
+            .unwrap();
+        let digest = wire::proposal_digest(&first.header.body);
+        assert_eq!(receiver.ordering.committed(1), Some(digest));
+        assert_eq!(
+            receiver.ordering.terminal(1),
+            crate::slot::Terminal::Cer(digest)
+        );
+        assert_eq!(receiver.ordered_at.get(&1), Some(&200));
+        assert!(receiver.ordering.exclusion_proof(1).is_none());
+    }
+
+    #[test]
+    fn recovery_fixes_first_quorum_on_greatest_constructible_base() {
+        // The first two peers hold height 2 on two chains. The third peer
+        // and the round-4 leader initially hold only height 1. Quorum OBS
+        // with heights [2, 1, 1] cannot prove idle on either height-2 base
+        // coordinate without the missing MMR links.
+        for (schedule, expected_base) in [
+            (OrderingSchedule::RecoveryTimers, 0),
+            (OrderingSchedule::RecoveryStrict, 1),
+            (OrderingSchedule::Recovery, 1),
+            (OrderingSchedule::Recovery, 2),
+        ] {
+            let mut committee = node(0).committee;
+            committee.bind_recovery(schedule.recovery_tag().unwrap(), 100, 4);
+            assert!(AvailabilityConfig::new(committee.clone(), 8).is_err());
+            let config = AvailabilityConfig::new(committee.clone(), 4).unwrap();
+            let make_node = |id| {
+                let mut n = Node::new(
+                    committee.clone(),
+                    id,
+                    wire::fixture_key(id),
+                    100,
+                    config.clone(),
+                    4,
+                )
+                .unwrap();
+                n.ordering.configure_ordering(schedule).unwrap();
+                n
+            };
+            let mut peers = [make_node(0), make_node(1), make_node(2)];
+            let mut leader = make_node(3);
+            let mut delayed = Vec::new();
+            for id in [0, 1] {
+                let mut source = make_node(id);
+                let first = source
+                    .store
+                    .produce(&source.key, id, payload(id as u8))
+                    .unwrap();
+                let second = source
+                    .store
+                    .produce(&source.key, id, payload(id as u8 + 10))
+                    .unwrap();
+                for n in peers.iter_mut().chain([&mut leader]) {
+                    n.store.receive(first.clone()).unwrap();
+                }
+                delayed.push(second);
+            }
+            let prepare = |peers: &mut [Node], base: &NamedBase| {
+                let pool = peers
+                    .iter_mut()
+                    .map(|n| obs(n, base.round))
+                    .collect::<Vec<_>>();
+                let (value, witness) = config
+                    .build_all_current(base, &pool, &peers[0].store)
+                    .unwrap();
+                proposal_for(committee.context.clone(), base.round, value, witness)
+            };
+            let genesis = |r| genesis_binding(&config.mmr, r, 4);
+            let first = prepare(&mut peers, &genesis(1));
+            let earlier = if expected_base == 0 {
+                genesis(2)
+            } else {
+                // Learned solely via round 2's authenticated base certificate.
+                NamedBase {
+                    round: 2,
+                    identity: 1,
+                    frontier: config.decode_descriptor(&first.value).unwrap().targets,
+                    authentication: wire::encode(&base_certificate(&first)).unwrap(),
+                }
+            };
+            for record in &delayed {
+                for peer in &mut peers[..2] {
+                    peer.store.receive(record.clone()).unwrap();
+                }
+                if expected_base == 2 {
+                    leader.store.receive(record.clone()).unwrap();
+                }
+            }
+            let second = prepare(&mut peers, &earlier);
+            let third = prepare(&mut peers, &genesis(3));
+            let certify = |leader: &mut Node, now, proposal: wire::Proposal| {
+                let cert = base_certificate(&proposal);
+                leader
+                    .receive_ordering(now, wire::Message::Propose(proposal))
+                    .unwrap();
+                for cer in cert.cers {
+                    leader
+                        .receive_ordering(now, wire::Message::Cer(cer))
+                        .unwrap();
+                }
+            };
+            leader.start(0).unwrap();
+            certify(&mut leader, 1, second);
+            assert_eq!(leader.choose_base(4).unwrap().identity, 2);
+
+            // All peers report before leader entry. Preserve the first two
+            // distinct remote arrivals, reserving the last seat for self.
+            for i in [2, 0, 1] {
+                let o = obs(&mut peers[i], 4);
+                leader.receive(2, i as Id, Message::Observation(o)).unwrap();
+            }
+            assert!(!leader.input_ready.contains_key(&4));
+            for id in [0, 1, 2] {
+                leader
+                    .receive_ordering(3, progress(3, id, &leader))
+                    .unwrap();
+            }
+            assert_eq!(leader.input_ready[&4], 3);
+            assert!(!leader.ordering.input_preparation_ready(4)); // history still pending
+            let (value, witness) = leader.ordering.prepared_input(4).unwrap();
+            assert!(config.q(4, value, witness));
+            assert_eq!(config.decode_descriptor(value).unwrap().base, expected_base);
+            let proof: AvailabilityProof = committee.decode(witness).unwrap();
+            assert_eq!(
+                proof.pool.iter().map(|o| o.signer).collect::<Vec<_>>(),
+                [0, 2, 3]
+            );
+            let fixed = (value.to_vec(), witness.to_vec());
+            assert_eq!(
+                leader.construction_metrics.rejected_bases,
+                u64::from(expected_base < 2)
+            );
+            assert_eq!(
+                leader.construction_metrics.genesis_fallbacks,
+                u64::from(expected_base == 0)
+            );
+            certify(&mut leader, 4, third);
+            for record in delayed {
+                leader
+                    .receive(5, record.header.body.producer, Message::Batch(record))
+                    .unwrap();
+            }
+            assert_eq!(leader.choose_base(4).unwrap().identity, 3);
+            assert_eq!(
+                leader.ordering.prepared_input(4),
+                Some((fixed.0.as_slice(), fixed.1.as_slice()))
+            );
+            assert_eq!(leader.construction_metrics.completed_constructions, 1);
         }
     }
     #[test]
@@ -1532,7 +1783,14 @@ mod tests {
         (value, witness)
     }
     fn complete_proposal(round: u64, value: Vec<u8>, witness: Vec<u8>) -> wire::Proposal {
-        let context = node(0).committee.context;
+        proposal_for(node(0).committee.context, round, value, witness)
+    }
+    fn proposal_for(
+        context: wire::Context,
+        round: u64,
+        value: Vec<u8>,
+        witness: Vec<u8>,
+    ) -> wire::Proposal {
         let history = crate::history::History::Empty;
         let header = wire::Header {
             context,
