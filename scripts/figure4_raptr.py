@@ -281,7 +281,7 @@ def run(args):
               "regions": regions, "source_order": places, "one_way_ms": matrix,
               "egress_mbps": EGRESS_MBPS, "bound_ms": BOUND_MS, "rate": args.rate,
               "loss": args.loss, "fault_at_s": args.fault_at, "sender": 0, "seed": args.seed,
-              "duration_s": args.duration, "drain_s": args.drain,
+              "duration_s": args.duration, "drain_s": args.drain, "trace": args.trace,
               "endpoint": "origin admission to first eligible local materialized output"}
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
@@ -290,6 +290,8 @@ def run(args):
         with ExitStack() as stack:
             addresses = [reserve(stack) for _ in MEMBERS]
             config = config_for(directory, addresses, args.rate, args.duration, args.drain)
+            if args.trace:
+                config["latency_trace"] = {"max_events": 250_000}
             proxy = delay.DelayProxy(addresses, 0, matrix, EGRESS_MBPS).start()
         try:
             run_nodes(binary, directory, args, result, omission, proxy, config)
@@ -357,6 +359,8 @@ def main():
     parser.add_argument("--drain", type=int, default=21)
     parser.add_argument("--rate", type=int, default=RATE)
     parser.add_argument("--loss", action="store_true")
+    parser.add_argument("--trace", action="store_true",
+                        help="save native per-replica batch, proposal, commit and output timestamps")
     parser.add_argument("--seed", type=int, default=91)
     parser.add_argument("--fault-at", type=int, default=60)
     args = parser.parse_args()
