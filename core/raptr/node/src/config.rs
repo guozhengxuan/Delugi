@@ -424,6 +424,16 @@ fn validate_addresses(addresses: &[SocketAddr], profile: Option<&str>) -> Result
 #[cfg(test)]
 mod deployment_tests {
     use super::*;
+
+    #[test]
+    fn hex_is_canonical_for_every_byte() {
+        let bytes: Vec<_> = (0..=u8::MAX).collect();
+        let reference: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&bytes), reference);
+        assert_eq!(unhex(&reference).unwrap(), bytes);
+    }
+
     #[test]
     fn runtime_verifier_honors_profile_and_rejects_invalid_aggregates() -> Result<()> {
         use aptos_types::ledger_info::{SignatureAggregator, SignatureWithStatus};
@@ -543,7 +553,15 @@ mod deployment_tests {
     }
 }
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    // The output journal includes every signed transaction on every replica.
+    // Avoid formatting and allocating a temporary string for each byte.
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(DIGITS[(byte >> 4) as usize] as char);
+        encoded.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    encoded
 }
 pub fn unhex(text: &str) -> Result<Vec<u8>> {
     ensure!(text.len() % 2 == 0 && text.is_ascii(), "invalid hex");
