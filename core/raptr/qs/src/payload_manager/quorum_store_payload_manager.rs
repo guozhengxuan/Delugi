@@ -103,11 +103,24 @@ impl QuorumStorePayloadManager {
             Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>,
         >,
     ) -> ExecutorResult<Vec<SignedTransaction>> {
-        let mut all_txns = Vec::with_capacity(50_000);
-        for result in futures::future::join_all(futs).await {
-            all_txns.append(&mut result?);
+        let batches = futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .collect::<ExecutorResult<Vec<_>>>()?;
+        Ok(Self::flatten_transactions(batches))
+    }
+
+    // Size from the actual fetched vectors, never a transaction count in
+    // proposal metadata. Preserve pointer order even when fetches race.
+    fn flatten_transactions(mut chunks: Vec<Vec<SignedTransaction>>) -> Vec<SignedTransaction> {
+        if chunks.len() == 1 {
+            return chunks.pop().unwrap();
         }
-        Ok(all_txns)
+        let mut txns = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+        for mut chunk in chunks {
+            txns.append(&mut chunk);
+        }
+        txns
     }
 
     async fn request_and_wait_transactions(
@@ -593,12 +606,12 @@ impl TPayloadManager for QuorumStorePayloadManager {
                 )
             }
             Payload::Raptr(raikou_payload) => {
-                let mut sub_blocks_txns = Vec::with_capacity(30_000);
+                let mut chunks = Vec::with_capacity(raikou_payload.sub_blocks().len() + 1);
 
                 monitor!(
                     "pm_gt_raikou",
                     for sub_block in raikou_payload.sub_blocks() {
-                        sub_blocks_txns.extend(
+                        chunks.push(
                             process_optqs_payload(
                                 sub_block,
                                 self.batch_reader.clone(),
@@ -623,8 +636,20 @@ impl TPayloadManager for QuorumStorePayloadManager {
                     )
                     .await
                 )?;
-                sub_blocks_txns.extend(proof_batch_txns);
-                txns = sub_blocks_txns;
+                chunks.push(proof_batch_txns);
+                txns = Self::flatten_transactions(chunks);
+
+                // Block history and prefix views share these non-serialized
+                // handles. Once the whole fetch succeeds, release only this
+                // slice's prefetched copies. Keep the uncommitted suffix and
+                // the Quorum Store's durable custody and retry path intact.
+                for sub_block in raikou_payload.sub_blocks() {
+                    sub_block.data_fut.lock().take();
+                }
+                let proofs = raikou_payload.proof_with_data();
+                if !proofs.is_empty() {
+                    proofs.data_fut.lock().take();
+                }
                 BlockTransactionPayload::new_raikou_payload(
                     Vec::new(),
                     raikou_payload.proof_with_data().deref().clone(),

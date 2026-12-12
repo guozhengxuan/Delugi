@@ -260,3 +260,112 @@ fn available_prefix_reports_every_missing_author_without_fetching() {
     assert_eq!(prefix, 1);
     assert_eq!(missing.iter_ones().collect::<Vec<_>>(), vec![1, 2]);
 }
+
+#[tokio::test]
+async fn raptr_releases_only_fetched_prefix_and_proofs_after_success() {
+    use aptos_bitvec::BitVec;
+    use aptos_consensus_types::block::Block;
+    use aptos_executor_types::ExecutorError;
+    use futures::FutureExt;
+
+    struct Reader {
+        batches: HashMap<HashValue, Vec<SignedTransaction>>,
+        fail_proof: AtomicBool,
+        proof: HashValue,
+    }
+    impl BatchReader for Reader {
+        fn exists(&self, digest: &HashValue) -> Option<PeerId> {
+            self.batches.contains_key(digest).then_some(PeerId::ZERO)
+        }
+        fn get_batch(
+            &self,
+            info: BatchInfo,
+            _: Vec<PeerId>,
+        ) -> Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>
+        {
+            let result = if *info.digest() == self.proof && self.fail_proof.load(Ordering::SeqCst) {
+                Err(ExecutorError::CouldNotGetData)
+            } else {
+                Ok(self.batches[info.digest()].clone())
+            };
+            futures::future::ready(result).boxed().shared()
+        }
+        fn update_certified_timestamp(&self, _: u64) {}
+    }
+    let author = PeerId::ZERO;
+    let batches = [
+        batch(author, 0, 1000),
+        batch(author, 1, 1000),
+        batch(author, 2, 1000),
+    ];
+    let [proof, first, next] = batches.each_ref().map(|b| b.batch_info().clone());
+    let reader = Arc::new(Reader {
+        batches: batches
+            .into_iter()
+            .map(|b| (*b.batch_info().digest(), b.into_transactions()))
+            .collect(),
+        fail_proof: AtomicBool::new(false),
+        proof: *proof.digest(),
+    });
+    let manager = QuorumStorePayloadManager::new(
+        reader.clone(),
+        Box::new(Commit),
+        vec![author],
+        HashMap::from([(author, 0)]),
+    );
+    let mut sub_blocks = SubBlocks::default();
+    sub_blocks[0] = vec![first.clone()].into();
+    sub_blocks[1] = vec![next.clone()].into();
+    let payload = RaptrPayload::new(
+        vec![ProofOfStore::new(
+            proof.clone(),
+            AggregateSignature::empty(),
+        )]
+        .into(),
+        sub_blocks,
+    );
+    let block = |slice| {
+        Block::new_for_dag(
+            0,
+            0,
+            0,
+            vec![],
+            Payload::Raptr(slice),
+            author,
+            vec![],
+            HashValue::zero(),
+            BitVec::with_num_bits(8),
+            vec![],
+        )
+    };
+    manager.prefetch_payload_data(&Payload::Raptr(payload.clone()), author, 0, None);
+    let prefix = block(payload.with_prefix(1));
+    reader.fail_proof.store(true, Ordering::SeqCst);
+    assert!(manager.get_transactions(&prefix, None).await.is_err());
+    assert!(payload.sub_blocks()[0].data_fut.lock().is_some());
+    assert!(payload.proof_with_data().data_fut.lock().is_some());
+
+    reader.fail_proof.store(false, Ordering::SeqCst);
+    let (txns, _) = manager.get_transactions(&prefix, None).await.unwrap();
+    assert_eq!(
+        txns,
+        [
+            reader.batches[first.digest()].clone(),
+            reader.batches[proof.digest()].clone()
+        ]
+        .concat()
+    );
+    assert_eq!(txns.capacity(), txns.len());
+    assert!(payload.sub_blocks()[0].data_fut.lock().is_none());
+    assert!(payload.proof_with_data().data_fut.lock().is_none());
+    assert!(payload.sub_blocks()[1].data_fut.lock().is_some());
+
+    let extension = block(payload.take_sub_blocks(1..2));
+    let (rest, _) = manager.get_transactions(&extension, None).await.unwrap();
+    assert_eq!(rest, reader.batches[next.digest()]);
+    assert!(payload.sub_blocks()[1].data_fut.lock().is_none());
+    assert_eq!(
+        manager.get_transactions(&prefix, None).await.unwrap().0,
+        txns
+    );
+}

@@ -27,7 +27,8 @@ class UnifiedWorkspaceTest(unittest.TestCase):
             author = root / "core/autobahn/PROFILES.json"
             author.parent.mkdir(parents=True)
             author.write_text(json.dumps({"profiles": {
-                name: {"base_files_before_port_overlays": {}} for name in ("normal", "blips")
+                name: {"base_files_before_port_overlays": {}, "recovery_overlays_sha256": {}}
+                for name in ("normal", "blips")
             }}))
             source = root / "core/simple-it/input.rs"
             source.parent.mkdir(parents=True)

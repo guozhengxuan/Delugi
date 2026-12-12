@@ -136,7 +136,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     let configuration_sha256 = config::digest(raw);
-    let keys = Keys::load(&config.key_directory, id)?;
+    let mut keys = Keys::load(&config.key_directory, id)?;
     ensure!(
         keys.authors.len() == config.addresses.len(),
         "config/key membership differs"
@@ -166,6 +166,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         false,
     )?;
     let consensus = config.consensus.clone().unwrap_or_default();
+    config::configure_runtime_verifier(&mut keys.verifier, &consensus)?;
     let qs_config = config.quorum_store.clone().unwrap_or_default();
     let limits = &config.limits;
     let context = Context {

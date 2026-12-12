@@ -28,6 +28,8 @@ def main():
     cli.add_argument("--jobs", type=int, default=2)
     cli.add_argument("--release", action="store_true")
     cli.add_argument("--online", action="store_true")
+    cli.add_argument("--inline-bls", action="store_true",
+                     help="Run the same BLS checks on the calling thread on a shared host")
     cli.add_argument("--test", action="store_true", help="Also run the native node library tests")
     cli.set_defaults(prepare_only=True, target_dir=None)
     args = cli.parse_args()
@@ -40,6 +42,8 @@ def main():
     env = unified.cargo_env(args.cargo_home.resolve() if args.cargo_home else None, not args.online)
     flags = ["--locked", "--jobs", str(args.jobs), "--target-dir", str(target),
              "-p", "raptr-shared-node"]
+    if args.inline_bls:
+        flags.extend(["--features", "local-inline-bls"])
     if args.release:
         flags.append("--release")
     if not args.online:

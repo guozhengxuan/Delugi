@@ -716,7 +716,37 @@
              ordered_authors,
              address_to_validator_index,
          }
-@@ -138,7 +131,7 @@
+@@ -110,11 +103,24 @@
+             Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>,
+         >,
+     ) -> ExecutorResult<Vec<SignedTransaction>> {
+-        let mut all_txns = Vec::with_capacity(50_000);
+-        for result in futures::future::join_all(futs).await {
+-            all_txns.append(&mut result?);
+-        }
+-        Ok(all_txns)
++        let batches = futures::future::join_all(futs)
++            .await
++            .into_iter()
++            .collect::<ExecutorResult<Vec<_>>>()?;
++        Ok(Self::flatten_transactions(batches))
++    }
++
++    // Size from the actual fetched vectors, never a transaction count in
++    // proposal metadata. Preserve pointer order even when fetches race.
++    fn flatten_transactions(mut chunks: Vec<Vec<SignedTransaction>>) -> Vec<SignedTransaction> {
++        if chunks.len() == 1 {
++            return chunks.pop().unwrap();
++        }
++        let mut txns = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
++        for mut chunk in chunks {
++            txns.append(&mut chunk);
++        }
++        txns
+     }
+ 
+     async fn request_and_wait_transactions(
+@@ -138,7 +144,7 @@
              .flat_map(|payload| match payload {
                  Payload::DirectMempool(_) => {
                      unreachable!("InQuorumStore should be used");
@@ -725,7 +755,7 @@
                  Payload::InQuorumStore(proof_with_status) => proof_with_status
                      .proofs
                      .iter()
-@@ -161,13 +154,13 @@
+@@ -161,13 +167,13 @@
                                  .map(|proof| proof.info().clone()),
                          )
                          .collect::<Vec<_>>()
@@ -742,7 +772,7 @@
              })
              .collect();
  
-@@ -277,19 +270,19 @@
+@@ -277,19 +283,19 @@
          match payload {
              Payload::InQuorumStore(proof_with_status) => {
                  request_txns_and_update_status(proof_with_status, self.batch_reader.clone());
@@ -766,7 +796,7 @@
              Payload::OptQuorumStore(opt_qs_payload) => {
                  prefetch_helper(
                      opt_qs_payload.opt_batches(),
-@@ -305,7 +298,7 @@
+@@ -305,7 +311,7 @@
                      timestamp,
                      &self.ordered_authors,
                  )
@@ -775,7 +805,7 @@
              Payload::Raptr(raikou_payload) => {
                  for sub_block in raikou_payload.sub_blocks() {
                      prefetch_helper_raikou(
-@@ -324,7 +317,7 @@
+@@ -324,7 +330,7 @@
                      timestamp,
                      &self.ordered_authors,
                  )
@@ -784,7 +814,7 @@
          };
      }
  
-@@ -332,7 +325,7 @@
+@@ -332,7 +338,7 @@
          match payload {
              Payload::DirectMempool(_) => {
                  unreachable!("QuorumStore doesn't support DirectMempool payload")
@@ -793,7 +823,7 @@
              Payload::InQuorumStore(_) => Ok(()),
              Payload::InQuorumStoreWithLimit(_) => Ok(()),
              Payload::QuorumStoreInlineHybrid(inline_batches, proofs, _) => {
-@@ -382,7 +375,7 @@
+@@ -382,7 +388,7 @@
                  // The payload is considered available because it contains only proofs that guarantee network availabiliy
                  // or inlined transactions.
                  Ok(())
@@ -802,7 +832,7 @@
              Payload::OptQuorumStore(opt_qs_payload) => {
                  let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
                  for batch in opt_qs_payload.opt_batches().deref() {
-@@ -399,7 +392,7 @@
+@@ -399,7 +405,7 @@
                  } else {
                      Err(missing_authors)
                  }
@@ -811,7 +841,7 @@
              Payload::Raptr(raikout_payload) => {
                  let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
                  for batch in raikout_payload
-@@ -420,7 +413,7 @@
+@@ -420,7 +426,7 @@
                  } else {
                      Err(missing_authors)
                  }
@@ -820,7 +850,7 @@
          }
      }
  
-@@ -455,7 +448,7 @@
+@@ -455,7 +461,7 @@
          timeout: Duration,
          wait_for_proof: bool,
      ) -> anyhow::Result<()> {
@@ -829,7 +859,7 @@
              let Payload::Raptr(payload) = payload else {
                  unreachable!("Only Raikou payload is supported");
              };
-@@ -519,7 +512,7 @@
+@@ -519,7 +525,7 @@
                      transactions,
                      proof_with_data.proofs.clone(),
                  )
@@ -838,7 +868,7 @@
              Payload::InQuorumStoreWithLimit(proof_with_data) => {
                  let transactions = process_qs_payload(
                      &proof_with_data.proof_with_data,
-@@ -533,7 +526,7 @@
+@@ -533,7 +539,7 @@
                      proof_with_data.proof_with_data.proofs.clone(),
                      proof_with_data.max_txns_to_execute,
                  )
@@ -847,7 +877,7 @@
              Payload::QuorumStoreInlineHybrid(
                  inline_batches,
                  proof_with_data,
-@@ -566,7 +559,7 @@
+@@ -566,7 +572,7 @@
                      *max_txns_to_execute,
                      inline_batches,
                  )
@@ -856,16 +886,46 @@
              Payload::OptQuorumStore(opt_qs_payload) => {
                  let opt_batch_txns = process_optqs_payload(
                      opt_qs_payload.opt_batches(),
-@@ -598,7 +591,7 @@
+@@ -598,14 +604,14 @@
                      ]
                      .concat(),
                  )
 -            },
 +            }
              Payload::Raptr(raikou_payload) => {
-                 let mut sub_blocks_txns = Vec::with_capacity(30_000);
+-                let mut sub_blocks_txns = Vec::with_capacity(30_000);
++                let mut chunks = Vec::with_capacity(raikou_payload.sub_blocks().len() + 1);
  
-@@ -637,7 +630,7 @@
+                 monitor!(
+                     "pm_gt_raikou",
+                     for sub_block in raikou_payload.sub_blocks() {
+-                        sub_blocks_txns.extend(
++                        chunks.push(
+                             process_optqs_payload(
+                                 sub_block,
+                                 self.batch_reader.clone(),
+@@ -630,14 +636,26 @@
+                     )
+                     .await
+                 )?;
+-                sub_blocks_txns.extend(proof_batch_txns);
+-                txns = sub_blocks_txns;
++                chunks.push(proof_batch_txns);
++                txns = Self::flatten_transactions(chunks);
++
++                // Block history and prefix views share these non-serialized
++                // handles. Once the whole fetch succeeds, release only this
++                // slice's prefetched copies. Keep the uncommitted suffix and
++                // the Quorum Store's durable custody and retry path intact.
++                for sub_block in raikou_payload.sub_blocks() {
++                    sub_block.data_fut.lock().take();
++                }
++                let proofs = raikou_payload.proof_with_data();
++                if !proofs.is_empty() {
++                    proofs.data_fut.lock().take();
++                }
+                 BlockTransactionPayload::new_raikou_payload(
+                     Vec::new(),
                      raikou_payload.proof_with_data().deref().clone(),
                      raikou_payload.all_sub_block_batches(),
                  )

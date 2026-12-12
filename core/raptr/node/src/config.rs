@@ -425,6 +425,48 @@ fn validate_addresses(addresses: &[SocketAddr], profile: Option<&str>) -> Result
 mod deployment_tests {
     use super::*;
     #[test]
+    fn runtime_verifier_honors_profile_and_rejects_invalid_aggregates() -> Result<()> {
+        use aptos_types::ledger_info::{SignatureAggregator, SignatureWithStatus};
+
+        let author = AccountAddress::new([1; 32]);
+        let key = bls12381::PrivateKey::generate(&mut rand::rngs::OsRng);
+        let signer = ValidatorSigner::new(author, Arc::new(key));
+        let mut verifier = Arc::new(ValidatorVerifier::new_single(author, signer.public_key()));
+        let ledger = |round| {
+            LedgerInfo::new(
+                BlockInfo::new(1, round, HashValue::zero(), HashValue::zero(), 0, 0, None),
+                HashValue::zero(),
+            )
+        };
+        let info = ledger(1);
+        let mut profile = ConsensusConfig::default();
+        assert!(profile.optimistic_sig_verification);
+        for enabled in [false, true] {
+            profile.optimistic_sig_verification = enabled;
+            configure_runtime_verifier(&mut verifier, &profile)?;
+            let signature = SignatureWithStatus::from(signer.sign(&info)?);
+            verifier.optimistic_verify(author, &info, &signature)?;
+            assert_eq!(signature.is_verified(), !enabled);
+            let mut valid = SignatureAggregator::new(info.clone());
+            valid.add_signature(author, &signature);
+            valid.aggregate_and_verify(&verifier)?;
+        }
+        let bad = SignatureWithStatus::from(signer.sign(&ledger(2))?);
+        assert!(verifier
+            .optimistic_verify(AccountAddress::new([2; 32]), &info, &bad)
+            .is_err());
+        verifier.optimistic_verify(author, &info, &bad)?;
+        let mut invalid = SignatureAggregator::new(info.clone());
+        invalid.add_signature(author, &bad);
+        assert!(invalid.aggregate_and_verify(&verifier).is_err());
+        assert!(verifier.optimistic_verify(author, &info, &bad).is_err());
+        let _in_use = verifier.clone();
+        assert!(configure_runtime_verifier(&mut verifier, &profile).is_err());
+        Ok(())
+    }
+
+
+    #[test]
     fn figure4_is_local_and_preserves_native_thresholds() {
         let mut peers: Vec<SocketAddr> = (0..20)
             .map(|i| format!("127.0.0.1:{}", 8000 + i).parse().unwrap())
@@ -561,6 +603,19 @@ pub struct Keys {
     pub genesis: LedgerInfoWithSignatures,
     pub public_hash: [u8; 32],
 }
+
+/// Configure the live verifier after strict genesis validation, before sharing
+/// it with consensus and Quorum Store. Offline verifiers keep the strict default.
+pub(crate) fn configure_runtime_verifier(
+    verifier: &mut Arc<ValidatorVerifier>,
+    consensus: &ConsensusConfig,
+) -> Result<()> {
+    Arc::get_mut(verifier)
+        .context("validator verifier already shared at startup")?
+        .set_optimistic_sig_verification_flag(consensus.optimistic_sig_verification);
+    Ok(())
+}
+
 impl Keys {
     pub fn load(directory: &Path, id: u32) -> Result<Self> {
         let public_bytes = fs::read(directory.join("committee.json"))?;

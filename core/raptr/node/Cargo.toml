@@ -16,7 +16,12 @@ path = "../../../node/src/shared_main.rs"
 name = "raptr-local-figure4-verify"
 path = "src/figure4_verify.rs"
 
+[features]
+# Avoid one additional BLS worker pool per replica on a single benchmark host.
+local-inline-bls = ["dep:blst", "blst/no-threads"]
+
 [dependencies]
+blst = { workspace = true, optional = true }
 delugi-core = { path = "../../delugi", features = ["rocksdb-records"] }
 raptr = { path = "../native" }
 raptr-qs = { path = "../qs", features = ["rocksdb-backend"] }

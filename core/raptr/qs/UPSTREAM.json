@@ -245,10 +245,11 @@
           "after": ""
         }
       ],
-      "local_sha256": "4aa9eddd99b4c4e638fc118d576bac33aab218affb8dd4a9166708e5ebbd21ab",
+      "local_sha256": "89dac0a6042559cd6e9f0663d0297d9d94636044966731ca950d4de4c404b944",
       "byte_identical": false,
       "reviewed_adaptations": [
-        "Route existing wait timeout through shared pinned Tokio primitive; exact native prefix, fetch order and custody policy unchanged."
+        "Route existing wait timeout through shared pinned Tokio primitive; exact native prefix, fetch order and custody policy unchanged.",
+        "Size transaction buffers from fetched vectors. After a successful Raptr fetch release the consumed slice's prefetch handles, preserving native fetch order, proof metadata, suffix handles and store custody."
       ]
     },
     {
@@ -324,7 +325,7 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "662d4c996dc080e27fd2c849b753d0db684339fb0bb85b0baa5e763370e8538d",
+    "sha256": "4f7614c66dc2ec9dc361461a5b5374e93ad09d334d08b15259878446e11f8694",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
@@ -333,7 +334,7 @@
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
     "src/quorum_store/quorum_store_db.rs": "7e81fe2f8930a8d8b42ef7a2df0576160fd51e4302d5f7693f9d8a8abc564e34",
-    "src/quorum_store/tests/policy_test.rs": "4792cd8a2bd54f681b9b96727b005b83ba386cbe242694fd7a61c33190a4d069",
+    "src/quorum_store/tests/policy_test.rs": "1d53d75158b12bc40d36a5d2e6715522db073435b68892a60a06bc0e612d449f",
     "src/latency.rs": "74438658599f6004a174c93693cf0769d15be590a66e434981228f6780777144"
   },
   "additional_tests": [
