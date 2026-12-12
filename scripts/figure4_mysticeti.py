@@ -6,8 +6,9 @@ After building the native binaries, run from the repository root:
 Repeat without --loss in a fresh directory for the control. Uses loopback
 only, 100 seconds at 3,600 tx/s plus 21 seconds of drain. The observer drops
 whole logical messages before egress serialization and delay, never TCP
-segments, startup frames, or pings. The native synchronizer stays disabled
-as in the saved local trial. Output evidence comes from native JSONL logs.
+segments, startup frames, or pings. As in the saved trial, the pinned
+enable_synchronizer=false setting runs periodic missing-block fetches.
+Output evidence comes from native JSONL logs.
 """
 import argparse
 import asyncio
@@ -31,6 +32,17 @@ from figure4_loss import prepare, verify
 import run_tcp_delay as delay
 
 KINDS = ("Subscribe", "Block", "RequestBlocks", "BlockNotFound")
+NATIVE_ENABLE_SYNCHRONIZER = False
+
+
+def synchronizer_settings():
+    """At 96fd831, BlockFetcherWorker::sync_strategy returns early when true."""
+    # Preserve the legacy raw field. These are SynchronizerParameters defaults,
+    # with grace measured from the first missing-block sample, not the omission.
+    return {"synchronizer": NATIVE_ENABLE_SYNCHRONIZER,
+            "native_enable_synchronizer": NATIVE_ENABLE_SYNCHRONIZER,
+            "periodic_missing_block_fetch_enabled": not NATIVE_ENABLE_SYNCHRONIZER,
+            "missing_block_sample_precision_s": 5, "missing_block_grace_period_s": 15}
 
 
 class Experiment:
@@ -135,7 +147,8 @@ class Experiment:
 def configure(public):
     for key, value in {"port_mode": "explicit_signed", "enable_pipelining": "true",
                        "number_of_leaders": "2", "consensus_only": "true",
-                       "enable_metrics_server": "false", "enable_synchronizer": "false"}.items():
+                       "enable_metrics_server": "false",
+                       "enable_synchronizer": str(NATIVE_ENABLE_SYNCHRONIZER).lower()}.items():
         public, count = re.subn(r"(?m)^(\s*)" + key + r": [^\n]+",
                                 lambda m: f"{m[1]}{key}: {value}", public)
         if count != 1:
@@ -254,7 +267,13 @@ def collect_origin(path, member, duration, drain, writer, rate=RATE):
         raise ValueError("too many admissions")
     for _ in range(start["count"] - len(admissions)):
         writer.writerow([member, None, None])
+    # Keep raw origin rows and counts intact. The plot admits before load ends
+    # and censors outputs at the end of drain, both with exclusive upper bounds.
+    admission_end = start["window_end_us"] - epoch
+    output_end = start["observed_us"] - epoch
     return count, ordered.hexdigest(), {"admitted": len(admissions), "completed": len(done),
+                                        "late_admissions": sum(t >= admission_end for t in admissions.values()),
+                                        "late_outputs": sum(t >= output_end for t in done.values()),
                                         "native_enqueued": enqueued, "ingress_not_enqueued": rejected}
 
 
@@ -273,6 +292,8 @@ def collect(directory, duration, drain, rate=RATE):
     return {"output_counts": counts, "output_sha256": hashes, "origins": stats,
             "equal_full_sequences": len(set(hashes)) == 1,
             "prefix": check_prefix(directory, counts, hashes), "origins_sha256": digest(origins),
+            "late_admissions": sum(x["late_admissions"] for x in stats),
+            "late_outputs": sum(x["late_outputs"] for x in stats),
             "native_enqueued": sum(x["native_enqueued"] for x in stats),
             "ingress_not_enqueued": sum(x["ingress_not_enqueued"] for x in stats)}
 
@@ -283,7 +304,7 @@ def run(args):
               "script_sha256": digest(Path(__file__)), "egress_mbps": EGRESS_MBPS, "rate": args.rate,
               "duration_s": args.duration, "drain_s": args.drain, "loss": args.loss, "seed": args.seed,
               "sender": 0, "fault_at_s": args.fault_at, "planned": args.duration * args.rate,
-              "native_leaders": 2, "leader_timeout_ms": 1000, "synchronizer": False,
+              "native_leaders": 2, "leader_timeout_ms": 1000, **synchronizer_settings(),
               "endpoint": "origin generator admission before batch flush to first local materialization"}
     result["regions"], result["source_order"], result["one_way_ms"] = regional_matrix()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)

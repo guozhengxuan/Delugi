@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -22,6 +23,20 @@ class MysticetiFigure4(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
+
+    def test_pinned_false_flag_runs_periodic_fetch(self):
+        public = ("port_mode: native_port10x\nenable_pipelining: false\nnumber_of_leaders: 1\n"
+                  "consensus_only: false\nenable_metrics_server: true\nenable_synchronizer: true\n")
+        for key in ("leader_timeout", "reconnect_delay_min", "reconnect_delay_max"):
+            public += f"{key}:\n  secs: 2\n  nanos: 0\n"
+        configured = run.configure(public)
+        self.assertIn("enable_synchronizer: false\n", configured)
+        settings = run.synchronizer_settings()
+        self.assertIs(settings["synchronizer"], False)
+        self.assertIs(settings["native_enable_synchronizer"], False)
+        self.assertIs(settings["periodic_missing_block_fetch_enabled"], True)
+        self.assertEqual(settings["missing_block_sample_precision_s"], 5)
+        self.assertEqual(settings["missing_block_grace_period_s"], 15)
 
     def test_bidirectional_framing_and_schedule(self):
         omission = self.directory / "omission"
@@ -82,6 +97,34 @@ class MysticetiFigure4(unittest.TestCase):
         self.assertEqual(run.check_prefix(self.directory, [count, 1], [full, short])["length"], 1)
         with self.assertRaises(ValueError):
             run.check_prefix(self.directory, [count, 1], [full, full])
+
+    def test_late_origin_events_reported_once_without_changing_raw_rows(self):
+        epoch = 10
+        admissions = [0, 999999, 1000000, 1000001]
+        outputs = [1999999, 2000000, 2000001, 2000010]
+        for member in (0, 1):
+            rows = [dict(event="start", origin=member, count=4, useful_bytes=262,
+                         window_start_us=epoch, window_end_us=epoch + 1000000,
+                         observed_us=epoch + 2000000)]
+            for event, times in (("admitted", admissions), ("materialized", outputs)):
+                # Both replicas materialize the same prefix. Only origin 0 submitted.
+                if event == "admitted" and member != 0:
+                    continue
+                rows.extend(dict(event=event, origin=0, request_id=str(i), sequence=i,
+                                 elapsed_us=epoch + t, origin_eligible=True)
+                            for i, t in enumerate(times))
+            (self.directory / f"cohort-{member}.jsonl").write_text(
+                "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+        with patch.object(run, "MEMBERS", [0, 1]):
+            result = run.collect(self.directory, duration=1, drain=1, rate=8)
+        self.assertEqual(result["output_counts"], [4, 4])
+        self.assertEqual(result["origins"][0]["completed"], 4)
+        for key, expected in (("late_admissions", 2), ("late_outputs", 3)):
+            self.assertEqual([r[key] for r in result["origins"]], [expected, 0])
+            self.assertEqual(result[key], expected)
+        with gzip.open(self.directory / "origins.csv.gz", "rt") as f:
+            self.assertEqual(list(csv.reader(f))[1:5],
+                             [["0", str(a), str(b)] for a, b in zip(admissions, outputs)])
 
 
 if __name__ == "__main__":
