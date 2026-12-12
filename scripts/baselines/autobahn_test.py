@@ -19,6 +19,8 @@ spec=importlib.util.spec_from_file_location('autobahn_cohort',Path(__file__).wit
 cohort=importlib.util.module_from_spec(spec);spec.loader.exec_module(cohort)
 spec2=importlib.util.spec_from_file_location('autobahn_runner',Path(__file__).with_name('autobahn.py'))
 runner=importlib.util.module_from_spec(spec2);spec2.loader.exec_module(runner)
+spec3=importlib.util.spec_from_file_location('autobahn_verifier',Path(__file__).resolve().parents[2]/'core/autobahn/src/verify_output.py')
+verifier=importlib.util.module_from_spec(spec3);spec3.loader.exec_module(verifier)
 
 
 def encoded(transactions):
@@ -106,6 +108,61 @@ class ReplayTests(unittest.TestCase):
 
 
 class NativeBatchTests(unittest.TestCase):
+    def test_cutoff_preserves_only_the_emitted_prefix_of_the_first_incomplete_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            observer = root / "observer-0"
+            worker = observer / "worker-0"
+            worker.mkdir(parents=True)
+            (observer / "primary").mkdir()
+            ids = []
+            for seq in range(4):
+                raw = encoded([cohort.application_payload(1, seq, 8)])
+                digest = hashlib.sha512(raw).digest()[:32].hex()
+                (worker / f"batch-{digest}.bin").write_bytes(raw)
+                ids.append(digest)
+            (worker / "available.jsonl").write_text("".join(
+                json.dumps(dict(digest=d, available_us=0)) + "\n" for d in ids))
+            # Header 2 repeats the previously emitted batch and then adds two.
+            headers = [dict(event="header", slot=1, height=i, author="a", header_id=f"h{i}",
+                            parent_id=f"h{i-1}", batches=batches)
+                       for i, batches in enumerate(([ids[0]], ids[:3], [ids[3]]), 1)]
+            (observer / "primary/slots.jsonl").write_text("".join(
+                json.dumps(row) + "\n" for row in headers + [dict(event="complete", slot=1)]))
+            projection = "".join(f"H 1 {h['height']} a {h['header_id']} {h['parent_id']} "
+                                 f"{','.join(h['batches'])}\n" for h in headers) + "S 1 1 fast 0,1,2,3\n"
+            args = SimpleNamespace(origin=0, rate=0, planned_counts="0,4", useful_bytes=8,
+                                   epoch_ns=0, warmup_us=0, duration_us=8, drain_us=2, workers=1,
+                                   observer_dir=observer, output=root / "ledger.json")
+            for mode in ("full", "compact"):
+                for times, completed, emitted in (([5, 11], 1, 1), ([5, 10, 11], 1, 2),
+                                                   ([5, 6, 7, 8], 3, 4)):
+                    ticks = iter([0, *times])
+                    args.cohort_observer = mode
+                    with self.subTest(mode=mode, times=times), patch.object(cohort.threading.Thread, "start"), \
+                            patch.object(cohort.time, "clock_gettime_ns", side_effect=lambda _: next(ticks, 11)*1000), \
+                            patch.object(verifier.subprocess, "run", return_value=SimpleNamespace(stdout=projection)):
+                        ledger = cohort.collect(args)
+                        self.assertEqual(ledger["contiguous_headers_materialized"], completed)
+                        self.assertEqual(ledger["payload_blocked_headers"], 3 - completed)
+                        self.assertEqual(ledger["compact_receipt"]["output_count"], emitted)
+                        self.assertEqual(verifier.replay("stub", root, 0, ledger)[0]["transactions"], emitted)
+                        if mode == "full":
+                            self.assertEqual([row["materialized_us"] for row in ledger["outputs"]], times[:emitted])
+                        if emitted == 2:
+                            self.assertEqual(ledger["partial_header_batches"], [ids[1]])
+                            for bad in ([], None, 1, [ids[0]], [ids[2]], ids[1:3]):
+                                with self.assertRaisesRegex(ValueError, "partial header"):
+                                    verifier.replay("stub", root, 0, dict(ledger, partial_header_batches=bad))
+                            del ledger["partial_header_batches"]
+                            with self.assertRaisesRegex(ValueError, "extra/missing|candidate receipt"):
+                                verifier.replay("stub", root, 0, ledger)
+                        else:
+                            self.assertNotIn("partial_header_batches", ledger)
+                            if completed == 3:
+                                with self.assertRaisesRegex(ValueError, "partial header"):
+                                    verifier.replay("stub", root, 0, dict(ledger, partial_header_batches=[ids[3]]))
+
     def test_native_bincode_batch_and_payload_identity(self):
         payload=cohort.application_payload(2,17,472);raw=encoded([payload]);digest=hashlib.sha512(raw).digest()[:32].hex()
         self.assertEqual(cohort.decode_batch(raw,digest),[payload])

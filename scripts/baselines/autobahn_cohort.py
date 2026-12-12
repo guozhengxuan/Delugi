@@ -194,11 +194,18 @@ def collect(args):
         while pending<len(headers):
             header=headers[pending]
             if any(digest not in available for digest in header["batches"]):break
+            first_batch = len(receipt.batches)
             for digest in header["batches"]:
                 if digest in seen:continue
-                seen.add(digest);meta,transactions=available[digest]
+                meta,transactions=available[digest]
                 materialized=now()
-                if materialized>deadline:break
+                if materialized>deadline:
+                    # Preserve on-time batches without advancing past this header.
+                    if len(receipt.batches) > first_batch:
+                        ledger["partial_header_batches"] = [
+                            row["exact_batch_id"] for row in receipt.batches[first_batch:]]
+                    break
+                seen.add(digest)
                 payload_bytes=sum(map(len,transactions))
                 if detailed:ledger["batches"].append({"exact_batch_id":digest,"payload_bytes":payload_bytes,"materialized_us":materialized})
                 for payload in transactions:
@@ -214,7 +221,10 @@ def collect(args):
                         if row is None:raise ValueError("native output absent from own finite manifest")
                         row["materialized_us"]=materialized
                 receipt.batch(digest,payload_bytes)
-            pending+=1
+            else:
+                pending+=1
+                continue
+            break
         time.sleep(0.001)
     ledger["native_ordered_headers"]=headers
     ledger["contiguous_headers_materialized"]=pending

@@ -45,7 +45,20 @@ def replay(verifier, root, replica, ledger):
     prefix = []
     seen = set()
     outputs = ledger["outputs"] if ledger["cohort_observer"] == "full" else None
-    for _, _, _, _, _, payload in observed[:count]:
+    replay_count = count
+    if "partial_header_batches" in ledger:
+        partial = ledger["partial_header_batches"]
+        demand(isinstance(partial, list) and partial and count < len(observed),
+               "invalid partial header batches")
+        replay_count += 1
+    for index, (_, _, _, _, _, payload) in enumerate(observed[:replay_count]):
+        if index == count:
+            # A cutoff may split the next verified header only at a batch
+            # boundary. Already emitted digests do not consume output positions.
+            fresh = list(dict.fromkeys(batch for batch in payload if batch not in seen))
+            demand(len(partial) < len(fresh) and partial == fresh[:len(partial)],
+                   "partial header batches differ from native prefix")
+            payload = partial
         for batch in payload:
             if batch in seen:
                 continue
