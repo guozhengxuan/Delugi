@@ -4,6 +4,7 @@ use crate::{
     archive::{Journal, Outputs, Rows, Slots},
     config::{self, Committee, Config},
     dissemination::NativeCommitSink,
+    profile,
 };
 use anyhow::{anyhow, ensure, Result};
 use aptos_consensus_types::common::{Author, TransactionInProgress, TransactionSummary};
@@ -542,7 +543,7 @@ impl Workload {
     /// ownership of the unsent batch. Restore it before releasing the lock so
     /// no other pull or commit can observe an intermediate pending state.
     pub(crate) fn handle_pool_request(&self, request: QuorumStoreRequest) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let (mut state, _held) = profile::lock(&self.state, "pool_request");
         match request {
             QuorumStoreRequest::GetBatchRequest(max_txns, max_bytes, non_full, exclude, reply) => {
                 if state.epoch_us == 0 {
@@ -634,7 +635,7 @@ impl Workload {
                 // this same lock publishes its successful admission.
                 let offered = clock();
                 let prepared = owner.transactions.get(seq as usize);
-                let mut state = owner.state.lock().unwrap();
+                let (mut state, _held) = profile::lock(&owner.state, "admission");
                 let outcome = (|| -> Result<()> {
                     let prepared = prepared?;
                     if state.sustained {
@@ -664,7 +665,7 @@ impl Workload {
                 // Admission receipts are published under this same lock before
                 // the native pool can see the corresponding transaction.
                 {
-                    let mut state = owner.state.lock().unwrap();
+                    let (mut state, _held) = profile::lock(&owner.state, "pool_transfer");
                     while let Ok((seq, tx)) = rx.try_recv() {
                         // An enqueue that crossed the observation deadline was
                         // tentative only; it must never enter the native pool.
@@ -695,12 +696,13 @@ impl Workload {
         mut diagnostic_encode: impl FnMut(&SignedTransaction) -> Result<Vec<u8>>,
     ) -> Result<()> {
         let app_processing_start_us = now();
-        let mut state = self.state.lock().unwrap();
+        let (mut state, _held) = profile::lock(&self.state, "publication");
         if state.frozen || app_processing_start_us >= state.deadline_us {
             return Ok(());
         }
         // Construct the verified, deduplicated application publication first.
         // Diagnostic BCS copies, hex strings and JSON are deliberately deferred.
+        let validation = profile::now();
         let mut accepted_batches = vec![];
         let mut completed = vec![];
         let mut new_ids = BTreeSet::new();
@@ -746,9 +748,11 @@ impl Workload {
         // archive succeeds, so an encoding/capacity/write failure never partially
         // credits a section. Freeze/admission cannot interleave in between.
         let append_us = now();
+        profile::elapsed("publication", "validate_and_credit", validation);
         if append_us >= state.deadline_us {
             return Ok(());
         }
+        let diagnostics = profile::now();
         let mut batches = vec![];
         for (info, first_occurrence, accepted) in accepted_batches {
             let mut transactions = vec![];
@@ -782,6 +786,7 @@ impl Workload {
         // deadline without changing a publication already accepted before it.
         let encoded_bytes = serde_json::to_vec(&output)?.len() as u64;
         let journal_constructed_us = now();
+        profile::elapsed("publication", "construct", diagnostics);
         let journal_bytes = state
             .journal_bytes
             .checked_add(
@@ -914,7 +919,7 @@ use anyhow::Context as _;
 #[async_trait::async_trait]
 impl NativeCommitSink for Workload {
     async fn native_commit(&self, transactions: &[SignedTransaction]) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let (mut state, _held) = profile::lock(&self.state, "commit_callback");
         state.native_commits += 1;
         state.native_commit_transactions += transactions.len() as u64;
         for tx in transactions {

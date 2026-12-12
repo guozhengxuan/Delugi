@@ -6,6 +6,7 @@ pub mod factory;
 pub mod latency;
 pub mod network;
 pub mod output;
+mod profile;
 pub mod timer;
 pub mod verify;
 pub mod workload;

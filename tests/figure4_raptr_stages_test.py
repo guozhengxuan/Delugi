@@ -100,6 +100,126 @@ class RaptrStages(unittest.TestCase):
         self.assertEqual(split["executed_on_later_proposal"], 1)
         self.assertAlmostEqual(split["mean_ms"]["first_to_executing_selection"], 3 / 17_000)
         self.assertAlmostEqual(sum(split["mean_ms"].values()), .020)
+        # The original observer did not need a matrix, broadcast or local votes.
+        self.assertEqual(split["executing_proposal_path"]["covered"], 17)
+        self.assertIsNone(split["executing_proposal_path"]["link"])
+        self.assertEqual(split["first_batch_path"]["exclusions"], {"missing_boundary": 17})
+        self.assertEqual(split["origin_vote_path"]["covered"], 0)
+        self.assertIsNone(split["origin_vote_path"]["p95_ms"]["cc_send_to_commit"])
+
+    def test_directed_links_follow_first_selection_then_execution(self):
+        # Round 8 selects node 9's batch optimistically, round 9 executes it
+        # via a proof. Their leader queues and the two vote rounds differ.
+        key = dict(epoch=1, author="22"*32, nonce=9, id=2, digest="33"*32)
+        at = self.summary["epoch_us"] + 900_000
+        first = [
+            dict(event="proposal_pull_started", round=8, at_us=at+12, minimum_batch_age_us=30_000),
+            dict(event="batch_received", batch=key, at_us=at+11),
+            dict(event="batch_queued", batch=key, at_us=at+12, creation_wall_us=10**15,
+                 observer_wall_us=10**15 + 29_999)]
+        block = dict(round=9, digest="44"*32)
+        origin = [
+            dict(event="batch_broadcast", batch=key, at_us=at+10),
+            dict(event="batch_received", batch=key, at_us=at+14),
+            dict(event="qc_vote_sent", at_us=at+31, prefix=8, peer=9, round=8, digest="44"*32),
+            dict(event="qc_vote_sent", at_us=at+32, prefix=8, peer=9, round=9, digest="55"*32),
+            dict(event="qc_vote_sent", at_us=at+39, prefix=8, peer=9, **block),
+            dict(event="qc_vote_sent", at_us=at+34, prefix=5, peer=9, **block),
+            dict(event="cc_vote_sent", at_us=at+45, prefix=8, peer=9, **block)]
+        self.summary["one_way_ms"] = [[0 if i == j else 1 for j in reducer.MEMBERS]
+                                      for i in reducer.MEMBERS]
+        self.summary["one_way_ms"][9][8] = .0005
+        self.update_trace(8, first, optimistic=True)
+        self.update_trace(9, origin)
+        report = reducer.analyze(self.root)
+        split = report["pre"]["inclusion_split"]
+        batch = split["first_batch_path"]
+        self.assertEqual(batch["covered"], 1)
+        self.assertEqual(batch["mean_ms"], {"stored_to_broadcast": 0, "broadcast_to_leader_receipt": .001,
+                                            "leader_receipt_to_queue": .001, "leader_queue_to_selection": 0})
+        self.assertAlmostEqual(batch["link"]["mean_excess_ms"], .0005)
+        self.assertEqual(batch["optimistic_age_at_queue"]["mean_ms"]["remaining_minimum_age"], .001)
+        self.assertEqual(split["executing_proposal_path"]["link"]["mean_configured_ms"], 0)
+        self.assertEqual(split["executing_selection_proofs"] - split["first_selection_proofs"], 1)
+        votes = split["origin_vote_path"]
+        self.assertEqual((votes["first_qc_partial"], votes["covered"]), (1, 1))
+        self.assertEqual(votes["mean_ms"], {"validation_to_first_qc_send": .004,
+                                            "first_qc_send_to_cc_send": .011, "cc_send_to_commit": .005})
+        self.assertEqual(report["post"]["inclusion_split"]["origin_vote_path"]["covered"], 0)
+
+    def update_trace(self, replica, extra, optimistic=False):
+        node = self.root / f"replicas/node-{replica}"
+        path = node / "latency-trace.json"
+        trace = native.bounded_json(path)
+        if optimistic:
+            trace["events"][1]["proof_count"] = 0
+        trace["events"].extend(extra)
+        native.atomic_json(path, trace)
+        receipt = native.bounded_json(node / "final.json")
+        receipt["body"]["files"][0].update(native.file_record(path))
+        native.atomic_json(node / "final.json", receipt)
+        auth = self.summary["authentication"]
+        auth["replicas"][replica]["receipt_sha256"] = native.sha256(node / "final.json")
+        native.atomic_json(self.root / "summary.json", self.summary)
+
+    def test_out_of_order_votes_and_inverted_wall_age_do_not_shift_other_stages(self):
+        key = dict(epoch=1, author="22"*32, nonce=4, id=2, digest="33"*32)
+        at = self.summary["epoch_us"] + 400_000
+        block = dict(round=4, digest="44"*32)
+        self.update_trace(4, [
+            dict(event="proposal_pull_started", round=4, at_us=at+14, minimum_batch_age_us=30_000),
+            dict(event="batch_broadcast", batch=key, at_us=at+11),
+            dict(event="batch_received", batch=key, at_us=at+12),
+            dict(event="batch_queued", batch=key, at_us=at+13, creation_wall_us=10**15,
+                 observer_wall_us=10**15 - 1),
+            dict(event="qc_vote_sent", at_us=at+40, prefix=8, peer=4, **block),
+            dict(event="cc_vote_sent", at_us=at+39, prefix=8, peer=4, **block)], optimistic=True)
+        split = reducer.analyze(self.root)["full"]["inclusion_split"]
+        self.assertEqual(split["covered"], 17)
+        self.assertEqual(split["origin_vote_path"]["exclusions"],
+                         {"nonsequential_boundaries": 1, "missing_boundary": 16})
+        batch = split["first_batch_path"]
+        self.assertEqual(batch["covered"], 1)
+        self.assertEqual(batch["optimistic_age_at_queue"]["exclusions"], {"inverted_wall_clock": 1})
+        self.update_trace(4, [dict(event="batch_received", batch=key, at_us=at+9)])
+        split = reducer.analyze(self.root)["full"]["inclusion_split"]
+        self.assertEqual(split["first_batch_path"]["exclusions"]["nonsequential_boundaries"], 1)
+
+    def test_weighted_coverage_and_nearest_ranks(self):
+        path = reducer.Intervals("latency")
+        path.observe(18, 2, 1002)
+        path.observe(2, 3, 3003)
+        path.observe(6, 7, 6)
+        path.observe(5, 7, None)
+        report = path.report()
+        self.assertEqual((report["covered"], report["eligible"]), (20, 31))
+        self.assertEqual(report["mean_ms"]["latency"], 1.2)
+        self.assertEqual(report["p50_ms"]["latency"], 1)
+        self.assertEqual(report["p95_ms"]["latency"], 3)
+
+    def test_adapter_profile_merges_histograms_and_rejects_missing_data(self):
+        self.assertIsNone(reducer.adapter_profile([]))
+        sample = dict(count=2, sum_ns=2500, max_ns=1600, log2_us=[1, 1] + [0]*30)
+        profiles = [{"proposal": {"queue": sample}}] + [{} for _ in range(19)]
+        queue = reducer.adapter_profile(profiles)["measurements"]["proposal"]["queue"]
+        self.assertEqual((queue["samples"], queue["replicas"]), (2, 1))
+        self.assertEqual(queue["median_replica_seconds"], 0)
+        self.assertEqual(queue["mean_ms"], 0.00125)
+        self.assertEqual(queue["p95_upper_ms"], 0.002)
+        with self.assertRaisesRegex(ValueError, "partial adapter"):
+            reducer.adapter_profile(profiles[:-1])
+        sample["count"] += 1
+        with self.assertRaisesRegex(ValueError, "invalid adapter"):
+            reducer.adapter_profile(profiles)
+
+    def test_rejects_invalid_matrix_and_misattributed_local_vote(self):
+        for bad in ([], [[float("nan")] * 20 for _ in reducer.MEMBERS]):
+            with self.assertRaisesRegex(ValueError, "delay matrix"):
+                reducer.Leaders(bad)
+        self.update_trace(1, [dict(event="qc_vote_sent", at_us=1, peer=7, prefix=8,
+                                   round=1, digest="44"*32)])
+        with self.assertRaisesRegex(ValueError, "local vote sender"):
+            reducer.analyze(self.root)
 
     def test_rejects_truncated_trace_even_with_matching_digests(self):
         node = self.root / "replicas/node-0"

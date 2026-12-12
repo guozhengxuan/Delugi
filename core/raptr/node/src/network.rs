@@ -2,6 +2,7 @@
 //! RPC correlation is transport metadata; every response retains native types.
 use anyhow::{anyhow, ensure, Result};
 use crate::config::RotatingOmission;
+use crate::profile;
 use aptos_consensus_types::{
     common::Author,
     proof_of_store::{ProofOfStore, ProofOfStoreMsg, SignedBatchInfo, SignedBatchInfoMsg},
@@ -406,9 +407,18 @@ impl NetworkTransport for NativeSender {
     }
 }
 
+fn consensus_kind(message: &ConsensusMessage) -> &'static str {
+    match message {
+        ConsensusMessage::Propose(_) => "proposal",
+        ConsensusMessage::QcVote(..) => "qc_vote",
+        ConsensusMessage::CcVote(..) => "cc_vote",
+        _ => "other_consensus",
+    }
+}
+
 pub struct ConsensusInbox {
     sender: NativeSender,
-    incoming: mpsc::Receiver<(ReceivedBytes<Channel>, ConsensusMessage)>,
+    incoming: mpsc::Receiver<(ReceivedBytes<Channel>, ConsensusMessage, Option<std::time::Instant>)>,
 }
 impl NetworkSender for ConsensusInbox {
     type Message = ConsensusMessage;
@@ -426,7 +436,10 @@ impl NetworkService for ConsensusInbox {
     }
     async fn recv(&mut self) -> (NodeId, ConsensusMessage) {
         match self.incoming.recv().await {
-            Some((leased, message)) => (leased.frame.from as usize, message),
+            Some((leased, message, queued)) => {
+                profile::elapsed(consensus_kind(&message), "verified_inbox", queued);
+                (leased.frame.from as usize, message)
+            }
             None => {
                 self.sender.fail("consensus dispatcher ended");
                 std::future::pending().await
@@ -462,6 +475,7 @@ pub fn dispatch(
                     continue;
                 }
             };
+            let started = profile::now();
             let from = leased.frame.from as usize;
             if from >= sender.authors.len() {
                 sender.fail("authenticated sender outside committee");
@@ -477,7 +491,8 @@ pub fn dispatch(
                     if verifier.verify(from, &message).await.is_err() {
                         continue;
                     }
-                    if tx.try_send((leased, message)).is_err() {
+                    profile::dispatch(consensus_kind(&message), false, leased.frame.received_at, started);
+                    if tx.try_send((leased, message, profile::now())).is_err() {
                         sender.fail("native consensus inbox envelope exhausted or closed");
                         break;
                     }
@@ -504,6 +519,11 @@ pub fn dispatch(
                                 }
                                 other => other,
                             };
+                            let kind = match &message {
+                                QsMessage::Batch(_) => "batch",
+                                QsMessage::SignedBatchInfo(_) => "ack",
+                                QsMessage::Proof(_) => "proof",
+                            };
                             let result = if from == sender.own_id {
                                 qs.receive_local(message)
                             } else {
@@ -513,6 +533,7 @@ pub fn dispatch(
                             if result.is_err() {
                                 sender.rejected.fetch_add(1, Ordering::Relaxed);
                             }
+                            profile::dispatch(kind, true, leased.frame.received_at, started);
                         }
                         QsWire::Request { id, request } => {
                             if requests.len() >= sender.maximum_rpcs {

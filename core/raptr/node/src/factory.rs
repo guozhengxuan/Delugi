@@ -381,6 +381,9 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         None
     };
     shared_metrics::configure(true);
+    if latency_trace.is_some() {
+        crate::profile::start();
+    }
     let (mut ingress, pool_task) = workload.start(arm.epoch_us, pool_rx, node_tasks.clone())?;
     let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel::<()>();
     let consumer = workload.clone();
@@ -430,6 +433,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let snapshot_completed_us = clock()?;
     let materialized = materializer.freeze();
     let frozen_latency = latency_trace.as_ref().map(|recorder| recorder.freeze());
+    let frozen_profile = crate::profile::freeze();
     let transport = sender.shared().snapshot();
     if let Some(error) = &transport.terminal_error {
         result = Err(anyhow!("transport failed at observer freeze: {error}"));
@@ -482,12 +486,14 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     files.push(file_record(&directory, "workload-manifest.json")?);
     files.push(file_record(&directory, "effective-profile.json")?);
     if let Some(snapshot) = frozen_latency {
-        let mut bytes = serde_json::to_vec(&crate::latency::document(
+        let mut document = crate::latency::document(
             snapshot,
             &config,
             &configuration_sha256,
             id,
-        ))?;
+        );
+        document["adapter_profile"] = serde_json::to_value(frozen_profile)?;
+        let mut bytes = serde_json::to_vec(&document)?;
         bytes.push(b'\n');
         config::write_new(&directory.join("latency-trace.json"), &bytes, false)?;
         files.push(file_record(&directory, "latency-trace.json")?);
