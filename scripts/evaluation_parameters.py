@@ -42,7 +42,7 @@ RAPTR_FIELDS = {
         'maximum_rpcs':100000, 'ingress_capacity':100000, 'output_capacity':100000,
         'max_journal_bytes':4*2**30, 'max_async_tasks':1000000, 'max_blocking_tasks':100000,
         'max_pending_transactions':1000000, 'max_pending_payload_bytes':2**30},
-    'consensus': {k:2**30 for k in ('max_sending_block_txns',
+    'consensus': {k:2**30 for k in ('proof_cache_capacity','max_sending_block_txns',
         'max_sending_block_bytes','max_sending_inline_txns','max_sending_inline_bytes',
         'quorum_store_poll_time_ms','mempool_txn_pull_timeout_ms',
         'quorum_store_pull_timeout_ms','wait_for_full_blocks_above_pending_blocks')},

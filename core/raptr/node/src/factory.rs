@@ -7,6 +7,7 @@ use crate::{
     workload::Workload,
 };
 use anyhow::{anyhow, ensure, Result};
+use aptos_config::config::ConsensusConfig;
 use aptos_consensus_types::proof_of_store::ProofCache;
 use aptos_types::ledger_info::LedgerInfoWithSignatures;
 use core_api::ProtocolFactory;
@@ -29,6 +30,69 @@ use raptr_qs::{
 use raptr_shared_transport::{AsyncLimits, Auth, Context, Service};
 use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+
+// Match a4c98047 consensus/src/epoch_manager.rs:265–269. This cache only
+// remembers verified (batch info, aggregate signature) pairs. Expiry forces
+// re-verification and has no effect on the custody or expiry of batch data.
+fn proof_cache(consensus: &ConsensusConfig) -> ProofCache {
+    ProofCache::builder()
+        .max_capacity(consensus.proof_cache_capacity)
+        .initial_capacity(1_000)
+        .time_to_live(Duration::from_secs(20))
+        .build()
+}
+
+#[test]
+fn proof_cache_respects_the_epoch_policy() {
+    let mut consensus = ConsensusConfig::default();
+    for capacity in [consensus.proof_cache_capacity, 42] {
+        consensus.proof_cache_capacity = capacity;
+        let policy = proof_cache(&consensus).policy();
+        assert_eq!(policy.max_capacity(), Some(capacity));
+        assert_eq!(policy.time_to_live(), Some(Duration::from_secs(20)));
+    }
+}
+
+#[test]
+fn cached_batch_still_rejects_a_different_aggregate() -> Result<()> {
+    use aptos_consensus_types::proof_of_store::{BatchId, BatchInfo, ProofOfStore};
+    use aptos_crypto::{bls12381, HashValue, Uniform};
+    use aptos_types::{
+        account_address::AccountAddress, validator_signer::ValidatorSigner,
+        validator_verifier::ValidatorVerifier,
+    };
+
+    let author = AccountAddress::new([7; 32]);
+    let key = bls12381::PrivateKey::generate(&mut rand::rngs::OsRng);
+    let signer = ValidatorSigner::new(author, Arc::new(key));
+    let verifier = ValidatorVerifier::new_single(author, signer.public_key());
+    let batch = |id| {
+        BatchInfo::new(
+            author,
+            BatchId::new_for_test(id),
+            1,
+            u64::MAX,
+            HashValue::zero(),
+            1,
+            310,
+            0,
+        )
+    };
+    let signature = signer.sign(&batch(1))?;
+    let wrong = signer.sign(&batch(2))?;
+    let proof = |sig| -> Result<_> {
+        let aggregate = verifier.aggregate_signatures(std::iter::once((&author, sig)))?;
+        Ok(ProofOfStore::new(batch(1), aggregate))
+    };
+    let cache = proof_cache(&ConsensusConfig::default());
+    let valid = proof(&signature)?;
+    valid.verify(&verifier, &cache)?;
+    let shared = cache.clone();
+    assert!(shared.get(valid.info()).as_ref() == Some(valid.multi_signature()));
+    assert!(proof(&wrong)?.verify(&verifier, &shared).is_err());
+    assert!(cache.get(valid.info()).as_ref() == Some(valid.multi_signature()));
+    Ok(())
+}
 
 pub struct RaptrFactory;
 impl ProtocolFactory for RaptrFactory {
@@ -132,7 +196,10 @@ fn file_record(path: &Path, name: &str) -> Result<Value> {
 async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     shared_network::omission::init(
         id as usize,
-        config.addresses.iter().all(|address| address.ip().is_loopback()),
+        config
+            .addresses
+            .iter()
+            .all(|address| address.ip().is_loopback()),
     )
     .map_err(anyhow::Error::msg)?;
     let configuration_sha256 = config::digest(raw);
@@ -234,7 +301,8 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let dl_group = executor.group("dissemination")?;
     let qs_group = executor.group("quorum-store")?;
     let (pool_tx, mut pool_rx) = futures_channel::mpsc::channel(limits.ingress_capacity);
-    let cache = ProofCache::new(10_000);
+    let cache = proof_cache(&consensus);
+    let cache_policy = cache.policy();
     fs::create_dir(directory.join("db"))?;
     let storage = Arc::new(QuorumStoreDB::open(directory.join("db"))?);
     let qs = Assembly::start(
@@ -337,7 +405,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let snapshot = sender.shared().snapshot();
     config::write_json_new(
         &directory.join("effective-profile.json"),
-        &json!({"schema":1,"profile":PROFILE,"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":10000,"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
+        &json!({"schema":1,"profile":PROFILE,"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
         false,
     )?;
     config::write_json_new(
@@ -486,12 +554,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     files.push(file_record(&directory, "workload-manifest.json")?);
     files.push(file_record(&directory, "effective-profile.json")?);
     if let Some(snapshot) = frozen_latency {
-        let mut document = crate::latency::document(
-            snapshot,
-            &config,
-            &configuration_sha256,
-            id,
-        );
+        let mut document = crate::latency::document(snapshot, &config, &configuration_sha256, id);
         document["adapter_profile"] = serde_json::to_value(frozen_profile)?;
         let mut bytes = serde_json::to_vec(&document)?;
         bytes.push(b'\n');
