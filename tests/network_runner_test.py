@@ -106,6 +106,30 @@ class OutputValidation(unittest.TestCase):
         self.assertEqual(reference.ordering_mode, "canonical")
         self.assertFalse(reference.ordering_batch)
         self.assertEqual(parser.parse_args(["--ordering-mode", "cutoff_paced"]).ordering_mode, "cutoff_paced")
+        for mode in ("recovery_timers", "recovery_strict", "recovery"):
+            selected = parser.parse_args(["--ordering-mode", mode])
+            self.assertEqual(runner.ordering_options(100, ordering_mode=selected.ordering_mode),
+                             {"ordering_batch": True, "ordering_mode": mode})
+            for barrier, progress in ((50, None), (None, 50)):
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    runner.ordering_options(100, True, barrier, progress, mode)
+
+    def test_recovery_evidence_requires_every_member_in_the_same_signing_domain(self):
+        config = {"addresses": [0, 1, 2, 3], "ordering_mode": "recovery", "bound_ms": 100, "chunk_capacity": 4}
+        snapshots = {i: {"configuration_digest": [8] * 32, "ordering_mode": "recovery",
+                         "construction": {"genesis_fallbacks": i}} for i in range(4)}
+        result = runner.validate_recovery_snapshots(config, snapshots)
+        self.assertEqual(result["configuration_digest"], "08" * 32)
+        self.assertEqual(result["construction_by_member"][2]["genesis_fallbacks"], 2)
+        for change in ({"configuration_digest": [7] * 32}, {"ordering_mode": "recovery_strict"},
+                       {"configuration_digest": [8] * 31}, {"configuration_digest": [False] * 32}):
+            changed = copy.deepcopy(snapshots)
+            changed[0].update(change)
+            with self.assertRaises(AssertionError):
+                runner.validate_recovery_snapshots(config, changed)
+        snapshots.pop(0)
+        with self.assertRaises(AssertionError):
+            runner.validate_recovery_snapshots(config, snapshots)
 
     def test_honest_output_is_complete(self):
         snapshots, live, submitted, events = fixture()

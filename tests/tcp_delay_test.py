@@ -119,9 +119,15 @@ class Harness(unittest.TestCase):
             source.write_text("pub struct Config { pub ordering_mode: Option<OrderingMode> }")
             with self.assertRaisesRegex(RuntimeError, "different wire profile"):
                 runner.verify_archived_ordering_config(output)
-            from spec_provenance import CURRENT_WIRE_PROFILE
+            from spec_provenance import CURRENT_WIRE_PROFILE, RECOVERY_WIRE_PROFILE
             source.with_name("wire.rs").write_text(f'const PROFILE: &str = "{CURRENT_WIRE_PROFILE}";')
             runner.verify_archived_ordering_config(output)
+            with self.assertRaisesRegex(RuntimeError, "different wire profile"):
+                runner.verify_archived_ordering_config(output, "recovery")
+            source.with_name("wire.rs").write_text(f'pub fn bind_recovery() {{ hash("{RECOVERY_WIRE_PROFILE}") }}')
+            runner.verify_archived_ordering_config(output, "recovery")
+            with self.assertRaisesRegex(RuntimeError, "different wire profile"):
+                runner.verify_archived_ordering_config(output, "canonical")
 
     def test_archived_binary_binds_original_source_and_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temporary:

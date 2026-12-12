@@ -45,7 +45,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,80000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
@@ -111,7 +111,13 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else min(128,(256*1024-8)//(useful+60)))
         if not 1<=count<=65536 or count*(useful+60)+8>256*1024:raise ValueError('Delugi batch target exceeds the native256KiB batch envelope')
         effective['batching']={'max_transactions':count,'useful_bytes_target':count*useful,'max_wait_ms':batch['max_wait_ms'] or 10}
-        effective['timing'].update(round_timer_ms=7*delta,catchup_ms=3*delta)
+        from spec_provenance import RECOVERY_MODES, recovery_timing
+        mode=contract.delugi_ordering_mode(options,[nodes])
+        if 'ordering_mode' in options:effective['ordering_mode']=mode
+        if mode in RECOVERY_MODES:
+            effective['timing'].update(recovery_timing(delta))
+        else:
+            effective['timing'].update(round_timer_ms=7*delta,catchup_ms=3*delta)
         effective['observation_trigger']='round_entry'
         effective['resource_profile']=options.get('resource_profile','complete-64mib-n50-v1' if nodes==50 else 'complete-32mib-n31-v1')
         if effective['resource_profile'] not in ('legacy-1mib-v1','complete-32mib-n31-v1','complete-64mib-n50-v1'):raise ValueError('unknown Delugi resource profile')
@@ -205,6 +211,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--storage-profile','shared-rocksdb-written-v1',
             '--resource-profile',e['resource_profile'],'--arrival-queue-capacity',str(e['arrival_queue_capacity']),
             '--paper-repository',str(ROOT/resolved['requested']['specification']['paper_repository'])]
+        if e.get('ordering_mode'):
+            args+=['--ordering-mode',e['ordering_mode']]
         if e.get('causal_trace') is not None:
             args+=['--causal-trace','--trace-stride',str(e['causal_trace']['detail_stride']),
                    '--trace-max-events',str(e['causal_trace']['max_events'])]

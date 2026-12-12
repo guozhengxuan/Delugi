@@ -45,6 +45,23 @@ class CompactCampaignTests(unittest.TestCase):
         self.assertEqual(campaign.validate_plan(plan, root=self.root), plan)
         self.assertEqual(campaign.validate_plan(json.loads(json.dumps(plan)), root=self.root), plan)
 
+    def test_recovery_plan_enforces_the_selected_profile_and_committee(self):
+        path = self.root / 'spec.json'
+        spec = json.loads(path.read_text())
+        spec['wire_profile'] = campaign.spec_provenance.RECOVERY_WIRE_PROFILE
+        path.write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, 'ordering mode'):
+            campaign.create_plan(self.config, root=self.root)
+        self.config['protocol_options']['delugi']['ordering_mode'] = 'recovery'
+        with self.assertRaisesRegex(ValueError, '3f'):
+            campaign.create_plan(self.config, root=self.root)
+        self.config['committees'] = [4, 10]
+        self.assertEqual(campaign.create_plan(self.config, root=self.root)['status'], 'planned')
+        spec['wire_profile'] = campaign.spec_provenance.CURRENT_WIRE_PROFILE
+        path.write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, 'ordering mode'):
+            campaign.create_plan(self.config, root=self.root)
+
     def test_plan_is_deterministic_and_bound_to_specification(self):
         first = campaign.create_plan(self.config, root=self.root)
         self.assertEqual(first, campaign.create_plan(self.config, root=self.root))

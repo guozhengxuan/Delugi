@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Also support the standalone importlib-based regression tests.
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
-from spec_provenance import add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
 
 STORAGE_PROFILES = ("memory-visible-v1", "shared-rocksdb-written-v1")
@@ -708,14 +708,35 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
         options["progress_pacing_ms"] = progress_pacing_ms if progress_pacing_ms is not None else bound_ms
     elif mode == "barrier" and progress_pacing_ms is None:
         options["round_barrier_ms"] = round_barrier_ms if round_barrier_ms is not None else bound_ms
-    elif mode not in ("canonical", "cutoff_paced") or round_barrier_ms is not None or progress_pacing_ms is not None:
+    elif mode not in ("canonical", "cutoff_paced", *RECOVERY_MODES) or round_barrier_ms is not None or progress_pacing_ms is not None:
         raise ValueError("ordering mode and release deadline options conflict")
     return options
 
 
+def validate_recovery_snapshots(config, snapshots):
+    """Check each process reports the requested schedule and one common signing domain."""
+    if set(snapshots) != set(range(len(config["addresses"]))):
+        raise AssertionError("recovery profile requires a snapshot from every member")
+    digests = set()
+    for member, snapshot in snapshots.items():
+        if snapshot.get("ordering_mode") != config["ordering_mode"]:
+            raise AssertionError(f"replica {member}: recovery ordering mode differs from configuration")
+        digest = snapshot.get("configuration_digest")
+        if (not isinstance(digest, list) or len(digest) != 32
+                or any(type(value) is not int or not 0 <= value <= 255 for value in digest)):
+            raise AssertionError(f"replica {member}: invalid configuration digest")
+        digests.add(bytes(digest).hex())
+    if len(digests) != 1:
+        raise AssertionError("replicas disagree on the recovery configuration digest")
+    return {"configuration_digest": digests.pop(), "ordering_mode": config["ordering_mode"],
+            "bound_ms": config["bound_ms"], "chunk_capacity": config["chunk_capacity"],
+            "construction_by_member": {i: s["construction"] for i, s in snapshots.items()}}
+
+
 def add_ordering_arguments(parser):
-    parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier", "cutoff_paced"),
-                        help="ordering schedule (default: canonical). cutoff_paced releases PROG on proposal or CLOSED evidence")
+    parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier", "cutoff_paced", *RECOVERY_MODES),
+                        help="canonical by default. cutoff_paced keeps legacy timers. recovery enables the December 12 rules. "
+                             "recovery_timers and recovery_strict isolate the release proofs.")
     batching = parser.add_mutually_exclusive_group()
     batching.add_argument("--ordering-batch", action="store_true", default=True,
                           help="immediately bundle enabled ordering messages (default)")
@@ -817,6 +838,8 @@ def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
         if drift_us > 10_000:
             raise AssertionError(f"realtime clock diverged from monotonic clock by {drift_us} us")
         result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
+        if config["ordering_mode"] in RECOVERY_MODES:
+            result["recovery"] = validate_recovery_snapshots(config, snapshots)
         result.update({"pass": True, "status": "passed", "correctness": correctness,
                        "latency": latency, "clock_drift_us": drift_us, "submitted": submitted,
                        "preload_readiness_gates": gates,
@@ -911,7 +934,8 @@ def main():
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             manifest["source_files"].append({"path": str(relative), "sha256": sha(data)})
-        manifest["specification"] = archive_spec(args.spec_snapshot, run / "snapshot", args.paper_repository)
+        manifest["specification"] = archive_spec(args.spec_snapshot, run / "snapshot", args.paper_repository,
+                                                 ordering_mode=args.ordering_mode)
         manifest["paper_head"] = manifest["specification"]["paper_head"]
         binary = args.binary.resolve()
         if args.shared_build_receipt:

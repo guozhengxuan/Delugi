@@ -9,6 +9,25 @@ sys.path.insert(0,str(ROOT/'scripts'))
 import campaign_adapters as adapters
 
 class Adapters(unittest.TestCase):
+    def test_recovery_timers_are_recorded_and_passed_to_the_local_runner(self):
+        config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        old=adapters.resolve(config,'delugi',10,100)
+        self.assertEqual(old['effective']['timing']['round_timer_ms'],700)
+        config['specification']['manifest']='provenance/spec-2026-12-12.json'
+        for mode in ('recovery_timers','recovery_strict','recovery'):
+            config['protocol_options']['delugi']['ordering_mode']=mode
+            result=adapters.resolve(config,'delugi',10,100)
+            timing=result['effective']['timing']
+            self.assertEqual([timing[name+'_ms'] for name in ('progress_catchup','mute','catchup','missing_proposal','round_timer')],
+                             [100,200,300,400,500])
+            command=adapters.local_command(result,{'binary':'/fixed/node','build_receipt':'/fixed/receipt'},'/tmp/diagnostic')
+            self.assertEqual(command[command.index('--ordering-mode')+1],mode)
+            with self.assertRaisesRegex(ValueError,'3f'):
+                adapters.resolve(config,'delugi',50,100)
+        config['protocol_options']['delugi']['ordering_mode']='unknown'
+        with self.assertRaisesRegex(ValueError,'ordering mode'):
+            adapters.resolve(config,'delugi',10,100)
+
     def test_trace_settings_and_retired_report_options(self):
         config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         config['protocol_options']['delugi'].update(causal_trace={'detail_stride':1,'max_events':200000})

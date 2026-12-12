@@ -15,12 +15,13 @@ from local_results import new_run_path
 
 from run_network import add_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
 from run_network import (add_shared_artifact_arguments, archive_shared_delugi_build,
-                         verify_shared_delugi_build, storage_options, validate_storage_snapshots, STORAGE_PROFILES)
+                         verify_shared_delugi_build, storage_options, validate_storage_snapshots, STORAGE_PROFILES,
+                         validate_recovery_snapshots)
 from network_delay import configure_from_environment, clear_from_environment
 from cohort_metrics import cost_ratios, ENDPOINT
 from cohort_store import collect_sharded, CohortDatabase, sha_file
 import observer_receipts
-from spec_provenance import add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 
 
 def remote_load_schedule(start_records, replicas, now_monotonic_ns):
@@ -333,6 +334,8 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         raise ValueError("shared disk profile acceptance is currently local only")
     if nodes not in (4, 7, 10, 31, 50):
         raise ValueError("supported committee profiles are 4,7,10,31,50; qualify each deployment separately")
+    if ordering_mode in RECOVERY_MODES and (nodes - 1) % 3:
+        raise ValueError("recovery requires n = 3f + 1")
     if pause_replica is not None and fault_replica is not None:
         raise ValueError("choose a process pause or a semantic omission, not both")
     if silent_first_leader and (pause_replica is not None or fault_replica is not None):
@@ -548,6 +551,8 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             raise TimeoutError("transport did not drain after quiescence")
         assert_healthy(snapshots)
         result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
+        if config["ordering_mode"] in RECOVERY_MODES:
+            result["recovery"] = validate_recovery_snapshots(config, snapshots)
         if pause_replica is not None:
             whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
             for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
@@ -801,6 +806,8 @@ def main():
     parser.add_argument("--build-only", action="store_true", help="compile, stamp and archive without launching a trial")
     add_shared_artifact_arguments(parser)
     args = parser.parse_args()
+    if args.ordering_mode in RECOVERY_MODES and (args.nodes - 1) % 3:
+        parser.error("recovery requires n = 3f + 1")
     if args.shared_build_receipt and (not args.skip_build or args.build_only or args.inventory):
         parser.error("shared build receipt requires --skip-build, a local trial and no --build-only")
     if args.storage_profile != STORAGE_PROFILES[0] and not args.shared_build_receipt:
@@ -832,7 +839,8 @@ def main():
     manifest["method"]["observer_cost_boundary"] = "common receipt baseline in both modes; receipt signing and collection occur after frozen measured endpoint"
     shared_validation = None
     try:
-        manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository)
+        manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository,
+                                                 ordering_mode=args.ordering_mode)
         sources = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "scripts/run_sustained.py", "scripts/evaluation_parameters.py", "scripts/run_network.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/spec_provenance.py", "scripts/remote_deployment.py", "scripts/remote_worker.py", "scripts/linux_netem.py", "tests/sustained_runner_test.py", "tests/cohort_metrics_test.py", "tests/cohort_store_test.py", "tests/shared_delugi_artifact_test.py")]
         from shared_core_conformance import source_inventory
         sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]

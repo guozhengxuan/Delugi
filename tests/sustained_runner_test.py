@@ -191,6 +191,13 @@ class WindowAccounting(unittest.TestCase):
         child.finish.assert_called_once_with()
         self.assertEqual(len(result["children"]),1)
 
+    def test_recovery_rejects_fifty_nodes_before_starting_the_binary(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner.subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, '3f'):
+                runner.run_trial(Path("/unused/binary"), Path(directory) / "trial", 100, 0, 1,
+                                 nodes=50, ordering_mode="recovery")
+            command.assert_not_called()
+
     def test_existing_trial_evidence_cannot_be_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "result.json"

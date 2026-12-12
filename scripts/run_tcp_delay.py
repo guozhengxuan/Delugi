@@ -484,13 +484,19 @@ def archived_build(binary, manifest_path, output):
             "archived_build_manifest": {"path": str(manifest_path), "sha256": run_network.sha(manifest_path.read_bytes())}}
 
 
-def verify_archived_ordering_config(output):
+def verify_archived_ordering_config(output, ordering_mode=None):
     """Never silently reinterpret the new defaults when replaying an old binary."""
-    from spec_provenance import CURRENT_WIRE_PROFILE
+    from spec_provenance import RECOVERY_MODES, wire_profile_for_mode
+    expected = wire_profile_for_mode(ordering_mode)
     for prefix in ("core/delugi/src", "src"):
         wire = output / "binary-source" / prefix / "wire.rs"
-        if wire.is_file() and f'const PROFILE: &str = "{CURRENT_WIRE_PROFILE}";' in wire.read_text():
-            return
+        if wire.is_file():
+            source = wire.read_text()
+            if ordering_mode in RECOVERY_MODES:
+                if 'pub fn bind_recovery(' in source and f'"{expected}"' in source:
+                    return
+            elif f'const PROFILE: &str = "{expected}";' in source:
+                return
     raise RuntimeError("archived binary uses a different wire profile; replay it with its original archived harness")
 
 
@@ -565,13 +571,14 @@ def main():
                     args.progress_pacing_ms, args.ordering_mode)}),
                 "machine": run_network.machine_metadata(), "source_files": [], "trials": []}
     try:
-        manifest["specification"] = run_network.archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository)
+        manifest["specification"] = run_network.archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository,
+                                                             ordering_mode=args.ordering_mode)
         if any(os.environ.get(name) for name in ("DELUGI_SHAPER_CONTROL", "DELUGI_NETWORK_DELAY_MS", "DELUGI_SHAPER_TOKEN_FILE")):
             raise RuntimeError("unset kernel-shaper environment for the isolated userspace diagnostic")
         binary = args.binary.resolve()
         if args.archived_build_manifest:
             manifest.update(archived_build(binary, args.archived_build_manifest.resolve(), output))
-            verify_archived_ordering_config(output)
+            verify_archived_ordering_config(output, args.ordering_mode)
             sources = []
         else:
             compiler = subprocess.run(["rustc", "--version", "--verbose"], cwd=ROOT, capture_output=True,

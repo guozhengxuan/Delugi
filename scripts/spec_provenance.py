@@ -15,7 +15,7 @@ REQUIRED_SOURCES = {"protocol/ordering.tex", "protocol/dissemination.tex"}
 
 def add_spec_arguments(parser):
     parser.add_argument("--spec-snapshot", type=Path, required=True,
-                        help="explicit reviewed spec manifest (for example provenance/spec-2026-12-08.json)")
+                        help="explicit reviewed spec manifest (December 12 for recovery modes, December 8 for legacy modes)")
     parser.add_argument("--paper-repository", type=Path,
                         help="source tree override, including an archived snapshot/paper directory")
 
@@ -96,11 +96,29 @@ def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_pro
 
 
 CURRENT_WIRE_PROFILE = "delugi/reference/ordering/v4-timer-free-obs"
+RECOVERY_WIRE_PROFILE = "delugi/reference/ordering/v5-recovery-2026-12-12"
+RECOVERY_MODES = {"recovery_timers": "off", "recovery_strict": "strict", "recovery": "strict_and_mixed"}
+RECOVERY_MULTIPLIERS = {"progress_catchup": 1, "catchup": 3, "mute": 2, "missing_proposal": 4,
+                        "round_timer": 5, "header_missing_body": 1, "header_full_body": 2, "vote_entry": 3}
 
 
-def archive_current_spec(snapshot_path, archive_root, paper_repository=None):
+def wire_profile_for_mode(mode):
+    if mode in RECOVERY_MODES:
+        return RECOVERY_WIRE_PROFILE
+    if mode in (None, "canonical", "cutoff_paced", "progress", "barrier"):
+        return CURRENT_WIRE_PROFILE
+    raise ValueError("unknown ordering schedule")
+
+
+def recovery_timing(delta):
+    """Durations are relative to different local events, never client latency bounds."""
+    return {name + "_ms": factor * delta for name, factor in RECOVERY_MULTIPLIERS.items()}
+
+
+def archive_current_spec(snapshot_path, archive_root, paper_repository=None, *, ordering_mode=None):
     """Bind a new Delugi trial to the wire protocol implemented by the current runner."""
-    return archive_spec(snapshot_path, archive_root, paper_repository, wire_profile=CURRENT_WIRE_PROFILE)
+    return archive_spec(snapshot_path, archive_root, paper_repository,
+                        wire_profile=wire_profile_for_mode(ordering_mode))
 
 
 def verify_spec_unchanged(record):
@@ -119,10 +137,12 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
     mode = options["ordering_mode"]
     origin = {"canonical": "immediate", "progress": "paced",
               "barrier": "full_round_barrier", "cutoff_paced": "cutoff_paced"}
+    if mode in RECOVERY_MODES:
+        origin[mode] = "cutoff_paced"
     if mode not in origin:
         raise ValueError("unknown ordering schedule")
     bundling = bool(options.get("ordering_batch", False))
-    return {"ordering_mode": mode, "originating_prog": origin[mode],
+    record = {"ordering_mode": mode, "originating_prog": origin[mode],
             "bundling": "immediate_no_fill_timer" if bundling else "off",
             "transport": transport, "release_deadline_ms": options.get("progress_pacing_ms", options.get("round_barrier_ms")),
             "observation_trigger": "round_entry",
@@ -133,3 +153,12 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
                               "direct commit is measured from complete proposal broadcast for r > r_GST+3.")
                 if mode == "canonical" else
                 "implementation variant; conformance tests do not establish the canonical timing theorem"}
+    if mode in RECOVERY_MODES:
+        record.update(wire_profile=RECOVERY_WIRE_PROFILE,
+                      observation_policy="Fix the first n-f valid observations including self. Choose the greatest immediately constructible earlier certified base or genesis.",
+                      exclusion=RECOVERY_MODES[mode], mute_enabled=True, timer_multipliers=RECOVERY_MULTIPLIERS.copy(),
+                      admission_clock="first entry through r+2",
+                      mute_clock="entry through r+2 and n-f closures at r-3 (waived through r=3), pinned PROG wave",
+                      header_full_deadline="max(first header + 2 Delta, first entry through r+1 + 3 Delta)",
+                      theorem_scope="5 Delta bounds local completion from post-GST admission. Ordered release and batch output can take longer.")
+    return record

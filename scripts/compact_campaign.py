@@ -138,12 +138,26 @@ def arrival_offset_us(plan, origin, sequence):
     return ordinal*1_000_000//plan['rate_tps']
 
 
+def delugi_ordering_mode(options, committees):
+    mode = options.get('ordering_mode', 'canonical')
+    if mode not in ('canonical', 'cutoff_paced', *spec_provenance.RECOVERY_MODES):
+        raise ValueError('unsupported Delugi campaign ordering mode')
+    if mode in spec_provenance.RECOVERY_MODES and any((n - 1) % 3 for n in committees):
+        raise ValueError('Delugi recovery requires n = 3f + 1')
+    return mode
+
+
 def create_plan(config, *, root=spec_provenance.ROOT):
     config = copy.deepcopy(validate(config))
     root = Path(root).resolve()
     spec = config['specification']
     path, raw, manifest, repository, verified = spec_provenance.validate_spec(
         root / spec['manifest'], root / spec['paper_repository'])
+    if 'delugi' in config['protocols']:
+        mode = delugi_ordering_mode(config['protocol_options']['delugi'], config['committees'])
+        if ('wire_profile' in manifest or mode in spec_provenance.RECOVERY_MODES) and (
+                manifest.get('wire_profile') != spec_provenance.wire_profile_for_mode(mode)):
+            raise ValueError('selected specification does not match Delugi ordering mode')
     trials = []
     rng = random.Random(config['seed'])
     # Interleave protocols at each common load; all use a fresh store and one

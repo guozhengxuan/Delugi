@@ -138,6 +138,35 @@ class SpecificationSelection(unittest.TestCase):
         current = provenance.archive_current_spec(self.manifest, self.root / "archive")
         self.assertEqual(current["wire_profile"], provenance.CURRENT_WIRE_PROFILE)
 
+    def test_recovery_schedule_requires_its_own_pin_in_both_directions(self):
+        selected = json.loads((ROOT / "provenance/spec-2026-12-12.json").read_text())
+        self.assertEqual(selected["wire_profile"], provenance.RECOVERY_WIRE_PROFILE)
+        self.assertEqual(selected["scheduling"]["profiles"], provenance.RECOVERY_MODES)
+        hashes = {entry["path"]: entry["sha256"] for entry in selected["files"]}
+        self.assertEqual(hashes["protocol/ordering.tex"],
+                         "3f768e70b9eb89b444aefb6b4456891399c234d5ee3eec93db312f6581714b95")
+        self.assertEqual(hashes["protocol/dissemination.tex"],
+                         "bcd9426a248852e6e15fa0737ae8423890bc50168abfc76f3ab7e4665aac2357")
+        for mode, exclusion in (("recovery_timers", "off"), ("recovery_strict", "strict"),
+                                ("recovery", "strict_and_mixed")):
+            self.spec["wire_profile"] = provenance.CURRENT_WIRE_PROFILE
+            self.save()
+            with self.assertRaisesRegex(ValueError, "does not describe this binary"):
+                provenance.archive_current_spec(self.manifest, self.root / mode, ordering_mode=mode)
+            self.assertFalse((self.root / mode).exists())
+            self.spec["wire_profile"] = selected["wire_profile"]
+            self.save()
+            with self.assertRaisesRegex(ValueError, "does not describe this binary"):
+                provenance.archive_current_spec(self.manifest, self.root / mode)
+            record = provenance.archive_current_spec(self.manifest, self.root / mode, ordering_mode=mode)
+            provenance.verify_spec_unchanged(record)
+            schedule = provenance.scheduling_provenance({"ordering_mode": mode})
+            self.assertEqual(schedule["wire_profile"], record["wire_profile"])
+            self.assertEqual(schedule["exclusion"], exclusion)
+            self.assertEqual(schedule["originating_prog"], "cutoff_paced")
+            self.assertEqual(schedule["timer_multipliers"]["mute"], 2)
+            self.assertIn("local completion", schedule["theorem_scope"])
+
     def test_four_ablation_cells_are_distinct_and_share_transport(self):
         modes = [provenance.scheduling_provenance({"ordering_mode": mode, "ordering_batch": bundled})
                  for mode in ("canonical", "progress") for bundled in (False, True)]
