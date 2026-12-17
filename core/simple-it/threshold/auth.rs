@@ -1,0 +1,363 @@
+//! Optional authenticated Simple-IT Mempool experiment. The reference wire
+//! layout serializes each extra field as zero bytes (bincode unit).
+use crate::error::{DagError, DagResult};
+use crate::messages::{CutCertificate, Decide};
+use bls::{
+    threshold::{self as t, Phase},
+    Digest, PublicKey as Member, Signature,
+};
+use config::Committee;
+use crypto::{Digest as Id, PublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{convert::TryInto, env, fs, path::Path};
+
+type Votes = Vec<(Member, Signature)>;
+
+pub fn dealer(committee: config::Comm, dir: &Path) -> Result<(), String> {
+    let members = committee.authorities.keys().map(|k| Member(k.0)).collect();
+    t::generate_simpleit(dir, members)
+}
+
+fn public_digest(path: &Path) -> String {
+    hex::encode(Sha256::digest(
+        fs::read(path).expect("threshold commitments"),
+    ))
+}
+
+pub(crate) fn start(committee: &Committee, me: PublicKey) {
+    let get = |suffix| env::var_os(format!("DELUGI_AUTOBAHN_THRESHOLD_{}", suffix));
+    match (get("PUBLIC"), get("PRIVATE"), get("METRICS")) {
+        (None, None, None) => (),
+        (Some(pk), Some(sk), Some(_)) => {
+            let n = committee.size();
+            assert!([4, 10, 50].contains(&n) && committee.total_stake() as usize == n);
+            assert!(committee.authorities.values().all(|a| a.stake == 1));
+            assert_eq!(committee.f_num as usize, (n - 1) / 3);
+            let members = committee.authorities.keys().map(|k| Member(k.0)).collect();
+            t::initialize_simpleit(
+                Path::new(&pk),
+                Some(Path::new(&sk)),
+                members,
+                Some(Member(me.0)),
+            )
+            .expect("Simple-IT threshold initialization");
+        }
+        _ => panic!("incomplete Simple-IT threshold configuration"),
+    }
+}
+
+pub(crate) fn check_mode(expected: Option<&str>) {
+    assert_eq!(expected.is_some(), t::enabled(), "threshold mode mismatch");
+    if let Some(hash) = expected {
+        let pk = env::var_os("DELUGI_AUTOBAHN_THRESHOLD_PUBLIC").unwrap();
+        assert_eq!(hash, public_digest(Path::new(&pk)));
+    }
+}
+
+fn check(valid: bool) -> DagResult<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err(DagError::InvalidHeaderId)
+    }
+}
+
+fn statement(tag: u8, round: u64, value: &Id, lane: Option<PublicKey>) -> Digest {
+    let mut h = Sha256::new();
+    h.update(b"simpleit-mempool/threshold/v1");
+    h.update([tag]);
+    h.update(round.to_le_bytes());
+    h.update(value.0);
+    if let Some(key) = lane {
+        h.update(key.0);
+    }
+    Digest(h.finalize().into())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Share(Option<Signature>);
+
+impl Serialize for Share {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if t::enabled() {
+            self.0
+                .as_ref()
+                .ok_or_else(|| serde::ser::Error::custom("missing share"))?
+                .serialize(s)
+        } else {
+            s.serialize_unit()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Share {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if t::enabled() {
+            Ok(Self(Some(Signature::deserialize(d)?)))
+        } else {
+            <()>::deserialize(d)?;
+            Ok(Self::default())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Certificate(Votes);
+
+impl Serialize for Certificate {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if t::enabled() {
+            t::votes::serialize(&self.0, s)
+        } else {
+            s.serialize_unit()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Certificate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if t::enabled() {
+            Ok(Self(t::votes::deserialize(d)?))
+        } else {
+            <()>::deserialize(d)?;
+            Ok(Self::default())
+        }
+    }
+}
+
+fn sign(phase: Phase, digest: &Digest, paired: bool) -> Share {
+    let mut sig = Signature::default();
+    sig.threshold = Some(t::sign(phase, digest, paired));
+    Share(Some(sig))
+}
+
+fn verify(
+    share: &Share,
+    who: PublicKey,
+    phase: Phase,
+    digest: &Digest,
+    paired: bool,
+) -> DagResult<()> {
+    check(
+        share
+            .0
+            .as_ref()
+            .is_some_and(|sig| t::verify_share(&Member(who.0), phase, digest, paired, sig)),
+    )
+}
+
+fn combine(votes: &Votes, phase: Phase, digest: &Digest) -> DagResult<Certificate> {
+    let mut proof = votes.clone();
+    // The shared backend verifies every input, interpolates, and verifies the
+    // combined BLS signature before replacing the inputs with the proof.
+    t::combine(phase, digest, &mut proof).map_err(|_| DagError::InvalidHeaderId)?;
+    Ok(Certificate(proof))
+}
+
+// Availability (f+1) and local advancement (n-f) are independent. The
+// 2f+1 selection proof can reuse n-f exactly when n=3f+1.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Lane(Share, Share);
+
+fn distinct_selection(n: usize) -> bool {
+    n != 3 * ((n - 1) / 3) + 1
+}
+
+impl Lane {
+    pub(crate) fn new(origin: PublicKey, height: u64, id: &Id) -> Self {
+        if !t::enabled() {
+            return Self::default();
+        }
+        let digest = statement(0, height, id, Some(origin));
+        Self(
+            sign(Phase::Availability, &digest, false),
+            sign(
+                Phase::Prepare,
+                &digest,
+                distinct_selection(t::member_count()),
+            ),
+        )
+    }
+
+    pub(crate) fn verify(&self, v: &crate::messages::Vote, c: &Committee) -> DagResult<()> {
+        if !t::enabled() {
+            return Ok(());
+        }
+        let digest = statement(0, v.height, &v.id, Some(v.origin));
+        verify(&self.0, v.author, Phase::Availability, &digest, false)?;
+        verify(
+            &self.1,
+            v.author,
+            Phase::Prepare,
+            &digest,
+            distinct_selection(c.size()),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LaneVotes(Votes, Votes);
+
+impl LaneVotes {
+    pub(crate) fn append(
+        &mut self,
+        v: &crate::messages::Vote,
+        c: &Committee,
+        local: bool,
+    ) -> DagResult<Certificate> {
+        if !t::enabled() {
+            return Ok(Certificate::default());
+        }
+        let who = Member(v.author.0);
+        let digest = statement(0, v.height, &v.id, Some(v.origin));
+        self.0
+            .push((who, v.proof.0 .0.clone().ok_or(DagError::InvalidHeaderId)?));
+        self.1
+            .push((who, v.proof.1 .0.clone().ok_or(DagError::InvalidHeaderId)?));
+        let f = c.f_num as usize;
+        let count = self.0.len();
+        let mut cert = Certificate::default();
+        if count == f + 1 {
+            let proof = combine(&self.0, Phase::Availability, &digest)?;
+            if !local {
+                cert = proof;
+            }
+        }
+        if count == 2 * f + 1 && distinct_selection(c.size()) {
+            combine(&self.1, Phase::Fast, &digest)?;
+        }
+        if count == c.quorum_threshold() as usize && (local || !distinct_selection(c.size())) {
+            let proof = combine(&self.1, Phase::Prepare, &digest)?;
+            if local {
+                cert = proof;
+            }
+        }
+        Ok(cert)
+    }
+}
+
+impl Certificate {
+    pub(crate) fn lane(
+        &self,
+        origin: PublicKey,
+        height: u64,
+        id: &Id,
+        local: bool,
+    ) -> DagResult<()> {
+        if !t::enabled() {
+            return Ok(());
+        }
+        let phase = if local {
+            Phase::Prepare
+        } else {
+            Phase::Availability
+        };
+        check(t::verify_certificate(
+            phase,
+            &statement(0, height, id, Some(origin)),
+            &self.0,
+        ))
+    }
+
+    pub(crate) fn cut(&self, round: u64, id: &Id) -> DagResult<()> {
+        if !t::enabled() {
+            return Ok(());
+        }
+        check(t::verify_certificate(
+            Phase::Prepare,
+            &statement(1, round, id, None),
+            &self.0,
+        ))
+    }
+}
+
+fn ordering(decide: bool, round: u64, id: &Id) -> (Phase, Digest) {
+    if decide {
+        (Phase::Confirm, statement(2, round, id, None))
+    } else {
+        (Phase::Prepare, statement(1, round, id, None))
+    }
+}
+
+impl Share {
+    pub(crate) fn new(decide: bool, round: u64, id: &Id) -> Self {
+        if !t::enabled() {
+            return Self::default();
+        }
+        let (phase, digest) = ordering(decide, round, id);
+        sign(phase, &digest, false)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        who: PublicKey,
+        decide: bool,
+        round: u64,
+        id: &Id,
+    ) -> DagResult<()> {
+        if !t::enabled() {
+            return Ok(());
+        }
+        let (phase, digest) = ordering(decide, round, id);
+        verify(self, who, phase, &digest, false)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Ballot(Votes, Option<(u64, Id)>);
+impl Ballot {
+    pub(crate) fn append(
+        &mut self,
+        share: &Share,
+        who: PublicKey,
+        decide: bool,
+        round: u64,
+        id: &Id,
+        quorum: bool,
+    ) -> DagResult<Certificate> {
+        if !t::enabled() {
+            return Ok(Certificate::default());
+        }
+        check(self.1.get_or_insert_with(|| (round, id.clone())) == &(round, id.clone()))?;
+        self.0.push((
+            Member(who.0),
+            share.0.clone().ok_or(DagError::InvalidHeaderId)?,
+        ));
+        if !quorum {
+            return Ok(Certificate::default());
+        }
+        let (phase, digest) = ordering(decide, round, id);
+        combine(&self.0, phase, &digest)
+    }
+}
+
+pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String]) {
+    let public = dir.parent().unwrap().join("threshold-public.json");
+    assert_eq!(public_digest(&public), hash);
+    let members = keys
+        .iter()
+        .map(|key| Member(hex::decode(key).unwrap().try_into().unwrap()))
+        .collect();
+    t::initialize_simpleit(&public, None, members, None).expect("threshold replay");
+}
+
+pub(crate) fn verify_event(event: serde_json::Value) {
+    match event["event"].as_str() {
+        Some("cut_certificate") => {
+            let cert: CutCertificate =
+                serde_json::from_value(event["certificate"].clone()).unwrap();
+            cert.proof
+                .cut(cert.round, &cert.cut_id)
+                .expect("cut certificate");
+        }
+        Some("decide") => {
+            let v: Decide = serde_json::from_value(event["message"].clone()).unwrap();
+            assert_eq!(v.origin, v.author);
+            v.proof
+                .verify(v.author, true, v.round, &v.id)
+                .expect("DECIDE share");
+        }
+        _ => (),
+    }
+}

@@ -1,10 +1,11 @@
 --- a/primary/src/lib.rs
 +++ b/primary/src/lib.rs
-@@ -25,3 +25,4 @@
+@@ -25,3 +25,5 @@
  pub use crate::primary::{Primary, PrimaryWorkerMessage, Height, WorkerPrimaryMessage};
  
  pub mod evaluation;
 +mod decision_journal;
++mod mempool_eligibility;
 --- a/primary/src/evaluation.rs
 +++ b/primary/src/evaluation.rs
 @@ -63,6 +63,7 @@
@@ -98,7 +99,255 @@
              info!("Committed {:?} ",header.id);
 --- a/primary/src/core.rs
 +++ b/primary/src/core.rs
-@@ -658,6 +658,9 @@
+@@ -3,11 +3,12 @@
+ // Copyright(C) Facebook, Inc. and its affiliates.
+ use crate::aggregators::{
+     CutVoteAggregator, DecideAggregator, QCMaker, TCMaker, TimeoutAcceptAggregator,
+-    TimeoutAggregator, VoteAggregator,
++    TimeoutAggregator,
+ };
+ //use crate::common::special_header;
+ use crate::error::{DagError, DagResult};
+ use crate::leader::LeaderElector;
++use crate::mempool_eligibility::BatchVotes;
+ use crate::messages::{
+     Certificate, CommitQC, ConsensusMessage, ConsensusRequest, ConsensusVote, Cut, CutCertificate,
+     CutProposal, CutVote, Decide, Header, Proposal, Timeout, TimeoutAccept, TimeoutCert, Vote, TC,
+@@ -26,7 +27,7 @@
+ use log::{error, info, warn};
+ use network::{CancelHandler, ReliableSender};
+ //use tokio::time::error::Elapsed;
+-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
++use std::collections::{HashMap, HashSet, VecDeque};
+ use std::pin::Pin;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+@@ -95,16 +96,13 @@
+     // Whether we have already sent certificate to proposer
+     sent_cert_to_proposer: bool,
+
+-    // /// Aggregates votes into a certificate.
+-    votes_aggregator: VoteAggregator,
+-
+     network: ReliableSender,
+     /// Keeps the cancel handlers of the messages we sent.
+     cancel_handlers: HashMap<Height, Vec<CancelHandler>>,
+     consensus_cancel_handlers: HashMap<Slot, Vec<CancelHandler>>,
+
++    batch_votes: BatchVotes,
+     current_proposal_tips: HashMap<PublicKey, Proposal>,
+-    current_certified_tips: HashMap<PublicKey, Proposal>,
+     cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
+     timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
+     timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
+@@ -181,7 +179,6 @@
+     async_timer_futures: FuturesUnordered<Pin<Box<dyn Future<Output = (Slot, View)> + Send>>>,
+     current_time: Instant,
+     async_delayed_prepare: Option<ConsensusMessage>,
+-    processing_vote_aggregators: HashMap<Digest, VoteAggregator>,
+     rx_certificate_waiter: Receiver<Certificate>,
+ }
+
+@@ -221,9 +218,11 @@
+         asynchrony_duration: u64,
+         rx_certificate_waiter: Receiver<Certificate>,
+     ) {
++        let batch_votes = BatchVotes::new(&committee, gc_depth);
+         tokio::spawn(async move {
+             Self {
+                 name,
++                batch_votes,
+                 //current_header: Header::genesis(&committee),
+                 committee,
+                 store,
+@@ -245,13 +244,11 @@
+                 sent_cert_to_proposer: false,
+                 last_voted: HashMap::with_capacity(2 * gc_depth as usize),
+                 // current_header: Header::default(),
+-                votes_aggregator: VoteAggregator::new(),
+                 network: ReliableSender::new(),
+                 cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
+                 consensus_cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
+                 already_proposed_slots: HashSet::new(),
+                 current_proposal_tips: HashMap::with_capacity(2 * gc_depth as usize),
+-                current_certified_tips: HashMap::with_capacity(2 * gc_depth as usize),
+                 cut_vote_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
+                 timeouts_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
+                 timeout_accept_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
+@@ -315,7 +312,6 @@
+                 async_timer_futures: FuturesUnordered::new(),
+                 current_time: Instant::now(),
+                 async_delayed_prepare: None,
+-                processing_vote_aggregators: HashMap::new(),
+                 rx_certificate_waiter,
+             }
+             .run()
+@@ -329,8 +325,6 @@
+         // Indicate that we haven't sent a cert yet for this header
+         self.sent_cert_to_proposer = false;
+
+-        // Reset the votes aggregator.
+-        self.votes_aggregator = VoteAggregator::new();
+         self.current_proposal_tips.insert(
+             header.origin(),
+             Proposal {
+@@ -418,32 +412,22 @@
+                 .or_insert_with(Vec::new)
+                 .extend(handlers);
+
+-            self.process_vote(vote)
+-                .await
+-                .expect("Failed to process our own vote");
++            self.process_vote(vote).await?;
+         }
+         Ok(())
+     }
+
+     async fn process_vote(&mut self, vote: Vote) -> DagResult<()> {
+-        if !self.processing_vote_aggregators.contains_key(&vote.id) {
+-            self.processing_vote_aggregators
+-                .entry(vote.id.clone())
+-                .or_insert(VoteAggregator::new());
+-        }
+-
+-        // // Add it to the votes' aggregator and try to make a new certificate.
+-        if let Some(vote_aggregator) = self.processing_vote_aggregators.get_mut(&vote.id) {
+-            let use_block_threshold = vote.origin != self.name;
+-
+-            if let Some(certificate) =
+-                vote_aggregator.append(&vote, &self.committee, use_block_threshold)?
+-            {
+-                // Process the new certificate.
+-                let _ = self.process_certificate(certificate).await;
+-            }
+-        }
+-
++        self.sanitize_vote(&vote)?;
++        let (certificate, retry) = self.batch_votes.record(&vote, &self.committee, self.name)?;
++        if let Some(certificate) = certificate {
++            self.process_certificate(certificate).await?;
++        }
++        if retry {
++            for (round, id) in self.batch_votes.pending() {
++                self.vote_for_cut_if_supported(round, id).await?;
++            }
++        }
+         Ok(())
+     }
+
+@@ -483,6 +467,7 @@
+         let mut queue = VecDeque::from([proposal]);
+         while let Some(proposal) = queue.pop_front() {
+             proposal.verify(&self.committee)?;
++            self.batch_votes.check_cut(&proposal.tips)?;
+             let round = proposal.round;
+             if self.certified_timed_out.contains(&round) {
+                 continue;
+@@ -517,30 +502,49 @@
+                 queue.extend(children);
+             }
+
+-            if self.voted_cut_rounds.insert(round) {
+-                let vote = CutVote {
+-                    round,
+-                    cut_id: cut_id.clone(),
+-                    author: self.name,
+-                };
+-
+-                let addresses = self
+-                    .committee
+-                    .others_primaries(&self.name)
+-                    .iter()
+-                    .map(|(_, x)| x.primary_to_primary)
+-                    .collect();
+-                let bytes = bincode::serialize(&PrimaryMessage::CutVote(vote.clone()))
+-                    .expect("Failed to serialize cut vote");
+-                let handlers = self.network.broadcast(addresses, Bytes::from(bytes)).await;
+-                self.consensus_cancel_handlers
+-                    .entry(round)
+-                    .or_default()
+-                    .extend(handlers);
+-                self.process_cut_vote(vote).await?;
+-            }
+-
++            self.vote_for_cut_if_supported(round, cut_id).await?;
+             self.try_commit_round(round).await;
++        }
++        Ok(())
++    }
++
++    // Record the authenticated parent-linked proposal immediately. Missing
++    // local votes delay only our own CutVote, never processing of a decision.
++    async fn vote_for_cut_if_supported(&mut self, round: u64, cut_id: Digest) -> DagResult<()> {
++        if self.voted_cut_rounds.contains(&round)
++            || self.certified_timed_out.contains(&round)
++            || self.cut_certificates.contains_key(&round)
++            || self.leader_cut_by_round.get(&round) != Some(&cut_id)
++        {
++            return Ok(());
++        }
++        let proposal = &self.cut_proposals[&cut_id];
++        if !self.safe_cut_parent(round, &proposal.parent_cut)
++            || !self.batch_votes.ready_or_defer(self.cut_round, round, &cut_id, &proposal.tips)
++        {
++            return Ok(());
++        }
++        if self.voted_cut_rounds.insert(round) {
++            let vote = CutVote {
++                round,
++                cut_id: cut_id.clone(),
++                author: self.name,
++            };
++
++            let addresses = self
++                .committee
++                .others_primaries(&self.name)
++                .iter()
++                .map(|(_, x)| x.primary_to_primary)
++                .collect();
++            let bytes = bincode::serialize(&PrimaryMessage::CutVote(vote.clone()))
++                .expect("Failed to serialize cut vote");
++            let handlers = self.network.broadcast(addresses, Bytes::from(bytes)).await;
++            self.consensus_cancel_handlers
++                .entry(round)
++                .or_default()
++                .extend(handlers);
++            self.process_cut_vote(vote).await?;
+         }
+         Ok(())
+     }
+@@ -579,17 +583,6 @@
+
+     #[async_recursion]
+     async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
+-        // Ensure we have all the ancestor of this certificate yet. If we don't, the synchronizer will gather it and trigger re-processing of this certificate.
+-        // let t_deliver = Instant::now();
+-        // Keep the latest certified tip per lane. Lionfish cut proposals are built from this map.
+-        self.current_certified_tips.insert(
+-            certificate.origin(),
+-            Proposal {
+-                header_digest: certificate.header_id.clone(),
+-                height: certificate.height(),
+-            },
+-        );
+-
+         // Feed committer with certificates so commit decisions are backed by certified headers.
+         let _ = self.tx_committer_cert.send(certificate.clone()).await;
+
+@@ -609,11 +602,7 @@
+     }
+
+     fn current_cut(&self) -> Cut {
+-        let mut cut = BTreeMap::new();
+-        for (author, proposal) in &self.current_certified_tips {
+-            cut.insert(*author, proposal.clone());
+-        }
+-        cut
++        self.batch_votes.current_cut()
+     }
+
+     fn make_cut_proposal(&self, round: u64, parent_cut: Digest) -> CutProposal {
+@@ -658,12 +647,16 @@
              return Ok(());
          }
          let cut_id = certificate.cut_id.clone();
@@ -108,9 +357,16 @@
          self.cut_certificates.entry(round).or_insert(certificate);
          if round + 1 >= self.cut_round {
              self.highest_certified_cut = cut_id.clone();
-@@ -702,7 +705,11 @@
          }
- 
+         self.cut_round = self.cut_round.max(round + 1);
+         self.advance_timed_out_cut_rounds();
++        self.batch_votes.close(round, self.cut_round);
+
+         if self.sent_decide_rounds.insert(round) {
+             let decide = Decide::new(cut_id, round, &self.name, &self.name).await;
+@@ -702,7 +695,11 @@
+         }
+
          if let Some(aggregator) = self.decide_aggregators.get_mut(&key) {
 -            if let Some(quorum_decide) = aggregator.append(&decide, &self.committee)? {
 +            let result = aggregator.append(&decide, &self.committee)?;
@@ -121,7 +377,7 @@
                  self.decides_by_round
                      .entry(quorum_decide.round)
                      .or_insert(quorum_decide.clone());
-@@ -742,6 +749,12 @@
+@@ -742,6 +739,12 @@
              bound=cut.round;
              path.push(cut.clone());
              next=cut.parent_cut.clone();
@@ -134,11 +390,95 @@
          }
          for cut in path.into_iter().rev() {
              let proposals=cut.tips.into_iter().collect();
-@@ -970,6 +983,7 @@
- 
+@@ -970,9 +973,12 @@
+
          if let Some(timeout_cert) = timeout_cert {
              timeout_cert.verify(&self.committee)?;
 +            crate::evaluation::decision_event(|| serde_json::json!({"event":"timeout","certificate":timeout_cert}));
              if self.certified_timed_out.insert(round) {
++                self.batch_votes.close(round, self.cut_round);
                  self.retry_pending_cut_proposals().await?;
                  if self.advance_timed_out_cut_rounds() {
++                    self.batch_votes.close(round, self.cut_round);
+                     self.try_propose_cut_for_current_round().await?;
+                     self.schedule_cut_timer(self.cut_round);
+                 }
+@@ -1073,7 +1079,6 @@
+     pub async fn run(&mut self) {
+         // Initialize current proposals with the genesis tips
+         self.current_proposal_tips = Header::genesis_proposals(&self.committee);
+-        self.current_certified_tips = Header::genesis_proposals(&self.committee);
+
+         // Initiate the proposer with a genesis parent
+         let genesis_cert = Certificate::genesis_certs(&self.committee)
+@@ -1099,16 +1104,7 @@
+                             }
+
+                         },
+-                        PrimaryMessage::Vote(vote) => {
+-                            match self.sanitize_vote(&vote) {
+-                                Ok(()) => {
+-                                    self.process_vote(vote).await
+-                                },
+-                                error => {
+-                                    error
+-                                }
+-                            }
+-                        },
++                        PrimaryMessage::Vote(vote) => self.process_vote(vote).await,
+                         PrimaryMessage::Certificate(certificate) => {
+                             match self.sanitize_certificate(&certificate) {
+                                 Ok(()) => self.process_certificate(certificate).await, //self.receive_certificate(certificate).await,
+--- a/primary/src/aggregators.rs
++++ b/primary/src/aggregators.rs
+@@ -8,19 +8,23 @@
+ };
+ use config::{Committee, Stake};
+ use crypto::{Digest, PublicKey, Signature};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+
+ pub struct VoteAggregator {
+-    weight: Stake,
++    weights: HashMap<Digest, Stake>,
+     used: HashSet<PublicKey>,
+ }
+
+ impl VoteAggregator {
+     pub fn new() -> Self {
+         Self {
+-            weight: 0,
+-            used: HashSet::new(),
+-        }
++            weights: HashMap::new(),
++            used: HashSet::new(),
++        }
++    }
++
++    pub fn weight_for(&self, digest: &Digest) -> Stake {
++        self.weights.get(digest).copied().unwrap_or(0)
+     }
+
+     pub fn append(
+@@ -32,7 +36,9 @@
+         let author = vote.author;
+         // Ensure it is the first time this authority votes.
+         ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
+-        self.weight += committee.stake(&author);
++        let weight = self.weights.entry(vote.id.clone()).or_default();
++        let previous = *weight;
++        *weight += committee.stake(&author);
+
+         let threshold = if use_block_threshold {
+             committee.block_threshold()
+@@ -40,8 +46,8 @@
+             committee.quorum_threshold()
+         };
+
+-        if self.weight >= threshold {
+-            self.weight = 0; // Ensures certificate is only reached once.
++        // Preserve the ballot for the independent cut-selection and voting gates.
++        if previous < threshold && *weight >= threshold {
+             return Ok(Some(Certificate {
+                 header_id: vote.id.clone(),
+                 height: vote.height,

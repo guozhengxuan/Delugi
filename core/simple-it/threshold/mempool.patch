@@ -1,0 +1,337 @@
+--- a/node/src/main.rs
++++ b/node/src/main.rs
+@@ -23,6 +23,12 @@
+ async fn main() -> Result<()> {
+     //std::env::set_var("RUST_BACKTRACE", "1");
+     
++    if std::env::args().nth(1).as_deref() == Some("threshold-keys") {
++        let args: Vec<_> = std::env::args().collect();
++        anyhow::ensure!(args.len() == 4, "expected committee and private output directory");
++        return primary::auth::dealer(Comm::import(&args[2])?, std::path::Path::new(&args[3]))
++            .map_err(anyhow::Error::msg);
++    }
+     let matches = App::new(crate_name!())
+         .version(crate_version!())
+         .about("A research implementation of Narwhal and Tusk.")
+--- a/primary/Cargo.toml
++++ b/primary/Cargo.toml
+@@ -6,6 +6,7 @@
+ edition = "2018"
+ 
+ [dependencies]
++bls = { package = "autobahn-crypto", path = "../../../../autobahn/profiles/normal/crypto" }
+ once_cell = "=1.21.3"
+ serde_json = "1.0"
+ sha2 = "=0.10.8"
+--- a/primary/src/aggregators.rs
++++ b/primary/src/aggregators.rs
+@@ -11,6 +11,7 @@
+ use std::collections::{HashMap, HashSet};
+ 
+ pub struct VoteAggregator {
++    shares: HashMap<Digest, crate::auth::LaneVotes>,
+     weights: HashMap<Digest, Stake>,
+     used: HashSet<PublicKey>,
+ }
+@@ -18,6 +19,7 @@
+ impl VoteAggregator {
+     pub fn new() -> Self {
+         Self {
++            shares: HashMap::new(),
+             weights: HashMap::new(),
+             used: HashSet::new(),
+         }
+@@ -36,6 +38,11 @@
+         let author = vote.author;
+         // Ensure it is the first time this authority votes.
+         ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
++        // A failed combination cannot raise either eligibility counter.
++        let proof = if bls::threshold::enabled() {
++            self.shares.entry(vote.id.clone()).or_default()
++                .append(vote, committee, !use_block_threshold)?
++        } else { Default::default() };
+         let weight = self.weights.entry(vote.id.clone()).or_default();
+         let previous = *weight;
+         *weight += committee.stake(&author);
+@@ -49,6 +56,7 @@
+         // Preserve the ballot for the independent cut-selection and voting gates.
+         if previous < threshold && *weight >= threshold {
+             return Ok(Some(Certificate {
++                proof,
+                 header_id: vote.id.clone(),
+                 height: vote.height,
+                 origin: vote.origin,
+@@ -62,6 +70,7 @@
+ pub struct CutVoteAggregator {
+     weight: Stake,
+     used: HashSet<PublicKey>,
++    proof: crate::auth::Ballot,
+     voters: Vec<PublicKey>,
+ }
+ 
+@@ -69,6 +78,7 @@
+     weight: Stake,
+     used: HashSet<PublicKey>,
+     round: Option<u64>,
++    proof: crate::auth::Ballot,
+     cut_id: Option<Digest>,
+ }
+ 
+@@ -78,6 +88,7 @@
+             weight: 0,
+             used: HashSet::new(),
+             round: None,
++            proof: Default::default(),
+             cut_id: None,
+         }
+     }
+@@ -99,7 +110,9 @@
+         ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
+         self.weight += committee.stake(&author);
+ 
+-        if self.weight >= committee.quorum_threshold() {
++        let quorum = self.weight >= committee.quorum_threshold();
++        self.proof.append(&decide.proof, author, true, decide.round, &decide.id, quorum)?;
++        if quorum {
+             self.weight = 0;
+             return Ok(Some(decide.clone()));
+         }
+@@ -178,6 +191,7 @@
+         Self {
+             weight: 0,
+             used: HashSet::new(),
++            proof: Default::default(),
+             voters: Vec::new(),
+         }
+     }
+@@ -194,9 +208,12 @@
+         // The published constructor emitted at 2 votes for n=4,f=1,
+         // then reset; its own verifier requires 3. With one silent member no
+         // valid certificate was ever emitted. Preserve both native predicates.
+-        if self.weight >= committee.optimistic_threshold().max(committee.quorum_threshold()) {
++        let quorum = self.weight >= committee.optimistic_threshold().max(committee.quorum_threshold());
++        let proof = self.proof.append(&vote.proof, author, false, vote.round, &vote.cut_id, quorum)?;
++        if quorum {
+             self.weight = 0;
+             return Ok(Some(CutCertificate {
++                proof,
+                 round: vote.round,
+                 cut_id: vote.cut_id.clone(),
+                 votes: self.voters.clone(),
+@@ -371,7 +388,7 @@
+             let threshold=committee.optimistic_threshold().max(committee.quorum_threshold());
+             let mut aggregator=CutVoteAggregator::new();
+             for i in 0..threshold {
+-                let vote=CutVote{round:2,cut_id:Digest([1;32]),author:PublicKey([(i+1) as u8;32])};
++                let vote=CutVote{proof: Default::default(),round:2, cut_id:Digest([1;32]),author:PublicKey([(i+1) as u8;32])};
+                 let certificate=aggregator.append(&vote,&committee).unwrap();
+                 if i+1<threshold {assert!(certificate.is_none());}
+                 else {certificate.unwrap().verify(&committee).unwrap();}
+--- a/primary/src/core.rs
++++ b/primary/src/core.rs
+@@ -103,7 +103,7 @@
+ 
+     batch_votes: BatchVotes,
+     current_proposal_tips: HashMap<PublicKey, Proposal>,
+-    cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
++    cut_vote_aggregators: HashMap<(u64, Digest), CutVoteAggregator>,
+     timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
+     timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
+     cut_proposals: HashMap<Digest, CutProposal>,
+@@ -434,13 +434,14 @@
+     async fn process_cut_vote(&mut self, vote: CutVote) -> DagResult<()> {
+         vote.verify(&self.committee)?;
+ 
+-        if !self.cut_vote_aggregators.contains_key(&vote.cut_id) {
++        let key = (vote.round, vote.cut_id.clone());
++        if !self.cut_vote_aggregators.contains_key(&key) {
+             self.cut_vote_aggregators
+-                .entry(vote.cut_id.clone())
++                .entry(key.clone())
+                 .or_insert_with(CutVoteAggregator::new);
+         }
+ 
+-        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&vote.cut_id) {
++        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&key) {
+             if let Some(certificate) = aggregator.append(&vote, &self.committee)? {
+                 let addresses = self
+                     .committee
+@@ -526,6 +527,7 @@
+         }
+         if self.voted_cut_rounds.insert(round) {
+             let vote = CutVote {
++                proof: crate::auth::Share::new(false, round, &cut_id),
+                 round,
+                 cut_id: cut_id.clone(),
+                 author: self.name,
+@@ -583,6 +585,8 @@
+ 
+     #[async_recursion]
+     async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
++        certificate.proof.lane(certificate.origin, certificate.height,
++            &certificate.header_id, certificate.origin == self.name)?;
+         // Feed committer with certificates so commit decisions are backed by certified headers.
+         let _ = self.tx_committer_cert.send(certificate.clone()).await;
+ 
+--- a/primary/src/evaluation.rs
++++ b/primary/src/evaluation.rs
+@@ -35,6 +35,8 @@
+     arm_path: PathBuf,
+     native_key: PathBuf,
+     #[serde(default)]
++    threshold_public_sha256: Option<String>,
++    #[serde(default)]
+     payload_fault: Option<PayloadFault>,
+ }
+ #[derive(Clone, Deserialize, Serialize)]
+@@ -245,6 +247,7 @@
+     assert!(epoch > now(), "arm epoch must be in the future");
+     network::eval_tls::arm_traffic(epoch, epoch + cfg.duration_ms * 1000);
+     wait(epoch);
++    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref());
+     let counts: Vec<_> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
+     let output = BufWriter::new(new_file(&cfg.directory.join("output.jsonl")));
+     let state = Arc::new(Mutex::new(State {
+@@ -702,7 +705,13 @@
+         assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
+         assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
+         assert_eq!(evidence["variant"], "simpleit-mempool");
+-        assert_eq!(evidence["file"], file_record(path));
++        assert_eq!(evidence["file"], file_record(path.clone()));
++        if let Some(hash) = &cfg.threshold_public_sha256 {
++            crate::auth::replay(&directory, hash, &cfg.members);
++            journal(path, cfg.journal_limit_bytes, crate::auth::verify_event);
++        }
++    } else {
++        assert!(cfg.threshold_public_sha256.is_none());
+     }
+     let counts: Vec<u64> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
+     let mut rows = Vec::new();
+--- a/primary/src/lib.rs
++++ b/primary/src/lib.rs
+@@ -26,4 +26,5 @@
+ 
+ pub mod evaluation;
+ mod decision_journal;
++pub mod auth;
+ mod mempool_eligibility;
+--- a/primary/src/messages.rs
++++ b/primary/src/messages.rs
+@@ -255,6 +255,7 @@
+ 
+ #[derive(Clone, Serialize, Deserialize)]
+ pub struct Vote {
++    pub proof: crate::auth::Lane,
+     pub id: Digest,
+     pub height: Height,
+     pub origin: PublicKey,
+@@ -264,6 +265,7 @@
+ impl Vote {
+     pub async fn new(header: &Header, author: &PublicKey) -> Self {
+         Self {
++            proof: crate::auth::Lane::new(header.author, header.height(), &header.id),
+             id: header.id.clone(),
+             height: header.height(),
+             origin: header.author,
+@@ -277,6 +279,7 @@
+             committee.stake(&self.author) > 0,
+             DagError::UnknownAuthority(self.author)
+         );
++        self.proof.verify(self, committee)?;
+         Ok(())
+     }
+ }
+@@ -375,6 +378,7 @@
+ // Commit message in the protocol
+ #[derive(Clone, Serialize, Deserialize)]
+ pub struct Decide {
++    pub proof: crate::auth::Share,
+     pub id: Digest,
+     pub round: Round,
+     pub origin: PublicKey,
+@@ -389,6 +393,7 @@
+         author: &PublicKey,
+     ) -> Self {
+         Self {
++            proof: crate::auth::Share::new(true, round, &header_id),
+             id: header_id,
+             round,
+             origin: *origin,
+@@ -402,6 +407,8 @@
+             committee.stake(&self.author) > 0,
+             DagError::UnknownAuthority(self.author)
+         );
++        ensure!(self.author == self.origin, DagError::InvalidHeaderId);
++        self.proof.verify(self.author, true, self.round, &self.id)?;
+         Ok(())
+     }
+ }
+@@ -469,6 +476,7 @@
+ 
+ #[derive(Clone, Serialize, Deserialize, Default)]
+ pub struct Certificate {
++    pub proof: crate::auth::Certificate,
+     pub header_id: Digest,
+     pub height: Height,
+     pub origin: PublicKey,
+@@ -483,6 +491,7 @@
+                 header_id: Digest::default(),
+                 height: 0,
+                 origin: *pk,
++                proof: Default::default(),
+             })
+             .collect()
+     }
+@@ -505,6 +514,7 @@
+                         header_id: Digest::default(),
+                         height: 0,
+                         origin: *pk,
++                        proof: Default::default(),
+                     },
+                 )
+             })
+@@ -785,6 +795,7 @@
+ 
+ #[derive(Clone, Serialize, Deserialize, Default, Debug)]
+ pub struct CutVote {
++    pub proof: crate::auth::Share,
+     pub round: u64,
+     pub cut_id: Digest,
+     pub author: PublicKey,
+@@ -796,6 +807,7 @@
+             committee.stake(&self.author) > 0,
+             DagError::UnknownAuthority(self.author)
+         );
++        self.proof.verify(self.author, false, self.round, &self.cut_id)?;
+         Ok(())
+     }
+ }
+@@ -812,6 +824,7 @@
+ 
+ #[derive(Clone, Serialize, Deserialize, Default, Debug)]
+ pub struct CutCertificate {
++    pub proof: crate::auth::Certificate,
+     pub round: u64,
+     pub cut_id: Digest,
+     pub votes: Vec<PublicKey>,
+@@ -831,6 +844,7 @@
+             weight >= committee.quorum_threshold(),
+             DagError::CertificateRequiresQuorum
+         );
+-        Ok(())
+-    }
+-}
++        self.proof.cut(self.round, &self.cut_id)?;
++        Ok(())
++    }
++}
+--- a/primary/src/primary.rs
++++ b/primary/src/primary.rs
+@@ -121,6 +121,7 @@
+ 
+         // Write the parameters to the logs.
+         // NOTE: These log entries are needed to compute performance.
++        crate::auth::start(&committee, name);
+         crate::evaluation::start(name);
+         crate::evaluation::decision_event(|| serde_json::json!({
+             "event":"committee", "f":committee.f_num, "threshold":committee.quorum_threshold(),

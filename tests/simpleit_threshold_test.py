@@ -1,0 +1,85 @@
+"""The authenticated Mempool arm must fail closed on missing keys, proofs or operations."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import build_unified_native as build
+import run_simpleit_local as runner
+from baselines import autobahn_threshold as backend
+
+
+class SimpleITThreshold(unittest.TestCase):
+    def test_overlay_is_applied_to_verified_sources_and_fixed_by_hash(self):
+        package = ROOT / "core/simple-it"
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "materialized"
+            subprocess.run([sys.executable, "-B", package / "evidence/materialize.py",
+                            "--source", package / "mempool", "--variant", "simpleit-mempool",
+                            "--output", out], capture_output=True, check=True)
+            native = out / "workspace"
+            original = native / "primary/src/messages.rs"
+            before = original.read_bytes()
+            original.write_bytes(before + b"// unverified\n")
+            with self.assertRaisesRegex(ValueError, "inputs"):
+                build.simpleit_threshold(package, native)
+            original.write_bytes(before)
+            copy = Path(temp) / "package"
+            shutil.copytree(package / "threshold", copy / "threshold")
+            with (copy / "threshold/auth.rs").open("ab") as stream:
+                stream.write(b"// unverified\n")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                build.simpleit_threshold(copy, native)
+            build.simpleit_threshold(package, native)
+            self.assertTrue((native / "primary/src/auth.rs").is_file())
+            with self.assertRaisesRegex(ValueError, "inputs"):
+                build.simpleit_threshold(package, native)
+
+    def test_dispersed_cannot_be_labelled_as_the_threshold_mempool(self):
+        with self.assertRaisesRegex(ValueError, "Mempool"):
+            runner.prepare(None, "simpleit-dispersed", ".", threshold_signatures=True)
+
+    def test_all_operations_are_required_on_both_lane_and_ordering_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            public = folder / backend.PUBLIC
+            public.write_bytes(b"public fixture")
+            key_hash = hashlib.sha256(public.read_bytes()).hexdigest()
+            run = {"case": "healthy", "nodes": 4, "threshold_public_sha256": key_hash}
+            members = [base64.b64encode(bytes([i]) * 32).decode() for i in range(4)]
+
+            def write(omit=None):
+                for i, member in enumerate(members):
+                    path = folder / f"threshold-{i}" / backend.METRICS
+                    path.parent.mkdir(exist_ok=True)
+                    phases = {phase: {op: int((phase, op) != omit and phase != "fast")
+                                      for op in backend.OPS} for phase in backend.PHASES}
+                    path.write_text(json.dumps({"signer": backend.authority(member),
+                                               "public_sha256": key_hash, "phases": phases,
+                                               "schema": "autobahn-threshold-v1"}))
+
+            write()
+            evidence = runner.threshold_metrics(folder, run, members)
+            self.assertEqual(evidence["totals"], dict.fromkeys(backend.OPS, 12))
+            for phase in ("availability", "prepare", "confirm"):
+                for op in backend.OPS:
+                    write((phase, op))
+                    with self.assertRaisesRegex(ValueError, phase + " " + op):
+                        runner.threshold_metrics(folder, run, members)
+            write()
+            with self.assertRaisesRegex(ValueError, "validator"):
+                runner.threshold_metrics(folder, run, members[::-1])
+            public.write_bytes(b"swapped")
+            with self.assertRaisesRegex(ValueError, "commitments"):
+                runner.threshold_metrics(folder, run, members)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -42,6 +42,10 @@ def materialize(variant, source, output):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
                        input=patch, cwd=workspace, env=env, check=True)
         (workspace / "primary/src/decision_journal.rs").write_bytes(extra)
+        if variant == "simpleit-mempool":
+            module = "primary/src/mempool_eligibility.rs"
+            (workspace / module).write_bytes(verified_bytes(
+                HERE / "native/mempool_eligibility.rs", description["tree_files_sha256"][module]))
         actual = {p.relative_to(workspace).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in workspace.rglob("*") if p.is_file()}
         if actual != description["tree_files_sha256"]:

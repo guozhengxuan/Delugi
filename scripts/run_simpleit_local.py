@@ -20,7 +20,7 @@ import time
 
 import compact_campaign
 import cohort_store
-from baselines import simpleit, simpleit_auth, raptr_artifacts as owned
+from baselines import autobahn_threshold as threshold, simpleit, simpleit_auth, raptr_artifacts as owned
 from run_raptr_sustained import journal
 from run_raptr_shared_local import atomic_json, unused_addresses, clock_us
 
@@ -62,8 +62,10 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_m
 
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
             useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None,
-            round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER):
+            round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,threshold_signatures=False):
     directory=Path(directory).resolve()
+    if type(threshold_signatures) is not bool or (threshold_signatures and variant != 'simpleit-mempool'):
+        raise ValueError('experimental threshold signatures require Simple-IT Mempool')
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
@@ -99,6 +101,10 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
         if bls:authority['bls_pubkey_g2']=bls[i]
         authorities[name]=authority
     atomic_json(directory/'committee.json',{'authorities':authorities})
+    key_hash = None
+    if threshold_signatures:
+        key_hash = threshold.generate(binary, directory/'committee.json', keys/'threshold',
+                                      schema='simpleit-mempool-threshold-v1')
     atomic_json(directory/'parameters.json',params)
     tls=simpleit_auth.certificates(directory/'private-tls',public,destinations)
     faulty=1 if case=='silent-first-leader' else 0 if case=='missing-data' else None
@@ -111,9 +117,13 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
              'useful_bytes':useful_bytes,'queue_capacity':4096,'journal_limit_bytes':4*1024**3,
              'directory':str(directory/f'observer-{i}'),'arm_path':str(directory/'arm.json'),
              'native_key':str(members[i][1])}
+        if key_hash:
+            cfg['threshold_public_sha256'] = key_hash
         if case=='missing-data':cfg['payload_fault']={'source':0,'recipient':1,'initial_headers':3}
         path=directory/f'workload-{i}.json';atomic_json(path,cfg);configs.append(path)
     return {'schema':1,'variant':variant,'run_id':run_id,'nodes':nodes,'correct':correct,
+            'signature_mode':'simpleit-mempool-threshold-v1' if key_hash else 'native',
+            'threshold_public_sha256':key_hash,
             'case':case,'parameters':params,'allocation':allocation,'configurations':list(map(str,configs)),
             'tls_configurations':{str(k):str(v) for k,v in tls['configs'].items()},
             'ca_sha256':tls['ca_sha256'],'native_keys':[str(path) for _,path in members],
@@ -256,6 +266,31 @@ def route_configurations(run, directory, committee, config, proxy):
     return configs
 
 
+def threshold_metrics(directory, run, members):
+    key_hash = run['threshold_public_sha256']
+    if threshold.public_hash(directory) != key_hash:
+        raise ValueError('Simple-IT threshold commitments changed')
+    rows = {str(i): threshold.metrics(directory/f'threshold-{i}', member, key_hash)
+            for i, member in enumerate(members)}
+    summary = threshold.summarize(rows, [], key_hash)
+    summary['phase_mapping'] = {
+        'availability': 'f+1 lane support',
+        'prepare': 'n-f lane advancement and cut votes, distinct statements',
+        'fast': '2f+1 lane selection only when different from n-f',
+        'confirm': 'DECIDE',
+    }
+    required = ['prepare', 'confirm']
+    if run['case'] != 'empty':
+        required.append('availability')
+        if run['nodes'] == 50:
+            required.append('fast')
+    for phase in required:
+        for op in threshold.OPS:
+            if not summary['phases'][phase][op]:
+                raise ValueError(f'Simple-IT lacks a successful threshold {phase} {op}')
+    return summary
+
+
 def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None,uniform_egress_mbps=None,**options):
     import uniform_replay
     replay = uniform_replay.enabled(uniform_delay_ms, uniform_egress_mbps)
@@ -272,6 +307,8 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
     children=[];started=time.monotonic()
     try:
         run=prepare(binary,variant,directory,public_cli=public_cli,**options);record['run']=run
+        members = sorted(json.loads((directory/'committee.json').read_bytes())['authorities'],
+                         key=threshold.authority)
         if public_cli:
             config,archive=public_configuration(run,directory)
         if replay:
@@ -282,6 +319,9 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
         atomic_json(directory/'resolved.json',run)
         for i in range(run['nodes']):
             env={k:v for k,v in os.environ.items() if k in owned.ENV_KEYS}
+            if run['threshold_public_sha256']:
+                env.update(threshold.primary_environment(directory, directory/'private-keys/threshold',
+                                                         members[i], directory/f'threshold-{i}'))
             env.update(DELUGI_SIMPLEIT_TLS=run['tls_configurations'][str(i)],DELUGI_SIMPLEIT_WORKLOAD=run['configurations'][i],TOKIO_WORKER_THREADS='2')
             log=(directory/f'node-{i}.log').open('xb')
             command=[str(binary),'-vv','run','--edkeys',run['native_keys'][i],'--committee',str(directory/'committee.json'),
@@ -336,6 +376,8 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
                 record.setdefault('error', record['proxy_error'])
     try:
         if record['status']=='frozen':
+            if run['threshold_public_sha256']:
+                record['threshold_metrics'] = threshold_metrics(directory, run, members)
             record['reduction']=verify_and_reduce(binary,record['run'],directory)
             if public_cli:
                 args=[str(public_cli),'--protocol',variant,'--config',str(config),'--verify-workload-archive',str(archive)]
@@ -357,6 +399,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     uniform_replay.add_arguments(p)
     p.add_argument('--variant',required=True,choices=('simpleit-mempool','simpleit-dispersed'))
+    p.add_argument('--threshold-signatures', action='store_true',
+                   help='Experimental BLS-authenticated Mempool votes, requires the unified build')
     receipt_group=p.add_mutually_exclusive_group(required=True)
     receipt_group.add_argument('--build-receipt',type=Path)
     receipt_group.add_argument('--source-build-receipt',type=Path)

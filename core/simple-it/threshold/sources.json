@@ -1,0 +1,25 @@
+{
+  "scope": "Optional authenticated Simple-IT Mempool adaptation applied after the witnessed source overlay in the unified build. The author variant uses signature-free votes.",
+  "patch_sha256": "7811a25ce470bb6fbbfffb6cc402f2ac1a95694f2175a1712ccad18ad515de38",
+  "module_sha256": "9d70e4e53d8900625f09aec4a78f59e1d0f5b4b9a6b6d5e4f498ca26de45b783",
+  "inputs_sha256": {
+    "primary/Cargo.toml": "779fe52891684cc4a9aa0b07ee0ceb9e3a07b0cdb0e3a5a74983676e7b46da58",
+    "primary/src/lib.rs": "7f9e0ae637df9676f02f3370e0c05c4fe2d80e5894197239df3e71c01f69fffd",
+    "primary/src/primary.rs": "dca31b44c2bc0c490d0d5f9ba8dd6aa5bc98f48570497ebf04d53b35d47ce51d",
+    "node/src/main.rs": "2b749a6ee1cdcbd9ccb30c5640f56dd25f3782f2e1d32ebca8469dc5bd45d159",
+    "primary/src/evaluation.rs": "fd4961dc80871b760d8c9b17f45b1253369464682937644f7c05f0ad4f175127",
+    "primary/src/messages.rs": "a8d091151a6cd1823616fc7dec6eef0fc3a217c7b8eef9309f6acf1e885eeb15",
+    "primary/src/core.rs": "ca87a662d81a27e1423b07d86a476bec39f82e534e316d5a3d275358cbfe4d0a",
+    "primary/src/aggregators.rs": "18cde08bfe58c1800770967bc637dc5914b6f55c81697c4e8e22a4cfc2676349"
+  },
+  "outputs_sha256": {
+    "primary/Cargo.toml": "c080797db036c26c8ae80896263943e55b83c55dd6eff21e69f05a05f9d83896",
+    "primary/src/lib.rs": "6a0beb2e0661aff7e02b097fd921465ffd3c0c9e1515ab65e38506f34b552af6",
+    "primary/src/primary.rs": "ee8ca33a536343f19385e4d5b84203297ea6f774d53ceda8ae18e906a86487d2",
+    "node/src/main.rs": "a20c463983f7750e032eb938e8b1b02f6ad4c02359da36b51b3dcbcacc41121f",
+    "primary/src/evaluation.rs": "ac5a6a8a0d220d5aa7e86fd923c2f892505582a0e339c292d6f2db70af30fa9e",
+    "primary/src/messages.rs": "5e57bbdf53fd4411f171c44013f1282e6d00fe08065fa3fbe8078b2c17336d2f",
+    "primary/src/core.rs": "30572b5eaf063a6ef8e3a9c04806ef04d389df9abfd831d6a43c05f44dbf2d47",
+    "primary/src/aggregators.rs": "aa0d184f21216fb124f4652b7524c457220eaf4da714aa7cfb1c409d222b161b"
+  }
+}

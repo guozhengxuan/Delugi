@@ -154,6 +154,7 @@ def inputs(root=None):
                     for ref in embedded.findall(path.read_text()):
                         files.add((path.parent / ref).resolve().relative_to(root))
     simpleit = Path("core/simple-it")
+    files.update(simpleit / "threshold" / name for name in ("sources.json", "mempool.patch"))
     for index in ("dispersed/sources.json", "mempool-sources.json", "evidence/sources.json"):
         files.add(simpleit / index)
     for helper in ("dispersed/materialize.py", "evidence/materialize.py"):
@@ -220,7 +221,28 @@ def namespace_variant(profile, native):
     return [native / name for name in members]
 
 
+def simpleit_threshold(package, native):
+    """Apply the opt-in vote backend only to the unified witnessed source."""
+    overlay = package / "threshold"
+    index = json.loads((overlay / "sources.json").read_bytes())
+    patch = overlay / "mempool.patch"
+    module = overlay / "auth.rs"
+    if sha(patch) != index["patch_sha256"] or sha(module) != index["module_sha256"]:
+        raise ValueError("Simple-IT threshold overlay does not match its inventory")
+    for stage in ("inputs", "outputs"):
+        if stage == "outputs":
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(native.parent)
+            subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
+                           cwd=native, input=patch.read_bytes(), check=True, env=env)
+        for name, expected in index[stage + "_sha256"].items():
+            if sha(native / name) != expected:
+                raise ValueError(f"unexpected Simple-IT threshold {stage} for {name}")
+    shutil.copyfile(module, native / "primary/src/auth.rs")
+
+
 def configure(workspace, upstream, variants):
+    simpleit_threshold(workspace / "core/simple-it", variants["simpleit-mempool"])
     root = tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]
     member_paths = [workspace / name for name in dict.fromkeys([*root["members"], *RAPTR_MEMBERS])]
     for profile, source in variants.items():

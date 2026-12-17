@@ -7993,6 +7993,7 @@ version = "0.1.0"
 dependencies = [
  "async-recursion",
  "async-trait",
+ "autobahn-crypto",
  "bincode",
  "bytes",
  "ed25519-dalek",

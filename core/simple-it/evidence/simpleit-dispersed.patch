@@ -83,28 +83,316 @@
          // Parse the public and secret key of this authority.
 --- a/primary/src/core.rs
 +++ b/primary/src/core.rs
-@@ -345,6 +345,7 @@
- 
+@@ -20,7 +20,7 @@
+ use log::{debug, error, info, warn};
+ use network::{CancelHandler, ReliableSender};
+ use rayon::prelude::*; // parallel iterator for hashing reconstructed shards
+-use std::collections::VecDeque;
++use std::collections::{BTreeMap, VecDeque};
+ use std::collections::{HashMap, HashSet};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+@@ -90,7 +90,7 @@
+     /// For storing proof of header infos in processing
+     processing_header_proofs: HashMap<Digest, HeaderInfoWithProof>,
+     /// For storing info of echo aggregators in processing
+-    processing_echo_aggregators: HashMap<Digest, EchoAggregator>,
++    processing_echo_aggregators: BTreeMap<Round, EchoAggregator>,
+     /// For storing info of decide aggregators in processing
+     processing_decide_aggregators: HashMap<Digest, DecideAggregator>,
+     /// Rounds pending commit because certificate was missing at commit time
+@@ -113,8 +113,8 @@
+     fallback_proposer_hints_sent: HashSet<Round>,
+     /// The Reed-Solomon erasure coding configuration.
+     coding: Arc<Coding>,
+-    /// Pending reconstructions waiting for HeaderInfoWithProof (keyed by header id): (root, shards)
+-    pending_reconstructions: HashMap<Digest, Digest>,
++    /// A verified quorum can precede the header. Bind the round and root at both arrivals.
++    pending_reconstructions: HashMap<Digest, (Round, Digest)>,
+     // certificates to commit
+     certificates: HashMap<Round, Certificate>,
+     /// last committed round
+@@ -154,6 +154,8 @@
+         rs_block_size: usize,
+         rs_block_threads: usize,
+     ) {
++        assert!(committee.size() as u64 > 3 * u64::from(committee.f_num));
++        assert!(committee.authorities.values().all(|a| a.stake == 1));
+         tokio::spawn(async move {
+             // Precompute shard counts so we don't move `committee` before using it.
+             let data_shard_num = committee.data_shard_num() as usize;
+@@ -183,7 +185,7 @@
+                 pending_certificates: HashMap::new(),
+                 processing_header_infos: HashMap::new(),
+                 processing_header_proofs: HashMap::new(),
+-                processing_echo_aggregators: HashMap::new(),
++                processing_echo_aggregators: BTreeMap::new(),
+                 processing_decide_aggregators: HashMap::new(),
+                 network: ReliableSender::new(),
+                 cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
+@@ -345,6 +347,7 @@
+
          if let Some(timeout_cert) = timeout_cert {
              timeout_cert.verify(&self.committee)?;
 +            crate::evaluation::decision_event(|| serde_json::json!({"event":"timeout","certificate":timeout_cert}));
              if self
                  .certified_timed_out
                  .insert(round, timeout_cert.clone())
-@@ -1279,6 +1280,9 @@
+@@ -630,10 +633,15 @@
+         self.store.write(hid.to_vec(), bytes).await;
+
+         // If a reconstruction was waiting for this header's info, resume it now.
+-        if let Some(root) = self
++        if let Some((round, root)) = self
+             .pending_reconstructions
+-            .remove(&header_info_with_proof.id)
++            .get(&header_info_with_proof.id).copied()
+         {
++            ensure!(
++                round == header_info_with_proof.round && root == *header_info_with_proof.proof.root_hash(),
++                DagError::UnexpectedVote(header_info_with_proof.id)
++            );
++            self.pending_reconstructions.remove(&header_info_with_proof.id);
+             debug!(
+                 "BENCH event=header_unblocks_reconstruction node={:?} round={} digest={:?} origin={:?} root={:?}",
+                 self.name,
+@@ -889,6 +897,13 @@
+
+     async fn send_echo(&mut self, header_info_with_proof: &HeaderInfoWithProof) -> DagResult<()> {
+         let round = header_info_with_proof.round;
++        // Only receivers echo. A repaired shard belonging to another receiver
++        // can supply header metadata, but never our echo.
++        if self.name == self.committee.leader(round as usize)
++            || self.committee.index_of(&self.name) != Some(header_info_with_proof.proof.index())
++        {
++            return Ok(());
++        }
+
+         if self
+             .last_voted
+@@ -922,9 +937,7 @@
+                 recipient_count
+             );
+
+-            self.process_echo_optimized(echo)
+-                .await
+-                .expect("Failed to process our own echo");
++            self.process_echo_optimized(echo).await?;
+         }
+
+         Ok(())
+@@ -1039,95 +1052,89 @@
+     /// - Calls finalize_reconstruction_optimized with small fields only.
+     #[allow(dead_code)]
+     async fn process_echo_optimized(&mut self, echo: Echo) -> DagResult<()> {
+-        let proof = echo.proof;
+-        let author = echo.author;
+         let id = echo.id;
+         let round = echo.round;
+         let origin = echo.origin;
+-
+-        let valid = self.committee.index_of(&author) == Some(proof.index())
+-            && proof.validate(self.committee.total_stake() as usize);
+-
+-        if valid {
+-            if !self.processing_echo_aggregators.contains_key(&id) {
+-                self.processing_echo_aggregators
+-                    .entry(id)
+-                    .or_insert(EchoAggregator::new());
+-            }
+-            if let Some(echo_aggregator) = self.processing_echo_aggregators.get_mut(&id) {
+-                let agg_result = echo_aggregator.append(author, proof, &self.committee)?;
+-
+-                if let Some((root, mut leaf_values, collected_weight, collected_count)) = agg_result
+-                {
+-                    let header_seen = self.processing_header_proofs.contains_key(&id);
+-                    debug!(
+-                        "BENCH event=echo_quorum node={:?} round={} digest={:?} origin={:?} root={:?} collected={} weight={} threshold={} header_seen={}",
+-                        self.name,
+-                        round,
+-                        id,
+-                        origin,
++        if round <= self.last_committed_round || round < self.gc_round {
++            return Ok(());
++        }
++        // Bound uncommitted buckets even for an authenticated sender that
++        // invents future rounds. A vote cannot move this window.
++        let window = self.gc_depth.max(self.committee.size() as u64);
++        ensure!(round <= self.last_committed_round.saturating_add(window),
++                DagError::UnexpectedVote(id));
++        let agg_result = self.processing_echo_aggregators.entry(round)
++            .or_insert_with(|| EchoAggregator::new(round))
++            .append(echo, &self.committee)?;
++
++        if let Some((root, mut leaf_values, collected_weight, collected_count)) = agg_result
++        {
++            let header_seen = self.processing_header_proofs.contains_key(&id);
++            debug!(
++                "BENCH event=echo_quorum node={:?} round={} digest={:?} origin={:?} root={:?} collected={} weight={} threshold={} header_seen={}",
++                self.name,
++                round,
++                id,
++                origin,
++                root,
++                collected_count,
++                collected_weight,
++                EchoAggregator::required(&self.committee),
++                header_seen
++            );
++            // Dispatch reconstruction to background so the event loop stays responsive.
++            let coding = Arc::clone(&self.coding);
++            let rs_block_size = self.rs_block_size;
++            let rs_block_threads = self.rs_block_threads;
++            let tx = self.tx_reconstruction_result.clone();
++            let recon_id = id;
++            let recon_round = round;
++            let recon_origin = origin;
++
++            tokio::task::spawn_blocking(move || {
++                if let Err(e) = coding.reconstruct_shards(
++                    &mut leaf_values[..],
++                    rs_block_size,
++                    rs_block_threads,
++                ) {
++                    warn!("Reconstruction failed: {:?}", e);
++                    let _ = tx.blocking_send(ReconstructionResult {
++                        id: recon_id,
++                        round: recon_round,
++                        origin: recon_origin,
+                         root,
+-                        collected_count,
+-                        collected_weight,
+-                        self.committee.optimistic_threshold(),
+-                        header_seen
+-                    );
+-                    // Dispatch reconstruction to background so the event loop stays responsive.
+-                    let coding = Arc::clone(&self.coding);
+-                    let rs_block_size = self.rs_block_size;
+-                    let rs_block_threads = self.rs_block_threads;
+-                    let tx = self.tx_reconstruction_result.clone();
+-                    let recon_id = id;
+-                    let recon_round = round;
+-                    let recon_origin = origin;
+-
+-                    tokio::task::spawn_blocking(move || {
+-                        if let Err(e) = coding.reconstruct_shards(
+-                            &mut leaf_values[..],
+-                            rs_block_size,
+-                            rs_block_threads,
+-                        ) {
+-                            warn!("Reconstruction failed: {:?}", e);
+-                            let _ = tx.blocking_send(ReconstructionResult {
+-                                id: recon_id,
+-                                round: recon_round,
+-                                origin: recon_origin,
+-                                root,
+-                                success: false,
+-                                recovered_payload: None,
+-                            });
+-                            return;
+-                        }
+-
+-                        let hashes: Vec<Digest> = leaf_values
+-                            .par_iter()
+-                            .map(|opt| {
+-                                let shard = opt
+-                                    .as_ref()
+-                                    .expect("reconstruct_shards produced all shards");
+-                                MerkleTree::digest(&**shard)
+-                            })
+-                            .collect();
+-
+-                        let mtree = MerkleTree::from_hashes(hashes);
+-
+-                        let success = *mtree.root_hash() == root;
+-
+-                        let _ = tx.blocking_send(ReconstructionResult {
+-                            id: recon_id,
+-                            round: recon_round,
+-                            origin: recon_origin,
+-                            root,
+-                            success,
+-                            recovered_payload: if success && crate::evaluation::enabled() {
+-                                Some(leaf_values.iter().take(coding.data_shard_count())
+-                                    .flat_map(|shard|shard.as_ref().unwrap().iter().copied()).collect())
+-                            } else {None},
+-                        });
++                        success: false,
++                        recovered_payload: None,
+                     });
+-                } else {
++                    return;
+                 }
+-            }
++
++                let hashes: Vec<Digest> = leaf_values
++                    .par_iter()
++                    .map(|opt| {
++                        let shard = opt
++                            .as_ref()
++                            .expect("reconstruct_shards produced all shards");
++                        MerkleTree::digest(&**shard)
++                    })
++                    .collect();
++
++                let mtree = MerkleTree::from_hashes(hashes);
++
++                let success = *mtree.root_hash() == root;
++
++                let _ = tx.blocking_send(ReconstructionResult {
++                    id: recon_id,
++                    round: recon_round,
++                    origin: recon_origin,
++                    root,
++                    success,
++                    recovered_payload: if success && crate::evaluation::enabled() {
++                        Some(leaf_values.iter().take(coding.data_shard_count())
++                            .flat_map(|shard|shard.as_ref().unwrap().iter().copied()).collect())
++                    } else {None},
++                });
++            });
+         }
+         Ok(())
+     }
+@@ -1175,6 +1182,15 @@
+             return Err(DagError::ProofConstructionFailed);
+         }
+
++        if result.round <= self.last_committed_round {
++            return Ok(());
++        }
++        if let Some(h) = self.processing_header_proofs.get(&result.id) {
++            ensure!(
++                h.round == result.round && h.author == result.origin && *h.proof.root_hash() == result.root,
++                DagError::UnexpectedVote(result.id)
++            );
++        }
+         if let Some(payload)=&result.recovered_payload {
+             crate::evaluation::retain_reconstruction(&result.id,payload);
+         }
+@@ -1191,7 +1207,7 @@
+                 );
+                 self.request_header_from_author(result.id, result.round, result.origin)
+                     .await?;
+-                self.pending_reconstructions.insert(result.id, result.root);
++                self.pending_reconstructions.insert(result.id, (result.round, result.root));
+                 return Ok(());
+             }
+         };
+@@ -1279,6 +1295,9 @@
              // Call append() while holding a mutable borrow, capture the result and drop the borrow
              let decide_quorum = decide_aggregator.append(&decide, &self.committee)?;
- 
+
 +            crate::evaluation::decision_event(|| serde_json::json!({
 +                "event":"decide", "message":decide, "crossed":decide_quorum.is_some()
 +            }));
              if decide_quorum.is_some() {
                  self.commit(decide.round).await?;
              }
-@@ -1352,6 +1356,15 @@
+@@ -1352,7 +1371,20 @@
              cur = parent_digest;
          }
- 
+
 +        crate::evaluation::decision_event(|| serde_json::json!({
 +            "event":"apply", "round":round, "anchor":certificate.header_id,
 +            "previous":self.last_committed_round,
@@ -115,5 +403,282 @@
 +            }).collect::<Vec<_>>()
 +        }));
          self.last_committed_round = round;
++        while self.processing_echo_aggregators.first_key_value().is_some_and(|(&r,_)| r <= round) {
++            self.processing_echo_aggregators.pop_first();
++        }
++        self.pending_reconstructions.retain(|_, (r, _)| *r > round);
          while let Some(header_id) = to_commit.pop_front() {
              crate::evaluation::decide(self.parent_info[&header_id].0,header_id.clone());
+             info!("Committed {:?} ", header_id);
+@@ -1385,6 +1417,12 @@
+             self.gc_round <= header_info_with_proof.round,
+             DagError::TooOld(header_info_with_proof.id, header_info_with_proof.round)
+         );
++        ensure!(
++            header_info_with_proof.round > 0
++                && header_info_with_proof.author == self.committee.leader(header_info_with_proof.round as usize)
++                && header_info_with_proof.proof.validate(self.committee.size()),
++            DagError::MalformedHeader(header_info_with_proof.id)
++        );
+         Ok(())
+     }
+
+@@ -1399,6 +1437,7 @@
+             ensure!(
+                 echo.id == header_info_with_proof.id
+                     && echo.origin == header_info_with_proof.author
++                    && echo.proof.root_hash() == header_info_with_proof.proof.root_hash()
+                     && echo.round == header_info_with_proof.round,
+                 DagError::UnexpectedVote(echo.id.clone())
+             );
+--- a/primary/src/aggregators.rs
++++ b/primary/src/aggregators.rs
+@@ -7,60 +7,71 @@
+ use std::collections::{HashMap, HashSet};
+ use std::mem;
+
++/// One optimistic RBC instance per round. Never mix roots, header IDs or
++/// fallback shards with the scheduled broadcaster's own input.
+ pub struct EchoAggregator {
+-    used: HashSet<PublicKey>,
+-    // Map from root_hash -> map(author -> proof)
+-    echos: HashMap<Digest, HashMap<PublicKey, Proof>>,
+-    // Accumulated stake per root hash
+-    weights: HashMap<Digest, Stake>,
++    round: u64,
++    used: HashSet<PublicKey>,
++    echoes: HashMap<(Digest, Digest), HashMap<PublicKey, Proof>>,
++    delivered: bool,
+ }
+
+ impl EchoAggregator {
+-    pub fn new() -> Self {
+-        Self {
+-            used: HashSet::new(),
+-            echos: HashMap::new(),
+-            weights: HashMap::new(),
+-        }
++    pub fn new(round: u64) -> Self {
++        Self {
++            round,
++            used: HashSet::new(),
++            echoes: HashMap::new(),
++            delivered: false,
++        }
++    }
++
++    // Opt-RBC, Fig. 3 step 6. For some small overprovisioned committees
++    // the native n-2f encoding needs more shards than the echo threshold.
++    pub fn required(committee: &Committee) -> Stake {
++        committee
++            .optimistic_threshold()
++            .max(committee.data_shard_num())
+     }
+
+     pub fn append(
+         &mut self,
+-        author: PublicKey,
+-        proof: Proof,
++        echo: crate::messages::Echo,
+         committee: &Committee,
+     ) -> DagResult<Option<(Digest, Vec<Option<Box<[u8]>>>, Stake, usize)>> {
+-        // Ensure it is the first time this authority votes.
+-        ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
+-
+-        // Clone the root digest first (avoids borrowing `proof`), then move the proof into the map.
+-        let root = proof.root_hash().clone();
+-        let author_map = self.echos.entry(root.clone()).or_insert_with(HashMap::new);
+-        // Move proof into the map to avoid cloning large leaf data.
+-        author_map.insert(author, proof);
+-
+-        let w = self.weights.entry(root.clone()).or_insert(0);
+-        *w += committee.stake(&author);
+-        // If this particular root reached quorum, build the ordered leaf vector
+-        if *w >= committee.optimistic_threshold() {
+-            let collected_weight = *w;
+-            self.weights.remove(&root);
+-            let author_map = self.echos.remove(&root).expect("author_map exists");
+-            let collected_count = author_map.len();
+-            let mut owned_map = author_map;
+-            let leaf_values: Vec<Option<Box<[u8]>>> = committee
+-                .sorted_keys
+-                .iter()
+-                .map(|pk| owned_map.remove(pk).map(|p| p.into_value()))
+-                .collect();
+-            return Ok(Some((
+-                root.clone(),
+-                leaf_values,
+-                collected_weight,
+-                collected_count,
+-            )));
+-        }
+-        Ok(None)
++        let broadcaster = committee.leader(self.round as usize);
++        ensure!(
++            self.round != 0 && echo.round == self.round && echo.origin == broadcaster,
++            DagError::UnexpectedVote(echo.id)
++        );
++        if self.delivered || echo.author == broadcaster {
++            return Ok(None);
++        }
++        ensure!(
++            committee.index_of(&echo.author) == Some(echo.proof.index())
++                && echo.proof.validate(committee.size()),
++            DagError::UnexpectedVote(echo.id)
++        );
++        ensure!(
++            self.used.insert(echo.author),
++            DagError::AuthorityReuse(echo.author)
++        );
++
++        let root = *echo.proof.root_hash();
++        let votes = self.echoes.entry((echo.id, root)).or_default();
++        votes.insert(echo.author, echo.proof);
++        let count = votes.len();
++        if count < Self::required(committee) as usize {
++            return Ok(None);
++        }
++        let shards = committee
++            .sorted_keys
++            .iter()
++            .map(|pk| votes.remove(pk).map(|p| p.into_value()))
++            .collect();
++        self.echoes.clear();
++        self.delivered = true;
++        Ok(Some((root, shards, count as Stake, count)))
+     }
+ }
+
+@@ -158,3 +169,101 @@
+         Ok((self.weight, None))
+     }
+ }
++
++#[cfg(test)]
++mod echo_eligibility_tests {
++    use super::*;
++    use crate::merkle::MerkleTree;
++    use crate::messages::Echo;
++    use config::{Authority, PrimaryAddresses};
++
++    fn setup(n: usize) -> (Committee, MerkleTree) {
++        let members = (0..n)
++            .map(|i| {
++                (
++                    PublicKey([i as u8 + 1; 32]),
++                    Authority {
++                        node_id: Some(i),
++                        bls_pubkey_g2: Default::default(),
++                        stake: 1,
++                        primary: PrimaryAddresses {
++                            primary_to_primary: "127.0.0.1:19001".parse().unwrap(),
++                            worker_to_primary: "127.0.0.1:19002".parse().unwrap(),
++                        },
++                        workers: Default::default(),
++                    },
++                )
++            })
++            .collect();
++        let tree =
++            MerkleTree::from_hashes((0..n).map(|i| MerkleTree::digest(&[i as u8])).collect());
++        (Committee::new(members, (n as u32 - 1) / 3), tree)
++    }
++
++    fn echo(c: &Committee, tree: &MerkleTree, i: usize) -> Echo {
++        Echo {
++            id: Digest([9; 32]),
++            round: 1,
++            origin: c.leader(1),
++            author: c.sorted_keys[i],
++            proof: tree.proof_with_leaf(i, &[i as u8]).unwrap(),
++        }
++    }
++
++    #[test]
++    fn broadcaster_never_counts_even_with_a_valid_shard() {
++        for (n, q) in [(4, 2), (5, 3), (6, 4), (10, 7), (20, 15), (50, 40)] {
++            let (c, tree) = setup(n);
++            assert_eq!(EchoAggregator::required(&c), q);
++            let mut votes = EchoAggregator::new(1);
++            assert!(votes.append(echo(&c, &tree, 1), &c).unwrap().is_none());
++            assert!(votes.used.is_empty());
++            let mut delivered = 0;
++            for (pos, i) in (0..n).filter(|&i| i != 1).enumerate() {
++                let result = votes.append(echo(&c, &tree, i), &c).unwrap();
++                assert_eq!(result.is_some(), pos + 1 == q as usize);
++                if let Some((root, shards, weight, count)) = result {
++                    delivered += 1;
++                    assert_eq!(root, *tree.root_hash());
++                    assert_eq!(count, q as usize);
++                    assert_eq!(weight, q);
++                    assert!(shards[1].is_none());
++                    assert_eq!(shards.iter().flatten().count(), count);
++                }
++            }
++            assert_eq!(delivered, 1);
++            assert!(votes.echoes.is_empty());
++        }
++    }
++
++    #[test]
++    fn malformed_duplicate_and_cross_instance_echoes_never_contribute() {
++        let (c, tree) = setup(4);
++        let mut votes = EchoAggregator::new(1);
++        let mut bad = echo(&c, &tree, 0);
++        bad.origin = c.leader(2);
++        assert!(votes.append(bad, &c).is_err());
++        let mut bad = echo(&c, &tree, 0);
++        bad.round = 5;
++        assert!(votes.append(bad, &c).is_err());
++        let mut bad = echo(&c, &tree, 0);
++        bad.author = c.sorted_keys[3];
++        assert!(votes.append(bad, &c).is_err());
++        let mut bad = echo(&c, &tree, 0);
++        bad.proof = tree.proof_with_leaf(0, &[99]).unwrap();
++        assert!(votes.append(bad, &c).is_err());
++        assert!(votes.used.is_empty());
++        assert!(votes.append(echo(&c, &tree, 0), &c).unwrap().is_none());
++        assert!(votes.append(echo(&c, &tree, 0), &c).is_err());
++        let mut other_id = echo(&c, &tree, 2);
++        other_id.id = Digest([7; 32]);
++        assert!(votes.append(other_id, &c).unwrap().is_none());
++        let other = MerkleTree::from_hashes(
++            (0..4)
++                .map(|i| MerkleTree::digest(&[if i == 0 { 42 } else { i }]))
++                .collect(),
++        );
++        assert!(votes.append(echo(&c, &other, 3), &c).unwrap().is_none());
++        assert!(!votes.delivered);
++    }
++}
+--- a/primary/src/merkle.rs
++++ b/primary/src/merkle.rs
+@@ -97,6 +97,10 @@
+
+ impl Proof {
+     pub fn validate(&self, n: usize) -> bool {
++        // The serialized leaf hash is supplied by the peer.
++        if self.index >= n || MerkleTree::digest(&self.value) != self.value_hash {
++            return false;
++        }
+         let proof_hashes: Vec<[u8; 32]> = self.digests.iter().map(|d| d.0).collect();
+         let proof = RsMerkleProof::<Blake3Hasher>::new(proof_hashes);
+         proof.verify(self.root_hash.0, &[self.index], &[self.value_hash.0], n)
+@@ -115,3 +119,17 @@
+         self.value
+     }
+ }
++
++#[cfg(test)]
++mod leaf_tests {
++    use super::*;
++    #[test]
++    fn unchanged_proof_hash_does_not_authorize_modified_shard_bytes() {
++        let tree =
++            MerkleTree::from_hashes(vec![MerkleTree::digest(&[1]), MerkleTree::digest(&[2])]);
++        let mut proof = tree.proof_with_leaf(0, &[1]).unwrap();
++        assert!(proof.validate(2));
++        proof.value[0] = 9;
++        assert!(!proof.validate(2));
++    }
++}
