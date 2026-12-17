@@ -121,11 +121,11 @@
       },
       "threshold_overlays_sha256": {
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
-        "crypto/src/lib.rs": "b14b699a5d3635b5fa5185da71be01d468824b20993b6497b113727e5db14662",
+        "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "82a8d9b8aa7b4c104935af0943a8c862fcaf738cffc71378248f2c5e67a3b4e2",
         "primary/src/aggregators.rs": "7c1d89b9b552ca65210fb8074e40e3df952ba4e92658ed718139077d2afb7985",
-        "primary/src/core.rs": "e577678871252c6256c16c82c3a630761f5435e5b319e16f584995956795a68c",
-        "primary/src/messages.rs": "830192e512ad1876e4e8c6311f2f895f6f3f279697ae9e8d63dd7266e842c089"
+        "primary/src/core.rs": "899bc721ed2ac36bc856a60a8eb14e97c615b0d5869bf6eeb48927c8cb16e351",
+        "primary/src/messages.rs": "4dd01f30831ae5ef26c4192fa7f12609a7b5092989a576ad79ea84765af96c6b"
       }
     },
     "blips": {
@@ -220,25 +220,25 @@
       },
       "threshold_overlays_sha256": {
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
-        "crypto/src/lib.rs": "b14b699a5d3635b5fa5185da71be01d468824b20993b6497b113727e5db14662",
+        "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "7203a600782b718572dcd2ad4cae86f32368e9d566383f46e408c13995e8a413",
         "primary/src/aggregators.rs": "7c1d89b9b552ca65210fb8074e40e3df952ba4e92658ed718139077d2afb7985",
-        "primary/src/core.rs": "019c7d1c2b0a53138817699a8df251a2e72d30305bdc5ad142d063d62edfdb76",
-        "primary/src/messages.rs": "0e37d65d616e26b53ea1c8fcc2903da64caad8e1df295b26cda9535191b5bd12"
+        "primary/src/core.rs": "b5b1d4de1b21b5a144708c4cbc9c82db156bd5bc5572af179c96b711912752ba",
+        "primary/src/messages.rs": "926e51d8491b65325a4495fc4319a59fa49959d67e9e2a4c203ef76e64c8bba6"
       }
     }
   },
   "threshold_authentication": {
-    "mode": "ed25519+threshold-bls-v1",
+    "mode": "threshold-bls-v2",
     "default": "ed25519",
-    "scope": "Opt-in adaptation of SOSP 2024 section 5.5.3 with additional BLS12-381 threshold proofs. Native Ed25519 vote vectors remain for signer attribution. This profile does not compress the vote vectors.",
+    "scope": "Opt-in adaptation of SOSP 2024 section 5.5.3. In compact mode each availability and consensus vote signs BLS12-381 shares only. Each nonempty certificate encodes a phase and a single 96-byte G2 signature. Actual signer identities cannot be inferred. Distinct Ed25519 header, request and timeout authentication remains. Historical v1 dual proofs are supported for public-only replay.",
     "statements": "The availability proof binds lane author, height and header digest. Prepare, confirmation and fast proofs bind slot, view and the canonical cut. Distinct timeout reports stay individually signed.",
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
-      "threshold.rs": "d1ccf7433082001b4b8ace6aa438d46e3fbe8506e41a5e0dea36fce102dfdf09",
-      "threshold_votes.rs": "4c9c85107cbffcb13f204b91145ecad4b800b3b23742f91132a9f192f67a0cc0",
-      "verify_native.rs": "1d6c2398d1463f146efdf48a59246e381452dbe94bd5d4526eee2384df1ecf1c",
-      "src/verify_output.py": "b250dbdf34718c8e9b4f3631391e0e24c3f8c996f5882271613226c345a3faa9"
+      "threshold.rs": "d85549d33babcf0f9113e5ae4974e2260e9754daa6d9e8f7da661aa01c81ecc4",
+      "threshold_votes.rs": "d4adcbf98792b190239a1b3f45c040b279c5393afc1db5c7895bf324aea740dd",
+      "verify_native.rs": "44f0a3ffe21b56411d71a6fcb570fbf85488fbc6a3fb87ac40736dd9fc9958c4",
+      "src/verify_output.py": "5dc6b28574539885ea61d4c3ce35e29cae5aaaf3c5f94b9c8dc265e2dad9b83e"
     }
   }
 }

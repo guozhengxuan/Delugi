@@ -459,12 +459,12 @@ impl Core {
 
         // Check the parent certificate. Ensure the certificate contains a quorum of votes and is
         // at the preivous height
-        let stake: Stake = header
-            .parent_cert
-            .votes
-            .iter()
-            .map(|(pk, _)| self.committee.stake(pk))
-            .sum();
+        let stake: Stake = if crypto::threshold::compact() {
+            // The authenticated parent has one combined proof, with no signer list.
+            crypto::threshold::certificate_count(&header.parent_cert.votes) as Stake
+        } else {
+            header.parent_cert.votes.iter().map(|(pk, _)| self.committee.stake(pk)).sum()
+        };
         //println!("Before first ensure");
         debug!("Past header parent cert stake check");
         ensure!(
@@ -721,7 +721,7 @@ impl Core {
                 current_instance.check_cut_share(&vote.author, sig, self.use_fast_path)?;
             }
 
-            if !is_loopback && vote.author != self.name {
+            if !crypto::threshold::compact() && !is_loopback && vote.author != self.name {
                 //Verify signature. Could optimize performance by only verifying after forming a batch, and use parallel batch_verification
                 sig.verify(&current_instance.digest(), &vote.author)?;
             }
@@ -934,7 +934,7 @@ impl Core {
             return Ok(());
         }
 
-        if !is_loopback && vote.author != self.name {
+        if !crypto::threshold::compact() && !is_loopback && vote.author != self.name {
             //Verify signature. Could optimize performance by only verifying after forming a batch, and use parallel batch_verification
             vote.sig.verify(&vote.digest, &vote.author)?;
         }
@@ -1649,10 +1649,11 @@ impl Core {
 
                 // Indicate that we vote for this instance's prepare message
                 //let sig = Signature::default();
-                let mut sig = self
-                    .signature_service
-                    .request_signature(prepare_message.digest())
-                    .await;
+                let mut sig = if crypto::threshold::compact() {
+                    Signature::default()
+                } else {
+                    self.signature_service.request_signature(prepare_message.digest()).await
+                };
                 prepare_message.sign_cut(&mut sig, self.use_fast_path);
                 consensus_sigs.push((*slot, prepare_message.digest(), sig));
                 debug!("Prepare-Vote for slot: {}, view: {},has digest: {}", slot, view, prepare_message.digest());
@@ -1680,10 +1681,11 @@ impl Core {
 
                 // Indicate that we vote for this instance's confirm message
                 //let sig = Signature::default();
-                let mut sig = self
-                    .signature_service
-                    .request_signature(confirm_message.digest())
-                    .await;
+                let mut sig = if crypto::threshold::compact() {
+                    Signature::default()
+                } else {
+                    self.signature_service.request_signature(confirm_message.digest()).await
+                };
                 confirm_message.sign_cut(&mut sig, false);
                 consensus_sigs.push((*slot, confirm_message.digest(), sig));
                 debug!("Confirm-Vote for slot: {}, view: {}, qc_dig {:?} -> has digest: {}", slot, view, qc.id , confirm_message.digest());

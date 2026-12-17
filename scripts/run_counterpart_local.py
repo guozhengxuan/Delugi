@@ -10,7 +10,15 @@ import campaign_adapters
 from counterpart_artifacts import verify_receipt
 
 
-def prepare(config, profile, case, nodes, rate, receipt, output):
+def local_network(config, uniform):
+    if uniform:
+        return dict(config['network'], topology='uniform-loopback',
+                    source='source-specific TCP streams with one egress clock per validator')
+    return {'topology':'loopback', 'added_one_way_delay_ms':0, 'validator_egress_mbps':None,
+            'source':'explicit unshaped local qualification override'}
+
+
+def prepare(config, profile, case, nodes, rate, receipt, output, *, uniform=False):
     output = Path(output).resolve()
     artifact = Path(receipt).resolve(strict=True)
     resolved = campaign_adapters.resolve(config, profile, nodes, rate, case, local_ports=True)
@@ -22,10 +30,8 @@ def prepare(config, profile, case, nodes, rate, receipt, output):
         selected = {'source_build_receipt': str(artifact)}
     command = campaign_adapters.local_command(
         resolved, selected, output/'trial',
-        nodes=nodes, rate=rate, seconds=measurement['measure_s'], drain=measurement['drain_s'])
-    resolved['effective']['network'] = {
-        'topology':'loopback', 'added_one_way_delay_ms':0, 'validator_egress_mbps':None,
-        'source':'explicit unshaped local qualification override'}
+        nodes=nodes, rate=rate, seconds=measurement['measure_s'], drain=measurement['drain_s'], uniform=uniform)
+    resolved['effective']['network'] = local_network(config, uniform)
     resolved['command'] = command
     return resolved
 

@@ -72,11 +72,12 @@ def argument_parser():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--local-replay",choices=("uniform","regional"),help="Use the signed four-node local replay preset (100 tx/s, 30 s, 15 s drain, one useful byte)")
     p.add_argument("--replay-egress-mbps",type=int,default=20,help="Shared egress limit per emulated validator")
+    p.add_argument("--replay-uniform-delay-ms",type=int,help="One-way delay for uniform replay, default 10 ms")
     p.add_argument("--replay-stress-silent-proxy",action="store_true",help="Keep accepting TCP for the offline validator and retry its absent backend")
     p.add_argument("--build",action="store_true");p.add_argument("--build-only",action="store_true")
     p.add_argument("--disruption-artifact",action="store_true")
     p.add_argument("--threshold-signatures",action="store_true",
-                   help="Require additional BLS threshold signatures on native availability and consensus certificates")
+                   help="Use compact BLS threshold signatures for availability and consensus certificates")
     p.add_argument("--counterpart-receipt","--source-build-receipt",type=Path,help="Use the in-tree profile build and common node CLI")
     p.add_argument("--silent-first-leader",action="store_true",help="Leave the native slot-1/view-1 leader offline for the run")
     p.add_argument("--warmup",type=float,default=1);p.add_argument("--duration",type=float,default=5)
@@ -109,6 +110,8 @@ def main():
     p=argument_parser();args=p.parse_args()
     if args.threshold_signatures and not args.counterpart_receipt:
         p.error("threshold signatures require a verified in-tree Autobahn build receipt")
+    if args.replay_uniform_delay_ms is not None and args.local_replay!='uniform':
+        p.error("uniform delay requires --local-replay uniform")
     if args.local_replay:
         p.set_defaults(rate=100,duration=30,drain=15,warmup=0,useful_bytes=1,population_profile='compact-n10-n50-v1',
                        bound_ms=100 if args.local_replay=='uniform' else 1000)
@@ -245,10 +248,11 @@ def main():
                 "requested_added_one_way_delay_ms":int(os.environ.get("DELUGI_NETWORK_DELAY_MS","0")),
                 "configured_added_one_way_delay_ms":0,"delay_scope":"host shaper configuration; actual one-way transit is unmeasured; bound_ms is a protocol timer"}
         if args.local_replay:
+            uniform_ms=10 if args.replay_uniform_delay_ms is None else args.replay_uniform_delay_ms
             replay=autobahn_replay.Replay(output,[k.name for k in keys],args.local_replay,silent,
-                                          args.replay_stress_silent_proxy,args.replay_egress_mbps).start()
+                                          args.replay_stress_silent_proxy,args.replay_egress_mbps,uniform_ms).start()
             manifest['local_replay']=replay.write_roles(correct,profile)
-            scalar=10 if args.local_replay=='uniform' else None
+            scalar=uniform_ms if args.local_replay=='uniform' else None
             manifest['effective_parameters'].update(requested_added_one_way_delay_ms=scalar,
                 configured_added_one_way_delay_ms=scalar, delay_scope="directed local TCP proxy; matrix and routes in local_replay")
         # Explicit common host CLOCK_MONOTONIC epoch. Remote collectors must use
@@ -402,6 +406,7 @@ def main():
                 proof=manifest["native_output_evidence"]
                 threshold.check_proof(proof,key_hash)
                 verified=proof["replicas"]
+                manifest["qc_signer_identities_available"]=proof.get("qc_signer_identities_available",True)
                 if proof.get("profile")!=profile or [row["id"] for row in verified]!=correct:
                     raise ValueError("native archive profile or replica identities differ")
                 if args.threshold_signatures:
@@ -413,7 +418,8 @@ def main():
                     "transaction_prefix_lengths":[row["transactions"] for row in verified]}
                 if args.pause_replica is not None and args.cohort_observer=="full":
                     import autobahn_fault_evidence
-                    joined=autobahn_fault_evidence.summarize(output,bundle["verifier"],profile,correct,args.pause_replica,manifest["pause_signals"],env=verify_env)
+                    joined=autobahn_fault_evidence.summarize(output,bundle["verifier"],profile,correct,args.pause_replica,manifest["pause_signals"],
+                                                            env=verify_env,compact_qc=args.threshold_signatures)
                     manifest["fault_recovery_evidence"]=joined
                     manifest["fault_recovery_checker_sha256"]=artifact.sha256(autobahn_fault_evidence.__file__)
                     (output/"fault-recovery.json").write_text(json.dumps(joined,indent=2)+"\n")

@@ -7,6 +7,7 @@ application output adapters. Local measurements are diagnostic, not cloud data.
 from __future__ import annotations
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -206,7 +207,59 @@ def public_configuration(run, directory):
     return config,archive
 
 
-def execute(receipt,variant,directory,*,source_build=False,**options):
+def role_fields(committee):
+    """Return mutable address fields in native node-id order, independent of key order."""
+    members = sorted(committee['authorities'].values(), key=lambda m: m['node_id'])
+    rows = []
+    for i, member in enumerate(members):
+        if member['node_id'] != i or set(member['workers']) != {'0'}:
+            raise ValueError('unexpected Simple-IT member or worker set')
+        groups = (member['consensus'], member['primary'], member['workers']['0'])
+        fields = [(group, field) for group in groups for field in sorted(group)]
+        if len(fields) != 6:
+            raise ValueError('expected six Simple-IT addresses per member')
+        rows.append(fields)
+    return rows
+
+
+def route_configurations(run, directory, committee, config, proxy):
+    """Map each proxy listener to the original TLS certificate, without direct remote aliases."""
+    configs = []
+    digests = {}
+    for i, routes in enumerate(proxy.routes):
+        routed = copy.deepcopy(committee)
+        tls_path = Path(run['tls_configurations'][str(i)])
+        tls = json.loads(tls_path.read_text())
+        peers = tls['destinations']
+        destinations = {}
+        for fields, row in zip(role_fields(routed), routes, strict=True):
+            for (group, field), address in zip(fields, row, strict=True):
+                destinations[address] = peers[group[field]]
+                group[field] = address
+        if len(destinations) != len(peers):
+            raise ValueError('incomplete Simple-IT TLS routing')
+        tls['destinations'] = destinations
+        atomic_json(tls_path, tls)
+        tls_path.chmod(0o600)
+        path = directory / f'committee-{i}.json'
+        atomic_json(path, routed)
+        files = [path, tls_path]
+        if config is not None:
+            local = json.loads(config.read_text())
+            local['committee'] = str(path)
+            path = directory / f'public-config-{i}.json'
+            atomic_json(path, local)
+            files.append(path)
+        configs.append(path)
+        digests.update({str(p.relative_to(directory)): owned.sha256(p) for p in files})
+    run['route_config_sha256'] = digests
+    return configs
+
+
+def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None,uniform_egress_mbps=None,**options):
+    import uniform_replay
+    replay = uniform_replay.enabled(uniform_delay_ms, uniform_egress_mbps)
+    proxy = config = None
     public_cli = None
     if source_build:
         from counterpart_artifacts import verify_receipt
@@ -221,6 +274,11 @@ def execute(receipt,variant,directory,*,source_build=False,**options):
         run=prepare(binary,variant,directory,public_cli=public_cli,**options);record['run']=run
         if public_cli:
             config,archive=public_configuration(run,directory)
+        if replay:
+            committee = json.loads((directory / 'committee.json').read_text())
+            roles = [[group[field] for group, field in row] for row in role_fields(committee)]
+            proxy = uniform_replay.start_roles(roles, uniform_delay_ms, uniform_egress_mbps)
+            routed = route_configurations(run, directory, committee, config, proxy)
         atomic_json(directory/'resolved.json',run)
         for i in range(run['nodes']):
             env={k:v for k,v in os.environ.items() if k in owned.ENV_KEYS}
@@ -229,7 +287,9 @@ def execute(receipt,variant,directory,*,source_build=False,**options):
             command=[str(binary),'-vv','run','--edkeys',run['native_keys'][i],'--committee',str(directory/'committee.json'),
                      '--parameters',str(directory/'parameters.json'),'--store',str(directory/f'store-{i}'),'primary']
             if public_cli:
-                command=[str(public_cli),'--protocol',variant,'--config',str(config),'--id',str(i)]
+                command=[str(public_cli),'--protocol',variant,'--config',str(routed[i] if replay else config),'--id',str(i)]
+            elif replay:
+                command[command.index('--committee') + 1] = str(routed[i])
             process=subprocess.Popen(command,cwd=directory,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             group=owned.OwnedGroup(process);children.append((i,process,group,log));group.verify_start()
         def check():
@@ -267,6 +327,13 @@ def execute(receipt,variant,directory,*,source_build=False,**options):
         for i,p,g,log in reversed(children):
             clean=g.cleanup(3);log.close();record['cleanup'].append({'replica':i,**clean})
             if clean['status']!='completed':record.update(status='failed',error='owned process cleanup failed')
+        if proxy is not None:
+            try:
+                active = run['correct'] if run['case'] == 'silent-first-leader' else range(run['nodes'])
+                record['proxy'] = uniform_replay.finish(proxy, directory, active)
+            except Exception as error:
+                record.update(status='failed', proxy_error=f'{type(error).__name__}: {error}')
+                record.setdefault('error', record['proxy_error'])
     try:
         if record['status']=='frozen':
             record['reduction']=verify_and_reduce(binary,record['run'],directory)
@@ -286,7 +353,9 @@ def execute(receipt,variant,directory,*,source_build=False,**options):
 
 
 def main():
+    import uniform_replay
     p=argparse.ArgumentParser(description=__doc__)
+    uniform_replay.add_arguments(p)
     p.add_argument('--variant',required=True,choices=('simpleit-mempool','simpleit-dispersed'))
     receipt_group=p.add_mutually_exclusive_group(required=True)
     receipt_group.add_argument('--build-receipt',type=Path)

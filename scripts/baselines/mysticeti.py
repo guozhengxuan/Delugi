@@ -225,16 +225,17 @@ def allocate_ports(count):
             listener.close()
 
 
-def check_running(processes):
-    for index, process in enumerate(processes):
+def check_running(processes, replica_ids=None):
+    for position, process in enumerate(processes):
         if process.poll() is not None:
+            index = position if replica_ids is None else replica_ids[position]
             raise RuntimeError(f"Validator {index} exited early with {process.returncode}; see validator-{index}.log")
 
 
-def wait_alive(processes, duration):
+def wait_alive(processes, duration, replica_ids=None):
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
-        check_running(processes)
+        check_running(processes, replica_ids)
         time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
@@ -474,7 +475,7 @@ def check_output_prefixes(ledgers):
             "scope": "Exact native linearized transaction order and complete block reference (including digest); zero output remains an accounted outcome."}
 
 
-def node_parameters_text(bound_ms, *, in_tree=False, native_synchronizer_setting=False):
+def node_parameters_text(bound_ms, *, in_tree=False, native_synchronizer_setting=False, signed_transport=False):
     if not 1 <= bound_ms <= 60_000:
         raise ValueError("bound-ms must be between1 and60000")
     seconds, milliseconds = divmod(bound_ms, 1000)
@@ -483,8 +484,11 @@ def node_parameters_text(bound_ms, *, in_tree=False, native_synchronizer_setting
     if not in_tree:
         return common + ("enable_synchronizer: true\n" if native_synchronizer_setting else "")
     fetch = "true" if native_synchronizer_setting else "false"
+    # Forwarded connections have proxy source ports. Authenticate their native
+    # peer IDs with the existing integrated Ed25519 handshake instead.
+    port_mode = "explicit_signed" if signed_transport else "native_port10x"
     return common + ("wave_length: 3\npreserve_upstream_fixed_wave_length: true\n"
-                     f"port_mode: native_port10x\nenable_synchronizer: {fetch}\n"
+                     f"port_mode: {port_mode}\nenable_synchronizer: {fetch}\n"
                      "enable_metrics_server: true\nwal_fsync: false\n")
 
 
@@ -504,8 +508,43 @@ def write_source_process_config(output, genesis, client_paths):
     return conf
 
 
+def route_configurations(output, role_config, public, addresses, proxy, active):
+    """Keep the full signed committee and local metrics endpoints in every address book."""
+    network = re.compile(r"(?m)^([ \t]*(?:- )?network_address: )(127\.0\.0\.1:\d+)$")
+    if ([match[2] for match in network.finditer(public)] != addresses
+            or not re.search(r"(?m)^[ \t]*port_mode: explicit_signed$", public)):
+        raise ValueError("unexpected Mysticeti network address order or unsigned proxy transport")
+    original = json.loads(role_config.read_text())
+    configs, hashes = {}, {}
+    for i in active:
+        replacements = dict(zip(addresses, proxy.addresses_by_source[i], strict=True))
+        routed = network.sub(lambda match: match[1] + replacements[match[2]], public)
+        public_path = output / f"routed-{i}.yaml"
+        public_path.write_text(routed)
+        configs[i] = output / f"source-process-config-{i}.json"
+        write_json(configs[i], {**original, "public_config_path": str(public_path)})
+        hashes.update({path.name: sha256(path) for path in (public_path, configs[i])})
+    return configs, hashes
+
+
+def active_replicas(args):
+    if not args.silent_first_leader:
+        return list(range(args.nodes))
+    if (args.legacy_window or args.pause_replica is not None or args.omit_replica is not None
+            or set(args.faulty_replica) - {1}):
+        raise ValueError("silent first leader requires finite cohorts with no additional faults")
+    # BaseCommitter::elect_leader calls Committee::elect_leader(round + offset).
+    # With pipelining, round 1 / offset 0 elects 1, while offset 1 elects 2.
+    args.faulty_replica = [1]
+    return [i for i in range(args.nodes) if i != 1]
+
+
 def argument_parser():
+    import uniform_replay
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    uniform_replay.add_arguments(parser)
+    parser.add_argument("--silent-first-leader", action="store_true",
+                        help="Leave authority 1, the round-1 offset-0 leader, offline for the entire run")
     parser.add_argument("--source-build-root", type=Path,
                         help="checkout of the exact source revision for verification of an archived receipt")
     parser.add_argument("--source-build-receipt", type=Path,
@@ -538,6 +577,7 @@ def argument_parser():
 
 
 def main():
+    import uniform_replay
     parser = argument_parser()
     args = parser.parse_args()
     if args.source_build_root and not args.source_build_receipt:
@@ -545,6 +585,10 @@ def main():
     if args.source_build_receipt and (args.build or args.build_only):
         parser.error("--source-build-receipt selects an already built in-tree bundle")
     try:
+        replay = uniform_replay.enabled(args.uniform_delay_ms, args.uniform_egress_mbps)
+        if (replay or args.silent_first_leader) and not args.source_build_receipt:
+            raise ValueError("uniform replay and silent first leader require --source-build-receipt")
+        active = active_replicas(args)
         native_faults.validate(args, protocol="mysticeti")
     except ValueError as error:
         parser.error(str(error))
@@ -597,6 +641,13 @@ def main():
             query = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True)
             manifest["machine"][name] = query.stdout.strip() if query.returncode == 0 else {"unavailable": query.stderr.strip()}
     manifest["settings"].update(useful_transaction_bytes=args.useful_bytes, drain_seconds=args.drain, deadline_ms=args.deadline_ms, cohort_mode=not args.legacy_window, correct_replicas=correct)
+    if args.silent_first_leader:
+        manifest["settings"].update(faults=1, active_replicas=active)
+        manifest["silent_leader"] = {"replica": 1, "round": 1, "leader_offset": 0,
+                                     "native_rule": "(round+offset)%n", "other_leader_offset_1_remains_honest": True,
+                                     "mechanism": "authority absent from startup through shutdown"}
+    if replay:
+        manifest["settings"]["transport"] = "per-source loopback TCP proxy, explicit_signed peer handshake"
     manifest["observer_control"] = {"mode": args.cohort_observer, "per_request_timestamps_and_rows": args.cohort_observer == "full",
         "latency_available": args.cohort_observer == "full", "scope": "Detailed journal work above common finite identity bitmaps, exact raw-native prefix fingerprints and process-window samples; upstream native metrics remain enabled in both modes"}
     if not args.legacy_window:
@@ -604,6 +655,7 @@ def main():
         manifest["formal_comparison_limitation"] = "Native-hook timing and admission remain source-bound observer evidence; independent signed WAL prefix verification is required before successful completion, and endpoint validation remains separate."
     processes, streams = [], []
     shaping_configured = False
+    proxy = None
     exit_status = 0
     try:
         binary, cli = select_runtime(args, output, manifest)
@@ -615,10 +667,13 @@ def main():
         genesis = output / "genesis"
         node_parameters = output / "node-parameters.yaml"
         node_parameters.write_text(node_parameters_text(args.bound_ms, in_tree=cli is not None,
+                                                      signed_transport=replay,
                                                       native_synchronizer_setting=args.native_synchronizer_setting == "true"))
         client_parameters = output / "client-parameters.yaml"
         client_parameters.write_text(f"load: {args.rate // len(correct)}\ntransaction_size: {args.transaction_size - TRANSACTION_ENCODING_OVERHEAD}\ninitial_delay:\n  secs: 1\n  nanos: 0\n")
         run_logged([str(binary), "benchmark-genesis", "--ips", *(["127.0.0.1"] * args.nodes), "--working-directory", str(genesis), "--node-parameters-path", str(node_parameters)], output / "genesis.log", manifest)
+        for index in range(args.nodes):
+            (genesis / f"private-config-{index}.yaml").chmod(0o600)
         ports = allocate_ports(args.nodes * 2)
         public_path = genesis / "public-config.yaml"
         public = public_path.read_text()
@@ -637,16 +692,23 @@ def main():
             manifest["settings"]["configured_per_authority_rate"] = rates
         manifest["settings"]["network_ports"] = ports[:args.nodes]
         manifest["settings"]["metrics_ports"] = ports[args.nodes:]
+        metric_ports = [ports[args.nodes + i] for i in active]
         env = os.environ.copy()
         env.update(RUST_LOG="info,mysticeti_core::syncer=debug", CONSENSUS_ONLY="1", TOKIO_WORKER_THREADS=str(args.tokio_workers), RUST_BACKTRACE="1")
         if cli is not None:
             client_paths = [client_parameters if args.legacy_window else output / f"client-parameters-{i}.yaml"
                             for i in range(args.nodes)]
             role_config = write_source_process_config(output, genesis, client_paths)
+            if replay:
+                addresses = [f"127.0.0.1:{port}" for port in ports[:args.nodes]]
+                proxy = uniform_replay.start(addresses, args.uniform_delay_ms, args.uniform_egress_mbps,
+                                            exclude=[f"127.0.0.1:{port}" for port in ports[args.nodes:]])
+                routed, manifest["route_config_sha256"] = route_configurations(
+                    output, role_config, public, addresses, proxy, active)
         if compact:
             env.update(BENCHMARK_POPULATION_PROFILE=args.population_profile,BENCHMARK_GLOBAL_RATE=str(args.rate),
                 BENCHMARK_HONEST_ORIGINS=','.join(map(str,correct)),BENCHMARK_MEMBER_COUNT=str(args.nodes))
-        for index in range(args.nodes):
+        for index in active:
             if not args.legacy_window:
                 env.update(BENCHMARK_COHORT_PATH=str(output / f"cohort-{index}.jsonl"), BENCHMARK_COHORT_START=str(output / "start-arrivals"), BENCHMARK_WARMUP_US=str(int(args.warmup * 1e6)), BENCHMARK_DURATION_US=str(int(args.duration * 1e6)), BENCHMARK_DRAIN_US=str(int(args.drain * 1e6)), BENCHMARK_INGRESS_US=str(args.ingress_batch_ms * 1000))
                 env.update(BENCHMARK_COHORT_OBSERVER=args.cohort_observer, BENCHMARK_RECEIPT_DIR=str(output / f"receipt-{index}"),
@@ -657,10 +719,9 @@ def main():
                 client_parameters = output / f"client-parameters-{index}.yaml"
                 client_parameters.write_text(f"load: {local_rate}\ntransaction_size: {args.transaction_size - TRANSACTION_ENCODING_OVERHEAD}\ninitial_delay:\n  secs: 1\n  nanos: 0\n")
             private = genesis / f"private-config-{index}.yaml"
-            private.chmod(0o600)
             log = output / f"validator-{index}.log"
             if cli is not None:
-                command = [str(cli), "--protocol", "mysticeti-c", "--config", str(role_config), "--id", str(index)]
+                command = [str(cli), "--protocol", "mysticeti-c", "--config", str(routed[index] if replay else role_config), "--id", str(index)]
             else:
                 command = [str(binary), "run", "--authority", str(index), "--committee-path", str(genesis / "committee.yaml"), "--public-config-path", str(public_path), "--private-config-path", str(private), "--client-parameters-path", str(client_parameters)]
             manifest["commands"].append({"argv": command, "cwd": str(output), "env": {name: env[name] for name in ("RUST_LOG", "CONSENSUS_ONLY", "TOKIO_WORKER_THREADS", "RUST_BACKTRACE")}, "log": log.name})
@@ -671,9 +732,9 @@ def main():
         manifest["process_ids"] = [process.pid for process in processes]
         deadline = time.monotonic() + 30
         while True:
-            check_running(processes)
+            check_running(processes, active)
             try:
-                ready = snapshots(ports[args.nodes:])
+                ready = snapshots(metric_ports)
                 if not args.legacy_window or all(snap["values"].get('latency_s_count{workload="shared"}', 0) > 0 and snap["values"].get(f'benchmark_origin_latency_s_count{{origin="{index}"}}', 0) > 0 for index, snap in enumerate(ready)):
                     break
                 if time.monotonic() >= deadline:
@@ -683,20 +744,20 @@ def main():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Timed out waiting for validator metrics endpoints")
                 time.sleep(0.1)
-        shaping = network_delay.configure_from_environment("mysticeti", ports[:args.nodes])
+        shaping = None if replay else network_delay.configure_from_environment("mysticeti", ports[:args.nodes])
         if shaping is not None:
             shaping_configured = True
             manifest["network_shaping"] = shaping
         if not args.legacy_window:
             manifest["omission_schedule"] = native_faults.arm(args, output, time.clock_gettime_ns(time.CLOCK_MONOTONIC))
             (output / "start-arrivals").touch()
-        print(f"Mysticeti: {args.nodes} validators ready; warming up {args.warmup:g}s", flush=True)
-        wait_alive(processes, args.warmup)
-        before = snapshots(ports[args.nodes:])
+        print(f"Mysticeti: {len(active)} validators ready; warming up {args.warmup:g}s", flush=True)
+        wait_alive(processes, args.warmup, active)
+        before = snapshots(metric_ports)
         cpu_before = native_faults.cpu_snapshot(output)
         print(f"Mysticeti: measuring {args.duration:g}s at configured {args.rate} tx/s", flush=True)
         if args.pause_replica is None:
-            wait_alive(processes, args.duration)
+            wait_alive(processes, args.duration, active)
         else:
             if not 0 <= args.pause_after < args.duration or not 0 < args.pause_seconds <= args.duration - args.pause_after:
                 raise ValueError("finite disruption must fit the measurement interval")
@@ -708,10 +769,10 @@ def main():
             finally:
                 os.kill(processes[args.pause_replica].pid, signal.SIGCONT)
             wait_alive(processes, args.duration - args.pause_after - args.pause_seconds)
-        after = snapshots(ports[args.nodes:])
+        after = snapshots(metric_ports)
         cpu_after = native_faults.cpu_snapshot(output)
         metrics, own_origin_metrics, instrumentation = [], [], []
-        for index, (start, end) in enumerate(zip(before, after)):
+        for index, start, end in zip(active, before, after, strict=True):
             for label, snap in (("before", start), ("after", end)):
                 (output / f"metrics-{index}-{label}.prom").write_text(snap["raw"])
                 write_json(output / f"metrics-{index}-{label}.json", {key: value for key, value in snap.items() if key != "raw"})
@@ -719,12 +780,13 @@ def main():
             own_origin_metrics.append(summarize(start, end, index, own_origin=True))
             instrumentation.append(summarize_instrumentation(start, end, index, args.transaction_size))
         if not args.legacy_window:
-            wait_alive(processes, args.drain + 0.05)
-            final = snapshots(ports[args.nodes:])
-            for index, snap in enumerate(final):
+            wait_alive(processes, args.drain + 0.05, active)
+            final = snapshots(metric_ports)
+            for index, snap in zip(active, final, strict=True):
                 (output / f"metrics-{index}-drained.prom").write_text(snap["raw"])
             manifest["traffic_ledger"] = {
                 "boundary": "successful replica TCP stream writes; each transmission counted at sender once",
+                "replica_ids": active,
                 "whole_run_written_bytes": sum(int(snap["values"]["benchmark_tcp_written_bytes"]) for snap in final),
                 "setup_and_warmup_written_bytes": sum(int(snap["values"]["benchmark_tcp_written_bytes"]) for snap in before),
                 "measurement_written_bytes": sum(int(metric_delta(a,b,"benchmark_tcp_written_bytes")) for a,b in zip(before,after)),
@@ -743,25 +805,25 @@ def main():
                                "network_bytes": sum(node["replica_tcp_written_bytes"] for node in instrumentation)}
         manifest["comparison"] = comparison_summary(metrics, own_origin_metrics, instrumentation, args)
         pending = []
-        for index, snap in enumerate(after):
+        for index, snap in zip(active, after, strict=True):
             pending.append(int(snap["values"]["benchmark_enqueued_transactions"] - snap["values"][f'benchmark_origin_latency_s_count{{origin="{index}"}}']))
         manifest["comparison"]["end_pending_generated_transactions_at_origins"] = pending
-        manifest["checks"] = {"independent_processes_live_through_measurement": args.nodes, "all_replicas_committed_transactions": all(node["committed_transaction_observations"] > 0 for node in metrics), "all_replicas_committing_before_warmup": args.legacy_window,
+        manifest["checks"] = {"independent_processes_live_through_measurement": len(active), "all_replicas_committed_transactions": all(node["committed_transaction_observations"] > 0 for node in metrics), "all_replicas_committing_before_warmup": args.legacy_window,
                               "runtime_encoded_transaction_size_matches_request": True, "instrumented_replica_traffic_present": all(node["replica_tcp_written_bytes"] > 0 for node in instrumentation),
                               "signature_verification_enabled": True, "native_wal_enabled": True, "exact_transaction_order_agreement": "not_checked"}
         if not args.legacy_window:
             manifest["observer_freeze_request_controller_monotonic_ns"] = time.monotonic_ns()
             (output / "receipt-request").touch(exist_ok=False)
             export_deadline = time.monotonic() + 12
-            while not all((output / f"receipt-{i}/header.json").is_file() for i in range(args.nodes)):
-                check_running(processes)
+            while not all((output / f"receipt-{i}/header.json").is_file() for i in active):
+                check_running(processes, active)
                 if time.monotonic() >= export_deadline:
                     raise TimeoutError("native complete-block receipt export did not finish within 12 seconds")
                 time.sleep(.005)
             manifest["observer_export_ready_controller_monotonic_ns"] = time.monotonic_ns()
             # Charge native traffic continuing during the observer-prefix freeze/export wait.
-            post_export = snapshots(ports[args.nodes:])
-            for i, snap in enumerate(post_export):
+            post_export = snapshots(metric_ports)
+            for i, snap in zip(active, post_export, strict=True):
                 (output / f"metrics-{i}-post-export.prom").write_text(snap["raw"])
                 write_json(output / f"metrics-{i}-post-export.json", {k:v for k,v in snap.items() if k != "raw"})
             manifest["traffic_ledger"]["observer_freeze_wait_written_bytes"] = sum(int(metric_delta(a,b,"benchmark_tcp_written_bytes")) for a,b in zip(final,post_export))
@@ -777,7 +839,7 @@ def main():
             manifest["archive_freeze"] = {"after_final_counter_sample": True,
                 "cost_boundary": "post-export sampled native counters include freeze-wait traffic; subsequent unsampled writes and shutdown excluded; raw observer output is censored at its actual complete-block prefix freeze"}
             receipts = {}
-            for i in range(args.nodes):
+            for i in active:
                 starts = (row for row in native_cohort_store.journal_rows(output / f"cohort-{i}.jsonl") if row.get("event") == "start")
                 start = next(starts, None)
                 if start is None or next(starts, None) is not None: raise ValueError("exactly one native finite start required")
@@ -800,7 +862,7 @@ def main():
             if args.cohort_observer == "full":
                 staging = native_cohort_store.NativeStore(output / "native-cohort-stage.sqlite",population_profile=args.population_profile)
                 try:
-                    for i in range(args.nodes):
+                    for i in active:
                         staging.mysticeti(output / f"cohort-{i}.jsonl", i, cohort_request_id, observed_us=receipts[i]["header"]["frozen_us"])
                     archive = staging.archive(output / "cohorts")
                 finally:
@@ -838,6 +900,8 @@ def main():
             manifest["measurement_boundaries"]["observer_prefix"] = "Actual complete-block observer freeze can follow the declared drain deadline; its local timestamp is retained. Deadline classification still uses original intended arrival and configured deadline. Independent signed WAL-tail proof remains incomplete."
         manifest["omission_observation"] = native_faults.collect_omissions(output)
         manifest["native_fault_scope"] = "Faulty author's own signed blocks, including responses carrying those blocks; native blocks couple payload with consensus. Control requests and relayed honest blocks remain enabled. Extra attacker-origin input has no honest useful credit."
+        if args.silent_first_leader:
+            manifest["native_fault_scope"] = "Authority 1 absent for all rounds and sends no messages. No other publication, repair or ingress faults."
         if args.crypto_meter == "on":
             manifest["crypto_cpu_ledger"] = native_faults.cpu_ledger(cpu_before, cpu_after, native_faults.cpu_snapshot(output))
         manifest["runner_dependencies"] = native_faults.dependency_hashes([Path(__file__), Path(native_faults.__file__), Path(cohort_metrics.__file__), Path(native_cohort_store.__file__), Path(mysticeti_receipts.__file__), Path(mysticeti_wal.__file__), ROOT / "scripts/cohort_store.py", ROOT / "scripts/network_delay.py", ROOT / "scripts/timing_calibration.py"])
@@ -851,9 +915,21 @@ def main():
     finally:
         cleanup_errors = cleanup_owned_children(processes, streams)
         if cleanup_errors:
+            for item in cleanup_errors:
+                for key in ("replica", "stream"):
+                    if key in item:
+                        item[key] = active[item[key]]
             manifest["cleanup_errors"] = cleanup_errors
             manifest["status"] = "failed"
             exit_status = 1
+        if proxy is not None:
+            try:
+                manifest["proxy"] = uniform_replay.finish(proxy, output, active)
+            except Exception as error:
+                manifest["status"] = "failed"
+                manifest["proxy_error"] = f"{type(error).__name__}: {error}"
+                manifest.setdefault("error", manifest["proxy_error"])
+                exit_status = 1
         if shaping_configured:
             try:
                 manifest["network_shaping_cleanup"] = network_delay.clear_from_environment()

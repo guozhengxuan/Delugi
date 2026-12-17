@@ -482,7 +482,9 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         else:
                             contract.validate_plan(plan)
                             resolved=adapters.resolve(plan['config'],trial['protocol'],n,rate,trial['case'])
-                            if getattr(backend,'unshaped_loopback',False):
+                            if hasattr(backend, 'local_network'):
+                                resolved['effective']['network']=backend.local_network(plan['config'])
+                            elif getattr(backend,'unshaped_loopback',False):
                                 resolved['effective']['network']={'topology':'loopback','added_one_way_delay_ms':0,
                                     'validator_egress_mbps':None,'source':'explicit unshaped local qualification override'}
                             selected=output/'resolved'/f'{trial["id"]}.json';aliyun_bench.save(selected,resolved)

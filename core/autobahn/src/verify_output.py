@@ -18,7 +18,7 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
-def replay(verifier, root, replica, ledger):
+def replay(verifier, root, replica, ledger, *, compact_qc=False):
     run = subprocess.run([verifier, root / "committee.json", root / f"observer-{replica}/proofs"],
                          stdout=subprocess.PIPE, check=True, text=True)
     canonical = []
@@ -30,7 +30,10 @@ def replay(verifier, root, replica, ledger):
         else:
             label, slot, view, phase, signers = line.split(" ")
             demand(label == "S", "unknown native proof projection")
-            decisions.append({"slot":int(slot),"view":int(view),"phase":phase,"signers":signers.split(",")})
+            demand((signers == "threshold") == compact_qc, "native QC signer projection differs from signature mode")
+            decisions.append({"slot":int(slot),"view":int(view),"phase":phase,
+                              "signers":None if compact_qc else signers.split(",")})
+    demand(decisions, "missing typed slot proofs")
     observed = [(h["slot"], h["height"], h["author"], h["header_id"], h["parent_id"], h["batches"])
                 for h in ledger["native_ordered_headers"]]
     demand(all(request["origin"] == replica for request in ledger["requests"]), "ledger request origin mismatch")
@@ -111,10 +114,19 @@ def main(mode, verifier, input_path, config_json):
         "offline verification must use only public keys")
     demand(not public.is_symlink() and public.exists() == threshold,
            "threshold verification mode and archive disagree")
+    signature_mode = "ed25519"
+    key_hash = None
     if threshold:
         demand(public.is_file() and Path(supplied).resolve(strict=True) == public,
                "threshold public keys must accompany the committee")
-    key_hash = hashlib.sha256(public.read_bytes()).hexdigest() if threshold else None
+        data = public.read_bytes()
+        key_hash = hashlib.sha256(data).hexdigest()
+        schema = json.loads(data)["schema"]
+        modes = {"autobahn-threshold-keys-v2":"threshold-bls-v2",
+                 "autobahn-threshold-keys-v1":"ed25519+threshold-bls-v1"}
+        demand(schema in modes, "unsupported threshold public key schema")
+        signature_mode = modes[schema]
+    compact_qc = signature_mode == "threshold-bls-v2"
     archive = Path(input_path).resolve(strict=True)
     demand(archive.parent == root, "ledger/index must belong to the configured run")
     if mode == "ledger":
@@ -129,16 +141,20 @@ def main(mode, verifier, input_path, config_json):
     rows = []
     prefixes = []
     for i in ids:
-        summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"))
+        summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"),compact_qc=compact_qc)
         rows.append(summary); prefixes.append(prefix)
     longest = max(prefixes,key=len)
     demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")
     if threshold:
         demand(hashlib.sha256(public.read_bytes()).hexdigest() == key_hash, "threshold public keys changed")
-    scope = ("Native threshold QCs authenticate the lane cut in addition to individual Ed25519 signatures."
-             if threshold else "Native slot/view/phase signatures exclude the proposal map. Correct observer output prefix agreement is checked separately.")
+    if compact_qc:
+        scope = "Compact BLS threshold QCs authenticate the lane cut. Individual QC signer identities are unavailable."
+    elif threshold:
+        scope = "Native threshold QCs authenticate the lane cut in addition to individual Ed25519 signatures."
+    else:
+        scope = "Native slot/view/phase signatures exclude the proposal map. Correct observer output prefix agreement is checked separately."
     print(json.dumps({"schema":"autobahn-verified-output-v1","profile":config["profile"],"replicas":rows,
-                      "signature_mode":"ed25519+threshold-bls-v1" if threshold else "ed25519",
+                      "signature_mode":signature_mode,"qc_signer_identities_available":not compact_qc,
                       "threshold_public_sha256":key_hash,
                       "common_batch_prefix":min(map(len,prefixes)),"native_qc_binds_lane_tip_map":threshold,
                       "evidence":"Typed native phase QCs, signed lane header chains, retained worker batch bytes and exact application order.",

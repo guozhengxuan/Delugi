@@ -1,4 +1,4 @@
-//! Optional second authenticator for the two artifact profiles. Preserve native
+//! Optional threshold vote authentication for both artifact profiles. Preserve native
 //! transport IDs (the leader fills the cut after using those IDs as map keys).
 //! Each BLS phase separately binds the completed, order-independent cut.
 use super::{Certificate, ConsensusMessage, Header, Proposal, Timeout, Vote, QC};
@@ -52,16 +52,21 @@ impl Vote {
         if !threshold::enabled() {
             return Ok(());
         }
-        let id = availability(&header.author, header.height, &header.id);
-        if (self.origin, self.height, &self.id) != (header.author, header.height, &header.id)
-            || !threshold::verify_share(
-                &self.author,
-                Phase::Availability,
-                &id,
-                false,
-                &self.signature,
-            )
-        {
+        if (self.origin, self.height, &self.id) != (header.author, header.height, &header.id) {
+            return Err(DagError::UnexpectedVote(self.id.clone()));
+        }
+        self.check_availability_share()
+    }
+
+    pub(crate) fn check_availability_share(&self) -> DagResult<()> {
+        let id = availability(&self.origin, self.height, &self.id);
+        if !threshold::verify_share(
+            &self.author,
+            Phase::Availability,
+            &id,
+            false,
+            &self.signature,
+        ) {
             return Err(DagError::UnexpectedVote(self.id.clone()));
         }
         Ok(())
@@ -85,10 +90,30 @@ impl Certificate {
         if !threshold::verify_certificate(Phase::Availability, &self.statement(), &self.votes) {
             return Err(DagError::CertificateRequiresQuorum);
         }
+        if threshold::compact() {
+            return Ok(());
+        }
         let mut hash = Sha512::new();
         hash.update(self.header_digest.as_ref());
         hash.update(self.height.to_le_bytes());
         Signature::verify_batch(&finish(hash), &self.votes).map_err(DagError::from)
+    }
+}
+
+impl QC {
+    /// A compact certificate carries its phase instead of a signer vector.
+    /// The enclosing message verifies it against the cut and the phase key.
+    pub fn is_fast_commit(&self, committee: &Committee) -> bool {
+        if threshold::compact() {
+            threshold::certificate_phase(&self.votes) == Some(Phase::Fast)
+        } else {
+            self.votes.len() == committee.size()
+        }
+    }
+
+    // Only used after valid_proof has authenticated the full compact statement.
+    pub(super) fn check_native_votes(&self, committee: &Committee) -> bool {
+        threshold::compact() || self.verify(committee).is_ok()
     }
 }
 
@@ -168,14 +193,14 @@ impl ConsensusMessage {
         Ok(())
     }
 
-    /// Consumers check the phase against the native Ed25519 QC id as well.
+    /// Consumers check the phase against the native QC id as well.
     /// A fast commit additionally needs the independent n-of-n key.
     pub(crate) fn valid_proof(&self, committee: &Committee) -> bool {
         let (qc, phase, tips) = match self {
             Self::Confirm { qc, proposals, .. } => (qc, Phase::Prepare, proposals),
             Self::Commit { qc, proposals, .. } => (
                 qc,
-                if qc.votes.len() == committee.size() {
+                if qc.is_fast_commit(committee) {
                     Phase::Fast
                 } else {
                     Phase::Confirm

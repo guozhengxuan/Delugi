@@ -68,7 +68,8 @@ def local_result(protocol, trial_directory):
               'local_manifest_sha256': hashlib.sha256(raw).hexdigest(),
               'reduction': {'cohort': cohort}}
     for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
-                'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map'):
+                'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map',
+                'qc_signer_identities_available'):
         if key in trial:
             result[key] = trial[key]
     if manifest.get('error'):
@@ -87,11 +88,19 @@ def local_result(protocol, trial_directory):
     return with_output_gaps(result, directory) if status in SUCCESS else result
 
 
-def check_authentication(result, enabled):
+def check_authentication(result, enabled, *, recorded_mode=None):
     """Reject silent fallbacks and inconsistent operation counters on replay."""
     from baselines import autobahn_threshold as auth
-    if result.get('signature_mode', 'ed25519') != auth.mode(enabled):
+    expected_mode = auth.mode(enabled)
+    # Only a saved, explicitly dual-mode resolution can select the historical
+    # verifier on replay. Live dispatch always requires the current mode.
+    if enabled and recorded_mode == auth.LEGACY_DUAL_MODE:
+        expected_mode = recorded_mode
+    if (recorded_mode not in (None, expected_mode)
+            or result.get('signature_mode', 'ed25519') != expected_mode):
         raise ValueError('Autobahn signature mode differs from resolved controls')
+    if expected_mode == auth.COMPACT_MODE and result.get('qc_signer_identities_available') is not False:
+        raise ValueError('compact threshold QCs cannot identify signers')
     if not enabled:
         return
     counters = result.get('threshold_metrics') or {}
@@ -181,7 +190,7 @@ def _gaps(result, reduced):
     recovery = result.get('fault_recovery_evidence') or {}
     resumed = [event['completed_us'] - recovery['end_us']
                for node in recovery.get('replicas', [])
-               for event in node['first_postresume_qc_with_paused_signer']]
+               for event in (node['first_postresume_qc_with_paused_signer'] or [])]
     return {'output_gap_origins': len(gaps),
             'origins_without_window_output': sum(g['outputs'] == 0 for g in gaps) if gaps else None,
             'max_origin_output_gap_ms': max((g['max_gap_ms'] for g in gaps), default=None),
@@ -259,10 +268,18 @@ def metrics(result, row):
     if 'signature_mode' in result:
         data['signature_mode'] = result['signature_mode']
         data['native_qc_binds_lane_tip_map'] = result.get('native_qc_binds_lane_tip_map')
+        if 'qc_signer_identities_available' in result:
+            data['qc_signer_identities_available'] = result['qc_signer_identities_available']
         if result.get('threshold_metrics'):
             data['threshold_public_sha256'] = result['threshold_public_sha256']
             for op, count in result['threshold_metrics']['totals'].items():
                 data['threshold_' + op + '_lower_bound'] = count
+    if result.get('uniform_proxy', {}).get('schema') == 1:
+        proxy = result['uniform_proxy']
+        data.update(active_directed_paths=proxy['active_directed_paths'],
+                    proxy_min_forward_ms=proxy['min_forward_delay_us'] / 1000,
+                    proxy_mean_forward_ms=proxy['mean_forward_delay_us'] / 1000,
+                    proxy_report_sha256=proxy['report_sha256'])
     for label, name in ENDPOINTS.items():
         endpoint = cohort.get(name) or {}
         data[f'{label}_latency_population'] = endpoint.get('population')
@@ -406,6 +423,10 @@ def export_reports(state, directory, *, plan=None):
                   throughput='Unique own-origin outputs per second in the measurement window. Cohort completion includes drain.',
                   output_gap='Longest duration without own-origin output across origin-local measurement windows, including both edges. It also reflects sparse input.',
                   traffic='Measured sender writes divided by the declared window and committee size. See per-trial counter boundaries.')
+    if plan and state.get('source') == 'uniform-loopback-v1':
+        network = plan['config']['network']
+        report['parameters'].update(network_modes=['uniform-loopback'],
+            added_delay_ms=network['added_one_way_delay_ms'], egress_mbps=network['validator_egress_mbps'])
     _csv(directory / 'summary.csv', rows)
     _csv(directory / 'by-rate.csv', by_rate)
     (directory / 'summary.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')

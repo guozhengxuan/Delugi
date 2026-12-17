@@ -197,7 +197,8 @@ def reconcile(output, protocol, cfg, archives, result):
         result["observer_finite_output_receipt"] = finite
     elif protocol.startswith("autobahn"):
         enabled = cfg.get("threshold_signatures", False)
-        result.update(signature_mode=threshold.mode(enabled), native_qc_binds_lane_tip_map=False)
+        result.update(signature_mode=threshold.mode(enabled), native_qc_binds_lane_tip_map=False,
+                      qc_signer_identities_available=not enabled)
         if enabled:
             reconcile_threshold(output, archives, proofs, result)
         else:

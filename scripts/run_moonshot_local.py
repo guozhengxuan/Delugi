@@ -102,14 +102,14 @@ def write_ingress(directory, run_id, settings):
     return result
 
 
-def launch(cli, config_path, replica, directory, processes):
+def launch(cli, config_path, replica, directory, processes, *, env=None):
     command = [str(cli), "--protocol", PROFILE, "--config", str(config_path), "--id", str(replica)]
     entry = {"id": replica, "argv": command}
     log = (directory / f"node-{replica}.log").open("xb")
     try:
         process = subprocess.Popen(
             command, cwd=directory, stdin=subprocess.DEVNULL, stdout=log,
-            stderr=subprocess.STDOUT, start_new_session=True,
+            stderr=subprocess.STDOUT, start_new_session=True, env=env,
         )
     finally:
         log.close()
@@ -434,7 +434,12 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
         return result
 
 
-def run(receipt, directory, settings):
+def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_mbps=None):
+    replay = None
+    if uniform_delay_ms is not None or uniform_egress_mbps is not None:
+        import uniform_signed_routes
+        replay = uniform_signed_routes.network(settings["nodes"], uniform_delay_ms, uniform_egress_mbps)
+        settings = dict(settings, network=replay)
     directory = Path(directory).resolve()
     receipt = Path(receipt).resolve(strict=True)
     artifacts, _ = verify_receipt(receipt, PROFILE)
@@ -450,6 +455,7 @@ def run(receipt, directory, settings):
     status_file = directory / "manifest.json"
     atomic_json(status_file, manifest)
     processes = {}
+    routes = None
     try:
         prefix = [str(cli), "--protocol", PROFILE]
         keys = directory / "keys"
@@ -470,8 +476,14 @@ def run(receipt, directory, settings):
         atomic_json(cfg_path, cfg)
         manifest["configuration_sha256"] = digest(cfg_path)
         active = settings["active"]
+        if replay is not None:
+            routes = uniform_signed_routes.SignedRoutes(
+                [entry["address"] for entry in cfg["nodes"]], replay, directory,
+                active, cfg_path, manifest["configuration_sha256"])
+            manifest["routes_sha256"] = routes.routes_sha256
         for i in active:
-            manifest["processes"].append(launch(cli, cfg_path, i, directory, processes))
+            options = {"env": routes.environment(i)} if routes is not None else {}
+            manifest["processes"].append(launch(cli, cfg_path, i, directory, processes, **options))
         manifest["status"] = "starting"
         atomic_json(status_file, manifest)
         observers = [Path(cfg["nodes"][i]["observer_dir"]) for i in active]
@@ -518,11 +530,22 @@ def run(receipt, directory, settings):
             except Exception as exc:
                 failures.append(i)
                 manifest["cleanup"][str(i)] = {"status": "failed", "error": str(exc)}
+        proxy_error = None
+        if routes is not None:
+            try:
+                manifest["proxy"] = routes.finish()
+            except BaseException as exc:
+                manifest["proxy_error"] = f"{type(exc).__name__}: {exc}"
+                if manifest["status"] == "verified":
+                    manifest.update(status="failed", error=manifest["proxy_error"])
+                    proxy_error = exc
         if failures:
             manifest["status"] = "cleanup-failed"
         atomic_json(status_file, manifest)
         if failures:
             raise RuntimeError(f"could not confirm cleanup of validators {failures}")
+        if proxy_error is not None:
+            raise proxy_error
     return manifest
 
 
@@ -640,7 +663,9 @@ def main():
         parser.add_argument("--trial", type=Path, required=True)
         finalize(parser.parse_args(sys.argv[2:]).trial)
         return
+    import uniform_replay
     parser = argparse.ArgumentParser(description=__doc__)
+    uniform_replay.add_arguments(parser)
     parser.add_argument("--source-build-receipt", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--nodes", required=True, type=int)
@@ -658,7 +683,8 @@ def main():
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
                         args.transport_json, args.max_wire_bytes)
-    run(args.source_build_receipt, args.output, settings)
+    run(args.source_build_receipt, args.output, settings,
+        uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps)
 
 
 if __name__ == "__main__":

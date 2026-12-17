@@ -58,14 +58,21 @@ merge these overrides into `node.protocol_options` for a separate campaign.
 ```
 
 Use a new unified build for both local and remote trials. The direct local
-runner also accepts `--threshold-signatures`. The experimental
-`ed25519+threshold-bls-v1` mode retains Ed25519 votes for signer attribution
-and adds mandatory BLS12-381 threshold proofs. It measures the cost of both
-authenticators and does not provide compact wire certificates. A trusted
-benchmark dealer generates per-trial keys for equal-stake committees.
+runner also accepts `--threshold-signatures`. In `threshold-bls-v2`, validators
+sign only BLS12-381 shares for availability, prepare and confirm votes.
+While a fast commit remains possible, the prepare vote carries two shares
+for the separate regular and unanimous keys. A completed certificate contains
+a phase byte and one 96-byte combined signature regardless of committee size.
+The slot, view and lane references remain part of the message. A threshold
+proof authenticates the required quorum without identifying individual
+signers. Signer-specific recovery evidence is therefore unavailable.
+
+A trusted benchmark dealer generates per-trial keys for equal-stake committees.
 Availability, regular votes and fast commits need ceil(n/3), floor(2n/3)+1
-and n shares respectively. Timeout reports with different contents retain
-individual authentication. See [provenance](../core/autobahn/PROFILES.json).
+and n shares respectively. Signed headers, leader requests and distinct timeout
+reports retain individual Ed25519 authentication. The verifier accepts
+historical `ed25519+threshold-bls-v1` records with their original public keys
+for offline replay. See [provenance](../core/autobahn/PROFILES.json).
 
 Check `signature_mode` and the four `threshold_*_lower_bound` columns in
 `summary.csv`. Per-phase counts in the trial manifest cover the primary
@@ -101,15 +108,16 @@ contention can all produce a bend. Review backlog and coverage alongside latency
 Fault trials, if requested, run separately after refinement. Set a shared
 `fault_rate` for a fixed fault load. Check adapter support for the chosen
 fault. Moonshot supports a withheld first leader and excludes missing-data
-trials. A timed local Mysticeti pause cannot model a permanently absent leader.
+trials. For local Mysticeti trials use the uniform replay below to omit its
+first leader from launch.
 
 ## Local diagnostic run
 
 Use a private working directory outside the checkout. Set `PARAMS` to a
 small pilot first, for example four validators, rates [20, 120], one repeat,
 two seconds of measurement and three seconds of drain. Use a smaller
-`min_step_tps` such as 10 for that grid. Local trials use unshaped loopback
-and share the host. Their reports identify that scope explicitly.
+`min_step_tps` such as 10 for that grid. Local trials share the host.
+The following command explicitly selects direct, unshaped loopback.
 
 ```sh
 WORK="$(mktemp -d)"
@@ -123,6 +131,39 @@ The equivalent task from `benchmark/` is
 `fab local --params "$PARAMS" --manifest "$RECEIPT" --output "$WORK/diagnostic" --unshaped-loopback`.
 Use `--release` and the corresponding `target/release/unified-build.json`
 for optimized binaries. Keep the output directory until the evidence is archived.
+
+### Reproduce the four-validator uniform links
+
+Set `bench.nodes` to `[4]`, `node.delay_ms` to 10, `node.Delta_ms` to 100
+and `node.egress_mbps` to 20. Keep the native timer formulas. Use the
+following command with the matching build receipt and parameters.
+
+```sh
+python3 -B scripts/run_sweep.py --params "$PARAMS" --manifest "$RECEIPT" \
+  --uniform-loopback --output "$WORK/uniform"
+```
+
+The four-process replay uses per-source TCP routes, a shared serialization
+clock per sender and the configured one-way delay in both directions.
+Self-delivery and controller traffic stay local. Running all profiles requires
+macOS and clang for the signed-configuration Raptr and Moonshot routing shim.
+The runner checks the matrix, sender limit and forwarding on every active
+directed pair. See each trial's `proxy.json` and the minimum and mean
+forwarding delays in `summary.csv`. These delays include serialization,
+queueing and scheduling at the proxy. They cover the proxy lifetime and
+exclude work before socket reads and after delivery.
+
+For the historical comparison use one useful byte, 100 tx/s, 30 seconds
+of input and 15 seconds of drain. Set `bench.cases` to
+`["healthy","silent-first-leader"]`, `faults` to 1 and `fault_rate` to 100.
+The three active origins share the same aggregate input. Delugi mutes
+protocol traffic while transport acknowledgments remain active. Raptr and
+Simple-IT pause a replica before input. Moonshot, Autobahn, BLIP and
+Mysticeti-C omit the designated replica from launch. Mysticeti-C retains
+its second leader. These trials exercise recurring silence through drain.
+For the separate healthy sweep use `rate` of `[20,70,120]`, `tx_size` of
+512, only `healthy`, zero faults and a null fault rate. Remove
+`bench.refinement` for both fixed grids.
 
 ## Remote deployment
 

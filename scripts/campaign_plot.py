@@ -26,6 +26,19 @@ def _profile(protocol):
     return PROFILES.get(protocol, (protocol, protocol[:4], '#444444', 'o'))
 
 
+def _signature_label(protocol, rows):
+    if protocol not in ('autobahn', 'autobahn-blips'):
+        return ''
+    from baselines import autobahn_threshold as auth
+    modes = {r.get('signature_mode', 'ed25519') for r in rows if r['protocol'] == protocol
+             and r['status'] in results.SUCCESS}
+    if len(modes) > 1:
+        raise ValueError('cannot draw one Autobahn curve across different signature modes')
+    mode = next(iter(modes), 'ed25519')
+    return {'ed25519': '', auth.COMPACT_MODE: ' (compact BLS)',
+            auth.LEGACY_DUAL_MODE: ' + threshold BLS'}[mode]
+
+
 def _scale(groups, endpoint, scale):
     values = [g[endpoint + '_' + q + suffix]
               for g in groups for q in results.QUANTILES
@@ -168,8 +181,7 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
                  for case in cases)
     for p in protocols:
         label, short, color, marker = _profile(p)
-        if any(r['protocol'] == p and r.get('signature_mode') == 'ed25519+threshold-bls-v1' for r in rows):
-            label += ' + threshold BLS'
+        label += _signature_label(p, rows)
         handles.append(Line2D([], [], color=color, marker=marker, ms=5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),
@@ -236,6 +248,8 @@ def render(state, directory, *, endpoint='admission', scale='auto', formats=('pd
                     title = 'SYNTHETIC DATA   ·   ' + title
                 if state.get('source')=='unshaped-loopback-v1' or 'loopback' in state.get('parameters',{}).get('network_modes',[]):
                     title += '   ·   Unshaped loopback'
+                if state.get('source')=='uniform-loopback-v1' or 'uniform-loopback' in state.get('parameters',{}).get('network_modes',[]):
+                    title += '   ·   Uniform local links'
                 fig = _figure(plt, selected, committee, panels, f'{title}   ·   n = {nodes}', note, scale,
                               achieved=name=='latency-throughput')
                 try:

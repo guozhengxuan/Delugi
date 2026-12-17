@@ -98,7 +98,7 @@ fn main() -> Result<()> {
             proposals: HashMap::new(),
         }
         .digest();
-        let fast = qc.votes.len() == committee.size();
+        let fast = qc.is_fast_commit(&committee);
         let expected = if fast {
             prepare
         } else {
@@ -114,8 +114,11 @@ fn main() -> Result<()> {
             .digest()
         };
         ensure!(qc.id == expected, "commit phase or QC digest mismatch");
-        qc.verify(&committee)
-            .map_err(|e| anyhow::anyhow!("invalid native QC: {e}"))?;
+        // Threshold verification above requires the entire signed lane cut.
+        if !crypto::threshold::enabled() {
+            qc.verify(&committee)
+                .map_err(|e| anyhow::anyhow!("invalid native QC: {e}"))?;
+        }
         let previous = frontier.clone();
         headers.sort_by(|a, b| (a.height, a.author, &a.id).cmp(&(b.height, b.author, &b.id)));
         for h in &headers {
@@ -160,13 +163,18 @@ fn main() -> Result<()> {
                 batches.join(",")
             )?;
         }
-        let mut signers: Vec<String> = qc.votes.iter().map(|(p, _)| hex(p.as_ref())).collect();
-        signers.sort();
+        let signers = if crypto::threshold::compact() {
+            "threshold".to_owned()
+        } else {
+            let mut names: Vec<_> = qc.votes.iter().map(|(p, _)| hex(p.as_ref())).collect();
+            names.sort();
+            names.join(",")
+        };
         writeln!(
             out,
             "S {slot} {view} {} {}",
             if fast { "fast" } else { "slow" },
-            signers.join(",")
+            signers
         )?;
     }
     out.flush()?;

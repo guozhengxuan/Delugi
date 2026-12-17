@@ -1,4 +1,4 @@
-//! Additional BLS12-381 authentication for the two native Autobahn profiles.
+//! BLS12-381 vote authentication for the two native Autobahn profiles.
 //! One equal-stake committee per process. Share indices are ranks in the sorted
 //! Ed25519 committee, independent of network placement or first-leader swaps.
 use super::{Digest, PublicKey, Signature};
@@ -21,7 +21,8 @@ use std::{
     },
 };
 
-const KEY_SCHEMA: &str = "autobahn-threshold-keys-v1";
+const KEY_SCHEMA: &str = "autobahn-threshold-keys-v2";
+const DUAL_SCHEMA: &str = "autobahn-threshold-keys-v1";
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ struct Key {
 }
 
 struct Context {
+    compact: bool,
     members: Vec<PublicKey>,
     fingerprint: [u8; 32],
     signer: Option<PublicKey>,
@@ -217,7 +219,14 @@ impl Context {
         let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
         let config: PublicConfig =
             serde_json::from_slice(&bytes).map_err(|_| "invalid public threshold record")?;
-        if config.schema != KEY_SCHEMA || config.members != authorities(&members) {
+        let compact = match config.schema.as_str() {
+            KEY_SCHEMA => true,
+            // Historical dual-signature evidence is readable by offline
+            // verifiers. Never let a live trial silently switch back to it.
+            DUAL_SCHEMA if signer.is_none() && private.is_none() => false,
+            _ => return Err("unsupported threshold key schema for this role".into()),
+        };
+        if config.members != authorities(&members) {
             return Err("threshold public record differs from committee".into());
         }
         let own = match (signer, private) {
@@ -267,6 +276,7 @@ impl Context {
             return Err("threshold public keys must be distinct".into());
         }
         Ok(Self {
+            compact,
             members,
             fingerprint,
             keys,
@@ -330,6 +340,9 @@ impl Context {
         pair: Option<bool>,
         sig: &Signature,
     ) -> Option<SignatureShareG2> {
+        if self.compact && !no_ed25519(sig) {
+            return None;
+        }
         let Payload::Share {
             phase: signed,
             signature,
@@ -400,8 +413,11 @@ impl Context {
         &self,
         phase: Phase,
         statement: &Digest,
-        votes: &mut [(PublicKey, Signature)],
+        votes: &mut Vec<(PublicKey, Signature)>,
     ) -> Result<(), String> {
+        if !self.compact {
+            return Err("dual-signature archives are verification-only".into());
+        }
         let indices = self
             .indices(phase, votes)
             .ok_or("invalid threshold signer set")?;
@@ -423,10 +439,9 @@ impl Context {
         if !self.check_combined(phase, statement, &result) {
             return Err("combined threshold signature failed verification".into());
         }
-        for (_, sig) in votes.iter_mut() {
-            sig.threshold = None;
-        }
-        votes[0].1.threshold = Some(Proof(Box::new(Payload::Certificate(phase, result))));
+        // Do not retain or synthesize a signer list. A threshold signature
+        // proves that its required count signed, not which members signed.
+        *votes = compact_certificate(phase, result);
         self.success(phase, Operation::Combine);
         Ok(())
     }
@@ -437,6 +452,10 @@ impl Context {
         statement: &Digest,
         votes: &[(PublicKey, Signature)],
     ) -> bool {
+        if self.compact {
+            return matches!(compact_parts(votes), Some((signed, proof))
+                if signed == phase && self.check_combined(phase, statement, proof));
+        }
         if self.indices(phase, votes).is_none()
             || votes[1..].iter().any(|(_, s)| s.threshold.is_some())
         {
@@ -471,6 +490,10 @@ pub fn initialize(
 
 pub fn enabled() -> bool {
     CONTEXT.get().is_some()
+}
+
+pub fn compact() -> bool {
+    CONTEXT.get().is_some_and(|c| c.compact)
 }
 
 fn context() -> &'static Context {
@@ -509,7 +532,7 @@ pub fn verify_share(
 pub fn combine(
     phase: Phase,
     statement: &Digest,
-    votes: &mut [(PublicKey, Signature)],
+    votes: &mut Vec<(PublicKey, Signature)>,
 ) -> Result<(), String> {
     context().combine(phase, statement, votes)
 }
@@ -520,6 +543,185 @@ pub fn verify_certificate(
     votes: &[(PublicKey, Signature)],
 ) -> bool {
     context().verify_certificate(phase, statement, votes)
+}
+
+fn no_ed25519(sig: &Signature) -> bool {
+    sig.part1 == [0; 32] && sig.part2 == [0; 32]
+}
+
+fn threshold_signature(payload: Payload) -> Signature {
+    Signature {
+        threshold: Some(Proof(Box::new(payload))),
+        ..Signature::default()
+    }
+}
+
+fn compact_certificate(phase: Phase, proof: SignatureG2) -> Vec<(PublicKey, Signature)> {
+    vec![(
+        PublicKey::default(),
+        threshold_signature(Payload::Certificate(phase, proof)),
+    )]
+}
+
+fn compact_parts(votes: &[(PublicKey, Signature)]) -> Option<(Phase, &SignatureG2)> {
+    let [(sentinel, sig)] = votes else {
+        return None;
+    };
+    if *sentinel != PublicKey::default() || !no_ed25519(sig) {
+        return None;
+    }
+    match sig.threshold.as_ref()?.0.as_ref() {
+        Payload::Certificate(phase, proof) => Some((*phase, proof)),
+        _ => None,
+    }
+}
+
+/// Claimed phase only. Call verify_certificate with the expected phase and
+/// complete statement before treating this metadata as authenticated.
+pub fn certificate_phase(votes: &[(PublicKey, Signature)]) -> Option<Phase> {
+    compact_parts(votes).map(|(phase, _)| phase)
+}
+
+/// Guaranteed lower bound for a verified compact proof, exact vector length
+/// for the original Ed25519 and archived dual-signature formats.
+pub fn certificate_count(votes: &[(PublicKey, Signature)]) -> usize {
+    if compact() {
+        certificate_phase(votes).map_or(0, |phase| counts(context().members.len())[phase.key()])
+    } else {
+        votes.len()
+    }
+}
+
+// Bincode's default enum discriminant is four bytes. Use an explicit u8 tag
+// and identical ordered tuple framing for all compact encodings. No variable
+// length field or per-voter data occurs in the certificate encoding.
+fn tag(phase: Phase) -> u8 {
+    phase as u8 + 1
+}
+
+pub(super) fn serialize_signature<S: serde::Serializer>(
+    sig: &Signature,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match sig.threshold.as_ref().map(|p| p.0.as_ref()) {
+        None => (0u8, (&sig.part1, &sig.part2)).serialize(s),
+        Some(Payload::Share {
+            phase,
+            signature,
+            fast: None,
+            ..
+        }) if no_ed25519(sig) => (tag(*phase), signature).serialize(s),
+        Some(Payload::Share {
+            phase: Phase::Prepare,
+            signature,
+            fast: Some(fast),
+            ..
+        }) if no_ed25519(sig) => (5u8, (signature, fast)).serialize(s),
+        _ => Err(serde::ser::Error::custom("invalid or mixed compact vote")),
+    }
+}
+
+struct WireVisitor {
+    certificate: bool,
+}
+
+impl<'de> serde::de::Visitor<'de> for WireVisitor {
+    type Value = Option<Signature>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("compact Autobahn signature tag and payload")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        fn read<'de, T: Deserialize<'de>, A: serde::de::SeqAccess<'de>>(
+            seq: &mut A,
+        ) -> Result<T, A::Error> {
+            seq.next_element()?
+                .ok_or_else(|| A::Error::custom("missing compact signature field"))
+        }
+        let kind: u8 = read(&mut seq)?;
+        let phase = match kind {
+            0 if self.certificate => {
+                let (): () = read(&mut seq)?;
+                return Ok(None);
+            }
+            0 => {
+                let (part1, part2) = read(&mut seq)?;
+                return Ok(Some(Signature {
+                    part1,
+                    part2,
+                    threshold: None,
+                }));
+            }
+            1 => Phase::Availability,
+            2 => Phase::Prepare,
+            3 => Phase::Fast,
+            4 => Phase::Confirm,
+            5 if !self.certificate => Phase::Prepare,
+            _ => return Err(A::Error::custom("unknown compact signature tag")),
+        };
+        let payload = if self.certificate {
+            Payload::Certificate(phase, read(&mut seq)?)
+        } else {
+            let (signature, fast) = if kind == 5 {
+                let (quorum, fast) = read(&mut seq)?;
+                (quorum, Some(fast))
+            } else {
+                (read(&mut seq)?, None)
+            };
+            Payload::Share {
+                phase,
+                signature,
+                fast,
+                verified: OnceLock::new(),
+            }
+        };
+        Ok(Some(threshold_signature(payload)))
+    }
+}
+
+pub(super) fn deserialize_signature<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Signature, D::Error> {
+    d.deserialize_tuple(2, WireVisitor { certificate: false })?
+        .ok_or_else(|| serde::de::Error::custom("missing compact signature"))
+}
+
+/// Serde adapter for both Certificate.votes and QC.votes. The empty encoding
+/// is reserved for the protocol's genesis and empty placeholders. It never
+/// passes the threshold verifier.
+pub mod votes {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        votes: &[(PublicKey, Signature)],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if !compact() {
+            return votes.serialize(s);
+        }
+        if votes.is_empty() {
+            return (0u8, ()).serialize(s);
+        }
+        let (phase, proof) = compact_parts(votes).ok_or_else(|| {
+            <S::Error as serde::ser::Error>::custom("expected one combined threshold proof")
+        })?;
+        (tag(phase), proof).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<(PublicKey, Signature)>, D::Error> {
+        if !compact() {
+            return Vec::deserialize(d);
+        }
+        let decoded = d.deserialize_tuple(2, WireVisitor { certificate: true })?;
+        Ok(decoded
+            .into_iter()
+            .map(|sig| (PublicKey::default(), sig))
+            .collect())
+    }
 }
 
 enum Operation {
@@ -666,8 +868,9 @@ mod tests {
                     )
                 })
                 .collect();
+            let mut insufficient = votes[..required - 1].to_vec();
             assert!(verifier
-                .combine(phase, &statement, &mut votes[..required - 1])
+                .combine(phase, &statement, &mut insufficient)
                 .is_err());
             let mut duplicate = votes.clone();
             duplicate[1] = duplicate[0].clone();
@@ -680,28 +883,27 @@ mod tests {
             malformed[0].1.threshold = None;
             assert!(verifier.combine(phase, &statement, &mut malformed).is_err());
             if phase == Fast {
-                let mut slow = votes.clone();
-                verifier
-                    .combine(Prepare, &statement, &mut slow[..3])
-                    .unwrap();
-                assert!(verifier.verify_certificate(Prepare, &statement, &slow[..3]));
+                let mut slow = votes[..3].to_vec();
+                verifier.combine(Prepare, &statement, &mut slow).unwrap();
+                assert!(verifier.verify_certificate(Prepare, &statement, &slow));
                 assert!(!verifier.verify_certificate(Fast, &statement, &slow));
             }
             votes.truncate(required);
             let mut copy = votes.clone();
             verifier.combine(phase, &statement, &mut votes).unwrap();
-            assert!(votes[1..].iter().all(|v| v.1.threshold.is_none()));
+            assert_eq!(votes.len(), 1);
+            assert_eq!(certificate_phase(&votes), Some(phase));
             assert!(verifier.verify_certificate(phase, &statement, &votes));
             assert!(!verifier.verify_certificate(phase, &wrong, &votes));
-            assert!(!verifier.verify_certificate(phase, &statement, &votes[..required - 1]));
+            assert!(!verifier.verify_certificate(phase, &statement, &[]));
             assert!(!unrelated.verify_certificate(phase, &statement, &votes));
             let other_phase = if phase == Prepare { Confirm } else { Prepare };
             assert!(!verifier.verify_certificate(other_phase, &statement, &votes));
             assert!(verifier.combine(other_phase, &wrong, &mut copy).is_err());
             let mut swapped = votes.clone();
-            swapped.swap(0, 1);
+            swapped[0].0 = members[1];
             assert!(!verifier.verify_certificate(phase, &statement, &swapped));
-            votes[1].1.threshold = copy[0].1.threshold.clone();
+            votes.push(copy[0].clone());
             assert!(!verifier.verify_certificate(phase, &statement, &votes));
             let snapshot: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -716,15 +918,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn archived_dual_schema_is_verification_only() {
+        let directory = tempdir().unwrap();
+        let members = committee();
+        let public = dealer(directory.path(), &members);
+        let own = private(directory.path(), members[0]);
+        let mut config: PublicConfig = serde_json::from_slice(&fs::read(&public).unwrap()).unwrap();
+        config.schema = DUAL_SCHEMA.into();
+        fs::write(&public, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut key: PrivateConfig = serde_json::from_slice(&fs::read(&own).unwrap()).unwrap();
+        key.schema = DUAL_SCHEMA.into();
+        key.public_sha256 = hex::encode(Sha256::digest(&fs::read(&public).unwrap()));
+        fs::write(&own, serde_json::to_vec(&key).unwrap()).unwrap();
+        let verifier = Context::load(&public, None, members.clone(), None).unwrap();
+        assert!(!verifier.compact);
+        assert!(Context::load(&public, Some(&own), members.clone(), Some(members[0])).is_err());
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CertificateWire(#[serde(with = "super::votes")] Vec<(PublicKey, Signature)>);
+
     // This is the only test that installs a process-wide context. All other
     // tests use independent contexts and do not depend on the wire layout.
     #[test]
-    fn opt_in_wire_preserves_ed25519_and_drops_local_verification_cache() {
+    fn compact_wire_excludes_ed_votes_and_per_voter_certificate_data() {
         let (author, secret) = super::super::generate_production_keypair();
         let statement = Digest([41; 32]);
-        let mut sig = Signature::new(&statement, &secret);
-        let legacy = bincode::serialize(&sig).unwrap();
-        assert_eq!(legacy, sig.flatten());
+        let ed = Signature::new(&statement, &secret);
+        let legacy = bincode::serialize(&ed).unwrap();
+        assert_eq!(legacy, ed.flatten());
+        let raw_votes = vec![(author, ed.clone())];
+        assert_eq!(
+            bincode::serialize(&CertificateWire(raw_votes.clone())).unwrap(),
+            bincode::serialize(&raw_votes).unwrap()
+        );
         let old: Signature = bincode::deserialize(&legacy).unwrap();
         assert!(old.threshold.is_none() && old.verify(&statement, &author).is_ok());
         let directory = tempdir().unwrap();
@@ -733,8 +961,29 @@ mod tests {
         let public = dealer(directory.path(), &members);
         let key = private(directory.path(), author);
         initialize(&public, Some(&key), members.clone(), Some(author)).unwrap();
-        assert!(enabled());
+        assert!(enabled() && compact());
+        let envelope = bincode::serialize(&ed).unwrap();
+        assert_eq!(envelope[0], 0);
+        assert_eq!(&envelope[1..], &legacy);
+        assert!(bincode::deserialize::<Signature>(&envelope)
+            .unwrap()
+            .verify(&statement, &author)
+            .is_ok());
+        assert_eq!(
+            bincode::serialize(&CertificateWire(vec![])).unwrap(),
+            vec![0]
+        );
+        assert!(bincode::deserialize::<CertificateWire>(&[0])
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(bincode::serialize(&CertificateWire(raw_votes)).is_err());
+        let mut sig = Signature::default();
         sig.threshold = Some(sign(Prepare, &statement, true));
+        let mut mixed = ed;
+        mixed.threshold = sig.threshold.clone();
+        assert!(bincode::serialize(&mixed).is_err());
+        assert!(!verify_share(&author, Prepare, &statement, true, &mixed));
         assert!(verify_share(&author, Prepare, &statement, true, &sig));
         assert!(!verify_share(&author, Confirm, &statement, true, &sig));
         assert!(!verify_share(&author, Prepare, &statement, false, &sig));
@@ -747,22 +996,59 @@ mod tests {
         ));
         assert!(!verify_share(&members[1], Prepare, &statement, true, &sig));
         let bytes = bincode::serialize(&sig).unwrap();
+        assert_eq!((bytes[0], bytes.len()), (5, 193));
+        assert!(bincode::deserialize::<Signature>(&bytes[..97]).is_err());
+        assert!(bincode::deserialize::<CertificateWire>(&bytes).is_err());
+        let single = Signature {
+            threshold: Some(sign(Confirm, &statement, false)),
+            ..Default::default()
+        };
+        let wire = bincode::serialize(&single).unwrap();
+        assert_eq!((wire[0], wire.len()), (4, 97));
+        assert!(verify_share(
+            &author,
+            Confirm,
+            &statement,
+            false,
+            &bincode::deserialize(&wire).unwrap()
+        ));
+        // A share is a valid curve point, but it is not a combined proof.
+        let forged = bincode::deserialize::<CertificateWire>(&wire).unwrap();
+        assert!(!verify_certificate(Confirm, &statement, &forged.0));
         let decoded: Signature = bincode::deserialize(&bytes).unwrap();
         assert!(matches!(decoded.threshold.as_ref().unwrap().0.as_ref(),
             Payload::Share { verified, .. } if verified.get().is_none()));
         assert!(verify_share(&author, Prepare, &statement, true, &decoded));
-        assert!(decoded.verify(&statement, &author).is_ok());
+        assert!(decoded.verify(&statement, &author).is_err());
         let mut votes = vec![(author, decoded)];
         for &id in &members[1..] {
             let mut vote = Signature::default();
             vote.threshold = Some(primary(&public, &members, id).sign(Prepare, &statement, true));
             votes.push((id, vote));
         }
+        let mut slow = votes[..3].to_vec();
+        combine(Prepare, &statement, &mut slow).unwrap();
+        assert_eq!(certificate_count(&slow), 3);
+        let mut quorum = bincode::serialize(&CertificateWire(slow)).unwrap();
+        assert_eq!((quorum[0], quorum.len()), (2, 97));
+        // Prepare and Confirm use one public key but independent transcripts.
+        quorum[0] = 4;
+        let forged = bincode::deserialize::<CertificateWire>(&quorum).unwrap();
+        assert!(!verify_certificate(Confirm, &statement, &forged.0));
         combine(Fast, &statement, &mut votes).unwrap();
-        let encoded = bincode::serialize(&votes).unwrap();
-        let certificate: Vec<(PublicKey, Signature)> = bincode::deserialize(&encoded).unwrap();
+        let mut encoded = bincode::serialize(&CertificateWire(votes)).unwrap();
+        assert_eq!((encoded[0], encoded.len()), (3, 97));
+        let CertificateWire(certificate) = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(certificate_phase(&certificate), Some(Fast));
+        assert_eq!(certificate_count(&certificate), 4);
         assert!(verify_certificate(Fast, &statement, &certificate));
-        assert!(certificate[0].1.verify(&statement, &author).is_ok());
+        assert!(bincode::serialize(&certificate[0].1).is_err());
+        encoded[0] = 4;
+        let forged = bincode::deserialize::<CertificateWire>(&encoded).unwrap();
+        assert!(!verify_certificate(Confirm, &statement, &forged.0));
+        encoded[0] = 255;
+        assert!(bincode::deserialize::<CertificateWire>(&encoded).is_err());
+        assert!(bincode::deserialize::<Signature>(&encoded).is_err());
         let metrics = directory.path().join("snapshot.json");
         write_metrics(&metrics).unwrap();
         let snapshot: serde_json::Value =

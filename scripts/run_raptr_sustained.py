@@ -253,7 +253,12 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
             'comparison_eligible':False}
 
 
-def execute(binary, receipt, output, *, source_root=native.ROOT, **settings):
+def execute(binary, receipt, output, *, source_root=native.ROOT, uniform_delay_ms=None,
+            uniform_egress_mbps=None, **settings):
+    replay = None
+    if uniform_delay_ms is not None or uniform_egress_mbps is not None:
+        import uniform_signed_routes
+        replay = uniform_signed_routes.network(settings.get('nodes', 4), uniform_delay_ms, uniform_egress_mbps)
     output = Path(output).resolve()
     config = make_config(output,**settings)
     nodes = len(config['addresses']); case = settings.get('case','healthy')
@@ -262,7 +267,7 @@ def execute(binary, receipt, output, *, source_root=native.ROOT, **settings):
     started = time.monotonic(); deadline = started+600
     record = {'schema':1,'kind':FORMAT,'status':'running','comparison_eligible':False,
               'case':case,'correct_replicas':correct,'cleanup':[]}
-    children=[]; pause=None
+    children=[]; pause=None; routes=None
     try:
         stamp, record['artifact'] = native.archive_build(binary,receipt,output/'artifact',source_root)
         executable = Path(record['artifact']['executable'])
@@ -272,7 +277,14 @@ def execute(binary, receipt, output, *, source_root=native.ROOT, **settings):
         native.run_command(executable,['--protocol','raptr','--keygen',config['key_directory'],
                                        '--nodes',str(nodes)],output,'keygen',deadline)
         Path(config['output_directory']).mkdir()
-        for i in range(nodes): children.append(native.Child(executable,path,i,output))
+        if replay is not None:
+            record['network'] = replay
+            routes = uniform_signed_routes.SignedRoutes(config['addresses'], replay, output,
+                                                       correct, path, config_hash)
+            record['routes_sha256'] = routes.routes_sha256
+        for i in range(nodes):
+            options = {'popen': routes.popen(i)} if routes is not None else {}
+            children.append(native.Child(executable, path, i, output, **options))
         ready=native.wait_ready(children,config,config_hash,min(deadline,time.monotonic()+240),output)
         if case=='silent-first-leader':
             pause=children[1].pause();record['pause']=pause
@@ -312,13 +324,21 @@ def execute(binary, receipt, output, *, source_root=native.ROOT, **settings):
             record['cleanup'].append(clean)
             if clean.get('cleanup',{}).get('status')!='completed' or clean['cleanup'].get('remaining')!=[]:
                 record.update(status='failed',cleanup_error='owned process cleanup unconfirmed')
+        if routes is not None:
+            try:
+                record['proxy'] = routes.finish()
+            except BaseException as error:
+                record.update(status='failed', proxy_error=f'{type(error).__name__}: {error}')
+                record.setdefault('error', record['proxy_error'])
         record['elapsed_seconds']=time.monotonic()-started
         native.atomic_json(output/'manifest.json',record)
     return record
 
 
 def main():
+    import uniform_replay
     p=argparse.ArgumentParser(description=__doc__)
+    uniform_replay.add_arguments(p)
     tg=p.add_mutually_exclusive_group();tg.add_argument('--transport-config',type=Path);tg.add_argument('--transport-json',type=json.loads)
     ng=p.add_mutually_exclusive_group();ng.add_argument('--node-options',type=Path);ng.add_argument('--node-options-json',type=json.loads)
     p.add_argument('--binary',type=Path,required=True);p.add_argument('--build-receipt',type=Path,required=True)

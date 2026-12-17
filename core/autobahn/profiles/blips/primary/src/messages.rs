@@ -138,14 +138,14 @@ pub fn verify_commit(consensus_message: &ConsensusMessage, committee: &Committee
 
             debug!("PrepareIDCheck has slot: {}, view: {}, digest: {}", slot, view, prepare_id);
 
-            if qc.votes.len() == committee.size() { //verify fast QC (3f+1 Prepare Votes)
+            if qc.is_fast_commit(committee) { //verify fast QC (3f+1 Prepare Votes)
                 //Alternatively could check stake if stake is full
                 //Check ID
                 if prepare_id != qc.id {
                     return false;
                 }
                  //Check Sigs.  
-                qc.verify(committee).is_ok()
+                qc.check_native_votes(committee)
 
             }
             else{ //SlowQC only has 2f+1 Confirm Votes
@@ -166,7 +166,7 @@ pub fn verify_commit(consensus_message: &ConsensusMessage, committee: &Committee
                     return false;
                 }
                  //Check Sigs. 
-                qc.verify(committee).is_ok()
+                qc.check_native_votes(committee)
             }
         },
         _ => false
@@ -210,7 +210,7 @@ pub fn verify_confirm(consensus_message: &ConsensusMessage, committee: &Committe
             }
     
             //Check Sigs.
-            qc.verify(committee).is_ok()
+            qc.check_native_votes(committee)
         },
         _ => false,
     }
@@ -762,7 +762,11 @@ impl Vote {
             consensus_votes,
             //consensus_instance: None,
         };
-        let mut signature = signature_service.request_signature(vote.digest()).await;
+        let mut signature = if crypto::threshold::compact() {
+            Signature::default()
+        } else {
+            signature_service.request_signature(vote.digest()).await
+        };
         vote.sign_availability(&mut signature);
         Self { signature, ..vote }
     }
@@ -774,7 +778,9 @@ impl Vote {
             DagError::UnknownAuthority(self.author)
         );
 
-        // Check the signature.
+        if crypto::threshold::compact() {
+            return self.check_availability_share();
+        }
         self.signature
             .verify(&self.digest(), &self.author)
             .map_err(DagError::from)
@@ -839,6 +845,7 @@ pub struct Certificate {
     pub author: PublicKey,
     pub header_digest: Digest,
     pub height: Height,
+    #[serde(with = "crypto::threshold::votes")]
     pub votes: Vec<(PublicKey, Signature)>,
 }
 
@@ -1247,6 +1254,7 @@ impl fmt::Debug for AcceptVote {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct QC {
     pub id: Digest,
+    #[serde(with = "crypto::threshold::votes")]
     pub votes: Vec<(PublicKey, Signature)>,
 }
 

@@ -1,4 +1,4 @@
-"""Autobahn's optional additional threshold signatures, setup and evidence."""
+"""Autobahn's compact threshold signatures, setup and evidence."""
 import base64
 import hashlib
 import json
@@ -10,6 +10,8 @@ import sys
 PREFIX = "DELUGI_AUTOBAHN_THRESHOLD_"
 PUBLIC = "threshold-public.json"
 METRICS = "threshold-metrics.json"
+COMPACT_MODE = "threshold-bls-v2"
+LEGACY_DUAL_MODE = "ed25519+threshold-bls-v1"
 PHASES = ("availability", "prepare", "fast", "confirm")
 OPS = ("sign", "verify_share", "combine", "verify_certificate")
 
@@ -25,7 +27,7 @@ def check_validator_logs(paths):
 def mode(enabled):
     if type(enabled) is not bool:
         raise ValueError("Autobahn threshold_signatures must be a boolean")
-    return "ed25519+threshold-bls-v1" if enabled else "ed25519"
+    return COMPACT_MODE if enabled else "ed25519"
 
 
 def clean_environment(env=None):
@@ -66,7 +68,7 @@ def generate(binary, committee, private, run=None):
     data = _read(public)
     keys = json.loads(data)
     if (set(keys) != {"schema", "members", "availability", "quorum", "fast"}
-            or keys.get("schema") != "autobahn-threshold-keys-v1"
+            or keys.get("schema") != "autobahn-threshold-keys-v2"
             or keys.get("members") != sorted(authority(name) for name in members)):
         raise ValueError("native Autobahn threshold committee differs")
     for path in shares:
@@ -101,6 +103,7 @@ def check_proof(proof, key_hash):
     # Old Ed25519-only archives predate these two metadata fields.
     if (proof.get("signature_mode", "ed25519") != mode(enabled)
             or proof.get("native_qc_binds_lane_tip_map", False) is not enabled
+            or (enabled and proof.get("qc_signer_identities_available") is not False)
             or proof.get("threshold_public_sha256") != key_hash):
         raise ValueError("Autobahn typed proof signature mode or public keys differ")
 

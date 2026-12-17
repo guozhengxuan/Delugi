@@ -80,17 +80,40 @@ class LogParser:
                 if sweep and 'local_manifest_sha256' in result and result['protocol'] != row['protocol']:
                     raise ParseError('trial protocol differs from retained result')
                 network = result.get('network') or result.get('network_shaping') or {}
-                local = 'local_manifest_sha256' in result or self.state.get('source') == 'unshaped-loopback-v1'
+                uniform = self.state.get('source') == 'uniform-loopback-v1'
+                local = uniform or 'local_manifest_sha256' in result or self.state.get('source') == 'unshaped-loopback-v1'
                 mode = 'loopback' if local else network.get('settings', {}).get('mode', 'controlled')
+                if uniform:
+                    mode = 'uniform-loopback'
+                    controls = self.plan['config']['network']
+                    if (any(effective.get('network', {}).get(k) != v for k, v in controls.items())
+                            or effective.get('timing', {}).get('Delta_ms') != self.plan['config']['timing']['Delta_ms']):
+                        raise ParseError('uniform network controls or delay bound differ from plan')
+                    proxy = result.get('uniform_proxy', {})
+                    report = path.parent/'trial/proxy.json'
+                    if (report.is_symlink() or not report.is_file()
+                            or hashlib.sha256(report.read_bytes()).hexdigest() != proxy.get('report_sha256')):
+                        raise ParseError('uniform proxy evidence absent or changed')
+                    from uniform_replay import matrix, validate
+                    active = sorted(set(range(row['nodes'])) - set(effective['faulty_identities']))
+                    try:
+                        measured = validate(read(report), active)
+                        if (measured['delay_matrix_ms'] != matrix(row['nodes'], controls['added_one_way_delay_ms'])
+                                or measured['source_egress_mbps'] != controls['validator_egress_mbps']
+                                or any(proxy.get(k) != v for k, v in measured.items())):
+                            raise ValueError('inconsistent link measurements')
+                    except (KeyError, TypeError, ValueError) as error:
+                        raise ParseError(f'invalid uniform proxy evidence: {error}') from error
                 topology = effective.get('network', {}).get('topology', mode)
-                if local and topology != 'loopback':
+                if local and topology != mode:
                     raise ParseError('local run has inconsistent network topology')
                 self.network_modes.add(topology)
                 # Reproduce the historical cache schema before adding new columns.
                 try:
                     if sweep and result.get('status') in sweep_results.SUCCESS and row['protocol'] in ('autobahn','autobahn-blips'):
                         options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
-                        sweep_results.check_authentication(result, options.get('threshold_signatures', False))
+                        sweep_results.check_authentication(result, options.get('threshold_signatures', False),
+                                                           recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)
                     cached = enriched if sweep else campaign_execute.metrics(result, row['protocol'])
                 except (KeyError, TypeError, ValueError) as error:
@@ -124,7 +147,10 @@ class LogParser:
             return number(row.get(key + '_ms'))
 
         for r in self.rows:
-            lines.append(f"{r['protocol']}  {r['nodes']}  {r['case']}  {r.get('repeat')}  {r['status']}  "
+            label = r['protocol']
+            if r.get('signature_mode'):
+                label += f" ({r['signature_mode']})"
+            lines.append(f"{label}  {r['nodes']}  {r['case']}  {r.get('repeat')}  {r['status']}  "
                          f"{r['rate']} / {number(r.get('admission_tps'))} / {number(r.get('goodput_tps'))}  "
                          f"{latency(r, 'admission')} / {latency(r, 'end_to_end')}  "
                          f"{r.get('completed', '?')} / {r.get('scheduled', '?')}")

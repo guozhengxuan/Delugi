@@ -177,7 +177,8 @@ where
 #[path = "../../../../threshold.rs"]
 pub mod threshold;
 
-/// The original Ed25519 signature plus an opt-in threshold vote or certificate.
+/// In compact mode a signature is either Ed25519 or BLS. Older dual-signature
+/// archives carry both, and unmodified native runs carry only Ed25519.
 #[derive(Clone, Default, Debug)]
 pub struct Signature {
     part1: [u8; 32],
@@ -190,6 +191,9 @@ pub struct Signature {
 impl Serialize for Signature {
     fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        if threshold::compact() {
+            return threshold::serialize_signature(self, serializer);
+        }
         let enabled = threshold::enabled();
         let mut wire = serializer.serialize_struct("Signature", if enabled { 3 } else { 2 })?;
         wire.serialize_field("part1", &self.part1)?;
@@ -218,7 +222,9 @@ impl<'de> Deserialize<'de> for Signature {
             part2: [u8; 32],
             threshold: Option<threshold::Proof>,
         }
-        if threshold::enabled() {
+        if threshold::compact() {
+            threshold::deserialize_signature(decoder)
+        } else if threshold::enabled() {
             let Extended { part1, part2, threshold } = Extended::deserialize(decoder)?;
             Ok(Self { part1, part2, threshold })
         } else {
@@ -245,9 +251,16 @@ impl Signature {
             .expect("Unexpected signature length")
     }
 
+    fn ed25519(&self) -> Result<dalek::Signature, CryptoError> {
+        if self.threshold.is_some() && threshold::compact() {
+            return Err(CryptoError::new());
+        }
+        ed25519::signature::Signature::from_bytes(&self.flatten())
+    }
+
     pub fn verify(&self, digest: &Digest, public_key: &PublicKey) -> Result<(), CryptoError> {
         let _cpu = benchmark_cpu::begin(1);
-        let signature = ed25519::signature::Signature::from_bytes(&self.flatten())?;
+        let signature = self.ed25519()?;
         let key = dalek::PublicKey::from_bytes(&public_key.0)?;
         key.verify_strict(&digest.0, &signature)
     }
@@ -262,7 +275,7 @@ impl Signature {
         let mut keys: Vec<dalek::PublicKey> = Vec::new();
         for (key, sig) in votes.into_iter() {
             messages.push(&digest.0[..]);
-            signatures.push(ed25519::signature::Signature::from_bytes(&sig.flatten())?);
+            signatures.push(sig.ed25519()?);
             keys.push(dalek::PublicKey::from_bytes(&key.0)?);
         }
         dalek::verify_batch(&messages[..], &signatures[..], &keys[..])
@@ -278,7 +291,7 @@ impl Signature {
         let mut keys: Vec<dalek::PublicKey> = Vec::new();
         for (i, (key, sig)) in votes.into_iter().enumerate() {
             messages.push(&digests[i].0[..]);
-            signatures.push(ed25519::signature::Signature::from_bytes(&sig.flatten())?);
+            signatures.push(sig.ed25519()?);
             keys.push(dalek::PublicKey::from_bytes(&key.0)?);
         }
         dalek::verify_batch(&messages[..], &signatures[..], &keys[..])

@@ -12,9 +12,11 @@ REGIONAL_TRACE = Path(__file__).resolve().parents[2]/'benchmark/fixtures/regiona
 PLACEMENT = (1, 0, 2, 3)
 
 
-def link_profile(name):
+def link_profile(name, uniform_ms=10):
     if name == 'uniform':
-        return {'name': name, 'matrix_ms': [[0 if i == j else 10 for j in range(4)] for i in range(4)]}
+        if type(uniform_ms) is not int or not 0 <= uniform_ms <= 1000:
+            raise ValueError('invalid uniform link delay')
+        return {'name': name, 'matrix_ms': [[0 if i == j else uniform_ms for j in range(4)] for i in range(4)]}
     if name != 'regional':
         raise ValueError('unexpected Autobahn link profile')
     data = REGIONAL_TRACE.read_bytes()
@@ -32,7 +34,7 @@ def endpoints(authority):
 
 
 class Replay(DelayProxy):
-    def __init__(self, root, names, links, inactive, stress_proxy, egress_mbps):
+    def __init__(self, root, names, links, inactive, stress_proxy, egress_mbps, uniform_ms=10):
         self.root = root
         self.names = names
         self.committee = json.loads((root/'committee.json').read_text())
@@ -41,7 +43,7 @@ class Replay(DelayProxy):
         self.routes = []
         self.accepted_transports = set()
         self.stopping = False
-        self.profile = link_profile(links)
+        self.profile = link_profile(links, uniform_ms)
         authorities = self.committee['authorities']
         targets = [authorities[name]['primary']['primary_to_primary'] for name in names]
         super().__init__(targets, 0, self.profile['matrix_ms'], egress_mbps)

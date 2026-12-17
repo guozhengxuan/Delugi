@@ -308,6 +308,24 @@ impl Prepared {
 fn clock() -> u64 {
     shared_runtime::monotonic_us().expect("host monotonic clock")
 }
+
+// The ingress worker sleeps against Instant. Its elapsed time can drift from
+// CLOCK_MONOTONIC, which defines both the signed schedule and the journal.
+// Wait before preparing the transaction and record the real observation.
+fn wait_for_offer(
+    planned_us: u64,
+    mut now: impl FnMut() -> u64,
+    mut sleep: impl FnMut(Duration),
+) -> u64 {
+    loop {
+        let observed = now();
+        if observed >= planned_us {
+            return observed;
+        }
+        sleep(Duration::from_micros(planned_us - observed));
+    }
+}
+
 fn summary(tx: &SignedTransaction) -> TransactionSummary {
     TransactionSummary::new(
         tx.sender(),
@@ -603,6 +621,7 @@ impl Workload {
         let count = self.transactions.len() as u64;
         let schedule_config = self.config.clone();
         let origin = self.id;
+        let offer_plan = self.config.rate_plan(origin)?;
         {
             let mut state = self.state.lock().unwrap();
             state.deadline_us =
@@ -633,7 +652,13 @@ impl Workload {
                 // Preparing the independent arrival is outside the admission
                 // endpoint. The pool cannot inspect a tentative enqueue until
                 // this same lock publishes its successful admission.
-                let offered = clock();
+                let offered = match &offer_plan {
+                    Some(plan) => {
+                        let offset = plan.planned_us(seq).expect("validated arrival plan");
+                        wait_for_offer(epoch_us + offset, clock, std::thread::sleep)
+                    }
+                    None => clock(),
+                };
                 let prepared = owner.transactions.get(seq as usize);
                 let (mut state, _held) = profile::lock(&owner.state, "admission");
                 let outcome = (|| -> Result<()> {
@@ -934,6 +959,25 @@ impl NativeCommitSink for Workload {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    #[test]
+    fn sustained_offers_wait_on_journal_clock_and_retain_lateness() {
+        let mut times = [523, 992, 1_011].into_iter();
+        let mut waits = Vec::new();
+        let observed = wait_for_offer(
+            1_000,
+            || times.next().unwrap(),
+            |duration| waits.push(duration.as_micros()),
+        );
+        assert_eq!(waits, [477, 8]);
+        assert_eq!(observed, 1_011);
+        for ready in [1_000, 1_132] {
+            assert_eq!(
+                wait_for_offer(1_000, || ready, |_| panic!("already due")),
+                ready
+            );
+        }
+    }
 
     struct PublicationFixture {
         root: std::path::PathBuf,

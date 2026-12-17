@@ -23,9 +23,11 @@ import counterpart_artifacts as artifacts
 import build_autobahn_counterpart
 import autobahn_threshold as th
 import autobahn as local
+import autobahn_fault_evidence as fault
 import sweep_results
 import campaign_execute
 import campaign_adapters
+import campaign_plot
 
 spec = importlib.util.spec_from_file_location("autobahn_output", ROOT/"core/autobahn/src/verify_output.py")
 checker = importlib.util.module_from_spec(spec)
@@ -66,7 +68,7 @@ class ThresholdPlacement(unittest.TestCase):
         self.assertEqual(list(directory.iterdir()), [])
         self.assertFalse(directory.stat().st_mode & 0o077)
         names = json.loads(Path(argv[2]).read_bytes())["authorities"]
-        public = {"schema": "autobahn-threshold-keys-v1", "members": sorted(th.authority(n) for n in names),
+        public = {"schema": "autobahn-threshold-keys-v2", "members": sorted(th.authority(n) for n in names),
                   "availability": "aa", "quorum": "bb", "fast": "cc"}
         (directory / th.PUBLIC).write_text(json.dumps(public, indent=2)+"\n")
         for name in names:
@@ -98,7 +100,7 @@ class ThresholdPlacement(unittest.TestCase):
         ids = config["correct"] if "--verify-workload-archive" in argv else [int(Path(argv[-1]).stem.split("-")[1])]
         proof = {"schema": "autobahn-verified-output-v1", "profile": config["profile"],
                  "native_qc_binds_lane_tip_map": True, "threshold_public_sha256": th.public_hash(directory),
-                 "signature_mode": th.mode(True),
+                 "signature_mode": th.mode(True), "qc_signer_identities_available": False,
                  "replicas": [{"id": i, "transactions": 0, "output_sha256": "0"*64, "complete_slots": 1} for i in ids]}
         return SimpleNamespace(stdout=json.dumps(proof))
 
@@ -163,7 +165,8 @@ class ThresholdPlacement(unittest.TestCase):
         self.assertFalse((out/"keys").exists())
         self.assertEqual({p.name for p in out.rglob("threshold-*.json")}, {th.PUBLIC, th.METRICS})
         self.assertTrue(manifest["native_qc_binds_lane_tip_map"])
-        self.assertEqual(manifest["signature_mode"], "ed25519+threshold-bls-v1")
+        self.assertEqual(manifest["signature_mode"], "threshold-bls-v2")
+        self.assertIs(manifest["qc_signer_identities_available"], False)
         self.assertEqual(manifest["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
         self.assertFalse(manifest["finite_delivery_observation"]["all_correct_delivered_transactions"])
 
@@ -217,6 +220,8 @@ class ThresholdPlacement(unittest.TestCase):
                 self.assertFalse(any("private" in path or "key-" in path for path in evidence))
             remote.proofs.reconcile(out, profile, cfg, archives, result)
             self.assertEqual(result["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
+            self.assertEqual(result["signature_mode"], "threshold-bls-v2")
+            self.assertIs(result["qc_signer_identities_available"], False)
             changed = deepcopy(result)
             changed["hosts"][0]["result"]["native_output"]["proof"]["signature_mode"] = "ed25519"
             with self.assertRaisesRegex(ValueError, "signature mode"):
@@ -285,9 +290,25 @@ class ThresholdPlacement(unittest.TestCase):
         counter = {"signer": th.authority(member(0)), "public_sha256": "c"*64,
                    "phases": {p: dict.fromkeys(th.OPS, 1) for p in th.PHASES}}
         result = {"signature_mode": th.mode(True), "native_qc_binds_lane_tip_map": True,
+                  "qc_signer_identities_available": False,
                   "threshold_public_sha256": "c"*64, "threshold_metrics": th.summarize(
                       {"0": counter}, [{"id": "0", "complete_slots": 1}], "c"*64)}
         sweep_results.check_authentication(result, True)
+        dual = dict(result, signature_mode="ed25519+threshold-bls-v1")
+        del dual["qc_signer_identities_available"]
+        with self.assertRaisesRegex(ValueError, "signature mode"):
+            sweep_results.check_authentication(dual, True)
+        sweep_results.check_authentication(dual, True, recorded_mode=dual["signature_mode"])
+        with self.assertRaisesRegex(ValueError, "signature mode"):
+            sweep_results.check_authentication(dual, False, recorded_mode=dual["signature_mode"])
+        with self.assertRaisesRegex(ValueError, "cannot identify"):
+            sweep_results.check_authentication(dict(result, qc_signer_identities_available=True), True)
+        for profile in ("autobahn", "autobahn-blips"):
+            rows = [dict(r, protocol=profile, status="completed") for r in (result, dual)]
+            self.assertIn("compact BLS", campaign_plot._signature_label(profile, rows[:1]))
+            self.assertIn("+ threshold BLS", campaign_plot._signature_label(profile, rows[1:]))
+            with self.assertRaisesRegex(ValueError, "different signature modes"):
+                campaign_plot._signature_label(profile, rows)
         result["threshold_metrics"]["totals"]["sign"] += 1
         with self.assertRaisesRegex(ValueError, "summary changed"):
             sweep_results.check_authentication(result, True)
@@ -298,7 +319,7 @@ class ThresholdPlacement(unittest.TestCase):
         ledger.write_text("{}")
         args = ("ledger", "native", ledger, json.dumps(
             {"directory": str(directory), "correct": [0], "profile": "autobahn"}))
-        (directory/th.PUBLIC).write_text("{}")
+        (directory/th.PUBLIC).write_text('{"schema":"autobahn-threshold-keys-v2"}')
         with self.assertRaisesRegex(ValueError, "only public"):
             checker.main(*args)
         with patch.dict(os.environ, th.verifier_environment(directory, False), clear=True), \
@@ -308,6 +329,64 @@ class ThresholdPlacement(unittest.TestCase):
                 patch.object(checker, "replay", return_value=({"id": 0}, [])), redirect_stdout(io.StringIO()) as output:
             checker.main(*args)
             th.check_proof(json.loads(output.getvalue()), th.public_hash(directory))
+
+    def test_embedded_projection_distinguishes_signer_lists_and_compact_qcs(self):
+        ledger = self.root / "ledger-0.json"
+        ledger.write_text(json.dumps({"native_ordered_headers": [], "requests": [], "cohort_observer": "compact",
+            "contiguous_headers_materialized": 0, "payload_blocked_headers": 0,
+            "compact_receipt": {"output_sha256": hashlib.sha256(b"").hexdigest(), "output_count": 0,
+                                "useful_bytes": 1, "batch_checkpoints": []}}))
+        config = json.dumps({"directory": str(self.root), "correct": [0], "profile": "autobahn"})
+        for version, mode in ((1, "ed25519+threshold-bls-v1"), (2, "threshold-bls-v2")):
+            (self.root/th.PUBLIC).write_text(json.dumps({"schema": f"autobahn-threshold-keys-v{version}"}))
+            with patch.dict(os.environ, th.verifier_environment(self.root, True), clear=True), \
+                    patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()) as output:
+                signers = "threshold" if version == 2 else "alice,bob,carol"
+                run.return_value.stdout = f"S 1 2 slow {signers}\n"
+                checker.main("ledger", "verifier", ledger, config)
+                proof = json.loads(output.getvalue())
+                self.assertEqual(proof["signature_mode"], mode)
+                self.assertEqual(proof["qc_signer_identities_available"], version == 1)
+                self.assertEqual(proof["replicas"][0]["first_slot"]["signers"],
+                                 None if version == 2 else signers.split(","))
+                run.return_value.stdout = "S 1 2 slow " + ("alice,bob,carol" if version == 2 else "threshold")
+                with self.assertRaisesRegex(ValueError, "signer projection"):
+                    checker.main("ledger", "verifier", ledger, config)
+                run.return_value.stdout = ""
+                with self.assertRaisesRegex(ValueError, "missing typed slot"):
+                    checker.main("ledger", "verifier", ledger, config)
+
+    def test_pause_report_does_not_attribute_compact_qcs_to_specific_signers(self):
+        (self.root/"committee.json").write_text(json.dumps({"authorities": {member(i): {} for i in range(4)}}))
+        (self.root/"keys").mkdir()
+        (self.root/"keys/key-1.json").write_text(json.dumps({"name": member(2)}))
+        (self.root/"ledger-0.json").write_text('{"requests":[]}')
+        (self.root/"primary-0.log").write_text("Timeout reached for slot 5, view 1\n")
+        primary = self.root/"observer-0/primary"
+        primary.mkdir(parents=True)
+        (primary/"slots.jsonl").write_text("".join(json.dumps({"event":"complete", "slot": s, "ordered_us": t})+"\n"
+                                                 for s,t in [(1,11), (5,24)]))
+        marks = {"paused_us": 10, "resumed_us": 20}
+        for compact in (False, True):
+            during = "threshold" if compact else th.authority(member(0))
+            after = "threshold" if compact else th.authority(member(2))
+            with patch.object(subprocess, "run") as run:
+                run.return_value.stdout = f"S 1 2 slow {during}\nS 5 2 slow {after}\n"
+                data = fault.summarize(self.root, "verifier", "autobahn", [0], 1, marks, compact_qc=compact)
+            row = data["replicas"][0]
+            self.assertEqual(row["first_postresume_qc"][0]["slot"], 5)
+            self.assertEqual(row["first_verified_slow_qc_during_pause"][0]["slot"], 1)
+            timed_out = row["first_postresume_qc_for_timed_out_paused_leader_slot"][0]
+            self.assertIs(timed_out["signed_by_resumed_node"], None if compact else True)
+            for name in ("first_view_change_without_paused_initial_leader",
+                         "first_verified_slow_qc_during_pause_without_paused_signer",
+                         "first_postresume_qc_with_paused_signer"):
+                if compact:
+                    self.assertIsNone(row[name])
+                else:
+                    self.assertTrue(row[name])
+            gaps = sweep_results._gaps({"fault_recovery_evidence": data}, {})
+            self.assertEqual(gaps["max_first_postresume_qc_ms"], None if compact else .004)
 
 
 @unittest.skipUnless(os.environ.get("AUTOBAHN_THRESHOLD_RUN") and os.environ.get("AUTOBAHN_BUILD_RECEIPT"),
@@ -338,23 +417,16 @@ class NativeProofReplay(unittest.TestCase):
             binary = artifacts.verify_receipt(receipt, profile)[0]["verifier"]
             env = th.verifier_environment(directory, True)
             proof = next(directory.glob("observer-*/proofs/slot-1.bin")).read_bytes()
-            # Fixed-width bincode commit, native Ed25519 id, and vote vector.
-            tag, slot, _, count = struct.unpack_from("<IQQ32xQ", proof)
+            # Fixed-width bincode commit, slot/view, QC digest, and one tagged
+            # 96-byte combined BLS signature. The lane map follows immediately.
+            tag, slot, view, phase = struct.unpack_from("<IQQ32xB", proof)
             self.assertEqual((tag, slot), (2, 1))
-            pos = struct.calcsize("<IQQ32xQ")
-            for index in range(count):
-                name_len, = struct.unpack_from("<Q", proof, pos)
-                pos += 8 + name_len + 64
-                self.assertEqual(proof[pos], int(index == 0))
-                pos += 1
-                if index == 0:
-                    kind, phase = struct.unpack_from("<II", proof, pos)
-                    self.assertEqual(kind, 1)
-                    self.assertIn(phase, (2, 3))
-                    proof_start = pos
-                    pos += 8 + 96
+            self.assertIn(phase, (3, 4))
+            proof_start = struct.calcsize("<IQQ32x")
+            pos = proof_start + 97
             lanes, name_len = struct.unpack_from("<QQ", proof, pos)
             self.assertGreater(lanes, 0)
+            self.assertLessEqual(lanes, row["nodes"])
             tip_position = pos + 16 + name_len
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "slot-1.bin"
@@ -364,13 +436,17 @@ class NativeProofReplay(unittest.TestCase):
                                           capture_output=True, timeout=30)
                 good = replay(proof)
                 self.assertEqual(good.returncode, 0, good.stderr)
+                label = "fast" if phase == 3 else "slow"
+                self.assertIn(f"S 1 {view} {label} threshold".encode(), good.stdout.splitlines())
                 changed_phase = bytearray(proof)
-                changed_phase[proof_start + 4] ^= 1
+                changed_phase[proof_start] = 4 if phase == 3 else 3
                 changed_tip = bytearray(proof)
                 changed_tip[tip_position] ^= 1
-                # Keep every native Ed25519 vote intact and remove only the BLS proof.
-                stripped = proof[:proof_start - 1] + b"\x00" + proof[proof_start + 104:]
-                for data in (changed_phase, changed_tip, stripped):
+                changed_signature = bytearray(proof)
+                # Flip the compressed point sign while retaining a decodable G2 point.
+                changed_signature[proof_start + 1] ^= 0x20
+                stripped = proof[:proof_start] + b"\x00" + proof[pos:]
+                for data in (changed_phase, changed_tip, changed_signature, stripped):
                     run = replay(data)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn(b"invalid native threshold commit", run.stderr)

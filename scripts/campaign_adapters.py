@@ -141,10 +141,9 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if protocol=='simpleit-mempool':effective['timing'].update(fast_path_ms=max(1,delta//2),car_ms=2*delta)
     elif protocol in ('autobahn','autobahn-blips'):
         effective['storage']='native primary and worker RocksDB; fresh databases'
-        if type(options.get('threshold_signatures', False)) is not bool:
-            raise ValueError('Autobahn threshold_signatures must be a boolean')
+        from baselines import autobahn_threshold
         effective['threshold_signatures']=options.get('threshold_signatures', False)
-        effective['signature_mode']='ed25519+threshold-bls-v1' if effective['threshold_signatures'] else 'ed25519'
+        effective['signature_mode']=autobahn_threshold.mode(effective['threshold_signatures'])
         # Native worker counts serialized transaction bytes, including ID metadata.
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else None)
         if count==0:raise ValueError('batch target cannot hold a useful transaction')
@@ -191,7 +190,7 @@ def resolve_plan(plan):
     return result
 
 
-def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rate=None):
+def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rate=None,uniform=False):
     """Fixed real runner commands. Overrides are diagnostic and recorded by caller."""
     import sys,json
     p=resolved['protocol'];e=resolved['effective'];n=nodes or resolved['nodes']
@@ -200,6 +199,20 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
     if n not in (4,10,50):raise ValueError('unsupported diagnostic committee')
     out=str(Path(output).resolve());base=[sys.executable,str(ROOT/capabilities(p)['local_runner'])]
     case=resolved['case']
+    if uniform:
+        if n != 4 or case not in ('healthy', 'silent-first-leader'):
+            raise ValueError('uniform replay requires four validators and a supported fault')
+        network=e['network']
+        delay=network['added_one_way_delay_ms']
+        cap=network['validator_egress_mbps']
+        if p=='delugi':
+            base[1]=str(ROOT/'scripts/run_uniform_delugi.py')
+        if p in ('autobahn','autobahn-blips'):
+            base+=['--local-replay','uniform','--replay-uniform-delay-ms',str(delay),'--replay-egress-mbps',str(cap)]
+            if case=='silent-first-leader':
+                base+=['--replay-stress-silent-proxy']
+        else:
+            base+=['--uniform-delay-ms',str(delay),'--uniform-egress-mbps',str(cap)]
     if p in ('delugi','raptr'):
         base+=['--transport-json',json.dumps(e.get('transport',{}),sort_keys=True)]
         if set(artifacts)!= {'binary','build_receipt'}:raise ValueError('common binary and exact build receipt required')
@@ -268,7 +281,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         pause=e['leader_pause']
         args+=['--pause-replica',str(pause['id']),'--pause-after',str(pause['after_ms']/1000),
                '--pause-seconds',str(pause['duration_ms']/1000)]
-    elif case=='silent-first-leader' and integrated and p in ('autobahn','autobahn-blips'):
+    elif case=='silent-first-leader' and integrated and (p in ('autobahn','autobahn-blips') or (uniform and p=='mysticeti-c')):
         args+=['--silent-first-leader']
     elif case=='silent-first-leader':
         raise ValueError(p+' currently exposes a timed process pause, not an authenticated first-leader startup gate')
