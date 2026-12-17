@@ -60,6 +60,37 @@ class UniformSweep(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'four validators'):
                         campaign_adapters.local_command(resolved, roles, '/tmp/trial', nodes=10, uniform=True)
 
+    def test_native_timeouts_are_independent_of_common_bound(self):
+        import campaign_execute
+        for p in ('mysticeti-c', 'autobahn', 'autobahn-blips'):
+            with self.subTest(protocol=p):
+                mysticeti = p == 'mysticeti-c'
+                option = 'leader_timeout_ms' if mysticeti else 'view_timeout_ms'
+                timeout = 400 if mysticeti else 1000
+                self.config['protocol_options'][p][option] = timeout
+                resolved = campaign_adapters.resolve(self.config, p, 4, 100, 'silent-first-leader')
+                remote = campaign_execute.native_settings(resolved)
+                self.assertEqual(remote['bound_ms'], 100)
+                self.assertEqual(remote[option], timeout)
+                cmd = campaign_adapters.local_command(resolved, {'source_build_receipt':'receipt'},
+                                                      '/tmp/trial', uniform=True)
+                self.assertEqual(cmd[cmd.index('--bound-ms')+1], '100')
+                self.assertEqual(cmd[cmd.index('--'+option.replace('_', '-'))+1], str(timeout))
+                if not mysticeti:
+                    self.assertEqual(remote['fast_path_timeout_ms'], 25)
+                else:
+                    native = campaign_execute.remote_native.native
+                    self.assertEqual(native.settings({'bound_ms':100}, 4, 'mysticeti')[option], 100)
+                    cfg = native.settings({'bound_ms':100, option:timeout}, 4, 'mysticeti')
+                    self.assertIn('nanos: 400000000', native.mysticeti.node_parameters_text(cfg[option]))
+                    for invalid in (False, 0, 1.5, 60_001):
+                        self.config['protocol_options'][p][option] = invalid
+                        with self.assertRaisesRegex(ValueError, 'leader_timeout_ms'):
+                            campaign_adapters.resolve(self.config, p, 4, 100)
+                        with self.assertRaisesRegex(ValueError, 'leader_timeout_ms'):
+                            native.settings({option:invalid}, 4, 'mysticeti')
+                    self.config['protocol_options'][p][option] = timeout
+
     def test_uniform_requires_actual_matrix_and_sender_cap(self):
         controls = run_counterpart_local.local_network(self.config, True)
         self.assertEqual(controls['topology'], 'uniform-loopback')

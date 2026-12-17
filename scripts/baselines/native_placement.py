@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cohort_metrics
-from evaluation_parameters import autobahn_fast_path_timeout
+from evaluation_parameters import autobahn_fast_path_timeout, mysticeti_leader_timeout
 import mysticeti
 import autobahn_cohort
 import autobahn_threshold
@@ -36,11 +36,15 @@ def settings(value, nodes, protocol="autobahn"):
         result["fast_path_timeout_ms"] = None
         result["view_timeout_ms"] = None
         result["threshold_signatures"] = False
+    if protocol == "mysticeti":
+        result["leader_timeout_ms"] = None
     if protocol.startswith('simpleit'):
         import run_simpleit_local as simpleit
         result['round_timeout_multiplier'] = simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER
     if set(value) - set(result): raise ValueError("unsupported native placement setting")
     result.update(value)
+    if protocol == "mysticeti":
+        result["leader_timeout_ms"] = mysticeti_leader_timeout(result["bound_ms"], result["leader_timeout_ms"])
     compact=result['population_profile']=='compact-n10-n50-v1'
     if result['population_profile'] not in (None,'compact-n10-n50-v1'):raise ValueError('unknown native population profile')
     if compact:
@@ -115,7 +119,7 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
         return result.stdout
     if protocol == "mysticeti":
         in_tree = "replay" in binaries
-        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(cfg["bound_ms"], in_tree=in_tree))
+        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(cfg["leader_timeout_ms"], in_tree=in_tree))
         command([binaries["mysticeti"], "benchmark-genesis", "--ips", *ips, "--working-directory", str(fixture/"genesis"),
                  "--node-parameters-path", str(fixture/"node-parameters.yaml")])
         for i in range(n):

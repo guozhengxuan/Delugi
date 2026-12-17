@@ -36,6 +36,7 @@ import network_delay
 import cohort_metrics
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_faults
+from evaluation_parameters import mysticeti_leader_timeout
 import native_cohort_store
 import mysticeti_receipts
 import mysticeti_wal
@@ -333,7 +334,13 @@ def summarize_instrumentation(before, after, index, transaction_size):
     return result
 
 
+def leader_timeout_description(bound_ms, timeout_ms):
+    return (f"Native leader readiness uses {timeout_ms} ms with a {bound_ms} ms network bound. "
+            "The quorum clock continues to gate block production.")
+
+
 def comparison_summary(metrics, own_origin_metrics, instrumentation, args):
+    timeout = mysticeti_leader_timeout(args.bound_ms, getattr(args, "leader_timeout_ms", None))
     elapsed = statistics.mean(node["measurement_seconds"] for node in instrumentation)
     completed = sum(node["committed_transaction_observations"] for node in own_origin_metrics)
     generated = sum(node["enqueued_transactions"] for node in instrumentation)
@@ -341,8 +348,8 @@ def comparison_summary(metrics, own_origin_metrics, instrumentation, args):
     return {
         "protocol": "mysticeti-c" if getattr(args, "source_build_receipt", None) else "mysticeti",
         "replicas": getattr(args, "nodes", 4), "offered_tx_s": args.rate,
-        "bound_ms": args.bound_ms, "leader_timeout_ms": args.bound_ms,
-        "bound_mapping": "Experiment mapping: native leader-readiness timeout T = 1 * Delta; quorum-clock gating remains unchanged.",
+        "bound_ms": args.bound_ms, "leader_timeout_ms": timeout,
+        "bound_mapping": leader_timeout_description(args.bound_ms, timeout),
         "transaction_bytes": args.transaction_size, "ingress_batch_ms": args.ingress_batch_ms, "warmup_seconds": args.warmup,
         "measurement_seconds": elapsed, "unique_completion_tps": completed / elapsed,
         "mean_latency_ms": sum((node["mean_generation_to_commit_latency_ms"] or 0) * node["committed_transaction_observations"] for node in own_origin_metrics) / completed if completed else None,
@@ -560,7 +567,8 @@ def argument_parser():
     parser.add_argument("--duration", type=float, default=30, help="Measurement seconds (default:30)")
     parser.add_argument("--rate", type=int, default=1000, help="Total configured offered tx/s; must be a positive multiple of40")
     parser.add_argument("--ingress-batch-ms", type=int, default=100, help="Pinned native generator cadence is100ms")
-    parser.add_argument("--bound-ms", type=int, default=1000, help="Experiment bound Delta mapped to native leader-readiness timeout T=Delta; default1000 preserves historical runtime behavior")
+    parser.add_argument("--bound-ms", type=int, default=1000, help="Common one-way delay bound Delta in milliseconds")
+    parser.add_argument("--leader-timeout-ms", type=int, help="Native leader-readiness timeout in milliseconds (defaults to Delta)")
     parser.add_argument("--transaction-size", type=int, default=None, help="Exact bincode-encoded Transaction size, including its 8-byte vector length")
     parser.add_argument("--useful-bytes", type=int, default=472, help="Useful application bytes, excluding native vector encoding and cohort metadata")
     parser.add_argument("--drain", type=float, default=2, help="Stop arrivals then observe unfinished cohorts for this many seconds")
@@ -588,6 +596,7 @@ def main():
         replay = uniform_replay.enabled(args.uniform_delay_ms, args.uniform_egress_mbps)
         if (replay or args.silent_first_leader) and not args.source_build_receipt:
             raise ValueError("uniform replay and silent first leader require --source-build-receipt")
+        timeout = mysticeti_leader_timeout(args.bound_ms, args.leader_timeout_ms)
         active = active_replicas(args)
         native_faults.validate(args, protocol="mysticeti")
     except ValueError as error:
@@ -624,7 +633,7 @@ def main():
                 "machine": {"platform": platform.platform(), "machine": platform.machine(), "processor": platform.processor(), "logical_cpus": os.cpu_count(), "python": sys.version},
                 "settings": {"replicas": args.nodes, "warmup_seconds": args.warmup, "measurement_seconds": args.duration, "configured_total_offered_tx_s": args.rate,
                              "configured_per_replica_offered_tx_s": args.rate // len(correct), "ingress_batch_ms": args.ingress_batch_ms, "transaction_bytes": args.transaction_size, "native_opaque_transaction_bytes": args.transaction_size - TRANSACTION_ENCODING_OVERHEAD, "transaction_size_scope": "Exact bincode serialization of Transaction, including u64 vector length; block/message framing measured separately.", "tokio_workers_per_replica": args.tokio_workers,
-                             "mode": "consensus-only", "pipelining": True, "leaders_per_round": 2, "leader_timeout_seconds": args.bound_ms / 1000, "bound_ms": args.bound_ms, "bound_mapping": "Native leader-readiness timeout T=Delta; quorum-clock gating unchanged. This is not a minimum block-production interval.", "transport": "native TCP on localhost", "faults": 0, "logging": "info,mysticeti_core::syncer=debug (leader trace logging overhead included)",
+                             "mode": "consensus-only", "pipelining": True, "leaders_per_round": 2, "leader_timeout_seconds": timeout / 1000, "bound_ms": args.bound_ms, "bound_mapping": leader_timeout_description(args.bound_ms, timeout), "transport": "native TCP on localhost", "faults": 0, "logging": "info,mysticeti_core::syncer=debug (leader trace logging overhead included)",
                              "generator_initial_delay_seconds": 1, "benchmark_keys": "upstream deterministic test keys; not suitable for production"},
                 "measurement_boundaries": {"throughput": "Delta of each replica latency_s_count{workload=shared} over that replica's two Prometheus scrape midpoint times; replicas observe the same system workload and are not summed.",
                     "latency": "Upstream transaction generation UTC timestamp (millisecond resolution) to current_timestamp captured immediately before that transaction's native materialization observer, after sub-DAG linearization and payload availability, before subsequent WAL commit-state processing. Mean uses delta histogram sum/count, pooled per-transaction observations within each replica; no application execution.",
@@ -666,7 +675,7 @@ def main():
             return 0
         genesis = output / "genesis"
         node_parameters = output / "node-parameters.yaml"
-        node_parameters.write_text(node_parameters_text(args.bound_ms, in_tree=cli is not None,
+        node_parameters.write_text(node_parameters_text(timeout, in_tree=cli is not None,
                                                       signed_transport=replay,
                                                       native_synchronizer_setting=args.native_synchronizer_setting == "true"))
         client_parameters = output / "client-parameters.yaml"

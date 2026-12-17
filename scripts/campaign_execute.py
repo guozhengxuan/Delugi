@@ -86,7 +86,7 @@ def native_settings(resolved):
                                     threshold_signatures=e.get('threshold_signatures',False),
                                     view_timeout_ms=e['timing']['timeout_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
-    else:result['batch_ms']=e['batching']['ingress_wakeup_ms']
+    else:result.update(batch_ms=e['batching']['ingress_wakeup_ms'],leader_timeout_ms=e['timing']['leader_timeout_ms'])
     if case=='silent-first-leader':result['case']=case
     elif case=='missing-data' and not p.startswith('simpleit'):
         result.update(omit_replica=0,omission_after=0,omission_seconds=e['duration']['measure_s'],publish_to_replica=list(range(2,n)))

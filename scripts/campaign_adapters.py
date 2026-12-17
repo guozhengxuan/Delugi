@@ -45,6 +45,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol in ('autobahn','autobahn-blips'):
         allowed.update(('fast_path_timeout_ms','view_timeout_ms','threshold_signatures'))
         if local_ports: allowed.add('leader_pause')
+    if protocol=='mysticeti-c':
+        allowed.add('leader_timeout_ms')
     if local_ports and protocol=='mysticeti-c':
         allowed=allowed | {'data_omission','enable_synchronizer'}
     if case=='finite-missing-data' and (protocol!='mysticeti-c' or 'data_omission' not in options):
@@ -52,7 +54,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if case=='pause-first-leader' and (protocol not in ('autobahn','autobahn-blips') or 'leader_pause' not in options):
         raise ValueError('finite leader pause requires explicit Autobahn pause timing')
     if set(options)-allowed:raise ValueError('unreviewed or unsupported protocol option: '+str(sorted(set(options)-allowed)))
-    from evaluation_parameters import autobahn_fast_path_timeout, transport
+    from evaluation_parameters import autobahn_fast_path_timeout, mysticeti_leader_timeout, transport
     if 'batching' in options:
         if not isinstance(options['batching'],dict) or set(options['batching'])-{'useful_bytes_target','max_wait_ms'}:raise ValueError('unknown batching override')
         batch=dict(batch,**options['batching'])
@@ -167,7 +169,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     else:
         effective['storage']='native WAL; fresh directory'
         effective['batching']={'policy':'native blocks with two leaders; ingress wakeup5ms','ingress_wakeup_ms':5}
-        effective['timing']['leader_timeout_ms']=delta
+        effective['timing']['leader_timeout_ms']=mysticeti_leader_timeout(delta,options.get('leader_timeout_ms'))
         setting=options.get('enable_synchronizer',False)
         if type(setting) is not bool:
             raise ValueError('enable_synchronizer must be boolean')
@@ -273,7 +275,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
                '--view-timeout-ms',str(e['timing']['timeout_ms']),
                '--fast-path-timeout-ms',str(e['timing']['fast_path_ms'])]
     else:
-        args+=['--ingress-batch-ms','5']
+        args+=['--ingress-batch-ms','5','--leader-timeout-ms',str(e['timing']['leader_timeout_ms'])]
         if e['native_block_fetch']['enable_synchronizer']:
             args+=['--native-synchronizer-setting','true']
     if case=='pause-first-leader':

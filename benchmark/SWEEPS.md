@@ -165,6 +165,26 @@ For the separate healthy sweep use `rate` of `[20,70,120]`, `tx_size` of
 512, only `healthy`, zero faults and a null fault rate. Remove
 `bench.refinement` for both fixed grids.
 
+### Comparing the two historical timer settings
+
+The Dec 9 uniform run used one Δ for the Autobahn view timeout and for
+Mysticeti-C leader readiness. To reproduce the Dec 10 timer choices at the
+same 100 ms bound, merge these absolute overrides into a separate campaign.
+They apply to local and remote sweeps. Recompute them if the bound changes.
+
+```json
+{
+  "autobahn": {"threshold_signatures": true, "view_timeout_ms": 1000},
+  "autobahn-blips": {"threshold_signatures": true, "view_timeout_ms": 1000},
+  "mysticeti-c": {"leader_timeout_ms": 400}
+}
+```
+
+Autobahn retains 25 ms of fast-path grace. Mysticeti-C keeps its two
+leaders and quorum clock. The direct Mysticeti-C runner accepts
+`--bound-ms 100 --leader-timeout-ms 400`. Keep the results separate when
+comparing silent leaders because the view timer can dominate latency.
+
 ## Remote deployment
 
 Use a private [settings file](settings.example.json) with a testbed for each

@@ -22,6 +22,14 @@ def autobahn_fast_path_timeout(bound_ms, override=None):
     return override
 
 
+def mysticeti_leader_timeout(bound_ms, override=None):
+    """Leave the common delay bound intact when overriding leader readiness."""
+    timeout = bound_ms if override is None else override
+    if type(timeout) is not int or not 1 <= timeout <= 60_000:
+        raise ValueError('Mysticeti-C leader_timeout_ms must be an integer in 1..60000')
+    return timeout
+
+
 def transport(value):
     if not isinstance(value,dict) or set(value)-set(TRANSPORT_COUNTS+TRANSPORT_TIMERS):
         raise ValueError('unknown shared transport parameter; use explicit *_ms timer names')
