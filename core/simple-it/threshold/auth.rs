@@ -47,7 +47,46 @@ pub(crate) fn start(committee: &Committee, me: PublicKey) {
     }
 }
 
-pub(crate) fn check_mode(expected: Option<&str>) {
+// Install the signed experiment policy before any protocol tasks are spawned.
+// The dissemination-only control leaves CutVote, CutCertificate and DECIDE
+// on the native bincode layout while retaining both lane gates.
+static LANES_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn ordering_enabled() -> bool {
+    t::enabled() && !*LANES_ONLY.get().expect("missing threshold scope")
+}
+
+pub(crate) mod ordering_wire {
+    use super::*;
+
+    pub fn serialize<T: Serialize, S: serde::Serializer>(
+        value: &T,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if ordering_enabled() {
+            value.serialize(s)
+        } else {
+            s.serialize_unit()
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
+        if ordering_enabled() {
+            T::deserialize(d)
+        } else {
+            <()>::deserialize(d)?;
+            Ok(T::default())
+        }
+    }
+}
+
+pub(crate) fn check_mode(expected: Option<&str>, lanes_only: bool) {
+    assert!(!lanes_only || expected.is_some());
+    LANES_ONLY
+        .set(lanes_only)
+        .expect("threshold scope already installed");
     assert_eq!(expected.is_some(), t::enabled(), "threshold mode mismatch");
     if let Some(hash) = expected {
         let pk = env::var_os("DELUGI_AUTOBAHN_THRESHOLD_PUBLIC").unwrap();
@@ -261,7 +300,7 @@ impl Certificate {
     }
 
     pub(crate) fn cut(&self, round: u64, id: &Id) -> DagResult<()> {
-        if !t::enabled() {
+        if !ordering_enabled() {
             return Ok(());
         }
         check(t::verify_certificate(
@@ -282,7 +321,7 @@ fn ordering(decide: bool, round: u64, id: &Id) -> (Phase, Digest) {
 
 impl Share {
     pub(crate) fn new(decide: bool, round: u64, id: &Id) -> Self {
-        if !t::enabled() {
+        if !ordering_enabled() {
             return Self::default();
         }
         let (phase, digest) = ordering(decide, round, id);
@@ -296,7 +335,7 @@ impl Share {
         round: u64,
         id: &Id,
     ) -> DagResult<()> {
-        if !t::enabled() {
+        if !ordering_enabled() {
             return Ok(());
         }
         let (phase, digest) = ordering(decide, round, id);
@@ -316,7 +355,7 @@ impl Ballot {
         id: &Id,
         quorum: bool,
     ) -> DagResult<Certificate> {
-        if !t::enabled() {
+        if !ordering_enabled() {
             return Ok(Certificate::default());
         }
         check(self.1.get_or_insert_with(|| (round, id.clone())) == &(round, id.clone()))?;
@@ -332,7 +371,10 @@ impl Ballot {
     }
 }
 
-pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String]) {
+pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String], lanes_only: bool) {
+    LANES_ONLY
+        .set(lanes_only)
+        .expect("threshold scope already installed");
     let public = dir.parent().unwrap().join("threshold-public.json");
     assert_eq!(public_digest(&public), hash);
     let members = keys
@@ -343,6 +385,16 @@ pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String]) {
 }
 
 pub(crate) fn verify_event(event: serde_json::Value) {
+    // In lane-only mode enforce native, proof-free ordering messages even on
+    // replay. The ordinary decision verifier checks the authenticated tallies.
+    if !ordering_enabled() {
+        match event["event"].as_str() {
+            Some("cut_certificate") => assert!(event["certificate"]["proof"].is_null()),
+            Some("decide") => assert!(event["message"]["proof"].is_null()),
+            _ => (),
+        }
+        return;
+    }
     match event["event"].as_str() {
         Some("cut_certificate") => {
             let cert: CutCertificate =

@@ -62,10 +62,13 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_m
 
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
             useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None,
-            round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,threshold_signatures=False):
+            round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,threshold_signatures=False,
+            threshold_lanes_only=False):
     directory=Path(directory).resolve()
     if type(threshold_signatures) is not bool or (threshold_signatures and variant != 'simpleit-mempool'):
         raise ValueError('experimental threshold signatures require Simple-IT Mempool')
+    if type(threshold_lanes_only) is not bool or (threshold_lanes_only and not threshold_signatures):
+        raise ValueError('the lanes-only control requires --threshold-signatures')
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
@@ -119,10 +122,12 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
              'native_key':str(members[i][1])}
         if key_hash:
             cfg['threshold_public_sha256'] = key_hash
+            cfg['threshold_lanes_only'] = threshold_lanes_only
         if case=='missing-data':cfg['payload_fault']={'source':0,'recipient':1,'initial_headers':3}
         path=directory/f'workload-{i}.json';atomic_json(path,cfg);configs.append(path)
     return {'schema':1,'variant':variant,'run_id':run_id,'nodes':nodes,'correct':correct,
             'signature_mode':'simpleit-mempool-threshold-v1' if key_hash else 'native',
+            'threshold_lanes_only':threshold_lanes_only,
             'threshold_public_sha256':key_hash,
             'case':case,'parameters':params,'allocation':allocation,'configurations':list(map(str,configs)),
             'tls_configurations':{str(k):str(v) for k,v in tls['configs'].items()},
@@ -279,9 +284,16 @@ def threshold_metrics(directory, run, members):
         'fast': '2f+1 lane selection only when different from n-f',
         'confirm': 'DECIDE',
     }
-    required = ['prepare', 'confirm']
+    lanes_only = run.get('threshold_lanes_only', False)
+    if lanes_only:
+        summary['phase_mapping'].update(prepare='n-f lane advancement', confirm='native DECIDE without BLS')
+        if any(summary['phases']['confirm'].values()):
+            raise ValueError('unexpected DECIDE threshold work in a lanes-only run')
+    required = [] if lanes_only else ['prepare', 'confirm']
     if run['case'] != 'empty':
         required.append('availability')
+        if lanes_only:
+            required.append('prepare')
         if run['nodes'] == 50:
             required.append('fast')
     for phase in required:
@@ -401,6 +413,8 @@ def main():
     p.add_argument('--variant',required=True,choices=('simpleit-mempool','simpleit-dispersed'))
     p.add_argument('--threshold-signatures', action='store_true',
                    help='Experimental BLS-authenticated Mempool votes, requires the unified build')
+    p.add_argument('--threshold-lanes-only', action='store_true',
+                   help='With --threshold-signatures, authenticate only dissemination votes')
     receipt_group=p.add_mutually_exclusive_group(required=True)
     receipt_group.add_argument('--build-receipt',type=Path)
     receipt_group.add_argument('--source-build-receipt',type=Path)

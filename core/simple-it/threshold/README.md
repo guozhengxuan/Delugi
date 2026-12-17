@@ -8,6 +8,16 @@ bincode vote lengths. Both arms use the corrected eligibility checks,
 authenticated channels and signed workload records. Dispersed does not
 accept this flag.
 
+To isolate the dissemination layer, pass both `--threshold-signatures` and
+`--threshold-lanes-only`. Label this arm **Simple-IT Mempool + lane BLS**.
+This requires the same lane shares, interpolation and group verification,
+and keeps the native signature-free CutVote, CutCertificate and DECIDE
+layouts. The scope is bound to the signed workload configuration. The
+runner requires successful threshold operations for lane support and
+advancement on nonempty trials, and rejects any BLS DECIDE work in this
+arm. The offline decision transcript then contains channel-authenticated
+tallies with no ordering proofs.
+
 The [paper, §5](https://arxiv.org/pdf/2606.14404#page=14) deliberately
 uses a signature-free dissemination variant. The extra proof work here is
 an experimental control. Its performance should be reported separately

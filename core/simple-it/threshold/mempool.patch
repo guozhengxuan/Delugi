@@ -175,31 +175,33 @@
  
 --- a/primary/src/evaluation.rs
 +++ b/primary/src/evaluation.rs
-@@ -35,6 +35,8 @@
+@@ -35,6 +35,10 @@
      arm_path: PathBuf,
      native_key: PathBuf,
      #[serde(default)]
 +    threshold_public_sha256: Option<String>,
 +    #[serde(default)]
++    threshold_lanes_only: bool,
++    #[serde(default)]
      payload_fault: Option<PayloadFault>,
  }
  #[derive(Clone, Deserialize, Serialize)]
-@@ -245,6 +247,7 @@
+@@ -245,6 +249,7 @@
      assert!(epoch > now(), "arm epoch must be in the future");
      network::eval_tls::arm_traffic(epoch, epoch + cfg.duration_ms * 1000);
      wait(epoch);
-+    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref());
++    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref(), cfg.threshold_lanes_only);
      let counts: Vec<_> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
      let output = BufWriter::new(new_file(&cfg.directory.join("output.jsonl")));
      let state = Arc::new(Mutex::new(State {
-@@ -702,7 +705,13 @@
+@@ -702,7 +707,13 @@
          assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
          assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
          assert_eq!(evidence["variant"], "simpleit-mempool");
 -        assert_eq!(evidence["file"], file_record(path));
 +        assert_eq!(evidence["file"], file_record(path.clone()));
 +        if let Some(hash) = &cfg.threshold_public_sha256 {
-+            crate::auth::replay(&directory, hash, &cfg.members);
++            crate::auth::replay(&directory, hash, &cfg.members, cfg.threshold_lanes_only);
 +            journal(path, cfg.journal_limit_bytes, crate::auth::verify_event);
 +        }
 +    } else {
@@ -241,15 +243,16 @@
          Ok(())
      }
  }
-@@ -375,6 +378,7 @@
+@@ -375,6 +378,8 @@
  // Commit message in the protocol
  #[derive(Clone, Serialize, Deserialize)]
  pub struct Decide {
++    #[serde(with = "crate::auth::ordering_wire")]
 +    pub proof: crate::auth::Share,
      pub id: Digest,
      pub round: Round,
      pub origin: PublicKey,
-@@ -389,6 +393,7 @@
+@@ -389,6 +394,7 @@
          author: &PublicKey,
      ) -> Self {
          Self {
@@ -257,7 +260,7 @@
              id: header_id,
              round,
              origin: *origin,
-@@ -402,6 +407,8 @@
+@@ -402,6 +408,8 @@
              committee.stake(&self.author) > 0,
              DagError::UnknownAuthority(self.author)
          );
@@ -266,7 +269,7 @@
          Ok(())
      }
  }
-@@ -469,6 +476,7 @@
+@@ -469,6 +477,7 @@
  
  #[derive(Clone, Serialize, Deserialize, Default)]
  pub struct Certificate {
@@ -274,7 +277,7 @@
      pub header_id: Digest,
      pub height: Height,
      pub origin: PublicKey,
-@@ -483,6 +491,7 @@
+@@ -483,6 +492,7 @@
                  header_id: Digest::default(),
                  height: 0,
                  origin: *pk,
@@ -282,7 +285,7 @@
              })
              .collect()
      }
-@@ -505,6 +514,7 @@
+@@ -505,6 +515,7 @@
                          header_id: Digest::default(),
                          height: 0,
                          origin: *pk,
@@ -290,15 +293,16 @@
                      },
                  )
              })
-@@ -785,6 +795,7 @@
+@@ -785,6 +796,8 @@
  
  #[derive(Clone, Serialize, Deserialize, Default, Debug)]
  pub struct CutVote {
++    #[serde(with = "crate::auth::ordering_wire")]
 +    pub proof: crate::auth::Share,
      pub round: u64,
      pub cut_id: Digest,
      pub author: PublicKey,
-@@ -796,6 +807,7 @@
+@@ -796,6 +809,7 @@
              committee.stake(&self.author) > 0,
              DagError::UnknownAuthority(self.author)
          );
@@ -306,15 +310,16 @@
          Ok(())
      }
  }
-@@ -812,6 +824,7 @@
+@@ -812,6 +826,8 @@
  
  #[derive(Clone, Serialize, Deserialize, Default, Debug)]
  pub struct CutCertificate {
++    #[serde(with = "crate::auth::ordering_wire")]
 +    pub proof: crate::auth::Certificate,
      pub round: u64,
      pub cut_id: Digest,
      pub votes: Vec<PublicKey>,
-@@ -831,6 +844,7 @@
+@@ -831,6 +847,7 @@
              weight >= committee.quorum_threshold(),
              DagError::CertificateRequiresQuorum
          );

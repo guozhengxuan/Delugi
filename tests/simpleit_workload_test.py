@@ -130,6 +130,9 @@ class NativeArchiveTests(unittest.TestCase):
         journal=self.archive/'observer-0'/'decisions.jsonl'
         if journal.is_file():
             shutil.copyfile(journal,self.root/journal.name)
+        public = self.archive/'threshold-public.json'
+        if public.is_file():
+            shutil.copyfile(public, self.root.parent/public.name)
 
     def verify(self):
         return subprocess.run([str(self.binary),'verify_evaluation','--configuration',str(self.config),
@@ -153,6 +156,40 @@ class NativeArchiveTests(unittest.TestCase):
         self.assertTrue(self.verify())
         path=self.root/'output.jsonl';path.write_bytes(path.read_bytes()[:-1]);self.resign()
         self.assertFalse(self.verify())
+
+    def test_committed_threshold_key_set_is_required_for_replay(self):
+        if not json.loads(self.config.read_bytes()).get('threshold_public_sha256'):
+            self.skipTest('requires authenticated Mempool evidence')
+        self.assertTrue(self.verify())
+        public = self.root.parent/'threshold-public.json'
+        public.write_bytes(public.read_bytes() + b'\n')
+        self.assertFalse(self.verify())
+
+    def test_threshold_decisions_are_verified_beyond_the_observer_signature(self):
+        cfg = json.loads(self.config.read_bytes())
+        if not cfg.get('threshold_public_sha256'):
+            self.skipTest('requires authenticated Mempool evidence')
+        lanes_only = cfg.get('threshold_lanes_only', False)
+        path = self.root/'decisions.jsonl'
+        original = path.read_bytes().splitlines()
+        self.resign()
+        self.assertTrue(self.verify(), "the re-signed unaltered journal must pass")
+        for event, field in [('cut_certificate', 'certificate'), ('decide', 'message')]:
+            lines = original.copy()
+            index = next(i for i,line in enumerate(lines) if json.loads(line)['event']==event)
+            row = json.loads(lines[index])
+            if lanes_only:
+                self.assertIsNone(row[field]['proof'])
+                row[field]['proof'] = [2, [0]*96]
+            else:
+                tag, signature = row[field]['proof']
+                self.assertEqual((tag,len(signature)), (2 if event=='cut_certificate' else 4, 96))
+                row[field]['round'] += 1
+            lines[index] = json.dumps(row,separators=(',',':')).encode()
+            path.write_bytes(b'\n'.join(lines) + b'\n')
+            self.resign(lambda body: body['decision_evidence']['file'].update(
+                bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+            self.assertFalse(self.verify(), event)
 
     def test_native_content_corruption_survives_file_resigning_but_is_rejected(self):
         path=self.root/'output.jsonl';lines=path.read_text().splitlines();row=json.loads(lines[0])

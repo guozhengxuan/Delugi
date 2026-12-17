@@ -45,6 +45,8 @@ class SimpleITThreshold(unittest.TestCase):
     def test_dispersed_cannot_be_labelled_as_the_threshold_mempool(self):
         with self.assertRaisesRegex(ValueError, "Mempool"):
             runner.prepare(None, "simpleit-dispersed", ".", threshold_signatures=True)
+        with self.assertRaisesRegex(ValueError, "lanes-only"):
+            runner.prepare(None, "simpleit-mempool", ".", threshold_lanes_only=True)
 
     def test_all_operations_are_required_on_both_lane_and_ordering_paths(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -55,11 +57,12 @@ class SimpleITThreshold(unittest.TestCase):
             run = {"case": "healthy", "nodes": 4, "threshold_public_sha256": key_hash}
             members = [base64.b64encode(bytes([i]) * 32).decode() for i in range(4)]
 
-            def write(omit=None):
+            def write(omit=None, lanes_only=False):
                 for i, member in enumerate(members):
                     path = folder / f"threshold-{i}" / backend.METRICS
                     path.parent.mkdir(exist_ok=True)
-                    phases = {phase: {op: int((phase, op) != omit and phase != "fast")
+                    phases = {phase: {op: int((phase, op) != omit and phase != "fast"
+                                              and not (lanes_only and phase == "confirm"))
                                       for op in backend.OPS} for phase in backend.PHASES}
                     path.write_text(json.dumps({"signer": backend.authority(member),
                                                "public_sha256": key_hash, "phases": phases,
@@ -68,6 +71,19 @@ class SimpleITThreshold(unittest.TestCase):
             write()
             evidence = runner.threshold_metrics(folder, run, members)
             self.assertEqual(evidence["totals"], dict.fromkeys(backend.OPS, 12))
+            lanes = dict(run, threshold_lanes_only=True)
+            with self.assertRaisesRegex(ValueError, "unexpected DECIDE"):
+                runner.threshold_metrics(folder, lanes, members)
+            write(lanes_only=True)
+            evidence = runner.threshold_metrics(folder, lanes, members)
+            self.assertEqual(evidence["totals"], dict.fromkeys(backend.OPS, 8))
+            with self.assertRaisesRegex(ValueError, "confirm"):
+                runner.threshold_metrics(folder, run, members)
+            for phase in ("availability", "prepare"):
+                for op in backend.OPS:
+                    write((phase, op), lanes_only=True)
+                    with self.assertRaisesRegex(ValueError, phase + " " + op):
+                        runner.threshold_metrics(folder, lanes, members)
             for phase in ("availability", "prepare", "confirm"):
                 for op in backend.OPS:
                     write((phase, op))
