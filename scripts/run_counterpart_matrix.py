@@ -90,7 +90,17 @@ def resume_after_reduction(initial, cells, output):
 def run(config_path, manifest, output, cases, additional, *, continue_verified=False):
     config_path, manifest = config_path.resolve(strict=True), manifest.resolve(strict=True)
     output = output.resolve()
-    cells = plan(json.loads(config_path.read_bytes()), manifest, output, cases, additional)
+    config = json.loads(config_path.read_bytes())
+    if 'refinement' in config or 'bench' in config:
+        if additional or continue_verified or cases != ['healthy']:
+            raise ValueError('configure sweep cases in the parameter file, legacy matrix options cannot be combined')
+        import run_sweep
+        result = run_sweep.local(run_sweep.plan_for(config), manifest, output)
+        print(json.dumps(result, indent=2))
+        if result['status'] in ('failed','interrupted'):
+            raise RuntimeError('sweep failed, see retained state.json')
+        return result
+    cells = plan(config, manifest, output, cases, additional)
     record = {'schema': 1, 'config_sha256': digest(config_path), 'manifest_sha256': digest(manifest),
               'network': 'unshaped loopback', 'trials': {name: 'pending' for name, _ in cells}}
     if continue_verified:

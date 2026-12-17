@@ -387,7 +387,7 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
             let ingress_path = tmp.path().join(format!("ingress-{i}.jsonl"));
             let mut lines = String::new();
             if active_nodes.contains(&i) {
-                for seq in 0..5u64 {
+                for seq in 0..6u64 {
                     let mut payload = b"DLG-MS1\0".to_vec();
                     payload.extend_from_slice(&[0x55; 44]);
                     payload.extend_from_slice(format!("{case_name}-{i}-{seq:02}").as_bytes());
@@ -395,7 +395,8 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
                     let row = IngressRow {
                         origin: i,
                         sequence: seq,
-                        offset_us: seq * 20_000,
+                        // The extra request is due at the first instant of drain.
+                        offset_us: if seq == 5 { 400_000 } else { seq * 20_000 },
                         request_id: rid,
                         payload_hex: hex_encode(&payload),
                     };
@@ -454,9 +455,14 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
         let expected_reqs = (active_nodes.len() * 5) as u64;
         for &aid in &active_nodes {
             let r = &receipts[aid as usize];
+            let admitted = &r.body.measurements.as_ref().unwrap().admitted_us;
+            assert_eq!(admitted.len(), 5);
+            for (seq, at) in admitted.iter().enumerate() {
+                assert!(*at >= arm.epoch_us + seq as u64 * 20_000 && *at < arm.measurement_end_us);
+            }
             assert!(
-                r.body.unique_requests >= expected_reqs,
-                "{case_name}: active node {aid} committed {} < {expected_reqs} requests",
+                r.body.unique_requests == expected_reqs,
+                "{case_name}: active node {aid} committed {} != {expected_reqs} requests",
                 r.body.unique_requests
             );
             if case_name == "silent-l1" {
@@ -716,6 +722,15 @@ fn real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1() {
         let expected_reqs = (active_nodes.len() * 4) as u64;
         for &aid in &active_nodes {
             let obs = &summary["observers"][aid.to_string()];
+            assert_eq!(obs["admitted"], 4);
+            let signed: SignedFinalReceipt = serde_json::from_slice(
+                &fs::read(cfg.nodes[aid as usize].observer_dir.join("final.json")).unwrap(),
+            ).unwrap();
+            let traffic = &signed.body.measurements.unwrap().traffic_windows;
+            assert_eq!(traffic["before"].target_us, arm.epoch_us);
+            assert_eq!(traffic["after"].target_us, arm.measurement_end_us);
+            assert_eq!(traffic["after_shutdown"].target_us, arm.freeze_us);
+            assert!(traffic["after"].counters.peers.values().any(|p| p.ack_bytes_written > 0));
             assert!(
                 obs["blocks"].as_u64().unwrap() > 0,
                 "{case_name}: active node {aid} committed 0 blocks over TCP"
@@ -884,6 +899,7 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
             },
             timeout_certificates: Vec::new(),
             finalized_us: 250,
+            measurements: None,
         };
         let canonical = serde_json::to_vec(&body).unwrap();
         let digest = sha256(&canonical);

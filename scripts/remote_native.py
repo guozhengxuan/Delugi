@@ -17,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -25,9 +26,11 @@ import remote_worker
 import linux_netem
 import linux_egress
 import runtime_evidence
+import unified_publication as unified
 from native_network import NativeNetwork, observed_wan
 sys.path.insert(0,str(Path(__file__).with_name("baselines")))
 import native_placement as native
+import unified_native_output as proofs
 
 MAX_LEDGER=64*1024**2
 PROTOCOLS=("mysticeti","autobahn","autobahn-blips","shoal","simpleit-mempool","simpleit-dispersed")
@@ -56,12 +59,9 @@ def pin_for(protocol):
     return result
 
 
-def plan(publication, values):
-    protocol=publication["protocol"]
-    if protocol not in PROTOCOLS:raise ValueError("fixed native protocol required")
+def legacy_artifacts(publication, protocol):
     hosts=sorted(json.loads(json.dumps(publication["inventory"]["hosts"])),key=lambda host:host["replica"]);prep.validate_hosts({"schema":1,"hosts":hosts})
-    values=copy_json(values);network=values.pop("network",None)
-    cfg=native.settings(values,len(hosts),protocol);receipts=publication["receipts"]
+    receipts=publication["receipts"]
     selected=prep.recipe(protocol);pin=pin_for(protocol);build_recipe=None
     if protocol=="shoal" and pin.get("observer_contract")!=native.SHOAL_OBSERVER_CONTRACT:
         raise ValueError("Shoal artifact does not declare the required finite observer contract")
@@ -74,10 +74,27 @@ def plan(publication, values):
         build_recipe=receipt["recipe"]
         host["native_binaries"]={row["name"]:row for row in receipt["binaries"]}
     if len({row["source_bundle_sha256"] for row in receipts.values()})!=1:raise ValueError("native publication mixes source bundles")
+    return hosts,pin,build_recipe,next(iter(receipts.values()))["source_bundle_sha256"]
+
+
+def plan(publication, values):
+    protocol=publication["protocol"]
+    if protocol not in PROTOCOLS:raise ValueError("fixed native protocol required")
+    if publication.get("build_recipe",{}).get("kind")==unified.KIND:
+        profile=publication["build_recipe"]["profile"]
+        hosts=unified.bound_hosts(publication, profile)
+        for host in hosts:interpreter(host)
+        pin=publication["pin"]
+        build_recipe=publication["build_recipe"]
+        source_hash=publication["source_bundle_sha256"]
+    else:
+        hosts,pin,build_recipe,source_hash=legacy_artifacts(publication,protocol)
+    values=copy_json(values);network=values.pop("network",None)
+    cfg=native.settings(values,len(hosts),protocol)
     ips=[host["advertised"].rsplit(":",1)[0] for host in sorted(hosts,key=lambda h:h["replica"])]
     if len(set(ips))!=len(hosts):raise ValueError("one distinct private address per native validator required")
     selected={"schema":1,"protocol":protocol,"nonce":uuid.uuid4().hex,"hosts":hosts,"settings":cfg,"network":network,
-            "pin":pin,"build_recipe":copy_json(build_recipe),"source_bundle_sha256":next(iter(receipts.values()))["source_bundle_sha256"],
+            "pin":copy_json(pin),"build_recipe":copy_json(build_recipe),"source_bundle_sha256":source_hash,
             "endpoints":native.endpoints(protocol,ips),"runtime_sources":{name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES},
             "evidence_envelope":runtime_evidence.envelope(),
             "eligibility":"placement scripts locally tested; remote/native acceptance is not inferred",
@@ -86,6 +103,8 @@ def plan(publication, values):
                 "Native metrics may bind wildcard addresses; private firewall/security-group isolation is a prerequisite.",
                 "Shoal instrumentation/compiled native acceptance is separately recorded; no formal comparison eligibility here.",
                 "Native endpoint/calibration and omission scripts have only local mocked acceptance; no remote performance claim."]}
+    if build_recipe.get("kind")==unified.KIND:
+        selected.update(publication_nonce=publication["nonce"],archive_sha256=publication["archive_sha256"])
     validate_network(selected)
     return selected
 
@@ -223,6 +242,14 @@ def check_artifacts(request):
     if request["protocol"]=="shoal" and request["pin"].get("observer_contract")!=native.SHOAL_OBSERVER_CONTRACT:
         raise ValueError("Shoal artifact finite observer contract is unsupported")
     build_recipe=request["build_recipe"]
+    if build_recipe.get("kind")==unified.KIND:
+        identities=unified.check_host(request)
+        if request["protocol"]=="mysticeti":
+            proofs.mysticeti_wal.Ed25519Verifier()
+        if request["protocol"].startswith("simpleit") and host["replica"]==0 and not shutil.which("openssl"):
+            raise ValueError("Simple-IT TLS ceremony requires OpenSSL on the ceremony host")
+        return {"python":sys.executable,"python_realpath":str(Path(sys.executable).resolve()),"python_version":version,
+                "python_sha256":prep.sha(sys.executable),"artifacts":identities,"pin":request["pin"]}
     if build_recipe!=prep.recipe(request["protocol"],build_recipe["jobs"],build_recipe["toolchain"]):raise ValueError("native build recipe differs from fixed reviewed commands")
     if set(host["native_binaries"])!=set(prep.recipe(request["protocol"])["binaries"]):raise ValueError("native binary role inventory differs")
     identities={}
@@ -338,6 +365,7 @@ def rpc(request):
 
 def run_host(request):
     root=checked_root(request);preflight=check_artifacts(request);cfg=request["settings"];protocol=request["protocol"];index=request["host"]["replica"]
+    in_tree=request.get("build_recipe",{}).get("kind")==unified.KIND
     if protocol.startswith('simpleit'):
         from baselines import simpleit_remote
         return simpleit_remote.run_host(request,root,preflight)
@@ -404,12 +432,20 @@ def run_host(request):
             admitted=root/"admitted.jsonl"
             arrival=pool.submit(native.shoal_cohort.ingress_to_journal,admitted,root/"fixture"/f"plan-{index}.jsonl","http://127.0.0.1:8001",cfg["rates"][index],epoch//1000,int(cfg["warmup"]*1e6),int(cfg["duration"]*1e6),int(cfg["drain"]*1e6),on_admit=observer.publisher.admit)
         before=None;after=None;cpu_before=None;cpu_after=None;paused=False;resumed=False;started=False
+        sample_epoch=epoch
         end=epoch+int((cfg["warmup"]+cfg["duration"]+cfg["drain"])*1e9)
         while time.clock_gettime_ns(time.CLOCK_MONOTONIC)<end:
-            now=time.clock_gettime_ns(time.CLOCK_MONOTONIC);elapsed=(now-epoch)/1e9
+            now=time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             if not started and now>=epoch:
-                if protocol=="mysticeti":(root/"arrivals.start").touch()
+                if protocol=="mysticeti":
+                    (root/"arrivals.start").touch()
+                    if in_tree:
+                        observed=proofs.wait_mysticeti_start(root,native_processes)
+                        end+=observed-epoch
+                        sample_epoch=observed
+                        result["generator_start_observed_monotonic_ns"]=observed
                 events.append({"event":"arrival_epoch_released","monotonic_ns":now});started=True
+            elapsed=(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-sample_epoch)/1e9
             if any(p.poll() is not None for p in native_processes):raise RuntimeError("native validator exited")
             if app and app.poll() not in (None,0):raise RuntimeError("native application collector exited")
             if protocol=="mysticeti":
@@ -429,13 +465,14 @@ def run_host(request):
                     for p in native_processes:os.kill(p.pid,signal.SIGCONT)
                     events.append({"event":"native_resume","monotonic_ns":now});resumed=True
             time.sleep(.002)
-        if app and app.wait(timeout=5)!=0:raise RuntimeError("native application failed")
+        if app and not in_tree and app.wait(timeout=5)!=0:raise RuntimeError("native application failed")
         if protocol=="shoal":
             arrival.result(timeout=2);pool.shutdown();pool=None
             # A complete native batch may finish after the declared cutoff.
             # Its actual frozen endpoint is retained, never backdated.
             observer.await_receipt(native_processes)
         if protocol=="mysticeti":
+            if in_tree:proofs.freeze_mysticeti(root,native_processes)
             final=native.mysticeti.snapshot(control)
             result["traffic"]={"before":before,"after":after,"final":final,"boundary":"native successful replica stream writes; scrape intervals host-local"}
         elif protocol.startswith("autobahn"):
@@ -455,7 +492,21 @@ def run_host(request):
             "complete_setup_through_shutdown_cost":False,
             "excluded_tail":"writes and crypto after the final sample, including native shutdown; resource-wrapper CPU totals are separately retained"}
         for p in native_processes:os.kill(p.pid,signal.SIGSTOP)
-        archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(protocol,root,index,cfg,epoch,admitted)
+        if in_tree:proofs.await_stopped(native_processes)
+        # The full Autobahn observer stops collecting at its own cutoff. A large
+        # ledger can take longer to serialize. Keep native writers frozen while
+        # waiting and charge this to the supervisor's offline verification budget.
+        if in_tree and app and app.wait(timeout=120)!=0:
+            raise RuntimeError("native application failed")
+        frozen_us=None
+        if in_tree and protocol=="mysticeti":
+            result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
+            frozen_us=result["native_output"]["frozen_us"]
+        if in_tree and protocol.startswith("autobahn") and index in cfg["correct"]:
+            result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
+                request["host"]["native_binaries"]["cli"]["path"])
+        archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
+            protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
         if observer is not None:result["native_observer"]=observer.evidence()
         result["cohort_archive"]={"path":"cohorts/index.json","sha256":archive.index_sha256,"schema":2}
         result.update(status="completed",clock="origin ingress and materialization on this host only")
@@ -542,15 +593,23 @@ def execute(selected, output, connection_factory=Connection):
     validate_network(selected)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     if selected["runtime_sources"]!={name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES}:raise ValueError("native controller source changed after planning")
-    if selected["pin"]!=pin_for(selected["protocol"]):raise ValueError("native patch/pin changed after planning")
     build_recipe=selected["build_recipe"]
-    if build_recipe!=prep.recipe(selected["protocol"],build_recipe["jobs"],build_recipe["toolchain"]):raise ValueError("native build recipe differs from fixed reviewed commands")
+    in_tree=build_recipe.get("kind")==unified.KIND
+    if in_tree:
+        unified.validate_placement(selected)
+    else:
+        if selected["pin"]!=pin_for(selected["protocol"]):raise ValueError("native patch/pin changed after planning")
+        if build_recipe!=prep.recipe(selected["protocol"],build_recipe["jobs"],build_recipe["toolchain"]):raise ValueError("native build recipe differs from fixed reviewed commands")
     prep.json_file(output/"plan.json",selected);plan_hash=prep.sha(output/"plan.json")
     root=root_for(selected["nonce"]);connections={};requests={}
     archive_selected(prep.ROOT,RUNTIME_FILES,output/"runtime.tar","native-runtime")
     runtime_hash=prep.sha(output/"runtime.tar")
     def req(host):
-        return {"nonce":selected["nonce"],"plan_sha256":plan_hash,"protocol":selected["protocol"],"host":host,
+        binding={}
+        if in_tree:
+            binding={key:selected[key] for key in ("publication_nonce","archive_sha256")}
+            host={key:host[key] for key in ("replica","binary","native_binaries","python_executable")}
+        return {**binding,"nonce":selected["nonce"],"plan_sha256":plan_hash,"protocol":selected["protocol"],"host":host,
             "pin":selected["pin"],"build_recipe":build_recipe,"source_bundle_sha256":selected["source_bundle_sha256"],"settings":selected["settings"],
             "endpoint":selected["endpoints"][host["replica"]],"ips":[row["peer"][0]["ip"] for row in selected["endpoints"]]}
     # Bootstrap source uses Python3.8 syntax; the explicit selected interpreter is
@@ -577,11 +636,13 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         for host in selected["hosts"]:
             i=host["replica"]
             if i==0:continue
-            archive=output/f"configuration-{i}.tar"
-            with archive.open("xb") as stream:connections[0].command(["cat",str(root/f"configuration-{i}.tar")],stdout=stream,stderr=subprocess.PIPE)
-            archive.chmod(0o600)
-            if prep.sha(archive)!=generated[str(i)]["sha256"]:raise ValueError("native configuration download changed")
-            connections[i].upload(archive,str(root/"configuration.tar"))
+            # Private per-replica keys pass through a mode-0600 temporary file,
+            # never the campaign results or evidence archive.
+            with tempfile.NamedTemporaryFile() as stream:
+                connections[0].command(["cat",str(root/f"configuration-{i}.tar")],stdout=stream,stderr=subprocess.PIPE)
+                stream.flush()
+                if prep.sha(stream.name)!=generated[str(i)]["sha256"]:raise ValueError("native configuration download changed")
+                connections[i].upload(stream.name,str(root/"configuration.tar"))
             connections[i].rpc_native(root,requests[i]|{"action":"install","replica":i,"sha256":generated[str(i)]["sha256"]})
         result['ceremony_sealed']=connections[0].rpc_native(root,requests[0]|{'action':'seal_configuration','sha256':generated['0']['sha256']})
         if result['ceremony_sealed'].get('sealed') is not True:raise ValueError('ceremony secrets were not sealed')
@@ -590,7 +651,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             result["network"]=network.configure_network()
         runtime_limit=sum(cfg[k] for k in ("warmup","duration","drain","startup_seconds"))+30
         if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):runtime_limit+=cfg["startup_seconds"]
-        if selected['protocol'].startswith('simpleit'):runtime_limit+=300
+        if in_tree or selected['protocol'].startswith('simpleit'):runtime_limit+=300
         for host in selected["hosts"]:
             i=host["replica"];request=requests[i]
             prep.json_file(output/f"host-{i}.json",request);connections[i].upload(output/f"host-{i}.json",str(root/"run.json"))
@@ -682,6 +743,8 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             from baselines import simpleit_remote
             result['native_output']=simpleit_remote.verify_collected(output,cfg,expected)
         result.update(native.reduce_archives([archives[i] for i in sorted(archives)],selected["settings"],output),status="completed")
+        if in_tree and not selected["protocol"].startswith("simpleit"):
+            proofs.reconcile(output,selected["protocol"],cfg,archives,result)
         if selected["protocol"]=="shoal":
             result["native_receipt_agreement"]=native.shoal_receipts.compare(shoal_receipts,cfg["correct"])
             observed=native.shoal_receipts.summarize(shoal_receipts,cfg["correct"])

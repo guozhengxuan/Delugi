@@ -25,9 +25,9 @@ def make_plan(inventory, commit, replica=0, install_packages=False):
             'runtime_sha256': placement.sha(ROOT/'scripts/remote_worker.py'),
             'install_packages': install_packages,
             'ssh_inputs': {name: placement.sha(Path(host[name]).expanduser()) for name in ('identity_file','known_hosts_file')},
-            'scope': 'one Linux common release build and tests; no validators or paid instances created',
-            'compiler': '1.78.0', 'build_jobs': worker.BUILD_JOBS, 'per_cargo_deadline_seconds': 1800,
-            'cargo_target_bytes': 20*1024**3, 'cargo_rss_bytes': 8*1024**3, 'comparison_eligible': False}
+            'scope': 'one unified Linux release build and publication on an existing host',
+            'compiler': worker.RUST, 'build_jobs': worker.BUILD_JOBS,
+            'build_deadline_seconds': worker.BUILD_DEADLINE, 'comparison_eligible': False}
     result['plan_sha256'] = hashlib.sha256(json.dumps(result,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return result
 
@@ -49,6 +49,8 @@ def validate(plan, *, dispatch=False):
     if dispatch:
         if plan.get('build_jobs') != worker.BUILD_JOBS:
             raise ValueError('build parallelism differs from the dispatched helper')
+        if plan.get('compiler') != worker.RUST or plan.get('build_deadline_seconds') != worker.BUILD_DEADLINE:
+            raise ValueError('build toolchain or deadline differs from the dispatched helper')
         for name, field in [('common_cloud_build.py','worker_sha256'),('remote_worker.py','runtime_sha256')]:
             if placement.sha(ROOT/'scripts'/name) != plan[field]: raise ValueError('build helper changed after planning')
     return plan
@@ -130,7 +132,20 @@ def collect(plan, connection, output):
     if any(state.get(k)!=plan[k] for k in ('nonce','revision','worker_sha256','runtime_sha256')):
         raise ValueError('collected build belongs to another plan')
     if state.get('status') == 'completed':
-        remote = json.loads((files/'publication/publication.json').read_text())
+        index = files/'publication/index.json'
+        if index.is_file():
+            published = json.loads(index.read_text())
+            if published != state['publication']:
+                raise ValueError('release index differs from the build record')
+            import campaign_execute
+            if set(published['native']) != set(campaign_execute.NATIVE_ROLES):
+                raise ValueError('incomplete unified Linux publication')
+            for profile, sha in published['native'].items():
+                if placement.sha(index.parent/(profile+'.tar')) != sha:
+                    raise ValueError('collected native publication changed')
+            remote = published['common']
+        else:
+            remote = json.loads((files/'publication/publication.json').read_text())
         binary_archive = files/'publication/common-node.tar.gz'
         if placement.sha(binary_archive)!=remote['sha256']: raise ValueError('collected publication changed')
         local = dict(remote, archive=str(binary_archive))

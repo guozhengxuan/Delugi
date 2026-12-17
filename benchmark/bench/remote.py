@@ -48,14 +48,7 @@ class Backend:
         n=resolved['nodes'];p=resolved['protocol'];published=self.publish(n,p)
         mode=self.settings.data['testbeds'][str(n)]['network_mode']
         try:
-            if p in ('delugi','raptr'):
-                import common_sustained_remote as common
-                result=(common.run_delugi(resolved,published,self.catalog['common']['local_verifier'],output,network_mode=mode)
-                    if p=='delugi' else common.run_raptr(resolved,published,output,network_mode=mode))
-            else:
-                values=execution.native_settings(resolved)
-                if mode!='controlled':values['network']['mode']=mode
-                result=remote_native.execute(remote_native.plan(published,values),output)
+            result=execution.run_published(resolved,published,output,self.catalog,mode)
             if result.get('status')=='failed':self.failed=True
             return result
         except BaseException:
@@ -83,10 +76,18 @@ class Bench:
 
     def validate(self):
         # Every selected adapter and binary is checked before provisioning.
+        for n in self.plan['config']['committees']:
+            t = self.settings.data['testbeds'][str(n)]
+            if t['lease_plans']:
+                execution.check_lease_window(self.plan,n,[cloud.validate_plan(read(p)) for p in t['lease_plans']],
+                    self.settings.data['timeouts']['minimum_remaining_s'],observed_wan=t['network_mode']=='observed-wan-v1')
         catalog=read(self.settings.data['artifacts'])
-        selected=({'common'} if set(self.plan['config']['protocols'])&{'delugi','raptr'} else set())|{p for p in self.plan['config']['protocols'] if p in execution.NATIVE}
+        selected=execution.catalog_keys(self.plan['config']['protocols'])
         if not selected<=set(catalog):raise ValueError('saved artifact catalog lacks selected implementations')
         # Allow a reusable superset catalog while retaining exact selected roles.
+        for resolved in self.resolved:
+            if resolved['protocol'] in (*execution.NATIVE, 'autobahn-blips'):
+                execution.native_settings(resolved)
         bindings=execution.validate_artifacts(self.plan['config'],{p:catalog[p] for p in selected})
         return bindings
 
@@ -137,7 +138,8 @@ class Bench:
         auth={'schema':1,'kind':'delugi-fabric-run-v1','plan_sha256':self.plan['plan_sha256'],
             'catalog':self.settings.data['artifacts'],'artifact_bindings':bindings,
             'settings':copy.deepcopy(self.settings.data),
-            'controller_sources':{str(p.relative_to(ROOT)):prep.sha(p) for p in sorted((ROOT/'benchmark').rglob('*.py'))}}
+            'controller_sources':{str(p.relative_to(ROOT)):prep.sha(p) for folder in ('benchmark','scripts')
+                                  for p in sorted((ROOT/folder).rglob('*.py'))}}
         def validate(plan,authorization):
             if plan!=self.plan or authorization!=auth:raise ValueError('run identity changed')
             if self.validate()!=bindings:raise ValueError('artifact changed after planning')
@@ -147,7 +149,8 @@ class Bench:
         state=execution.execute(self.plan,auth,output,validate=validate,backend_factory=backend,
             minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'])
         return {'status':state['status'],'output':str(output),'runs':len(state['rows']),
-                'results':str(output/'results.csv'),'error':state.get('error')}
+                'results':str(output/'results.csv'),'error':state.get('error'),
+                'reports':state.get('reports'),'plots':state.get('plots'),'refinements':state.get('refinements')}
 
     def logs(self,name=None):
         from .logs import LogParser

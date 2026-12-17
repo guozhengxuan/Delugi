@@ -1,0 +1,404 @@
+"""Commit Moonshot on an existing, receipt-bound unified Linux publication.
+
+Every validator creates its own private key. Only public keys, a common config,
+one origin's deterministic ingress and public evidence cross the SSH boundary.
+Each controller-collected host directory supports independent native replay.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+import deployment_prepare as prep
+import remote_native as native
+import remote_worker
+import runtime_evidence
+import run_moonshot_local as local
+import unified_publication
+from native_network import NativeNetwork
+
+
+PROFILE = local.PROFILE
+CONFIG = "public-config.json"
+ARCHIVE = "public-archive-index.json"
+REPLAY = "verified-native-archive"
+HELPER = "controller/scripts/moonshot_remote.py"
+STARTUP_SECONDS = 120
+REPLAY_SECONDS = 600
+
+
+def plan(resolved, published, network_mode):
+    from common_sustained_remote import network_settings
+    if resolved["protocol"] != PROFILE or resolved["nodes"] not in (4, 10):
+        raise ValueError("Moonshot deployment requires an explicit 3f+1 campaign committee")
+    e = resolved["effective"]
+    if e["duration"].get("warmup_s", 0) != 0:
+        raise ValueError("Moonshot requires zero warmup")
+    settings = local.controls(
+        resolved["nodes"], e["total_honest_input_tps"], e["duration"]["measure_s"] * 1000,
+        e["duration"]["drain_s"] * 1000, e["useful_transaction_bytes"], e["timing"]["Delta_ms"],
+        e["proposal_budget"]["max_transactions"], resolved["case"], e["timing"]["view_timeout_multiplier"],
+        e.get("transport"), e["max_wire_bytes"],
+    )
+    if (settings["allocation"] != resolved["allocation"] or settings["view_timeout_ms"] != e["timing"]["view_timeout_ms"]
+            or e["faulty_identities"] != ([] if settings["case"] == "healthy" else [0])):
+        raise ValueError("Moonshot origin allocation, fault or timing differs from campaign")
+    hosts = unified_publication.bound_hosts(published, PROFILE)
+    endpoints = []
+    for host in hosts:
+        native.interpreter(host)
+        ip, port = host["advertised"].rsplit(":", 1)
+        endpoints.append({"replica": host["replica"], "peer": [{"ip": ip, "port": int(port)}]})
+    if len(hosts) != settings["nodes"] or len({row["peer"][0]["ip"] for row in endpoints}) != len(hosts):
+        raise ValueError("one distinct advertised host required per Moonshot validator")
+    network = network_settings(e, network_mode)
+    settings["network"] = {"bind": "advertised", "added_one_way_ms": network["delay_ms"],
+                           "egress_mbps": network["rate_mbps"], "mode": network_mode}
+    selected = {k: published[k] for k in ("protocol", "build_recipe", "pin", "source_bundle_sha256")}
+    selected.update(schema=1, hosts=hosts, settings=settings, nonce=uuid.uuid4().hex,
+                    run_id=secrets.token_hex(32), endpoints=endpoints, network=network,
+                    evidence_envelope=runtime_evidence.envelope())
+    native.validate_network(selected)
+    return selected
+
+
+def public_member(root, request):
+    """Use the native committee generator privately, retaining only this host's member."""
+    i = request["host"]["replica"]
+    settings = request["settings"]
+    keys = root / "keys"
+    keys.mkdir(mode=0o700)
+    (root / "ingress").mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(dir=keys) as temporary:
+        command = [request["host"]["binary"]["path"], "--protocol", PROFILE, "--keygen", temporary,
+                   "--nodes", str(settings["nodes"])]
+        result = subprocess.run(command, cwd=root, capture_output=True, timeout=90, check=True)
+        public = json.loads(result.stdout)["public_keys"][i]
+        candidate = Path(temporary) / f"node-{i}.json"
+        if (len(bytes.fromhex(public)) != 32 or candidate.is_symlink() or not candidate.is_file()
+                or candidate.stat().st_mode & 0o077):
+            raise ValueError("native key generation did not produce a private member")
+        if i in settings["active"]:
+            candidate.rename(keys / candidate.name)
+    return public
+
+
+def evidence_names(i):
+    return [CONFIG, ARCHIVE, "arm.json", "process.json", REPLAY + ".stdout", REPLAY + ".stderr",
+            *[f"observer-{i}/{name}" for name in ("ready.json", "final.json", "output.jsonl", "evidence.json")]]
+
+
+def ownership(request):
+    return {"nonce": request["nonce"], "replica": request["host"]["replica"],
+            "plan_sha256": request["plan_sha256"], "run_id": request["run_id"]}
+
+
+def archive_index(request, arm_sha256):
+    return {"schema": "commit-moonshot-archive-v1", "run_id": request["run_id"],
+            "config_sha256": request["config_sha256"], "arm_sha256": arm_sha256,
+            "observers": [request["host"]["replica"]]}
+
+
+def rpc(request):
+    """Fixed host operations in one nonce-bound directory. No command or key payloads."""
+    root = native.checked_root(request)
+    if request["protocol"] != PROFILE:
+        raise ValueError("wrong Moonshot protocol")
+    action = request["action"]
+    i = request["host"]["replica"]
+    if action == "prepare":
+        identity = native.check_artifacts(request)
+        return {"identity": identity, "public_key": public_member(root, request)}
+    if action == "cleanup":
+        # Key removal is independent of the process state, even after failed startup.
+        keys = root / "keys"
+        if keys.exists():
+            shutil.rmtree(keys)
+        return native.rpc(request) | {"key_removed": True}
+    if i not in request["settings"]["active"]:
+        raise ValueError("the withheld leader cannot be armed or collected")
+    if prep.sha(root / CONFIG) != request["config_sha256"]:
+        raise ValueError("remote Moonshot configuration changed")
+    if action in ("ready", "arm"):
+        ready_path = root / f"observer-{i}" / "ready.json"
+        if not ready_path.exists():
+            if action == "arm":
+                raise ValueError("Moonshot arm requested before readiness")
+            return None
+        ready = native.bounded_json(ready_path, 65536)
+        process = remote_worker.owned_state(root / "process.json", request["nonce"])
+        if (ready["run_id"] != request["run_id"] or ready["protocol"] != PROFILE
+                or ready["id"] != i or not ready["active"] or ready["pid"] != process["pid"]
+                or process["binary_sha256"] != request["host"]["binary"]["sha256"]):
+            raise ValueError("wrong Moonshot startup identity")
+        if action == "ready":
+            return ready
+        if ready != request["ready"]:
+            raise ValueError("Moonshot readiness changed before arm")
+        epoch = local.clock_us() + 500_000
+        end = epoch + request["settings"]["allocation"]["duration_us"]
+        arm = {"run_id": request["run_id"], "epoch_us": epoch, "measurement_end_us": end,
+               "freeze_us": end + request["settings"]["drain_ms"] * 1000}
+        native.publish_startup(root, "arm.json", arm)
+        return {"arm": arm, "sha256": prep.sha(root / "arm.json")}
+    if action == "verify":
+        native.check_artifacts(request)
+        state = native.rpc(request | {"action": "cleanup"})
+        if state != {"state": "finished", "exit_code": 0}:
+            raise ValueError("Moonshot process did not finish cleanly")
+        index = archive_index(request, prep.sha(root / "arm.json"))
+        native.publish_startup(root, ARCHIVE, index)
+        local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
+                            "--verify-workload-archive", ARCHIVE], root, REPLAY, REPLAY_SECONDS)
+        return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout"))}
+    raise ValueError("unexpected Moonshot control action")
+
+
+def export(request, stream):
+    root = native.checked_root(request)
+    i = request["host"]["replica"]
+    if request["protocol"] != PROFILE or i not in request["settings"]["active"]:
+        raise ValueError("unexpected Moonshot observer")
+    with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as out:
+        runtime_evidence.pack(root, evidence_names(i), out, ownership(request))
+
+
+def check_collection(directory, request, ready, arm, replay):
+    i = request["host"]["replica"]
+    if {str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file()} != set(evidence_names(i)):
+        raise ValueError("unexpected Moonshot evidence inventory")
+    index = archive_index(request, arm["sha256"])
+    if (replay["index"] != index or json.loads((directory / ARCHIVE).read_bytes()) != index
+            or prep.sha(directory / CONFIG) != request["config_sha256"]
+            or prep.sha(directory / "arm.json") != arm["sha256"]
+            or json.loads((directory / "arm.json").read_bytes()) != arm["arm"]
+            or json.loads((directory / f"observer-{i}/ready.json").read_bytes()) != ready
+            or prep.sha(directory / (REPLAY + ".stdout")) != replay["replay_sha256"]):
+        raise ValueError("Moonshot configuration, startup or native verification changed during collection")
+    process = json.loads((directory / "process.json").read_bytes())
+    if (process["nonce"] != request["nonce"] or process["pid"] != ready["pid"]
+            or process["binary_sha256"] != request["host"]["binary"]["sha256"]
+            or process.get("exit_code") != 0 or not process["owned_group_cleanup"]["group_empty"]):
+        raise ValueError("unconfirmed Moonshot process or cleanup")
+    verified = json.loads((directory / (REPLAY + ".stdout")).read_bytes())
+    if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
+            or set(verified["observers"]) != {str(i)}):
+        raise ValueError("unexpected Moonshot replay observer")
+    summary = verified["observers"][str(i)]
+    for name, field in (("final.json", "final_sha256"), ("output.jsonl", "output_sha256"),
+                        ("evidence.json", "evidence_sha256")):
+        if prep.sha(directory / f"observer-{i}" / name) != summary[field]:
+            raise ValueError("signed Moonshot observer files changed during collection")
+    return summary
+
+
+# The runtime uses the same bounded source archive and exclusive SSH writes as
+# remote_native. The validator's private directory is never uploaded or exported.
+_CREATE = """import json,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+p.mkdir(mode=0o700)
+(p/'owner.json').write_text(json.dumps({'nonce':sys.argv[2],'plan_sha256':sys.argv[3]}))
+"""
+_UNPACK = """import sys
+from pathlib import Path
+p=Path(sys.argv[1])
+sys.path.insert(0,str(p))
+import deployment_prepare as prep
+(p/'controller').mkdir(mode=0o700)
+prep.unpack_verified(p/'runtime.tar',p/'controller',sys.argv[2])
+"""
+
+
+def install(connection, root, request, runtime, runtime_sha):
+    python = native.interpreter(request["host"])
+    connection.command([python, "-c", _CREATE, str(root), request["nonce"], request["plan_sha256"]],
+                       capture_output=True, timeout=30)
+    connection.upload(prep.__file__, str(root / "deployment_prepare.py"))
+    connection.upload(runtime, str(root / "runtime.tar"))
+    connection.command([python, "-c", _UNPACK, str(root), runtime_sha], capture_output=True, timeout=90)
+
+
+def run(resolved, published, output, *, network_mode="controlled", connection_factory=None):
+    from common_sustained_remote import all_ok, every
+    if connection_factory is None:
+        from aliyun_bench import campaign_connections
+        with campaign_connections(prep.Connection) as factory:
+            return run(resolved, published, output, network_mode=network_mode, connection_factory=factory)
+    selected = plan(resolved, published, network_mode)
+    hosts, settings, run_id = selected["hosts"], selected["settings"], selected["run_id"]
+    active = [h for h in hosts if h["replica"] in settings["active"]]
+    output = Path(output).resolve()
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    runtime = output / "runtime.tar"
+    selected["runtime"] = native.archive_selected(prep.ROOT, native.RUNTIME_FILES, runtime, "native-runtime")
+    prep.json_file(output / "plan.json", selected)
+    plan_hash = prep.sha(output / "plan.json")
+    root = native.root_for(selected["nonce"])
+    connections = {h["replica"]: connection_factory(h) for h in hosts}
+    requests = {}
+    for h in hosts:
+        requests[h["replica"]] = {k: selected[k] for k in
+            ("protocol", "run_id", "nonce", "settings", "pin", "source_bundle_sha256", "build_recipe")}
+        requests[h["replica"]].update(plan_sha256=plan_hash, host={k: h[k] for k in
+            ("replica", "binary", "native_binaries", "python_executable")})
+    result = {"schema": 1, "status": "failed", "protocol": PROFILE, "nonce": selected["nonce"],
+              "run_id": run_id, "controls": settings, "correct_replicas": settings["active"],
+              "comparison_eligible": False, "plan_sha256": plan_hash}
+    network = None
+
+    def control(host, action, **extras):
+        i = host["replica"]
+        reply = connections[i].command(
+            [native.interpreter(host), str(root / HELPER), "_rpc"],
+            input=json.dumps(requests[i] | {"action": action} | extras), text=True, capture_output=True,
+            timeout=REPLAY_SECONDS + 30 if action == "verify" else 120 if action == "prepare" else 20)
+        return json.loads(reply.stdout)
+
+    def prepare(host):
+        i = host["replica"]
+        install(connections[i], root, requests[i], runtime, selected["runtime"]["sha256"])
+        return control(host, "prepare")
+
+    try:
+        ingress = local.write_ingress(output, run_id, settings)
+        result["ingress"] = ingress
+        result["prepared"] = all_ok(hosts, prepare, "private Moonshot preparation")
+        members = [result["prepared"][i]["public_key"] for i in range(len(hosts))]
+        if len(set(members)) != len(hosts) or any(len(bytes.fromhex(x)) != 32 for x in members):
+            raise ValueError("invalid or duplicate Moonshot public keys")
+        config = local.native_configuration(settings, output, run_id, members,
+            [h["advertised"] for h in hosts], ingress, relative_paths=True)
+        prep.json_file(output / CONFIG, config)
+        result["configuration_sha256"] = prep.sha(output / CONFIG)
+        limit = STARTUP_SECONDS + (config["duration_us"] + config["drain_us"]) // 1_000_000 + 300
+
+        def deploy(host):
+            i = host["replica"]
+            requests[i]["config_sha256"] = result["configuration_sha256"]
+            supervisor = {"action": "run", "nonce": selected["nonce"], "directory": str(root),
+                          "binary": host["binary"]["path"], "binary_sha256": host["binary"]["sha256"],
+                          "state": str(root / "process.json"), "budget": host["budget"], "max_runtime_seconds": limit,
+                          "arguments": ["--protocol", PROFILE, "--config", CONFIG, "--id", str(i)]}
+            supervisor_path = output / f"supervisor-{i}.json"
+            prep.json_file(supervisor_path, supervisor)
+            connections[i].upload(output / CONFIG, str(root / CONFIG))
+            connections[i].upload(ingress[i]["path"], str(root / config["nodes"][i]["ingress_path"]))
+            connections[i].upload(supervisor_path, str(root / "supervisor.json"))
+
+        all_ok(active, deploy, "Moonshot validator deployment")
+        network = NativeNetwork(selected, root, connections)
+        result["network"] = network.configure_network()
+
+        def launch(host):
+            i = host["replica"]
+            path = output / f"supervisor-{i}.log"
+            with path.open("xb") as log:
+                connections[i].command(
+                    [native.interpreter(host), str(root / "controller/scripts/remote_worker.py"),
+                     "--request", str(root / "supervisor.json")], stdout=log, stderr=subprocess.STDOUT,
+                    timeout=limit + 30)
+            summary = json.loads(path.read_bytes().splitlines()[-1])
+            if (summary["event"] != "deployment_resource_summary" or summary["nonce"] != selected["nonce"]
+                    or summary["budget"] != host["budget"] or summary["exit_code"] != 0
+                    or summary["timed_out"] or not summary["owned_group_cleanup"]["group_empty"]):
+                raise RuntimeError("Moonshot resource supervisor failed")
+            return summary
+
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            futures = {h["replica"]: pool.submit(launch, h) for h in active}
+            deadline = time.monotonic() + STARTUP_SECONDS
+
+            def ready(host):
+                while time.monotonic() < deadline:
+                    if any(future.done() for future in futures.values()):
+                        raise RuntimeError("Moonshot validator exited before arm")
+                    response = control(host, "ready")
+                    if response:
+                        return response
+                    time.sleep(0.15)
+                raise TimeoutError("Moonshot committee readiness exceeded startup bound")
+
+            def arm(host):
+                started = time.monotonic_ns()
+                answer = control(host, "arm", ready=result["ready"][host["replica"]])
+                return answer | {"controller_started_ns": started, "controller_finished_ns": time.monotonic_ns()}
+
+            try:
+                result["ready"] = all_ok(active, ready, "Moonshot readiness")
+                result["arms"] = all_ok(active, arm, "Moonshot arming")
+                result["resources"] = all_ok(active, lambda h: futures[h["replica"]].result(), "Moonshot completion")
+            except BaseException:
+                every(active, lambda h: control(h, "cleanup"))
+                raise
+
+        result["authentication"] = all_ok(active, lambda h: control(h, "verify"), "signed Moonshot replay")
+
+        def collect(host):
+            i = host["replica"]
+            directory = output / f"host-{i}"
+            directory.mkdir(mode=0o700)
+            stream_path = output / f"evidence-{i}.stream.gz"
+            with stream_path.open("xb") as stream:
+                connections[i].command([native.interpreter(host), str(root / HELPER), "_export"],
+                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=900)
+            with gzip.open(stream_path, "rb") as stream:
+                record = runtime_evidence.unpack(stream, directory, expected_metadata=ownership(requests[i]),
+                                                 max_files=len(evidence_names(i)))
+            summary = check_collection(directory, requests[i], result["ready"][i],
+                                       result["arms"][i], result["authentication"][i])
+            # Keep the self-contained per-host replay directory as well as the
+            # conventional observer paths used by the common reducer.
+            destination = output / f"observer-{i}"
+            destination.mkdir(mode=0o700)
+            for path in (directory / destination.name).iterdir():
+                os.link(path, destination / path.name)
+            return {"stream": record, "observer": summary}
+
+        result["collection"] = all_ok(active, collect, "Moonshot collection")
+        verified = {str(i): row["observer"] for i, row in result["collection"].items()}
+        arms = {i: row["arm"] for i, row in result["arms"].items()}
+        result["view_one_timeout_observers"] = local.check_native_proof_counts(output, run_id, settings, verified)
+        result["reduction"] = local.reduce_verified_ledgers(
+            output, run_id, settings, None, ingress, verified, observer_arms=arms, require_measurements=True)
+        result["agreement"] = {"verified_observers": sorted(arms), "boundary": "all signed block and request prefixes"}
+        result["status"] = "completed"
+    except BaseException as error:
+        result.update(status="failed", error=f"{type(error).__name__}: {error}")
+    finally:
+        clean, errors = every(hosts, lambda h: control(h, "cleanup"))
+        result["cleanup"] = clean
+        for h in hosts:
+            i = h["replica"]
+            expected = {"state": "finished", "exit_code": 0} if h in active else {"state": "not_started"}
+            if clean.get(i) != (expected | {"key_removed": True}):
+                errors.setdefault(i, "Moonshot termination or key removal unconfirmed")
+        if errors:
+            result.update(status="failed", cleanup_errors=errors)
+        if network is not None:
+            try:
+                network.clear_network()
+            except Exception as error:
+                result.update(status="failed", network_cleanup_error=str(error))
+            result["network"] = network.network_evidence
+        prep.json_file(output / "result.json", result)
+    return result
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["_rpc"]:
+        print(json.dumps(rpc(json.load(sys.stdin))))
+    elif sys.argv[1:] == ["_export"]:
+        export(json.load(sys.stdin), sys.stdout.buffer)
+    else:
+        raise SystemExit("Use campaign_execute for an explicitly selected Commit Moonshot deployment")

@@ -113,7 +113,8 @@ def bound_files(config, correct, *, replica_directory=None):
         for descriptor in descriptors:
             path = native.safe_file(directory, descriptor['name'])
             record = native.file_record(path)
-            if record['sha256']!=descriptor['sha256'] or record['bytes']>4*1024**3:
+            maximum = config.get('limits',{}).get('max_journal_bytes',4*1024**3) if descriptor['name']=='output.jsonl' else 4*1024**3
+            if record['sha256']!=descriptor['sha256'] or record['bytes']>min(maximum,12*1024**3):
                 raise ValueError('signed sustained evidence changed')
             if 'bytes' in descriptor and record['bytes']!=descriptor['bytes']:
                 raise ValueError('signed sustained byte count differs')
@@ -193,7 +194,8 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
                        'rejected_us':row['rejected_us'] or row.get('cancelled_us')}
         elif stream=='outputs':
             ordinal = 0
-            for section in journal(directories[i]/'output.jsonl',max_rows=900_000):
+            for section in journal(directories[i]/'output.jsonl',max_rows=900_000,
+                                   max_bytes=config['limits']['max_journal_bytes']):
                 rounds[i][section['block']['round']]=authors[section['block']['author']]
                 for batch in section['batches']:
                     key=native.digest({'key':batch['key'],'native_info_bcs_hex':batch['native_info_bcs_hex']})
@@ -207,7 +209,8 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
                                    'output_index':ordinal,'materialized_us':section['append_us']}
                         ordinal += 1
         elif stream=='batches':
-            for section in journal(directories[i]/'output.jsonl',max_rows=900_000):
+            for section in journal(directories[i]/'output.jsonl',max_rows=900_000,
+                                   max_bytes=config['limits']['max_journal_bytes']):
                 for batch in section['batches']:
                     if batch['first_occurrence']:
                         yield {'exact_batch_id':contract.digest(batch['key']),

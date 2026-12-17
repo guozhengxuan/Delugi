@@ -2,7 +2,7 @@
 """Bounded Linux common-node builder, dispatched by aliyun_bench.py.
 
 Only a fresh nonce-owned directory and a full Git commit are accepted. The
-compiler is Rust1.78.0; dependency fetching precedes the offline guarded build.
+compiler is pinned and all eight implementations share one locked build.
 Build targets are removed after publication (also after a failed build).
 """
 from __future__ import annotations
@@ -24,8 +24,8 @@ import urllib.request
 import remote_worker
 
 REPOSITORY = 'https://github.com/guozhengxuan/Delugi.git'
-NATIVE_REPOSITORY = 'https://github.com/aptos-labs/aptos-core.git'
-PIN = 'a4c98047cf8aeae3571168d02fb7e343140d2948'
+RUST = '1.92.0'
+BUILD_DEADLINE = 7200
 PACKAGES = ['build-essential', 'clang', 'libclang-dev', 'llvm', 'lld', 'cmake', 'pkg-config',
             'libssl-dev', 'libudev-dev', 'libdw-dev', 'protobuf-compiler', 'git', 'ca-certificates', 'xz-utils']
 PREFIX = '/tmp/delugi-linux-build-'
@@ -76,7 +76,7 @@ def run_build(nonce, commit, install_packages=False):
     if (root/'status.json').exists(): raise ValueError('build already attempted; use a fresh build plan')
     state = {'schema': 1, **owner, 'status': 'running', 'started_unix_ns': time.time_ns(),
              'comparison_eligible': False, 'commands': [], 'cleanup_confirmed': False, 'build_jobs': BUILD_JOBS}
-    source = root/'source'; target = source/'core/raptr/.native-deps/target'
+    source = root/'source'; target = root/'unified'/'target'
     logs = root/'logs'; logs.mkdir(mode=0o700)
     environment = {k:v for k,v in os.environ.items() if k in ('HOME', 'LANG', 'LC_ALL', 'TMPDIR')}
     environment.update(PATH='/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', GIT_TERMINAL_PROMPT='0')
@@ -103,8 +103,8 @@ def run_build(nonce, commit, install_packages=False):
                     child.wait(timeout=5)
         save(root/'status.json', state)
     try:
-        if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'aarch64') or sys.version_info < (3,12):
-            raise ValueError('builder needs Linux x86_64/aarch64 and Python3.12+')
+        if platform.system() != 'Linux' or platform.machine() != 'x86_64' or sys.version_info < (3,12):
+            raise ValueError('builder needs Linux x86_64 and Python3.12+')
         if shutil.disk_usage(root).free < 60*1024**3:
             raise ValueError('builder requires at least60GiB free space')
         if install_packages:
@@ -123,19 +123,8 @@ def run_build(nonce, commit, install_packages=False):
         command('source-checkout', ['git','checkout','--detach',commit], source)
         command('linux-supervisor-tests', [sys.executable,'-m','unittest','discover','-s','tests',
                 '-p','common_cloud_worker_linux_test.py'], source, timeout=120)
-        # The selected revision owns the layout used by its source-bound build guard.
-        catalog = json.loads((source/'provenance/baselines.json').read_bytes())
-        native = (source/catalog['baselines']['raptr']['checkout']).resolve()
-        if not native.is_relative_to(source.resolve()) or native == source:
-            raise ValueError('Raptr checkout must be inside the selected source revision')
-        native.parent.mkdir(parents=True, exist_ok=True)
-        command('native-init', ['git','init',str(native)])
-        command('native-remote', ['git','remote','add','origin',NATIVE_REPOSITORY], native)
-        command('native-fetch', ['git','fetch','--depth','1','origin',PIN], native, timeout=1200)
-        # git archive reads the exact pinned object; no modified baseline worktree.
-        command('native-extract', [sys.executable, str(source/'core/raptr/prepare_native.py'), '--repository', str(native)], source)
         triple = platform.machine()+'-unknown-linux-gnu'
-        name = 'rust-1.78.0-'+triple
+        name = 'rust-'+RUST+'-'+triple
         url = 'https://static.rust-lang.org/dist/'+name+'.tar.xz'
         state['phase'] = 'compiler-download'; save(root/'status.json',state)
         archive = root/(name+'.tar.xz'); checksum = root/(name+'.sha256')
@@ -149,22 +138,15 @@ def run_build(nonce, commit, install_packages=False):
         command('compiler-install', [str(root/'compiler-source'/name/'install.sh'), '--prefix='+str(toolchain),
                 '--components=rustc,cargo,rustfmt-preview,rust-std-'+triple, '--disable-ldconfig'])
         shutil.rmtree(root/'compiler-source'); archive.unlink()
-        cargo_home = root/'cargo'
-        build_env = dict(environment, PATH=str(toolchain/'bin')+':'+environment['PATH'], CARGO_HOME=str(cargo_home),
-                         RUSTC=str(toolchain/'bin/rustc'), RUSTDOC=str(toolchain/'bin/rustdoc'), CARGO_TARGET_DIR=str(target))
-        command('fetch-locked', [str(toolchain/'bin/cargo'),'--config',str(source/'core/raptr/native/.cargo/config.toml'),
-                'fetch','--manifest-path',str(source/'core/raptr/node/Cargo.toml'),'--locked'], source, timeout=1200, env=build_env)
-        for action in ('test','build'):
-            command('guarded-'+action, [sys.executable,str(source/'scripts/build_raptr_shared.py'),action,
-                    '--profile','release','--jobs',str(BUILD_JOBS),'--toolchain',str(toolchain/'bin'),'--cargo-home',str(cargo_home),
-                    '--target',str(target),'--output',str(source/'results/cloud-build'/action)], source, timeout=2100)
-        command('publish', [sys.executable,str(source/'scripts/common_artifact.py'),'pack',
-                '--binary',str(target/'release/raptr-shared-node'),
-                '--receipt',str(source/'results/cloud-build/build/build-receipt.json'),
-                '--source-root',str(source),'--output',str(root/'publication')], source)
-        command('verify-publication', [sys.executable,str(source/'scripts/common_artifact.py'),'verify',
-                '--directory',str(root/'publication/bundle'),'--host'], source)
-        state['publication'] = json.loads((root/'publication/publication.json').read_text())
+        build_env = dict(environment, PATH=str(toolchain/'bin')+':'+environment['PATH'],
+                         PYTHONDONTWRITEBYTECODE='1')
+        command('unified-release', [sys.executable, str(source/'scripts/build_unified_native.py'),
+                '--toolchain', 'system', '--work-dir', str(root/'unified'), '--cargo-home', str(root/'cargo'),
+                '--release', '--online', '--jobs', str(BUILD_JOBS)], source, timeout=BUILD_DEADLINE, env=build_env)
+        command('publish', [sys.executable, str(source/'scripts/sweep_artifacts.py'), 'pack',
+                '--receipt', str(target/'release/unified-build.json'), '--output', str(root/'publication')],
+                source, timeout=900, env=build_env)
+        state['publication'] = json.loads((root/'publication/index.json').read_text())
         state['status'] = 'completed'
     except BaseException as error:
         state.update(status='failed', error=f'{type(error).__name__}: {error}')
@@ -186,7 +168,10 @@ def export(nonce):
         raise ValueError('build must finish cleanup before collection')
     names = ['owner.json','status.json','launcher.json','build.stdout','build.stderr']
     names += [p.relative_to(root).as_posix() for p in (root/'logs').glob('*.log')]
-    names += ['publication/common-node.tar.gz','publication/publication.json']
+    if state['status'] == 'completed':
+        names += ['publication/common-node.tar.gz','publication/index.json']
+        names += ['publication/'+p+'.tar' for p in ('autobahn','autobahn-blips','mysticeti-c',
+                  'commit-moonshot','simpleit-mempool','simpleit-dispersed')]
     names += [p.relative_to(root).as_posix() for p in (root/'source/results/cloud-build').rglob('*') if p.is_file()]
     paths = [root/name for name in sorted(set(names)) if (root/name).is_file()]
     if any(p.is_symlink() for p in paths) or sum(p.stat().st_size for p in paths)>MAX_EXPORT:

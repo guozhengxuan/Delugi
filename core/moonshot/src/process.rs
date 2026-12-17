@@ -55,15 +55,24 @@ fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> 
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("pending");
-    let mut f = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let f = options
         .create(true)
         .truncate(true)
         .write(true)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut f, value).map_err(|e| e.to_string())?;
+    // Buffer evidence bytes. One write per JSON token is costly for inline payloads.
+    let mut f = BufWriter::new(f);
+    serde_json::to_writer(&mut f, value).map_err(|e| e.to_string())?;
     f.write_all(b"\n").map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
+    f.get_ref().sync_all().map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -198,7 +207,7 @@ pub struct RetainedEvidenceArchive {
     pub retained_timeout_certificates: Vec<TimeoutCertificate>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofClassCounts {
     pub explicit: u64,
     pub chained: u64,
@@ -206,11 +215,47 @@ pub struct ProofClassCounts {
     pub ancestor_of_chained: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl ProofClassCounts {
+    fn record(&mut self, proof: &CommitProof) {
+        match proof {
+            CommitProof::Explicit { .. } => self.explicit += 1,
+            CommitProof::Chained { .. } => self.chained += 1,
+            CommitProof::AncestorOfExplicit { .. } => self.ancestor_of_explicit += 1,
+            CommitProof::AncestorOfChained { .. } => self.ancestor_of_chained += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcSummary {
     pub view: View,
     pub signers: Vec<NodeId>,
     pub highest_locked_view: View,
+}
+
+impl From<&TimeoutCertificate> for TcSummary {
+    fn from(tc: &TimeoutCertificate) -> Self {
+        Self {
+            view: tc.view,
+            signers: tc.timeouts.iter().map(|t| t.voter).collect(),
+            highest_locked_view: tc.highest_qc().view,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrafficSample {
+    pub target_us: u64,
+    pub sample_start_us: u64,
+    pub sample_end_us: u64,
+    pub counters: shared_network::TransportSnapshot<MoonshotChannel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Measurements {
+    // Exactly the accepted prefix of the signed configuration's ingress file.
+    pub admitted_us: Vec<u64>,
+    pub traffic_windows: BTreeMap<String, TrafficSample>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,6 +275,8 @@ pub struct FinalReceiptBody {
     pub proof_counts: ProofClassCounts,
     pub timeout_certificates: Vec<TcSummary>,
     pub finalized_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<Measurements>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,7 +343,8 @@ pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
         }
         public_keys.push(pk_hex);
     }
@@ -333,6 +381,7 @@ fn load_ingress(node: &MoonshotNodeEntry) -> Result<Vec<(u64, Vec<u8>)>, String>
         return Err("ingress_path SHA-256 mismatch against config".into());
     }
     let mut items = Vec::new();
+    let mut previous_offset = 0;
     for (lineno, line) in BufReader::new(&raw[..]).lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
@@ -340,6 +389,10 @@ fn load_ingress(node: &MoonshotNodeEntry) -> Result<Vec<(u64, Vec<u8>)>, String>
         }
         let row: IngressRow = serde_json::from_str(&line)
             .map_err(|e| format!("ingress line {}: {e}", lineno + 1))?;
+        if row.origin != node.id || row.sequence != items.len() as u64 || row.offset_us < previous_offset {
+            return Err("ingress requires ordered contiguous local sequences".into());
+        }
+        previous_offset = row.offset_us;
         let payload = hex_decode(&row.payload_hex)?;
         if hex_encode(&sha256(&payload)) != row.request_id {
             return Err(format!(
@@ -349,8 +402,51 @@ fn load_ingress(node: &MoonshotNodeEntry) -> Result<Vec<(u64, Vec<u8>)>, String>
         }
         items.push((row.offset_us, payload));
     }
-    items.sort_by_key(|(off, _)| *off);
     Ok(items)
+}
+
+fn admit_due(
+    engine: &mut MoonshotEngine,
+    schedule: &mut [(u64, Vec<u8>)],
+    arm: &ArmFile,
+    admitted_us: &mut Vec<u64>,
+    now: u64,
+) -> Result<(), String> {
+    if now >= arm.measurement_end_us {
+        return Ok(());
+    }
+    while let Some((offset, bytes)) = schedule.get_mut(admitted_us.len()) {
+        if arm.epoch_us.saturating_add(*offset) > now {
+            break;
+        }
+        let admitted = engine.enqueue_if(std::mem::take(bytes), || {
+            let accepted = monotonic_us();
+            (accepted < arm.measurement_end_us).then_some(accepted)
+        });
+        match admitted {
+            Some(at) => admitted_us.push(at),
+            None if monotonic_us() >= arm.measurement_end_us => break,
+            None => return Err("duplicate Moonshot workload request".into()),
+        }
+    }
+    Ok(())
+}
+
+fn sample_traffic(
+    samples: &mut BTreeMap<String, TrafficSample>,
+    ep: &MoonshotEndpoint,
+    phase: &str,
+    target_us: u64,
+) {
+    let sample_start_us = monotonic_us();
+    if let Some(counters) = ep.snapshot() {
+        samples.insert(phase.to_owned(), TrafficSample {
+            target_us,
+            sample_start_us,
+            sample_end_us: monotonic_us(),
+            counters,
+        });
+    }
 }
 
 fn wait_for_arm(arm_path: &Path, expected_run_id: &str) -> Result<(ArmFile, String), String> {
@@ -414,12 +510,7 @@ fn record_committed_events(
     }
     let observed_us = monotonic_us();
     for ev in committed {
-        match &ev.proof {
-            CommitProof::Explicit { .. } => proof_counts.explicit += 1,
-            CommitProof::Chained { .. } => proof_counts.chained += 1,
-            CommitProof::AncestorOfExplicit { .. } => proof_counts.ancestor_of_explicit += 1,
-            CommitProof::AncestorOfChained { .. } => proof_counts.ancestor_of_chained += 1,
-        }
+        proof_counts.record(&ev.proof);
         let mut req_ids = Vec::with_capacity(ev.block.transactions.len());
         for tx in &ev.block.transactions {
             let h = sha256(tx);
@@ -470,7 +561,7 @@ pub fn run_replica_with_endpoint(
     fs::create_dir_all(&node_entry.observer_dir).map_err(|e| e.to_string())?;
     let is_active = config.active.contains(&id);
 
-    let ingress_schedule = if is_active {
+    let mut ingress_schedule = if is_active {
         load_ingress(node_entry)?
     } else {
         Vec::new()
@@ -490,6 +581,14 @@ pub fn run_replica_with_endpoint(
     )?;
 
     let (arm, arm_sha256) = wait_for_arm(&config.arm_path, &config.run_id)?;
+    if arm.measurement_end_us <= arm.epoch_us
+        || arm.measurement_end_us.checked_sub(arm.epoch_us) != Some(config.duration_us)
+        || arm.freeze_us.checked_sub(arm.measurement_end_us) != Some(config.drain_us)
+    {
+        return Err("Moonshot arm does not match measurement and drain durations".into());
+    }
+    let mut admitted_us = Vec::with_capacity(ingress_schedule.len());
+    let mut traffic_windows = BTreeMap::new();
     let output_path = node_entry.observer_dir.join("output.jsonl");
     let evidence_path = node_entry.observer_dir.join("evidence.json");
     let mut output_writer =
@@ -510,14 +609,9 @@ pub fn run_replica_with_endpoint(
             .ok_or("active replica requires initialized transport endpoint")?;
         sleep_until_us(arm.epoch_us);
 
-        let mut ingress_cursor = 0usize;
-        let now_at_start = monotonic_us();
-        while ingress_cursor < ingress_schedule.len()
-            && arm.epoch_us.saturating_add(ingress_schedule[ingress_cursor].0) <= now_at_start
-        {
-            engine.enqueue_transaction(ingress_schedule[ingress_cursor].1.clone());
-            ingress_cursor += 1;
-        }
+        sample_traffic(&mut traffic_windows, ep, "before", arm.epoch_us);
+        let mut sampled_end = false;
+        admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, monotonic_us())?;
 
         let view_timeout_us = config.view_timeout_us();
         let mut view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
@@ -538,12 +632,11 @@ pub fn run_replica_with_endpoint(
 
         while monotonic_us() < arm.freeze_us {
             let now = monotonic_us();
-            while ingress_cursor < ingress_schedule.len()
-                && arm.epoch_us.saturating_add(ingress_schedule[ingress_cursor].0) <= now
-            {
-                engine.enqueue_transaction(ingress_schedule[ingress_cursor].1.clone());
-                ingress_cursor += 1;
+            if !sampled_end && now >= arm.measurement_end_us {
+                sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
+                sampled_end = true;
             }
+            admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, now)?;
             ep.retry_deferred()?;
 
             if now >= view_deadline_us {
@@ -563,10 +656,14 @@ pub fn run_replica_with_endpoint(
                 continue;
             }
 
-            let next_ingress_us = ingress_schedule
-                .get(ingress_cursor)
-                .map(|(off, _)| arm.epoch_us.saturating_add(*off))
-                .unwrap_or(arm.freeze_us);
+            let next_ingress_us = if sampled_end {
+                arm.freeze_us
+            } else {
+                ingress_schedule
+                    .get(admitted_us.len())
+                    .map_or(arm.measurement_end_us, |(off, _)| arm.epoch_us.saturating_add(*off))
+                    .min(arm.measurement_end_us)
+            };
             let wake_us = arm
                 .freeze_us
                 .min(view_deadline_us)
@@ -608,21 +705,18 @@ pub fn run_replica_with_endpoint(
                 }
             }
         }
+        if !sampled_end {
+            sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
+        }
         ep.shutdown();
+        sample_traffic(&mut traffic_windows, ep, "after_shutdown", arm.freeze_us);
     }
 
     output_writer.flush().map_err(|e| e.to_string())?;
     drop(output_writer);
 
     let retained_tcs = engine.retained_tcs();
-    let tc_summaries: Vec<TcSummary> = retained_tcs
-        .iter()
-        .map(|tc| TcSummary {
-            view: tc.view,
-            signers: tc.timeouts.iter().map(|t| t.voter).collect(),
-            highest_locked_view: tc.highest_qc().view,
-        })
-        .collect();
+    let tc_summaries = retained_tcs.iter().map(TcSummary::from).collect();
 
     let evidence_doc = RetainedEvidenceArchive {
         schema: "commit-moonshot-evidence-v1".to_owned(),
@@ -640,6 +734,7 @@ pub fn run_replica_with_endpoint(
         retained_timeout_certificates: retained_tcs,
     };
     write_atomic_json(&evidence_path, &evidence_doc)?;
+    drop(evidence_doc);
 
     let output_bytes = fs::read(&output_path).map_err(|e| e.to_string())?;
     let evidence_bytes = fs::read(&evidence_path).map_err(|e| e.to_string())?;
@@ -659,6 +754,7 @@ pub fn run_replica_with_endpoint(
         proof_counts,
         timeout_certificates: tc_summaries,
         finalized_us: monotonic_us(),
+        measurements: Some(Measurements { admitted_us, traffic_windows }),
     };
     let canonical = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let body_digest = sha256(&canonical);
@@ -762,6 +858,8 @@ fn verify_single_observer(
     if signed.body.schema != "commit-moonshot-final-v1"
         || signed.body.run_id != config.run_id
         || signed.body.observer != obs_id
+        || signed.body.active != config.active.contains(&obs_id)
+        || signed.body.provenance != MoonshotProvenance::default()
     {
         return Err(format!("observer {obs_id} final.json identity mismatch"));
     }
@@ -798,6 +896,11 @@ fn verify_single_observer(
     }
     let evidence: RetainedEvidenceArchive =
         serde_json::from_slice(&evidence_raw).map_err(|e| e.to_string())?;
+    if evidence.schema != "commit-moonshot-evidence-v1"
+        || evidence.run_id != config.run_id || evidence.observer != obs_id
+    {
+        return Err("Moonshot evidence identity mismatch".into());
+    }
 
     let genesis = Block::genesis();
     if evidence.genesis_id != hex_encode(&genesis.id) {
@@ -920,7 +1023,9 @@ fn verify_single_observer(
     // Second pass over proofs: verify every retained child & anchor block body, recomputed IDs,
     // direct parent links, contiguous heights (`height + 1`), certificate quorums/views/subjects,
     // and active-validator membership.
+    let mut proof_counts = ProofClassCounts::default();
     for ev in &evidence.committed_blocks {
+        proof_counts.record(&ev.proof);
         match &ev.proof {
             CommitProof::Explicit { commit_qc } => {
                 if commit_qc.block_id != ev.block.id || commit_qc.view != ev.block.view {
@@ -996,8 +1101,12 @@ fn verify_single_observer(
     if unique_req_set.len() as u64 != signed.body.unique_requests {
         return Err("unique_requests count mismatch in final.json".into());
     }
+    let timeouts: Vec<_> = evidence.retained_timeout_certificates.iter().map(TcSummary::from).collect();
+    if proof_counts != signed.body.proof_counts || timeouts != signed.body.timeout_certificates {
+        return Err("signed proof or timeout summaries disagree with verified evidence".into());
+    }
 
-    let obs_json = json!({
+    let mut obs_json = json!({
         "output_sha256": signed.body.output_sha256,
         "evidence_sha256": signed.body.evidence_sha256,
         "blocks": signed.body.blocks,
@@ -1006,6 +1115,17 @@ fn verify_single_observer(
         "proof_counts": signed.body.proof_counts,
         "timeout_certificates": signed.body.timeout_certificates,
     });
+    if let Some(measurements) = &signed.body.measurements {
+        let samples = &measurements.admitted_us;
+        if samples.windows(2).any(|w| w[1] < w[0]) || (!signed.body.active && !samples.is_empty()) {
+            return Err("invalid observer admission sequence".into());
+        }
+        // These bind the collected bytes to replay without returning a potentially
+        // large list of timestamps over the controller's JSON control channel.
+        obs_json["final_sha256"] = json!(hex_encode(&sha256(&final_raw)));
+        obs_json["verified_proof_summaries"] = json!(true);
+        obs_json["admitted"] = json!(samples.len());
+    }
     Ok((obs_json, block_ids_ordered, unique_req_ordered))
 }
 

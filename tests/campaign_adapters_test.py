@@ -45,8 +45,8 @@ class Adapters(unittest.TestCase):
         config=copy.deepcopy(self.config)
         config['protocols']=['autobahn','autobahn-blips']
         config['protocol_options']={p:{} for p in config['protocols']}
-        with self.assertRaises(ValueError):
-            adapters.resolve(config,'autobahn-blips',4,100)
+        self.assertEqual(adapters.resolve(config,'autobahn-blips',4,100)['source'],
+                         adapters.contract.UPSTREAMS['autobahn-blips'])
         for profile in config['protocols']:
             resolved=adapters.resolve(config,profile,4,100,'silent-first-leader',local_ports=True)
             command=adapters.local_command(resolved,{'source_build_receipt':'/archive/build.json'},'/tmp/out')
@@ -149,8 +149,7 @@ class Adapters(unittest.TestCase):
         conf['protocol_options']={'commit-moonshot':{'max_block_txs':64,'max_wire_bytes':262144,
                                                      'transport':{'connect_timeout_ms':417}}}
         receipt={'source_build_receipt':'/bundle/build-receipt.json'}
-        with self.assertRaises(ValueError):
-            adapters.resolve(conf,'commit-moonshot',4,100)
+        self.assertEqual(adapters.resolve(conf,'commit-moonshot',4,100)['effective']['committee']['quorum'],3)
         run=adapters.resolve(conf,'commit-moonshot',4,100,'silent-first-leader',local_ports=True)
         self.assertEqual(run['effective']['committee'],{'nodes':4,'f':1,'quorum':3})
         self.assertEqual(run['effective']['timing']['view_timeout_ms'],300)

@@ -5,13 +5,15 @@ This parser reads those retained results, checks their frozen hashes and uses
 origin-local latency endpoints. It never substitutes missing latency with zero.
 """
 from __future__ import annotations
-import csv
 import hashlib
 import json
 from pathlib import Path
 import tarfile
 from .config import read
 import campaign_execute
+import compact_campaign
+import load_refinement
+import sweep_results
 
 
 class ParseError(ValueError):
@@ -25,74 +27,117 @@ class LogParser:
         self.plan=read(self.directory/'plan.json')
         if self.state['identity']['plan_sha256']!=self.plan['plan_sha256']:
             raise ParseError('logs and campaign plan differ')
-        self.rows=[];self.network_modes=set()
+        sweep = self.state.get('sweep_schema') == 1
+        if sweep and compact_campaign.digest({k: v for k, v in self.plan.items()
+                                              if k != 'plan_sha256'}) != self.plan['plan_sha256']:
+            raise ParseError('saved sweep plan changed')
+        try:
+            cells = load_refinement.trials(self.plan, self.state) if sweep else self.plan['trials']
+        except (ValueError, KeyError, TypeError) as error:
+            raise ParseError(f'invalid sweep decision: {error}') from error
+        expected = {cell['id']: cell for cell in cells}
+        ids = [r['trial_id'] for r in self.state['rows']]
+        if len(ids) != len(set(ids)) or not set(ids) <= expected.keys():
+            raise ParseError('duplicate or unplanned trial in logs')
+        if self.state['status'].startswith('completed') and set(ids) != expected.keys():
+            raise ParseError('completed campaign has missing trials')
+        self.rows = []
+        self.network_modes = set()
         for record in self.state['rows']:
-            row={k:record.get(k) for k in ('trial_id','protocol','nodes','case','rate','status','error')}
-            resolved_path=self.directory/'resolved'/(record['trial_id']+'.json')
-            resolved=read(resolved_path) if resolved_path.is_file() else None
-            row['duration_s']=(resolved or {}).get('effective',{}).get('duration',self.plan['config']['duration'])['measure_s']
-            row['useful_transaction_bytes']=self.plan['config']['useful_transaction_bytes']
-            row['faults']=0 if row['case']=='healthy' else len((resolved or {}).get('effective',{}).get('faulty_identities',[0]))
-            binding=record.get('result')
+            cell = expected[record['trial_id']]
+            target = campaign_execute.trial_row(cell, self.plan) if sweep else cell
+            for field in ('protocol', 'nodes', 'case', 'repeat', 'phase'):
+                if field in target and (sweep or field in record) and target[field] != record.get(field):
+                    raise ParseError(f'trial {field} differs from plan')
+            rate = cell.get('total_honest_input_tps')
+            if rate is not None and rate != record.get('rate'):
+                raise ParseError('trial input rate differs from plan')
+            row = {k: record.get(k) for k in ('trial_id', 'protocol', 'nodes', 'case', 'rate', 'status', 'error')}
+            row['repeat'] = record.get('repeat', cell.get('repeat'))
+            row['phase'] = record.get('phase', 'coarse' if row['case'] == 'healthy' else 'fault')
+            resolved_path = self.directory / 'resolved' / (record['trial_id'] + '.json')
+            effective = read(resolved_path).get('effective', {}) if resolved_path.is_file() else {}
+            duration = self.plan['config']['duration']['measure_s']
+            row['duration_s'] = effective.get('duration', {}).get('measure_s', duration)
+            if sweep and (row['duration_s'] != duration or record.get('duration_s') != duration):
+                raise ParseError('trial duration differs from plan')
+            if sweep and effective.get('total_honest_input_tps', row['rate']) != row['rate']:
+                raise ParseError('trial input rate differs from resolved controls')
+            row['useful_transaction_bytes'] = self.plan['config']['useful_transaction_bytes']
+            row['faults'] = 0 if row['case'] == 'healthy' else len(effective.get('faulty_identities', [0]))
+            binding = record.get('result')
             if binding:
-                path=self.directory/'trials'/record['trial_id']/'result.json'
-                if not path.is_file() or path.is_symlink():raise ParseError('result file absent or linked')
-                with path.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
-                if digest!=binding['sha256']:raise ParseError('frozen trial result changed')
-                result=read(path)
-                network=result.get('network',result.get('network_shaping',{}))
-                self.network_modes.add(network.get('settings',{}).get('mode','controlled'))
-                metrics=campaign_execute.metrics(result,row['protocol'])
-                if metrics!=record.get('metrics'):raise ParseError('summary metrics differ from retained trial evidence')
-                row.update(metrics or {})
-                if metrics:
-                    row['cohort_status']='all_completed' if metrics['completed']==metrics['scheduled'] else 'unfinished_requests'
-                reduced=result.get('reduction',result);cohort=reduced.get('cohort',{})
-                if cohort:
-                    row['endpoint_contract']=cohort['endpoint_contract']
-                    for key,label in [('scheduled_to_output','end_to_end'),('admission_to_output','admission')]:
-                        endpoint=cohort[key]
-                        for q in ('p50','p95','p99'):
-                            row[label+'_'+q+'_ms']=endpoint[q]['value_ms']
-                            row[label+'_'+q+'_lower_bound_ms']=endpoint[q]['lower_bound_ms']
-                            row[label+'_'+q+'_status']=endpoint[q]['status']
-                    row['measurement_completion_count']=cohort['window']['completion_count']
-                    row['cohort_completion_fraction']=cohort['completed']/cohort['scheduled'] if cohort['scheduled'] else None
-                row['result_sha256']=digest
-            elif row['status'] in ('passed','completed'):
+                path = self.directory / 'trials' / row['trial_id'] / 'result.json'
+                if not path.is_file() or path.is_symlink():
+                    raise ParseError('result file absent or linked')
+                raw = path.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest != binding['sha256']:
+                    raise ParseError('frozen trial result changed')
+                result = json.loads(raw)
+                if sweep and result.get('status') != row['status']:
+                    raise ParseError('trial status differs from retained result')
+                if sweep and 'local_manifest_sha256' in result and result['protocol'] != row['protocol']:
+                    raise ParseError('trial protocol differs from retained result')
+                network = result.get('network') or result.get('network_shaping') or {}
+                local = 'local_manifest_sha256' in result or self.state.get('source') == 'unshaped-loopback-v1'
+                mode = 'loopback' if local else network.get('settings', {}).get('mode', 'controlled')
+                topology = effective.get('network', {}).get('topology', mode)
+                if local and topology != 'loopback':
+                    raise ParseError('local run has inconsistent network topology')
+                self.network_modes.add(topology)
+                # Reproduce the historical cache schema before adding new columns.
+                try:
+                    enriched = sweep_results.metrics(result, row)
+                    cached = enriched if sweep else campaign_execute.metrics(result, row['protocol'])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ParseError(f'invalid retained metrics: {error}') from error
+                if cached != record.get('metrics'):
+                    raise ParseError('summary metrics differ from retained trial evidence')
+                row.update(enriched or {})
+                row.update(cached or {})
+                if enriched:
+                    row['cohort_status'] = 'all_completed' if not enriched['unfinished'] else 'unfinished_requests'
+                    row['cohort_completion_fraction'] = enriched['completion_fraction']
+                row['result_sha256'] = digest
+            elif row['status'] in sweep_results.SUCCESS:
                 raise ParseError('successful trial is missing its bound result')
             self.rows.append(row)
-        expected={t['id'] for t in self.plan['trials']}
-        if len({r['trial_id'] for r in self.rows})!=len(self.rows) or any(r['trial_id'] not in expected for r in self.rows):
-            raise ParseError('duplicate or unplanned trial in logs')
 
     @classmethod
     def process(cls,directory):return cls(directory)
 
     def result(self):
-        lines=['Protocol       Case                  Status       Input      Goodput   p50 end-to-end   Completed']
+        lines = ['Protocol  n  Case  Repeat  Status  Offered / admitted / output (tx/s)  '
+                 'p50 latency in ms (admission / scheduled)  Completed / scheduled']
+        def number(v):
+            return 'n/a' if v is None else f'{v:.2f}'
+
+        def latency(row, endpoint):
+            key = endpoint + '_p50'
+            bound = row.get(key + '_lower_bound_ms')
+            if row.get(key + '_status') == 'censored' and bound is not None:
+                return '>=' + number(bound)
+            return number(row.get(key + '_ms'))
+
         for r in self.rows:
-            number=lambda v: 'n/a' if v is None else f'{v:.2f}'
-            latency=number(r.get('end_to_end_p50_ms'))
-            if r.get('end_to_end_p50_status')=='censored':latency='>='+number(r.get('end_to_end_p50_lower_bound_ms'))
-            lines.append(f"{r['protocol']:<14} {r['case']:<21} {r['status']:<12} {str(r['rate']):>5} tx/s {number(r.get('goodput_tps')):>7}  {latency:>10} ms  {r.get('completed','?')}/{r.get('scheduled','?')}")
-        lines+=['Goodput: exact useful completions inside the measurement window.',
-                'End-to-end: intended arrival to origin-local payload-verified contiguous output; cohort observed through drain.',
-                'Status describes execution/agreement checks; the completed count reports workload completion.',
-                'Censored latency is a lower bound. One run is not a confidence interval.']
-        for r in self.rows:
-            if r.get('cohort_status')=='unfinished_requests':
-                lines.append(f"INCOMPLETE: {r['protocol']}/{r['case']}: {r.get('scheduled',0)-r.get('completed',0)} requests unfinished at collection.")
+            lines.append(f"{r['protocol']}  {r['nodes']}  {r['case']}  {r.get('repeat')}  {r['status']}  "
+                         f"{r['rate']} / {number(r.get('admission_tps'))} / {number(r.get('goodput_tps'))}  "
+                         f"{latency(r, 'admission')} / {latency(r, 'end_to_end')}  "
+                         f"{r.get('completed', '?')} / {r.get('scheduled', '?')}")
+            if r.get('cohort_status') == 'unfinished_requests':
+                lines.append(f"INCOMPLETE  {r['scheduled'] - r['completed']} unfinished at collection, "
+                             f"{r.get('unadmitted')} unadmitted and {r.get('admitted_unfinished')} admitted unfinished.")
+        lines += ['Output rate counts unique verified own-origin completions inside the measurement window.',
+                  'Latency and cohort completion include drain. Censored latencies show a lower bound when available.']
         return '\n'.join(lines)
 
     def export(self, output=None):
         output=Path(output or self.directory/'logs');output.mkdir(parents=True,exist_ok=True)
-        fields=list(dict.fromkeys(k for r in self.rows for k in r))
-        with (output/'summary.csv').open('w',newline='') as stream:
-            writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader();writer.writerows(self.rows)
         (output/'summary.txt').write_text(self.result()+'\n')
         data={'schema':1,'plan_sha256':self.plan['plan_sha256'],'status':self.state['status'],
-              'rows':self.rows,'source':'hash-checked trial results and retained per-replica journals',
+              'rows':self.rows,'source':'hash-checked trial results',
+              'comparison_eligible':self.state.get('comparison_eligible',False),
               'measurement_duration_s':self.plan['config']['duration']['measure_s'],
               'drain_s':self.plan['config']['duration']['drain_s'],
               'parameters':{'nodes':sorted({r['nodes'] for r in self.rows}),
@@ -101,14 +146,18 @@ class LogParser:
                   'egress_mbps':self.plan['config'].get('network',{}).get('validator_egress_mbps'),
                   'added_delay_ms':self.plan['config'].get('network',{}).get('added_one_way_delay_ms'),
                   'network_modes':sorted(self.network_modes)}}
-        (output/'summary.json').write_text(json.dumps(data,indent=2,allow_nan=False)+'\n')
-        return {'directory':str(output),'csv':str(output/'summary.csv'),'summary':str(output/'summary.json'),'text':self.result()}
+        data['refinements'] = self.state.get('refinements', {})
+        if self.network_modes == {'loopback'}:
+            data['parameters'].update(egress_mbps=None, added_delay_ms=0)
+        reports = sweep_results.export_reports(data, output, plan=self.plan)
+        return {'directory': str(output), 'text': self.result(), **reports}
 
     def download(self, destination=None):
         """Bundle already-downloaded logs; no extra workload or remote execution."""
         destination=Path(destination or self.directory/'downloaded-logs.tar.gz').resolve()
         if destination.exists():raise ParseError('choose a new log archive destination')
-        ignored={'artifact','shared-build','snapshot','specification','keys','private-keys','.plot-cache'}
+        ignored={'artifact','shared-build','snapshot','specification','keys','private-keys',
+                 'native-keys','private-tls','.plot-cache'}
         allowed={'.json','.jsonl','.log','.stdout','.stderr','.txt','.csv','.sqlite','.db'}
         selected=[];total=0
         for path in sorted(self.directory.rglob('*')):

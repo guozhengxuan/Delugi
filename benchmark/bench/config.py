@@ -25,10 +25,11 @@ def path_at(base, value):
 def parameters(value):
     campaign.fields(value, ('bench', 'node', 'specification'), 'benchmark parameters')
     b, n = value['bench'], value['node']
-    campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed'), 'bench')
+    campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
+                        *(['refinement'] if isinstance(b,dict) and 'refinement' in b else [])), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options'), 'node')
     options=n['protocol_options']
-    if not isinstance(options,dict) or set(options)-set(campaign.PROTOCOLS) or any(not isinstance(v,dict) for v in options.values()):
+    if not isinstance(options,dict) or set(options)-set(campaign.ALL_PROTOCOLS) or any(not isinstance(v,dict) for v in options.values()):
         raise ValueError('protocol_options must name supported implementations with object values')
     if not isinstance(b['protocols'],list) or any(not isinstance(p,str) for p in b['protocols']):
         raise ValueError('protocols must be a list of implementation names')
@@ -49,6 +50,8 @@ def parameters(value):
         'timing':{'Delta_ms':n['Delta_ms'],'mapping':'native_reviewed'},'shared_transport':n['transport'],
         'batching':n['batching'],'proposal_budget':n['proposal_budget'],
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
+    if 'refinement' in b:
+        config['refinement'] = b['refinement']
     return campaign.validate(copy.deepcopy(config))
 
 

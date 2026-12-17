@@ -316,9 +316,19 @@ impl MoonshotEngine {
     }
 
     pub fn enqueue_transaction(&mut self, tx_bytes: Vec<u8>) {
+        self.enqueue_if(tx_bytes, || Some(()));
+    }
+
+    /// The consensus event loop owns both indexes. Sample admission after insertion
+    /// and undo an expired insertion before any proposal can see it.
+    pub(crate) fn enqueue_if<T>(
+        &mut self,
+        tx_bytes: Vec<u8>,
+        admit: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
         let h = crate::types::sha256(&tx_bytes);
         if self.committed_tx_hashes.contains(&h) || self.pending_positions.contains_key(&h) {
-            return;
+            return None;
         }
         let position = self
             .pending_txs
@@ -326,6 +336,12 @@ impl MoonshotEngine {
             .map_or(0, |(pos, _)| pos + 1);
         self.pending_positions.insert(h, position);
         self.pending_txs.insert(position, (h, tx_bytes));
+        let result = admit();
+        if result.is_none() {
+            self.pending_txs.remove(&position);
+            self.pending_positions.remove(&h);
+        }
+        result
     }
 
     /// Supply an externally fixed payload for `(view, parent_id)` (used by deterministic fixture schedules).

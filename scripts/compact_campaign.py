@@ -15,12 +15,16 @@ import spec_provenance
 
 KIND = 'delugi-compact-campaign-v1'
 PROTOCOLS = ('delugi', 'raptr', 'simpleit-mempool', 'simpleit-dispersed', 'autobahn', 'mysticeti-c')
+ALL_PROTOCOLS = (*PROTOCOLS, 'autobahn-blips', 'commit-moonshot')
 UPSTREAMS = {
     'delugi': None,
     'raptr': ('https://github.com/aptos-labs/aptos-core.git', 'a4c98047cf8aeae3571168d02fb7e343140d2948'),
     'simpleit-mempool': ('https://github.com/qyu100/Simple-IT.git', 'e9235246880486439265cf86f13fae0ed99e62c0'),
     'simpleit-dispersed': ('https://github.com/qyu100/Simple-IT.git', 'ad8935a9e989bdfd113a8c136f9b5d0011038931'),
     'autobahn': ('https://github.com/neilgiri/autobahn-artifact.git', '6d77e0307e9dc09cc8def2c846a20523646ab4de'),
+    'autobahn-blips': ('https://github.com/neilgiri/autobahn-artifact.git', '9e8ab2f79ab1c4509620347bcd122c878981168d'),
+    'commit-moonshot': ('https://doi.org/10.1109/DSN58291.2024.00052',
+                        'sha256:40c25d4f716344dd0a2d49a13d4443785437b101f0c49f79a88e6cc1c51ef1a3'),
     'mysticeti-c': ('https://github.com/asonnino/mysticeti.git', '96fd83154bb5e168def9a81ee8f3e90e94e46a2e'),
 }
 FIELDS = {'schema', 'kind', 'protocols', 'committees', 'useful_transaction_bytes',
@@ -45,7 +49,7 @@ def integer(value, low, high, label):
 
 
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
     from evaluation_parameters import transport
     transport(config.get('shared_transport', {}))
@@ -53,7 +57,7 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('unsupported compact campaign schema/kind')
     protocols = config['protocols']
     if (not isinstance(protocols, list) or not protocols or
-            any(not isinstance(p, str) or p not in (*PROTOCOLS, *local_only_protocols) for p in protocols) or
+            any(not isinstance(p, str) or p not in (*ALL_PROTOCOLS, *local_only_protocols) for p in protocols) or
             len(set(protocols)) != len(protocols)):
         raise ValueError('choose distinct principal protocol implementations')
     committees = config['committees']
@@ -78,6 +82,9 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
     if config.get('fault_input_tps') is not None:
         integer(config['fault_input_tps'],1,80000,'fixed fault input rate')
     integer(config['supplemental_points_or_reruns_per_curve'], 0, 2, 'supplemental allowance')
+    if 'refinement' in config:
+        from load_refinement import settings
+        settings(config)
     integer(config['seed'], 0, 2**32 - 1, 'seed')
     fields(config['network'], ('added_one_way_delay_ms', 'validator_egress_mbps'), 'network')
     integer(config['network']['added_one_way_delay_ms'], 0, 1000, 'added one-way delay')
@@ -187,6 +194,10 @@ def create_plan(config, *, root=spec_provenance.ROOT):
               'supplemental_limit': len(config['protocols']) * len(config['committees']) * config['supplemental_points_or_reruns_per_curve'],
               'requested_values_are_not_effective_adapter_values': True,
               'comparison_eligible': False}
+    if 'refinement' in config:
+        result['supplemental_limit'] = (config['refinement']['max_points'] * config['repeats']
+                                        * len(config['committees']) * len(config['protocols']))
+        result['maximum_trial_count'] = len(trials) + result['supplemental_limit']
     result['plan_sha256'] = digest(result)
     return result
 

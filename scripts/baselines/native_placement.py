@@ -42,7 +42,7 @@ def settings(value, nodes, protocol="autobahn"):
     compact=result['population_profile']=='compact-n10-n50-v1'
     if result['population_profile'] not in (None,'compact-n10-n50-v1'):raise ValueError('unknown native population profile')
     if compact:
-        if nodes not in (4,10,50) or protocol not in ('mysticeti','autobahn','simpleit-mempool','simpleit-dispersed'):
+        if nodes not in (4,10,50) or protocol not in ('mysticeti','autobahn','autobahn-blips','simpleit-mempool','simpleit-dispersed'):
             raise ValueError('compact native placement requires the selected4/10/50 implementation')
         if (result['warmup']!=0 or not 0<result['duration']<=60 or not 0<=result['drain']<=15
                 or result['rate']>80000 or result['useful_bytes']>4096):
@@ -71,7 +71,7 @@ def settings(value, nodes, protocol="autobahn"):
         expected=[] if result['case']=='healthy' else [1 if result['case']=='silent-first-leader' else 0]
         if faulty!=expected:raise ValueError('Simple-IT faulty identities must match the fixed native hook')
     elif result['case']!='healthy':
-        if protocol not in ('autobahn','mysticeti') or result['case']!='silent-first-leader' or faulty!=[1] or result['pause_replica'] is not None or result['omit_replica'] is not None:
+        if protocol not in ('autobahn','autobahn-blips','mysticeti') or result['case']!='silent-first-leader' or faulty!=[1] or result['pause_replica'] is not None or result['omit_replica'] is not None:
             raise ValueError('native first-leader case requires fixed absent identity1 and no timed injection')
     if len(set(faulty)) != len(faulty) or len(faulty) > (nodes-1)//3 or any(type(i) is not int or not 0 <= i < nodes for i in faulty):
         raise ValueError("fixed faulty identities exceed budget")
@@ -111,12 +111,21 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
         result = run(argv, env=env, check=True, capture_output=True, text=True)
         return result.stdout
     if protocol == "mysticeti":
-        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(cfg["bound_ms"]))
+        in_tree = "replay" in binaries
+        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(cfg["bound_ms"], in_tree=in_tree))
         command([binaries["mysticeti"], "benchmark-genesis", "--ips", *ips, "--working-directory", str(fixture/"genesis"),
                  "--node-parameters-path", str(fixture/"node-parameters.yaml")])
         for i in range(n):
             client = fixture/f"client-{i}.yaml"
-            client.write_text(f'load: {cfg["rates"][i]}\ntransaction_size: {cfg["useful_bytes"]+40}\ninitial_delay:\n  secs: 1\n  nanos: 0\n')
+            load = cfg["rates"][i]
+            # In-tree start() skips the entire cohort thread for YAML load=0.
+            # Compact honest origins use the exact global rate in that thread,
+            # including for an origin assigned zero requests.
+            if in_tree and cfg.get("population_profile") and i in cfg["correct"]:
+                load = max(load, 1)
+            if in_tree and not load and not (cfg["case"] == "silent-first-leader" and i == 1):
+                raise ValueError("a running in-tree Mysticeti observer needs a nonzero generator load")
+            client.write_text(f'load: {load}\ntransaction_size: {cfg["useful_bytes"]+40}\ninitial_delay:\n  secs: 1\n  nanos: 0\n')
             selected[i] = [fixture/"genesis/committee.yaml", fixture/"genesis/public-config.yaml", fixture/"genesis"/f"private-config-{i}.yaml", client]
     elif protocol.startswith("autobahn"):
         authorities = {}; keys=[]
@@ -166,7 +175,7 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
 def first_leader_record(protocol, root, replica):
     """Check the real author election against the private ceremony placement."""
     fixture=Path(root)/'fixture'
-    if protocol=='autobahn':
+    if protocol in ('autobahn','autobahn-blips'):
         committee=json.loads((fixture/'committee.json').read_text())
         names=sorted(committee['authorities'],key=lambda s:base64.b64decode(s,validate=True))
         own=json.loads((fixture/f'key-{replica}.json').read_text())['name']
@@ -188,11 +197,22 @@ def launches(protocol, root, replica, binaries, cfg, python, epoch_ns):
         if cfg.get('population_profile')=='compact-n10-n50-v1':
             env.update(BENCHMARK_POPULATION_PROFILE='compact-n10-n50-v1',BENCHMARK_GLOBAL_RATE=str(cfg['rate']),
                 BENCHMARK_HONEST_ORIGINS=','.join(map(str,cfg['correct'])),BENCHMARK_MEMBER_COUNT=str(len(cfg['rates'])))
+        if "replay" in binaries:
+            env.update(BENCHMARK_COHORT_OBSERVER="full", BENCHMARK_RECEIPT_DIR=str(root/"observer"),
+                BENCHMARK_RECEIPT_REQUEST=str(root/"receipt-request"),
+                BENCHMARK_RECEIPT_COUNTS=",".join(map(str,cfg["counts"])),
+                BENCHMARK_RECEIPT_ORIGIN=str(i), BENCHMARK_RECEIPT_USEFUL_BYTES=str(cfg["useful_bytes"]))
         return [("validator",[binaries["mysticeti"],"run","--authority",str(i),"--committee-path",str(fixture/"genesis/committee.yaml"),"--public-config-path",str(fixture/"genesis/public-config.yaml"),"--private-config-path",str(fixture/"genesis"/f"private-config-{i}.yaml"),"--client-parameters-path",str(fixture/f"client-{i}.yaml")],env)]
     if protocol.startswith("autobahn"):
         env.update(BENCHMARK_EPOCH_NS=str(epoch_ns),BENCHMARK_WARMUP_US=str(int(cfg["warmup"]*1e6)),BENCHMARK_DURATION_US=str(int(cfg["duration"]*1e6)))
         base=[binaries["node"],"-vv","run","--keys",str(fixture/f"key-{i}.json"),"--committee",str(fixture/"committee.json"),"--parameters",str(fixture/"parameters.json")]
-        return [(role,base+["--store",str(root/("store-"+role)),*tail],env|{"BENCHMARK_OBSERVER_DIR":str(root/"observer"/role)}) for role,tail in (("primary",["primary"]),("worker-0",["worker","--id","0"]))]
+        rows = []
+        for role, tail in (("primary",["primary"]),("worker-0",["worker","--id","0"])):
+            local = env | {"BENCHMARK_OBSERVER_DIR":str(root/"observer"/role)}
+            if role == "primary" and "verifier" in binaries:
+                local["DELUGI_AUTOBAHN_SLOT_EVIDENCE"] = str(root/"observer/proofs")
+            rows.append((role,base+["--store",str(root/("store-"+role)),*tail],local))
+        return rows
     return [("validator",[binaries["aptos-node"],"-f",str(fixture/"genesis"/str(i)/"node.yaml")],env|{"BENCHMARK_COHORT_PATH":str(root/"cohort.jsonl"),"BENCHMARK_RUN_ID":root.name.removeprefix("delugi-native-"),"BENCHMARK_IO_PATH":str(root/"io.json"),"APTOS_DISABLE_TELEMETRY":"1","NO_PROXY":"*","no_proxy":"*"})]
 
 
@@ -392,6 +412,8 @@ def collected_shoal_receipt(root, replica, cfg, run_id, epoch_ns, evidence, arch
 
 def child_environment(protocol, values, inherited=None):
     env={k:v for k,v in (os.environ if inherited is None else inherited).items() if not k.startswith("BENCHMARK_")}
+    if protocol.startswith("autobahn"):
+        env.pop("DELUGI_AUTOBAHN_SLOT_EVIDENCE", None)
     env.update(values)
     if protocol=="shoal":
         # Upstream force-enable takes precedence over disable. Match the local
@@ -440,11 +462,11 @@ def ledger(protocol, root, replica, cfg, epoch_ns, admitted=None):
     return shoal_cohort.collect(plans,admitted,[json.loads(line) for line in raw.splitlines()],epoch_ns//1000,int(cfg["warmup"]*1e6),int(cfg["duration"]*1e6),int(cfg["drain"]*1e6))
 
 
-def archive_ledger(protocol, root, replica, cfg, epoch_ns, admitted=None):
+def archive_ledger(protocol, root, replica, cfg, epoch_ns, admitted=None, *, frozen_us=None):
     """Bounded campaign collection; legacy ledger() remains a replay API."""
     root=Path(root);store=native_cohort_store.NativeStore(root/"native-cohort-stage.sqlite",population_profile=cfg.get('population_profile'))
     try:
-        if protocol=="mysticeti":store.mysticeti(root/"cohort.jsonl",replica,mysticeti.cohort_request_id)
+        if protocol=="mysticeti":store.mysticeti(root/"cohort.jsonl",replica,mysticeti.cohort_request_id,observed_us=frozen_us)
         elif protocol.startswith("autobahn"):store.legacy(root/"ledger.json",replica)
         else:
             paths=[root/"fixture"/f"plan-{i}.jsonl" for i in range(len(cfg["counts"]))]

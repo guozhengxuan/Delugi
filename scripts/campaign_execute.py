@@ -10,6 +10,7 @@ from pathlib import Path
 import copy
 import csv
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -24,9 +25,31 @@ import campaign_adapters as adapters
 import compact_campaign as contract
 import deployment_prepare as prep
 import remote_native
+import load_refinement
 
 KIND='delugi-compact-execution-v1'
 NATIVE={'mysticeti-c':'mysticeti','autobahn':'autobahn','simpleit-mempool':'simpleit-mempool','simpleit-dispersed':'simpleit-dispersed'}
+NATIVE_ROLES = {**NATIVE, 'autobahn-blips':'autobahn-blips', 'commit-moonshot':'commit-moonshot'}
+
+
+def catalog_keys(protocols):
+    return {'common' if p in ('raptr','delugi') else p for p in protocols}
+
+
+def check_lease_window(plan, nodes, leases, remaining, *, observed_wan=False):
+    """Reject impossible plans. Startup, collection and verification require additional margin."""
+    config = plan['config']
+    count = sum(t['nodes']==nodes for t in plan['trials'])
+    if 'refinement' in config:
+        count += config['refinement']['max_points'] * len(config['protocols']) * config['repeats']
+    seconds = config['duration']['measure_s'] + config['duration']['drain_s']
+    required = max(count*seconds, (count-1)*seconds + remaining)
+    if any(lease['lifetime_hours']*3600 < required for lease in leases):
+        raise ValueError(f'lease too short for {count} possible n={nodes} trials and remaining-time guard '
+                         f'({required} seconds before setup and collection)')
+    if observed_wan and any(lease['internet_max_bandwidth_out'] < config['network']['validator_egress_mbps']
+                            for lease in leases):
+        raise ValueError('requested WAN egress exceeds the saved provider bandwidth')
 
 
 def error_summary(error):
@@ -59,7 +82,7 @@ def native_settings(resolved):
     if p.startswith('simpleit'):
         result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
                       round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
-    elif p=='autobahn':result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
+    elif p in ('autobahn','autobahn-blips'):result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
                                     view_timeout_ms=e['timing']['timeout_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
     else:result['batch_ms']=e['batching']['ingress_wakeup_ms']
@@ -67,14 +90,15 @@ def native_settings(resolved):
     elif case=='missing-data' and not p.startswith('simpleit'):
         result.update(omit_replica=0,omission_after=0,omission_seconds=e['duration']['measure_s'],publish_to_replica=list(range(2,n)))
     if 'startup_seconds' in e:result['startup_seconds']=e['startup_seconds']
-    remote_native.native.settings({k:v for k,v in result.items() if k!='network'},n,NATIVE[p])
+    remote_native.native.settings({k:v for k,v in result.items() if k!='network'},n,NATIVE_ROLES[p])
     return result
 
 
 def validate_artifacts(config,catalog):
-    needed=({'common'} if set(config['protocols'])&{'delugi','raptr'} else set())|{p for p in config['protocols'] if p in NATIVE}
+    needed=catalog_keys(config['protocols'])
     if set(catalog)!=needed:raise ValueError('artifact catalog must cover exactly the selected implementations')
     bindings={}
+    release_receipts=set()
     for p,item in catalog.items():
         if p=='common':
             if set(item)!= {'publication','local_verifier'}:raise ValueError('common publication and local Delugi verifier required')
@@ -89,7 +113,12 @@ def validate_artifacts(config,catalog):
                 if manifest.get('profile')!='release' or manifest.get('protocols')!=['delugi','raptr'] or manifest.get('machine')!='x86_64':
                     raise ValueError('Alibaba g9i requires the common x86_64 Linux release artifact')
                 if manifest['binary_sha256']!=publication['binary_sha256']:raise ValueError('publication node hash differs')
-                native_stamp=json.load(incoming.extractfile('build-receipt.json'))
+                member=incoming.getmember('build-receipt.json')
+                if not member.isfile() or member.size>16*1024**2:
+                    raise ValueError('invalid common build receipt')
+                receipt=incoming.extractfile(member).read()
+                native_stamp=json.loads(receipt)
+                release_receipts.add(hashlib.sha256(receipt).hexdigest())
                 if 'rocksdb-records' not in native_stamp.get('compiled_features',{}).get('delugi-core',[]):
                     raise ValueError('common Linux publication must include Delugi shared RocksDB records')
                 for name in remote_native.RUNTIME_FILES:
@@ -104,7 +133,17 @@ def validate_artifacts(config,catalog):
                 if manifest['files'].get('source/'+name,{}).get('sha256')!=sha:raise ValueError('local verifier and Linux core sources differ')
             bindings[p]={'publication':file_binding(item['publication']),'archive':file_binding(archive),
                 'local_verifier':{key:file_binding(value) for key,value in verifier.items()}}
+        elif 'unified_archive' in item:
+            import unified_publication
+            contract.fields(item, ('unified_archive','sha256'), 'unified native archive')
+            verified = unified_publication.validate(item['unified_archive'], p)
+            if verified['sha256'] != item['sha256']:
+                raise ValueError('unified publication hash changed')
+            release_receipts.add(verified['pin']['receipt_sha256'])
+            bindings[p] = {'archive':file_binding(item['unified_archive'])}
         else:
+            if p not in NATIVE:
+                raise ValueError(p+' requires a unified Linux archive')
             if set(item)!= {'archive'}:raise ValueError('native artifact requires one built archive')
             manifest,_=prep.archived_manifest(item['archive'])
             if manifest.get('kind')!='delugi-built-artifacts' or manifest['receipt']['protocol']!=NATIVE[p]:
@@ -123,6 +162,8 @@ def validate_artifacts(config,catalog):
             # Native runtime is installed independently for each run; source pins
             # and patch hashes are additionally checked by remote_native preflight.
             bindings[p]={'archive':file_binding(item['archive'])}
+    if len(release_receipts)>1:
+        raise ValueError('selected archives come from different unified builds')
     return bindings
 
 
@@ -131,11 +172,13 @@ def validate_authorization(plan,authorization):
     if authorization['schema']!=1 or authorization['kind']!=KIND or authorization['plan_sha256']!=plan['plan_sha256']:
         raise ValueError('execution authorization must bind this exact campaign plan')
     if set(authorization['fleets'])!={str(n) for n in plan['config']['committees']}:raise ValueError('one owned fleet lease per selected committee required')
-    bindings=validate_artifacts(plan['config'],read(authorization['catalog']))
+    catalog=read(authorization['catalog'])
+    bindings=validate_artifacts(plan['config'],{p:catalog[p] for p in catalog_keys(plan['config']['protocols']) if p in catalog})
     leases={}
     for key,fleet in authorization['fleets'].items():
         contract.fields(fleet,('lease_plan','lease_state','ssh'),'fleet')
         selected=cloud.validate_plan(read(fleet['lease_plan']))
+        check_lease_window(plan,int(key),[selected],1800)
         if selected.get('profile')!=adapters.NATIVE or selected['maximum_instances']!=int(key):
             raise ValueError('lease must bind the exact compact committee')
         if selected['region']!='ap-southeast-1':raise ValueError('first compact deployment is Singapore')
@@ -145,8 +188,9 @@ def validate_authorization(plan,authorization):
             raise ValueError('declare pretrusted host keys or first-use trust at exact provider-owned addresses')
         if ssh['user']!='root' or not Path(ssh['identity_file']).expanduser().is_file():raise ValueError('reviewed root SSH identity required')
         if not Path(ssh['python_executable']).is_absolute() or not ssh['network_interface']:raise ValueError('explicit interpreter/interface required')
-        if Path(fleet['lease_state']).exists():
-            state=read(fleet['lease_state'])
+        lease_path=Path(fleet['lease_state']).expanduser().resolve()
+        if lease_path.exists():
+            state=read(lease_path)
             if state['plan']!=selected:raise ValueError('existing lease state belongs to another plan')
         # Read and validate the aggregate ledger before an SDK is instantiated.
         from campaign_budget import Ledger
@@ -156,7 +200,7 @@ def validate_authorization(plan,authorization):
             if state['authorization_sha256']!=selected['campaign_budget']['authorization_sha256']:raise ValueError('campaign spending evidence differs')
         leases[key]=file_binding(fleet['lease_plan'])
     adapters.resolve_plan(plan)
-    for p in NATIVE:
+    for p in (*NATIVE, 'autobahn-blips'):
         if p in plan['config']['protocols']:
             for n in plan['config']['committees']:
                 for case in ['healthy',*plan['config']['fault_cases']]:native_settings(adapters.resolve(plan['config'],p,n,plan['config']['total_honest_input_tps'][0],case))
@@ -181,12 +225,12 @@ def metrics(result, protocol=None):
 
 def accepted(row):
     m=row.get('metrics')
-    if row['status'] not in ('completed','passed') or not m or m['admission_fraction']<.99 or m['completion_fraction']<.99:return False
+    if row['status'] not in ('completed','passed') or not m or (m['admission_fraction'] or 0)<.99 or (m['completion_fraction'] or 0)<.99:return False
     samples=(m.get('stability') or {}).get('samples',[])
     if len(samples)!=11:return False
-    # At most1% of the thirty-second offered population accumulating during the
+    # At most 1% of the second-half offered population accumulating during the
     # second half. Fixed startup backlog is not interpreted as sustained growth.
-    return samples[-1]['pending_admitted']-samples[5]['pending_admitted']<=row['rate']*30*.01
+    return samples[-1]['pending_admitted']-samples[5]['pending_admitted']<=row['rate']*row.get('duration_s',60)/2*.01
 
 
 def fault_rate(rows,config,nodes):
@@ -212,11 +256,70 @@ def table(rows,path):
 def retain_unrun(state, plan):
     """Keep every selected cell visible when a bounded campaign stops early."""
     done={row['trial_id'] for row in state['rows']}
-    for trial in plan['trials']:
+    for trial in load_refinement.trials(plan, state):
         if trial['id'] not in done:
-            state['rows'].append({'trial_id':trial['id'],'protocol':trial['protocol'],
-                'nodes':trial['nodes'],'case':trial['case'],'rate':trial['total_honest_input_tps'],
+            state['rows'].append({**trial_row(trial, plan),
                 'status':'not_run','error':'campaign stopped before dispatch'})
+
+
+def trial_row(trial, plan):
+    return {'trial_id':trial['id'], 'nodes':trial['nodes'], 'case':trial['case'],
+            'protocol':trial['protocol'], 'rate':trial['total_honest_input_tps'],
+            'repeat':trial['repeat'], 'duration_s':plan['config']['duration']['measure_s'],
+            'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
+
+
+def dispatch_order(plan, state, n, state_path):
+    """Only extend the grid once the preceding coarse results are durable."""
+    done = {r['trial_id'] for r in state['rows']}
+    base = [t for t in plan['trials'] if t['nodes']==n and t['id'] not in done]
+    yield from (t for t in base if t['case']=='healthy')
+    if 'refinement' in plan['config']:
+        decisions = state['refinements']
+        if str(n) not in decisions:
+            decisions[str(n)] = load_refinement.decide(plan, state['rows'], n)
+            aliyun_bench.save(state_path, state)
+        for trial in load_refinement.supplemental(plan, decisions[str(n)]):
+            if trial['id'] not in done:
+                yield trial
+    yield from (t for t in base if t['case']!='healthy')
+
+
+def check_progress(plan, state, output):
+    """Authenticate persisted inputs before a resume can schedule additional trials."""
+    import sweep_results
+    expected = {t['id']: trial_row(t, plan) for t in load_refinement.trials(plan, state)}
+    for row in state['rows']:
+        target = expected.pop(row['trial_id'], None)
+        if target is None or any(row.get(k)!=v for k,v in target.items() if v is not None):
+            raise ValueError('unexpected or duplicate persisted trial')
+        if row.get('result'):
+            path = output/'trials'/row['trial_id']/'result.json'
+            if path.is_symlink() or prep.sha(path) != row['result']['sha256']:
+                raise ValueError('saved trial result changed')
+            saved = json.loads(path.read_bytes())
+            if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
+                raise ValueError('saved trial metrics changed')
+        elif row['status'] in ('passed','completed'):
+            raise ValueError('missing saved trial result')
+    if expected and state['status'].startswith('completed'):
+        raise ValueError('completed sweep is missing trials')
+
+
+def run_published(resolved, published, output, catalog, mode='controlled'):
+    p = resolved['protocol']
+    if p in ('delugi', 'raptr'):
+        import common_sustained_remote as common
+        if p=='delugi':
+            return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode)
+        return common.run_raptr(resolved,published,output,network_mode=mode)
+    if p=='commit-moonshot':
+        import moonshot_remote
+        return moonshot_remote.run(resolved,published,output,network_mode=mode)
+    values = native_settings(resolved)
+    if mode!='controlled':
+        values['network']['mode']=mode
+    return remote_native.execute(remote_native.plan(published,values),output)
 
 
 class Backend:
@@ -275,9 +378,31 @@ class Backend:
         if out.exists():
             record=read(out/('inventory.json' if key[1]=='common' else 'deployment.json'))
             if record.get('status')=='failed':raise ValueError('publication was interrupted; inspect retained evidence before retry')
+            if 'unified_archive' in selected:
+                import unified_publication
+                if record.get('archive_sha256') != selected['sha256']:
+                    raise ValueError('cached publication differs from selected Linux archive')
+                unified_publication.bound_hosts(record,protocol)
+            hosts=record['hosts'] if key[1]=='common' else record['inventory']['hosts']
+            fleet=self.inventories[nodes]['hosts']
+            fields=('replica','ssh','advertised','instance_id','control_port','network_interface',
+                    'known_hosts_file','identity_file','python_executable','budget')
+            def placement(items):
+                return [[host.get(k) for k in fields] for host in sorted(items,key=lambda h:h['replica'])]
+            if placement(hosts)!=placement(fleet):
+                raise ValueError('cached publication belongs to a different fleet')
+            if key[1]=='common' and hosts:
+                publication=read(selected['publication'])
+                if any(h['artifact']['archive_sha256']!=publication['sha256'] or
+                       h['artifact']['binary_sha256']!=publication['binary_sha256'] for h in hosts):
+                    raise ValueError('cached common publication differs from the selected release')
         elif key[1]=='common':
             r=read(selected['publication'])
             record=aliyun_bench.publish(self.inventories[nodes],r['archive'],r['sha256'],r['binary_sha256'],out,compact=True)
+        elif 'unified_archive' in selected:
+            import unified_publication
+            record=unified_publication.publish(self.inventories[nodes],selected['unified_archive'],protocol,out,
+                                               expected_sha256=selected['sha256'])
         else:
             plan=prep.create_plan(self.inventories[nodes],artifacts=selected['archive'])
             record=prep.execute_plan(plan,out)
@@ -286,15 +411,11 @@ class Backend:
 
     def run(self,resolved,output):
         protocol=resolved['protocol'];published=self.publish(resolved['nodes'],protocol)
-        if protocol in ('delugi','raptr'):
-            import common_sustained_remote as shared
-            return (shared.run_delugi(resolved,published,self.catalog['common']['local_verifier'],output) if protocol=='delugi'
-                    else shared.run_raptr(resolved,published,output))
-        return remote_native.execute(remote_native.plan(published,native_settings(resolved)),output)
+        return run_published(resolved,published,output,self.catalog)
 
     def release(self,nodes):
-        fleet=self.authorization['fleets'][str(nodes)];path=Path(fleet['lease_state'])
-        if not path.exists():return {'closed':True,'never_initialized':True}
+        fleet=self.authorization['fleets'][str(nodes)];path=Path(fleet['lease_state']).expanduser().resolve()
+        if nodes not in self.leases and not path.exists():return {'closed':True,'never_initialized':True}
         lease=self.leases.get(nodes) or cloud.Lease(path)
         deadline=time.monotonic()+300
         while time.monotonic()<deadline:
@@ -305,16 +426,19 @@ class Backend:
 
 
 def execute(plan,authorization,output,*,backend_factory=Backend,validate=validate_authorization,minimum_remaining_s=1800):
+    import sweep_results
     contract.validate_plan(plan);bindings=validate(plan,authorization)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True,mode=0o700)
     identity={'plan_sha256':plan['plan_sha256'],'authorization_sha256':contract.digest(authorization),'bindings':bindings}
     with cloud.lease_lock(output/'campaign'):
         state_path=output/'state.json'
         if state_path.exists():
-            state=read(state_path)
+            state=json.loads(state_path.read_bytes())
             if state['identity']!=identity:raise ValueError('campaign configuration, runtime, artifacts or authorization changed')
         else:
-            state={'schema':1,'identity':identity,'status':'prepared','rows':[],'fleets':{},'active_trial':None,'comparison_eligible':False}
+            state={'schema':1,'sweep_schema':1,'refinements':{},'identity':identity,'status':'prepared',
+                   'source':authorization.get('kind','compact-campaign'),
+                   'rows':[],'fleets':{},'active_trial':None,'comparison_eligible':False}
             aliyun_bench.save(output/'plan.json',plan);aliyun_bench.save(state_path,state)
         backend=backend_factory(authorization,output)
         if state['active_trial']:
@@ -330,32 +454,48 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
             raise RuntimeError('previous trial was in flight; fleet cleaned, evidence retained; no implicit rerun')
         if state['status'] in ('failed','interrupted'):
             return state
+        if state.get('sweep_schema') != 1:
+            if state['status'] in ('completed','completed_with_unrun_cells'):
+                return state
+            raise ValueError('cannot extend a legacy partial campaign with the sweep executor')
+        check_progress(plan,state,output)
         try:
-            done={r['trial_id'] for r in state['rows']}
             for n in plan['config']['committees']:
-                pending=[t for t in plan['trials'] if t['nodes']==n and t['id'] not in done]
-                if not pending:continue
+                pending=dispatch_order(plan,state,n,state_path)
+                first=next(pending,None)
+                if first is None:continue
                 state['fleets'][str(n)]={'state':'acquiring'};aliyun_bench.save(state_path,state)
                 try:
                     backend.acquire(n)
                     state['fleets'][str(n)]={'state':'active'};aliyun_bench.save(state_path,state)
                     # Publish once, before any measurement, then reuse artifacts.
                     for p in plan['config']['protocols']:backend.publish(n,p)
-                    for trial in pending:
+                    for trial in itertools.chain((first,),pending):
                         if backend.remaining(n)<minimum_remaining_s:raise TimeoutError('lease has insufficient remaining time for preparation, verification, export and cleanup')
                         rate=trial['total_honest_input_tps'] or fault_rate(state['rows'],plan['config'],n)
-                        row={'trial_id':trial['id'],'protocol':trial['protocol'],'nodes':n,'case':trial['case'],'rate':rate}
+                        row=dict(trial_row(trial,plan),rate=rate)
                         if rate is None:
                             row.update(status='not_run',error='no shared accepted healthy input rate; fault cell retained')
                         else:
                             contract.validate_plan(plan)
                             resolved=adapters.resolve(plan['config'],trial['protocol'],n,rate,trial['case'])
+                            if getattr(backend,'unshaped_loopback',False):
+                                resolved['effective']['network']={'topology':'loopback','added_one_way_delay_ms':0,
+                                    'validator_egress_mbps':None,'source':'explicit unshaped local qualification override'}
                             selected=output/'resolved'/f'{trial["id"]}.json';aliyun_bench.save(selected,resolved)
                             state['active_trial']=row;state['status']='running';aliyun_bench.save(state_path,state)
-                            result=backend.run(resolved,output/'trials'/trial['id'])
-                            row.update(status=result['status'],metrics=metrics(result,row['protocol']),error=result.get('error'))
-                            path=output/'trials'/trial['id']/'result.json'
-                            if path.is_file():row['result']=file_binding(path)
+                            directory=output/'trials'/trial['id']
+                            result=backend.run(resolved,directory)
+                            path=directory/'result.json'
+                            if result['status'] in ('completed','passed'):
+                                enriched=sweep_results.with_output_gaps(result,directory)
+                                if enriched is not result or not path.exists():
+                                    aliyun_bench.save(path,enriched)
+                                result=enriched
+                            elif not path.exists():
+                                aliyun_bench.save(path,result)
+                            row.update(status=result['status'],error=result.get('error'),result=file_binding(path))
+                            row['metrics']=sweep_results.metrics(result,row)
                         state['rows'].append(row);state['active_trial']=None
                         aliyun_bench.save(state_path,state);table(state['rows'],output/'results.csv')
                         if row['status']=='failed':raise RuntimeError('trial failed; bounded sweep stopped and evidence retained')
@@ -369,6 +509,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
             retain_unrun(state,plan)
         finally:
             table(state['rows'],output/'results.csv')
+            aliyun_bench.save(state_path,state)
+            state['reports']=sweep_results.export_reports(state,output,plan=plan)
             try:
                 from campaign_plot import render
                 state['plots']=render(state,output/'figures')

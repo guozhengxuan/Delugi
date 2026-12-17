@@ -1,0 +1,294 @@
+"""Offline Moonshot controller checks with no SSH, cloud API or network listeners."""
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import campaign_adapters
+import campaign_traffic
+import moonshot_remote as remote
+from moonshot_remote import local, native, prep
+
+
+def campaign(case="healthy", n=4):
+    config = json.loads((ROOT / "benchmark/configs/compact-campaign.example.json").read_bytes())
+    config.update(protocols=[local.PROFILE], committees=[n], useful_transaction_bytes=4,
+                  batching={"useful_bytes_target":None, "max_wait_ms":None},
+                  proposal_budget={"useful_bytes":None, "max_payload_refs":None},
+                  protocol_options={local.PROFILE: {"max_block_txs": 24, "view_timeout_multiplier": 4}},
+                  duration={"warmup_s": 0, "measure_s": 1, "drain_s": 1}, total_honest_input_tps=[8],
+                  fault_cases=["silent-first-leader"])
+    return campaign_adapters.resolve(config, local.PROFILE, n, 8, case)
+
+
+def hosts(n=4):
+    binary = {"path": "/owned/moonshot-node", "sha256": "a" * 64}
+    return [{"replica": i, "advertised": f"10.0.0.{1+i}:8500", "binary": binary,
+             "native_binaries": {"node": binary}, "budget": {"cpus": [0]}, "network_interface": "eth0",
+             "python_executable": "/usr/bin/python3"} for i in range(n)]
+
+
+PUBLICATION = {"protocol": local.PROFILE, "build_recipe": {}, "pin": {}, "source_bundle_sha256": "b" * 64}
+
+
+def write(path, value):
+    prep.json_file(path, value)
+    return prep.sha(path)
+
+
+def traffic(arm):
+    rows = {}
+    for name, at, size in (("before", arm["epoch_us"], 10), ("after", arm["measurement_end_us"], 110),
+                           ("after_shutdown", arm["freeze_us"], 210)):
+        rows[name] = {"target_us": at, "sample_start_us": at, "sample_end_us": at+3,
+                      "counters": {"peers": {"0": {"ack_bytes_read": size, "ack_bytes_written": size,
+                                                  "layers": {"control": {"data_bytes_written": size}}}},
+                                   "data_bytes_read": size}}
+    return rows
+
+
+def fake_output(root, cfg, i, fault):
+    """Seven admitted requests, one post-freeze materialization, distinct per-host clocks."""
+    arm = json.loads((root / "arm.json").read_bytes())
+    epoch = arm["epoch_us"]
+    active = cfg["active"]
+    ids = []
+    admitted = []
+    for rank in range(7):
+        origin = active[rank % len(active)]
+        sequence = rank // len(active)
+        offset = rank * 125_000
+        row = local.scheduled_request(cfg["run_id"], origin, sequence, 4, offset)
+        ids.append(row["request_id"])
+        if origin == i:
+            admitted.append(epoch + offset + 10_000)
+    if fault == "late-admit" and i == 2:
+        admitted[-1] = arm["measurement_end_us"]
+    obs = root / f"observer-{i}"
+    rows = [{"run_id": cfg["run_id"], "ordinal": 0, "block_id": "A", "view": 2,
+             "request_ids": ids[:5], "observed_us": epoch + 900_000},
+            {"run_id": cfg["run_id"], "ordinal": 1, "block_id": "B", "view": 3,
+             "request_ids": [ids[5]], "observed_us": epoch + 1_010_000},
+            {"run_id": cfg["run_id"], "ordinal": 2, "block_id": "C", "view": 4,
+             "request_ids": [ids[6]], "observed_us": arm["freeze_us"] + 1}]
+    if fault == "fork" and i == 2:
+        rows[-1]["block_id"] = "fork"
+    if fault == "zero":
+        rows.clear()
+    (obs / "output.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    evidence = write(obs / "evidence.json", {"test_fixture": True})
+    body = {"observer": i, "active": True, "run_id": cfg["run_id"], "finalized_us": arm["freeze_us"] + 100,
+            "measurements": {"admitted_us": admitted, "traffic_windows": traffic(arm)}}
+    final = write(obs / "final.json", {"body": body})
+    return {"output_sha256": prep.sha(obs / "output.jsonl"), "evidence_sha256": evidence,
+            "final_sha256": final, "admitted": len(admitted), "blocks": len(rows),
+            "unique_requests": sum(len(row["request_ids"]) for row in rows),
+            "verified_proof_summaries": True, "timeout_certificates": [{"view": 1}] if 0 not in active else []}
+
+
+class MoonshotRemoteTest(unittest.TestCase):
+    def test_remote_plan_uses_resolution_and_rejects_inconsistent_publication(self):
+        trial = campaign(n=10)
+        trial["effective"]["network"]["added_one_way_delay_ms"] = 0
+        with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(10)):
+            selected = remote.plan(trial, PUBLICATION, "observed-wan-v1")
+            self.assertEqual(selected["settings"]["view_timeout_ms"], 400)
+            self.assertEqual(selected["settings"]["quorum"], 7)
+            self.assertEqual(selected["settings"]["max_block_txs"], 24)
+            self.assertEqual(selected["network"]["mode"], "observed-wan-v1")
+            trial["effective"]["network"]["added_one_way_delay_ms"] = 1
+            with self.assertRaisesRegex(ValueError, "observed WAN"):
+                remote.plan(trial, PUBLICATION, "observed-wan-v1")
+            trial["allocation"]["counts"][0] += 1
+            with self.assertRaisesRegex(ValueError, "allocation"):
+                remote.plan(trial, PUBLICATION, "controlled")
+        with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(3)):
+            with self.assertRaisesRegex(ValueError, "distinct advertised host"):
+                remote.plan(campaign(), PUBLICATION, "controlled")
+
+    def test_native_keygen_only_retains_one_private_member(self):
+        def fake_keygen(cmd, **kwargs):
+            folder = Path(cmd[cmd.index("--keygen")+1])
+            for i in range(4):
+                path = folder / f"node-{i}.json"
+                path.write_text(f"private-fixture-{i}")
+                path.chmod(0o600)
+            return SimpleNamespace(stdout=json.dumps({"public_keys": [f"{i:064x}" for i in range(4)]}))
+
+        for replica in (0, 2):
+            with tempfile.TemporaryDirectory() as temp, patch.object(remote.subprocess, "run", fake_keygen):
+                root = Path(temp)
+                request = {"settings": {"nodes": 4, "active": [1, 2, 3]}, "host": hosts()[replica]}
+                self.assertEqual(remote.public_member(root, request), f"{replica:064x}")
+                self.assertEqual([x.name for x in (root / "keys").iterdir()], [] if not replica else ["node-2.json"])
+                self.assertFalse(any("key" in name for name in remote.evidence_names(replica)))
+
+    def fixture(self, case="healthy", fault=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        output = base / "controller"
+        resolved = campaign(case)
+        selected = hosts()
+        active = resolved["allocation"]["honest_origins"]
+        roots = [base / f"host-{i}" for i in range(4)]
+        events = [threading.Event() for _ in roots]
+        summaries = {}
+        armed = set()
+        thread = threading.local()
+        owner = self
+
+        def install(connection, root, request, runtime, runtime_sha):
+            parent = roots[connection.i]
+            parent.mkdir(mode=0o700)
+            write(parent / "owner.json", remote.ownership(request))
+
+        def private(host_root, request):
+            i = request["host"]["replica"]
+            (host_root / "keys").mkdir()
+            (host_root / "ingress").mkdir()
+            if i in active:
+                (host_root / "keys" / f"node-{i}.json").write_text("test-secret")
+            return f"{i:064x}"
+
+        def verify(argv, directory, name, timeout):
+            index = json.loads((directory / remote.ARCHIVE).read_bytes())
+            i = index["observers"][0]
+            if fault == "bad-signature" and i == 2:
+                raise ValueError("invalid native signature")
+            owner.assertEqual(argv[1:], ["--protocol", local.PROFILE, "--config", remote.CONFIG,
+                                         "--verify-workload-archive", remote.ARCHIVE])
+            result = {"run_id": index["run_id"], "verified_observers": [i], "observers": {str(i): summaries[i]}}
+            write(directory / (name + ".stdout"), result)
+            (directory / (name + ".stderr")).write_bytes(b"")
+            return result
+
+        class Network:
+            def __init__(self, *args):
+                self.network_evidence = {"simulated": True}
+
+            def configure_network(self):
+                return self.network_evidence
+
+            def clear_network(self):
+                self.network_evidence["cleared"] = True
+
+        class Connection:
+            def __init__(self, host):
+                self.host = host
+                self.i = host["replica"]
+                self.directory = roots[self.i]
+
+            def upload(self, source, target):
+                target = Path(target)
+                if target.suffix == ".jsonl":
+                    owner.assertEqual(target.name, f"{self.i}.jsonl")
+                    target = self.directory / "ingress" / target.name
+                else:
+                    owner.assertIn(target.name, (remote.CONFIG, "supervisor.json"))
+                    target = self.directory / target.name
+                shutil.copyfile(source, target)
+
+            def command(self, argv, **kwargs):
+                thread.i = self.i
+                if argv[-1] == "_rpc":
+                    request = json.loads(kwargs["input"])
+                    owner.assertNotIn("test-secret", kwargs["input"])
+                    value = remote.rpc(request)
+                    if request["action"] == "arm":
+                        owner.assertTrue(all((roots[i] / f"observer-{i}/ready.json").exists() for i in active))
+                        armed.add(self.i)
+                        events[self.i].set()
+                    return SimpleNamespace(stdout=json.dumps(value))
+                if argv[-1] == "_export":
+                    request = json.loads(kwargs["input"])
+                    if fault == "tamper" and self.i == 2:
+                        (self.directory / "observer-2/output.jsonl").write_bytes(b"")
+                    remote.export(request, kwargs["stdout"])
+                    return
+                owner.assertEqual(argv[-2], "--request")
+                owner.assertIn(self.i, active)
+                cfg = json.loads((self.directory / remote.CONFIG).read_bytes())
+                own = cfg["nodes"][self.i]
+                owner.assertEqual((self.directory / own["key_path"]).read_text(), "test-secret")
+                owner.assertEqual(prep.sha(self.directory / own["ingress_path"]), own["ingress_sha256"])
+                supervisor = json.loads((self.directory / "supervisor.json").read_bytes())
+                pid = self.i + 100
+                state = {"pid": pid, "nonce": supervisor["nonce"], "binary_sha256": self.host["binary"]["sha256"]}
+                write(self.directory / "process.json", state)
+                write(self.directory / own["observer_dir"] / "ready.json",
+                      {"pid": pid, "run_id": cfg["run_id"], "protocol": local.PROFILE, "id": self.i, "active": True})
+                owner.assertTrue(events[self.i].wait(3))
+                summaries[self.i] = fake_output(self.directory, cfg, self.i, fault)
+                state.update(exit_code=0, owned_group_cleanup={"group_empty": True})
+                write(self.directory / "process.json", state)
+                kwargs["stdout"].write(json.dumps(dict(state, event="deployment_resource_summary",
+                                                       budget=self.host["budget"], timed_out=False)).encode())
+
+        with patch.object(remote.unified_publication, "bound_hosts", return_value=selected), \
+             patch.object(remote, "install", install), patch.object(remote, "public_member", private), \
+             patch.object(remote, "NativeNetwork", Network), patch.object(local, "run_json_cli", verify), \
+             patch.object(local, "clock_us", lambda: (thread.i + 1) * 10**12), \
+             patch.object(native, "check_artifacts", return_value={}), \
+             patch.object(native, "checked_root", lambda request: roots[request["host"]["replica"]]), \
+             patch.object(remote.remote_worker, "owned_state", lambda path, nonce: json.loads(path.read_bytes())):
+            result = remote.run(resolved, PUBLICATION, output, connection_factory=Connection)
+        self.assertEqual(armed, set(active), result.get("error"))
+        self.assertTrue(result["network"]["cleared"])
+        self.assertFalse(any((root / "keys").exists() for root in roots))
+        self.assertFalse(list(output.rglob("node-*.json")))
+        self.assertNotIn("test-secret", (output / "result.json").read_text())
+        return result, output
+
+    def test_host_local_admission_and_censoring_with_full_signed_prefix_check(self):
+        for case, n in [("healthy", 4), ("silent-first-leader", 3)]:
+            result, out = self.fixture(case)
+            self.assertEqual(result["status"], "completed", result.get("error"))
+            self.assertTrue(result["reduction"]["progress_qualified"])
+            cohort = result["reduction"]["cohort"]
+            self.assertEqual([cohort[k] for k in ("scheduled", "admitted", "completed", "unadmitted",
+                                                 "unfinished", "admitted_unfinished")], [8, 7, 6, 1, 2, 1])
+            self.assertEqual(cohort["admission_to_output"]["p99"]["status"], "censored")
+            self.assertEqual(cohort["admission_to_output"]["p50"]["value_ms"], 640)
+            self.assertEqual(cohort["scheduled_to_output"]["p50"]["value_ms"], 650)
+            self.assertEqual(cohort["window"]["unique_completion_tps"], 5)
+            self.assertEqual(cohort["window"]["pending_at_end"], 2)
+            self.assertEqual(cohort["all_correct_collection"]["completed"], 6)
+            self.assertEqual(len(result["agreement"]["verified_observers"]), n)
+            self.assertTrue((out / "cohorts.sqlite").is_file())
+            self.assertEqual(campaign_traffic.normalize(local.PROFILE, result)["traffic_measurement_written_bytes"], n*200)
+            for obs in result["reduction"]["observers"].values():
+                self.assertEqual(obs["late_ordered_blocks"], 1)
+
+    def test_zero_output_retained_for_healthy_only(self):
+        result, _ = self.fixture(fault="zero")
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertFalse(result["reduction"]["progress_qualified"])
+        cohort = result["reduction"]["cohort"]
+        self.assertEqual(cohort["window"]["unique_completion_tps"], 0)
+        self.assertEqual(cohort["unfinished"], 8)
+        self.assertEqual(cohort["admission_to_output"]["p50"]["status"], "censored")
+        result, _ = self.fixture("silent-first-leader", "zero")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("materialized progress", result.get("error", ""))
+
+    def test_failed_replay_tampering_fork_and_cutoff_each_fail_closed(self):
+        for fault, message in (("bad-signature", "invalid native signature"), ("tamper", "observer files changed"),
+                               ("fork", "disagrees on ordered block"), ("late-admit", "admission outside")):
+            with self.subTest(fault=fault):
+                result, _ = self.fixture(fault=fault)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(message, result.get("error", ""))
+                self.assertNotIn("agreement", result)
+                self.assertNotIn("cleanup_errors", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

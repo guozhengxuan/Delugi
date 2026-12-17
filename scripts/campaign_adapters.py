@@ -12,18 +12,8 @@ ROOT=Path(__file__).resolve().parents[1]
 NATIVE='compact-n10-n50-v1'
 
 
-# These profiles are registered for opt-in, source-owned local campaigns.
-# Remote plans keep their existing protocol inventory.
-LOCAL_SOURCES = {
-    'commit-moonshot': ('https://doi.org/10.1109/DSN58291.2024.00052',
-                       'sha256:40c25d4f716344dd0a2d49a13d4443785437b101f0c49f79a88e6cc1c51ef1a3'),
-    'autobahn-blips':('https://github.com/neilgiri/autobahn-artifact.git',
-                      '9e8ab2f79ab1c4509620347bcd122c878981168d'),
-}
-
-
 def capabilities(protocol):
-    if protocol not in (*contract.PROTOCOLS, *LOCAL_SOURCES):raise ValueError('unknown principal adapter')
+    if protocol not in contract.ALL_PROTOCOLS:raise ValueError('unknown principal adapter')
     return {'protocol':protocol,'committee_sizes':[4,10] if protocol=='commit-moonshot' else [4,10,50],
         'independent_global_arrivals':True,'measurement_admission_cutoff':True,
         'useful_transaction_bytes':True,'native_timer_mapping':True,
@@ -37,7 +27,7 @@ def capabilities(protocol):
 
 
 def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
-    contract.validate(config,local_only_protocols=tuple(LOCAL_SOURCES) if local_ports else (),
+    contract.validate(config,
                       local_only_cases=('pause-first-leader','finite-missing-data') if local_ports else ())
     if protocol not in config['protocols'] or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
@@ -180,10 +170,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
             raise ValueError('enable_synchronizer must be boolean')
         effective['native_block_fetch']={'enable_synchronizer':setting,'paper_default':False,
                                          'periodic_fetch_strategy_runs':not setting}
-    if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,300,'native startup seconds')
+    if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,120,'native startup seconds')
     return {'schema':1,'protocol':protocol,'nodes':nodes,'case':case,'requested':copy.deepcopy(config),
         'effective':effective,'allocation':contract.origin_plan(rate,config['duration']['measure_s']*1_000_000,nodes,origins),
-        'source':LOCAL_SOURCES.get(protocol,contract.UPSTREAMS.get(protocol)),'comparison_eligible':False}
+        'source':contract.UPSTREAMS[protocol],'comparison_eligible':False}
 
 
 def resolve_plan(plan):

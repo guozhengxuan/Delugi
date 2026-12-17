@@ -40,7 +40,7 @@ RAPTR_FIELDS = {
     'latency_trace': {'max_events':1_000_000},
     'limits': {'max_wire_bytes':2**20, 'inbox_frames':100000, 'inbox_bytes':128*2**20,
         'maximum_rpcs':100000, 'ingress_capacity':100000, 'output_capacity':100000,
-        'max_journal_bytes':4*2**30, 'max_async_tasks':1000000, 'max_blocking_tasks':100000,
+        'max_journal_bytes':12*2**30, 'max_async_tasks':1000000, 'max_blocking_tasks':100000,
         'max_pending_transactions':1000000, 'max_pending_payload_bytes':2**30},
     'consensus': {k:2**30 for k in ('proof_cache_capacity','max_sending_block_txns',
         'max_sending_block_bytes','max_sending_inline_txns','max_sending_inline_bytes',

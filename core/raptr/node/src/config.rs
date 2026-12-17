@@ -258,7 +258,7 @@ impl Config {
                 && l.max_journal_bytes > 0
                 && l.max_journal_bytes
                     <= if config.schema == 2 {
-                        4 * 1024 * 1024 * 1024
+                        crate::verify::JOURNAL_LIMIT
                     } else {
                         512 * 1024 * 1024
                     },

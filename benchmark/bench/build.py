@@ -1,4 +1,4 @@
-"""Saved asynchronous common Linux build, reusing the Fabric testbed."""
+"""Saved asynchronous unified Linux build, reusing the Fabric testbed."""
 from pathlib import Path
 import subprocess
 from .config import Settings, read, ROOT
@@ -9,7 +9,7 @@ import common_cloud_controller as controller
 import deployment_prepare as prep
 
 
-def execute(settings, action, nodes=4, revision=None):
+def execute(settings, action, nodes=4, revision=None, *, verifier_receipt=None):
     selected=Settings(settings);selected.root.mkdir(parents=True,exist_ok=True,mode=0o700)
     pointer=selected.root/'common-build.json'
     with cloud.lease_lock(selected.root/'dispatch'):
@@ -40,6 +40,21 @@ def execute(settings, action, nodes=4, revision=None):
                 result={'status':result['status'],'publication':str(output/'publication.json') if result['status']=='completed' else None,'directory':str(output)}
             else:result=controller.collect(plan,connection,output)
             if result['status']=='completed':
-                catalog=read(selected.data['artifacts']);catalog['common']['publication']=result['publication']
-                prep.json_file(Path(selected.data['artifacts']),catalog)
+                path=Path(selected.data['artifacts'])
+                catalog=read(path) if path.exists() else {}
+                source=output/'files'/'publication'
+                if (source/'index.json').is_file():
+                    from sweep_artifacts import bind
+                    import tempfile
+                    receipt=verifier_receipt or catalog.get('common',{}).get('local_verifier',{}).get('build_receipt')
+                    if not receipt:
+                        raise ValueError('release collected, bind --verifier-receipt to the local unified-build.json')
+                    # Generate a new verified catalog before replacing the saved pointer.
+                    bound=Path(tempfile.mkdtemp(prefix='catalog-',dir=output))/'artifacts.json'
+                    bind(source,receipt,bound)
+                    catalog.update(read(bound))
+                    result['artifacts']=str(path)
+                else:
+                    catalog['common']['publication']=result['publication']
+                cloud.save(path,catalog)
             return result

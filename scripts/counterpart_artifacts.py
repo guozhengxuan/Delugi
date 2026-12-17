@@ -194,9 +194,11 @@ def verify_receipt(path, profile, *, source_root=None):
     return result, rec
 
 
-def verify_unified(path, record, profile, root):
+def verify_unified(path, record, profile, root, *, installed_common=False):
     """Check the selected native binaries against the current unified sources and lock."""
     roles = UNIFIED_BINARIES.get(profile)
+    if installed_common and profile not in ('raptr', 'delugi'):
+        raise ValueError('only the published common binary is installed as node')
     if not roles or record.get('status') != 'built':
         raise ValueError('incomplete unified build or unknown protocol')
     if digest(root / 'core/build/Cargo.lock') != record.get('lock_sha256'):
@@ -227,7 +229,7 @@ def verify_unified(path, record, profile, root):
     binaries = {}
     for name in set(roles.values()):
         item = artifacts.get(name, {})
-        binary = path.parent / name
+        binary = path.parent / ('node' if installed_common else name)
         if (item.get('file') != name or binary.is_symlink() or not binary.is_file()
                 or not os.access(binary, os.X_OK) or binary.stat().st_size != item.get('bytes')
                 or digest(binary) != item.get('sha256')):

@@ -1,0 +1,382 @@
+"""Normalize origin-local sweep evidence from the eight integrated profiles.
+
+Counts have two cutoffs. Throughput uses the half-open measurement window.
+Cohort latency and completion include the subsequent bounded drain. A missing
+observation never becomes a zero-duration sample.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import closing
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import sqlite3
+from statistics import median
+
+import campaign_traffic
+
+
+SUCCESS = ('completed', 'passed', 'verified')
+QUANTILES = ('p50', 'p95', 'p99')
+ENDPOINTS = {'admission': 'admission_to_output', 'end_to_end': 'scheduled_to_output'}
+
+
+def _legacy_moonshot(reduced):
+    """Older signed Moonshot ledgers expose scheduled latency of finishers only."""
+    planned = reduced['planned_requests']
+    done = reduced['origin_local_delivered']
+    endpoint = {}
+    for q in QUANTILES:
+        sample = reduced['latency_us'][q]
+        exact = sample is not None and done == planned
+        endpoint[q] = {'value_ms': sample / 1000 if exact else None,
+                       'status': 'observed' if exact else 'unavailable'}
+    return {'scheduled': planned, 'completed': done, 'unfinished': planned - done,
+            'endpoint_contract': 'Historical scheduled-to-output only. Incomplete cohort ranks unavailable.',
+            'scheduled_to_output': endpoint,
+            'window': {'completion_count': reduced['window_origin_local_delivered'],
+                       'unique_completion_tps': reduced['window_goodput_tps']}}
+
+
+def local_result(protocol, trial_directory):
+    """Load a runner's --output directory, preserving the outer verification status."""
+    directory = Path(trial_directory)
+    path = directory / 'manifest.json'
+    if path.is_symlink():
+        raise ValueError('refusing a linked trial manifest')
+    raw = path.read_bytes()
+    manifest = json.loads(raw)
+    trial = manifest.get('trial', manifest) if protocol == 'delugi' else manifest
+    status = manifest['status']
+    if status == 'verified' and protocol == 'commit-moonshot':
+        status = 'completed'
+    reduced = trial.get('reduction', trial)
+    cohort = reduced.get('cohort')
+    if cohort is None and protocol.startswith('simpleit-'):
+        cohort = reduced.get('metrics')
+    if cohort is None and protocol == 'commit-moonshot' and 'planned_requests' in reduced:
+        cohort = _legacy_moonshot(reduced)
+    if cohort is None:
+        cohort = trial.get('comparison', {}).get('cohort')
+    if status in SUCCESS and not cohort:
+        raise ValueError(f'{protocol} lacks a verified trial cohort')
+    # Do not replicate machine paths, launch commands, keys or signed journals.
+    result = {'status': status, 'protocol': protocol, 'runner_status': manifest['status'],
+              'local_manifest_sha256': hashlib.sha256(raw).hexdigest(),
+              'reduction': {'cohort': cohort}}
+    for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence'):
+        if key in trial:
+            result[key] = trial[key]
+    if manifest.get('error'):
+        result['error'] = manifest['error']
+    comparison = trial.get('comparison', {})
+    if (comparison.get('protocol') not in (None, protocol)
+            or manifest.get('protocol') not in (None, protocol)
+            or manifest.get('run', {}).get('variant') not in (None, protocol)):
+        raise ValueError('trial protocol differs from the selected profile')
+    result['comparison'] = {k: comparison[k] for k in
+                            ('traffic_boundary', 'replica_tcp_written_bytes', 'replica_tcp_read_bytes')
+                            if k in comparison}
+    for key in ('traffic', 'population', 'populations', 'payload_recovery'):
+        if key in reduced:
+            result['reduction'][key] = reduced[key]
+    return with_output_gaps(result, directory) if status in SUCCESS else result
+
+
+def with_output_gaps(result, trial_directory):
+    """Measure gaps within each origin's own window, including both edges.
+
+    An entire window without output is a full-window observed gap. End gaps
+    need not end in recovery. No inter-host timestamps are subtracted.
+    """
+    cohort = result.get('reduction', result).get('cohort')
+    if not cohort or 'output_gaps' in result:
+        return result
+    directory = Path(trial_directory)
+    files = ('trial/cohort.sqlite', 'cohort.sqlite', 'cohorts.sqlite', 'cohort-reduction.sqlite')
+    path = next((directory / name for name in files if (directory / name).is_file()), None)
+    if path is None:
+        return result
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError('refusing a linked cohort database')
+    origins = {r['origin']: r for r in cohort['origins']}
+    gaps = []
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        db.execute('PRAGMA trusted_schema=OFF')
+        for origin, start, end in db.execute('SELECT replica,start,end FROM windows WHERE correct=1 ORDER BY replica'):
+            first = previous = inside = None
+            count = 0
+            for (stamp,) in db.execute(
+                    'SELECT done FROM requests WHERE origin=? AND admitted IS NOT NULL '
+                    'AND done>=? AND done<? ORDER BY done', (origin, start, end)):
+                if first is None:
+                    first = stamp
+                else:
+                    inside = max(inside or 0, stamp - previous)
+                previous = stamp
+                count += 1
+            initial = (first if first is not None else end) - start
+            tail = end - (previous if previous is not None else start)
+            if (origin not in origins or origins[origin].get('window_completion_count', count) != count
+                    or end <= start):
+                raise ValueError('cohort database and verified origin window differ')
+            gaps.append({'origin': origin, 'outputs': count,
+                         'first_output_ms': initial / 1000 if count else None,
+                         'max_inter_output_ms': inside / 1000 if inside is not None else None,
+                         'terminal_gap_ms': tail / 1000,
+                         'max_gap_ms': max(initial, inside or 0, tail) / 1000})
+    if (not gaps or sum(g['outputs'] for g in gaps) != cohort['window']['completion_count']
+            or {g['origin'] for g in gaps} != origins.keys()):
+        raise ValueError('cohort database and verified output counts or origins differ')
+    # A validator with no intended traffic has no obligation to produce output.
+    return {**result, 'output_gaps': [g for g in gaps if origins[g['origin']].get('scheduled', 1)]}
+
+
+def _traffic(result, protocol):
+    """Prefer native measurement deltas. Never substitute whole-run traffic."""
+    ledger = result.get('traffic_ledger')
+    if not ledger and protocol.startswith('simpleit-'):
+        ledger = result.get('reduction', {}).get('traffic')
+    if not ledger or 'measurement_written_bytes' not in ledger:
+        return campaign_traffic.normalize(protocol, result)
+    measured = campaign_traffic.count(ledger['measurement_written_bytes'])
+    total = ledger.get('whole_run_written_bytes')
+    if total is not None and campaign_traffic.count(total) < measured:
+        raise ValueError('measurement traffic exceeds whole-run traffic')
+    return {'traffic_measurement_written_bytes': measured,
+            'traffic_sampled_total_written_bytes': total,
+            'traffic_window_quality': ('sampled host-local scrape boundaries' if protocol == 'mysticeti-c'
+                                       else 'native per-operation window filtering'),
+            'traffic_boundary': ledger.get('scope') or ledger.get('boundary')
+                                or ledger.get('includes') or ledger.get('counter_boundary')}
+
+
+def _gaps(result, reduced):
+    gaps = result.get('output_gaps') or []
+    # The first authenticated post-resume QC and a repaired batch are distinct
+    # events. Never imply an all-replica recovery from either observation.
+    repaired = (reduced.get('payload_recovery') or {}).get('matched_repairs', [])
+    recovery = result.get('fault_recovery_evidence') or {}
+    resumed = [event['completed_us'] - recovery['end_us']
+               for node in recovery.get('replicas', [])
+               for event in node['first_postresume_qc_with_paused_signer']]
+    return {'output_gap_origins': len(gaps),
+            'origins_without_window_output': sum(g['outputs'] == 0 for g in gaps) if gaps else None,
+            'max_origin_output_gap_ms': max((g['max_gap_ms'] for g in gaps), default=None),
+            'max_inter_output_ms': max((g['max_inter_output_ms'] for g in gaps
+                                        if g['max_inter_output_ms'] is not None), default=None),
+            'latest_first_output_ms': max(g['first_output_ms'] for g in gaps)
+                                      if gaps and all(g['outputs'] for g in gaps) else None,
+            'max_matched_repair_ms': max(((r['materialized_us'] - r['dropped_us']) / 1000
+                                          for r in repaired), default=None),
+            'matched_repairs': len(repaired) or None,
+            'max_first_postresume_qc_ms': max(resumed) / 1000 if resumed else None,
+            'postresume_qc_observers': len(resumed) or None}
+
+
+def _actual_offered(result, reduced, protocol):
+    if protocol.startswith('simpleit-'):
+        # Local reduction and remote typed-verifier receipts expose the same
+        # populations for each honest origin. Preserve gaps in that evidence.
+        sources = list((reduced.get('population') or {}).values())
+        if not sources:
+            sources = [host['result'].get('native_verification', {}).get('populations', {})
+                       for host in result.get('hosts', {}).values()
+                       if 'result' in host and not host['result'].get('cohort_excluded')]
+        if sources and all('offered' in source for source in sources):
+            return sum(source['offered'] for source in sources)
+    return (reduced.get('populations') or {}).get('offered')
+
+
+def metrics(result, row):
+    """Extract campaign metrics from an already verified local or remote result."""
+    reduced = result.get('reduction', result)
+    cohort = reduced.get('cohort')
+    if not cohort:
+        return None
+    window = cohort['window']
+    scheduled, admitted, completed = cohort['scheduled'], cohort.get('admitted'), cohort['completed']
+    counts = [scheduled, completed] + ([] if admitted is None else [admitted])
+    if (any(type(x) is not int or x < 0 for x in counts) or completed > scheduled
+            or (admitted is not None and not completed <= admitted <= scheduled)
+            or cohort.get('unfinished', scheduled - completed) != scheduled - completed):
+        raise ValueError('inconsistent intended, admitted and completed populations')
+    duration = row.get('duration_s')
+    nodes = row['nodes']
+    if duration is not None and (duration <= 0 or not math.isfinite(duration)):
+        raise ValueError('positive measurement duration required')
+    traffic = _traffic(result, row['protocol'])
+    written = traffic['traffic_measurement_written_bytes']
+    offered = _actual_offered(result, reduced, row['protocol'])
+    if offered is not None and (type(offered) is not int or not (admitted or 0) <= offered <= scheduled):
+        raise ValueError('inconsistent actual offered population')
+    data = {
+        'scheduled': scheduled, 'admitted': admitted, 'completed': completed,
+        'unfinished': scheduled - completed, 'rejected': cohort.get('rejected'),
+        'unadmitted': scheduled - admitted if admitted is not None else None,
+        'admitted_unfinished': admitted - completed if admitted is not None else None,
+        'offered_tps': row.get('rate'),
+        'scheduled_tps': scheduled / duration if duration else None,
+        'actual_offered': offered,
+        'actual_offered_tps': offered / duration if offered is not None and duration else None,
+        'admission_tps': window.get('admission_tps'),
+        'goodput_tps': window.get('unique_completion_tps'),
+        'measurement_completion_count': window.get('completion_count'),
+        'measurement_admission_count': window.get('admission_count'),
+        'origins_with_input': (sum(r['scheduled'] > 0 for r in cohort['origins'])
+                               if cohort.get('origins') else None),
+        'admission_fraction': admitted / scheduled if scheduled and admitted is not None else None,
+        'completion_fraction': completed / scheduled if scheduled else None,
+        'admitted_completion_fraction': completed / admitted if admitted else None,
+        'pending_at_end': window.get('pending_at_end'),
+        'stability': window.get('stability'),
+        'endpoint_contract': cohort.get('endpoint_contract'),
+        'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
+                                    if written is not None and duration and nodes else None,
+        **traffic, **_gaps(result, reduced)}
+    for label, name in ENDPOINTS.items():
+        endpoint = cohort.get(name) or {}
+        data[f'{label}_latency_population'] = endpoint.get('population')
+        data[f'{label}_latency_completed'] = endpoint.get('completed')
+        for q in QUANTILES:
+            sample = endpoint.get(q) or {}
+            value = sample.get('value_ms')
+            status = sample.get('status', 'observed' if value is not None else 'unavailable')
+            if status != 'observed':
+                value = None
+            data[f'{label}_{q}_ms'] = value
+            data[f'{label}_{q}_status'] = status
+            data[f'{label}_{q}_lower_bound_ms'] = sample.get('lower_bound_ms')
+            if label == 'admission':
+                data[f'{q}_ms'] = value
+                data[f'{q}_status'] = status
+    return data
+
+
+def trial_rows(state, plan=None):
+    """Flatten both compact campaign state and previously exported Fabric rows."""
+    plan = plan or {}
+    config = plan.get('config', {})
+    cells = {t['id']: t for t in plan.get('trials', [])}
+    defaults = ('trial_id', 'protocol', 'nodes', 'case', 'phase', 'rate', 'repeat', 'duration_s', 'status')
+    rows = []
+    for raw in state['rows']:
+        cell = cells.get(raw.get('trial_id'), {})
+        row = {k: raw.get(k) for k in defaults}
+        row.update({k: v for k, v in raw.items() if k not in ('result', 'metrics')})
+        row.update(raw.get('metrics') or {})
+        if raw.get('result'):
+            row['result_sha256'] = raw['result'].get('sha256')
+        if row['repeat'] is None:
+            row['repeat'] = cell.get('repeat')
+        if not row['phase']:
+            row['phase'] = cell.get('phase') or ('coarse' if row['case'] == 'healthy' else 'fault')
+        if not row['duration_s']:
+            row['duration_s'] = config.get('duration', {}).get('measure_s', state.get('measurement_duration_s'))
+        if row.get('traffic_mbps_per_replica') is None and row['duration_s'] and row['nodes']:
+            written = row.get('traffic_measurement_written_bytes')
+            if written is not None:
+                row['traffic_mbps_per_replica'] = written * 8 / row['duration_s'] / row['nodes'] / 1e6
+        for q in QUANTILES:
+            for field in ('ms', 'status', 'lower_bound_ms'):
+                key = f'{q}_{field}'
+                if key in row:
+                    row.setdefault('admission_' + key, row[key])
+        rows.append(row)
+    return rows
+
+
+def grouped(rows):
+    """Median and range of repeat-level metrics, with strict latency coverage.
+
+    A censored repeat contributes its lower bound to a lower bound on the
+    median. Any unavailable repeat withholds that endpoint from the curve.
+    Failed and unrun attempts are counted separately from measured repeats.
+    """
+    groups = defaultdict(list)
+    dimensions = ('nodes', 'case', 'protocol', 'rate')
+    for row in rows:
+        groups[tuple(row[k] for k in dimensions)].append(row)
+    output = []
+    for key in sorted(groups, key=lambda k: (*k[:3], k[3] or 0)):
+        attempts = groups[key]
+        measured = [r for r in attempts if r['status'] in SUCCESS and r.get('goodput_tps') is not None]
+        item = dict(zip(dimensions, key))
+        item.update(phase=attempts[0]['phase'], trials=len(attempts), measured_trials=len(measured),
+                    failed_trials=sum(r['status'] in ('failed', 'interrupted') for r in attempts),
+                    unrun_trials=sum(r['status'] == 'not_run' for r in attempts),
+                    partial_cohorts=sum((r.get('completed') or 0) < (r.get('scheduled') or 0) for r in measured))
+        for name in ('scheduled_tps', 'actual_offered_tps', 'admission_tps', 'goodput_tps',
+                     'admission_fraction', 'completion_fraction', 'admitted_completion_fraction',
+                     'traffic_mbps_per_replica', 'max_origin_output_gap_ms', 'max_inter_output_ms',
+                     'latest_first_output_ms', 'max_matched_repair_ms', 'max_first_postresume_qc_ms'):
+            _range(item, name, [r.get(name) for r in measured])
+        for label in ENDPOINTS:
+            for q in QUANTILES:
+                prefix = f'{label}_{q}'
+                observed, lower = [], []
+                for row in measured:
+                    value = row.get(prefix + '_ms')
+                    if row.get(prefix + '_status', 'observed') == 'observed' and value is not None:
+                        observed.append(value)
+                    elif row.get(prefix + '_status') == 'censored':
+                        lower.append(row.get(prefix + '_lower_bound_ms'))
+                item[prefix + '_censored'] = len(lower)
+                item[prefix + '_observed'] = len(observed)
+                exact = len(observed) == len(measured)
+                _range(item, prefix + '_ms', observed if exact else [])
+                bounded = lower and None not in lower and len(observed) + len(lower) == len(measured)
+                item[prefix + '_lower_bound_ms'] = median(observed + lower) if bounded else None
+        output.append(item)
+    return output
+
+
+def _range(item, name, values):
+    if any(v is not None and (type(v) not in (float, int) or not math.isfinite(v) or v < 0) for v in values):
+        raise ValueError(f'invalid sweep measurement for {name}')
+    valid = values and None not in values
+    item[name] = median(values) if valid else None
+    item[name + '_min'] = min(values) if valid else None
+    item[name + '_max'] = max(values) if valid else None
+
+
+def _csv(path, rows):
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with path.open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: json.dumps(v, allow_nan=False, separators=(',', ':'))
+                             if isinstance(v, (dict, list)) else v for k, v in row.items()})
+
+
+def export_reports(state, directory, *, plan=None):
+    """Write raw repeat and grouped tables without re-executing any trials."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = trial_rows(state, plan)
+    by_rate = grouped(rows)
+    report = {k: state[k] for k in ('status', 'source', 'parameters', 'measurement_duration_s',
+                                    'drain_s', 'refinements', 'synthetic', 'comparison_eligible') if k in state}
+    if plan:
+        duration = plan['config']['duration']
+        report.setdefault('measurement_duration_s', duration['measure_s'])
+        report.setdefault('drain_s', duration['drain_s'])
+        report.setdefault('parameters', {'nodes': plan['config'].get('committees'),
+                                         'tx_bytes': plan['config'].get('useful_transaction_bytes'),
+                                         'Delta_ms': plan['config'].get('timing', {}).get('Delta_ms')})
+    report.update(schema=1, plan_sha256=(plan or {}).get('plan_sha256', state.get('plan_sha256')),
+                  rows=rows, by_rate=by_rate,
+                  aggregation='Median and range across measured repeats. A censored percentile contributes only to a lower bound. No pooled quantiles.',
+                  endpoints=ENDPOINTS,
+                  throughput='Unique own-origin outputs per second in the measurement window. Cohort completion includes drain.',
+                  output_gap='Longest duration without own-origin output across origin-local measurement windows, including both edges. It also reflects sparse input.',
+                  traffic='Measured sender writes divided by the declared window and committee size. See per-trial counter boundaries.')
+    _csv(directory / 'summary.csv', rows)
+    _csv(directory / 'by-rate.csv', by_rate)
+    (directory / 'summary.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    return {'csv': str(directory / 'summary.csv'), 'summary': str(directory / 'summary.json'),
+            'by_rate_csv': str(directory / 'by-rate.csv'), 'trials': len(rows), 'groups': len(by_rate)}

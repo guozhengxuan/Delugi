@@ -514,10 +514,13 @@ def run(args):
         installed = subprocess.check_output(["rustup", "toolchain", "list"], text=True)
         if not any(line.startswith(RUST + "-") for line in installed.splitlines()):
             raise ValueError(f"install the pinned compiler with rustup toolchain install {RUST}, or use --online")
-    compiler = subprocess.check_output(["rustc", "+" + toolchain, "-vV"], env=env, text=True)
+    # The isolated Linux builder installs the pinned distribution in its
+    # private PATH without rustup proxies. Both paths enforce the same release.
+    selector = [] if toolchain == "system" else ["+" + toolchain]
+    compiler = subprocess.check_output(["rustc", *selector, "-vV"], env=env, text=True)
     if f"\nrelease: {RUST}\n" not in compiler:
         raise ValueError(f"unified build requires Rust {RUST}, select it with --toolchain")
-    cargo = ["cargo", "+" + toolchain]
+    cargo = ["cargo", *selector]
     host = next(row.split(": ", 1)[1] for row in compiler.splitlines() if row.startswith("host: "))
     with build_lock(work / ".source.lock"), build_lock(target / ".unified.lock"):
         if any((work / n).is_symlink() for n in ("upstream", "sources", "prepared", "prepared.previous")):
@@ -592,7 +595,7 @@ def main():
     p.add_argument("--work-dir", default=cache / "delugi/unified", type=Path, help="Reusable external build-input and target location")
     p.add_argument("--target-dir", type=Path, help="Override the shared external Cargo target")
     p.add_argument("--cargo-home", type=Path, help="Shared Cargo registry and Git cache")
-    p.add_argument("--toolchain", help=f"Rustup toolchain for rustc {RUST}")
+    p.add_argument("--toolchain", help=f"Rustup toolchain or system PATH with rustc {RUST}")
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--prepare-only", action="store_true", help="Verify the shared manifest and lock without compiling")
     p.add_argument("--release", action="store_true")

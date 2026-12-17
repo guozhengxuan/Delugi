@@ -22,7 +22,8 @@ use std::{
 
 const RECEIPT_LIMIT: u64 = 4 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 384 * 1024 * 1024;
-const JOURNAL_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+// Output is streamed. Leave space in the 16 GiB host export for other ledgers.
+pub(crate) const JOURNAL_LIMIT: u64 = 12 * 1024 * 1024 * 1024;
 const RECORD_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_SECTIONS: usize = 900_000;
 const DOMAIN: &[u8] = b"delugi-shared-observer-receipt-v1\0";

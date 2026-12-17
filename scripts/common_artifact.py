@@ -14,6 +14,7 @@ import subprocess
 import tarfile
 
 import run_raptr_shared_local as contract
+from counterpart_artifacts import UNIFIED_FORMAT
 
 FORMAT = 'delugi-common-artifact-v1'
 MAX_BYTES = 2 * 1024**3
@@ -32,7 +33,8 @@ def create(binary, receipt, destination, source_root):
     binary, receipt, destination, root = map(lambda p: Path(p).resolve(), (binary, receipt, destination, source_root))
     stamp = contract.bounded_json(receipt, 16 * 1024**2)
     verified = contract.validate_build(binary, stamp, root)
-    if verified['protocols'] != ['delugi', 'raptr'] or stamp.get('profile') != 'release' or not stamp.get('build_root'):
+    unified = stamp.get('format') == UNIFIED_FORMAT
+    if verified['protocols'] != ['delugi', 'raptr'] or stamp.get('profile') != 'release' or (not unified and not stamp.get('build_root')):
         raise ValueError('portable publication requires a new explicit-root release common build')
     machine = elf_machine(binary)
     if machine == 'unsupported':
@@ -42,8 +44,10 @@ def create(binary, receipt, destination, source_root):
     stage.mkdir(mode=0o700)
     shutil.copy2(binary, stage / 'node')
     shutil.copy2(receipt, stage / 'build-receipt.json')
-    names = set(stamp['sources']) | set(stamp['profiles'])
-    names.update((stamp['cargo_metadata']['path'], stamp['native_dependencies']['archive_path']))
+    names = set(stamp['sources'])
+    if not unified:
+        names.update(stamp['profiles'])
+        names.update((stamp['cargo_metadata']['path'], stamp['native_dependencies']['archive_path']))
     # Archive the complete Python runtime, independently bound by publication.
     # No cache, credentials, keys, databases or benchmark results are swept in.
     names.update(p.relative_to(root).as_posix() for p in (root / 'scripts').rglob('*.py')
@@ -58,7 +62,8 @@ def create(binary, receipt, destination, source_root):
     if len(files) > MAX_FILES or sum(v['bytes'] for v in files.values()) > MAX_BYTES:
         raise ValueError('publication exceeds its file/byte envelope')
     manifest = {'schema': 1, 'format': FORMAT, 'files': files, 'machine': machine,
-                'binary_sha256': verified['binary']['sha256'], 'protocols': verified['protocols'],
+                'binary_sha256': verified['binary_sha256'] if unified else verified['binary']['sha256'],
+                'protocols': verified['protocols'],
                 'profile': 'release', 'comparison_eligible': False,
                 'scope': 'build publication only; requires separate functional and distributed acceptance'}
     contract.atomic_json(stage / 'manifest.json', manifest)
@@ -127,20 +132,25 @@ def verify(directory, *, host=False, original_archive=None, archive_sha256=None)
             raise ValueError('publication member changed: ' + name)
     stamp = contract.bounded_json(directory / 'build-receipt.json', 16 * 1024**2)
     source = directory / 'source'
-    native = stamp['native_dependencies']
-    tree = source / native['directory']
-    if not tree.exists():
-        tree.mkdir(parents=True)
-        archive = contract.safe_file(source, native['archive_path'])
-        if contract.sha256(archive) != native['archive_sha256']:
-            raise ValueError('native archive changed')
-        with tarfile.open(archive) as incoming:
-            incoming.extractall(tree, filter='data')
-    result = contract.validate_build(directory / 'node', stamp, source)
+    if stamp.get('format') == UNIFIED_FORMAT:
+        result = contract.validate_build(directory / 'node', stamp, source, installed_common=True)
+        node_sha = result['binary_sha256']
+    else:
+        native = stamp['native_dependencies']
+        tree = source / native['directory']
+        if not tree.exists():
+            tree.mkdir(parents=True)
+            archive = contract.safe_file(source, native['archive_path'])
+            if contract.sha256(archive) != native['archive_sha256']:
+                raise ValueError('native archive changed')
+            with tarfile.open(archive) as incoming:
+                incoming.extractall(tree, filter='data')
+        result = contract.validate_build(directory / 'node', stamp, source)
+        node_sha = result['binary']['sha256']
     if stamp.get('profile') != 'release' or result['protocols'] != ['delugi','raptr']:
         raise ValueError('cloud publication requires both protocols in a common release build')
     machine = elf_machine(directory / 'node')
-    if machine != manifest['machine'] or result['binary']['sha256'] != manifest['binary_sha256']:
+    if machine != manifest['machine'] or node_sha != manifest['binary_sha256']:
         raise ValueError('publication role or architecture differs')
     if host:
         if platform.system() != 'Linux' or platform.machine() != machine:

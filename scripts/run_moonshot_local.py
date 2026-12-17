@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive independent Commit Moonshot validators through their local, receipt-verified CLI."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -15,10 +16,12 @@ import tempfile
 import time
 
 from baselines import raptr_artifacts
+from cohort_store import CohortDatabase
 from compact_campaign import arrival_offset_us, integer, origin_plan
 from counterpart_artifacts import digest, verify_receipt
 from evaluation_parameters import transport as validate_transport
 from run_raptr_shared_local import atomic_json, clock_us, unused_addresses
+from run_raptr_sustained import traffic_windows
 
 
 PROFILE = "commit-moonshot"
@@ -140,17 +143,21 @@ def run_json_cli(arguments, directory, name, timeout):
     return json.loads(stdout.read_bytes())
 
 
-def native_configuration(settings, directory, run_id, members, addresses, ingress):
+def native_configuration(settings, directory, run_id, members, addresses, ingress, *, relative_paths=False):
+    # Remote validators all use their own private working directory. Relative
+    # names let an offline verifier replay a collected directory without edits.
+    directory = Path(".") if relative_paths else directory
     nodes = []
     for i, (key, address, source) in enumerate(zip(members, addresses, ingress, strict=True)):
         observer = directory / f"observer-{i}"
-        observer.mkdir()
+        if not relative_paths:
+            observer.mkdir()
         nodes.append({
             "id": i,
             "address": address,
             "public_key": key,
             "key_path": str(directory / "keys" / f"node-{i}.json"),
-            "ingress_path": source["path"],
+            "ingress_path": f"ingress/{i}.jsonl" if relative_paths else source["path"],
             "ingress_sha256": source["sha256"],
             "observer_dir": str(observer),
         })
@@ -183,6 +190,12 @@ def check_native_proof_counts(directory, run_id, settings, verified):
         path = directory / f"observer-{replica}" / "evidence.json"
         if digest(path) != bound["evidence_sha256"]:
             raise ValueError("native evidence changed after replay")
+        if bound.get("verified_proof_summaries") is True:
+            # Current replay verifies these against every block proof and TC.
+            # Avoid loading a second copy of all inline transactions in Python.
+            if any(tc["view"] == 1 for tc in bound["timeout_certificates"]):
+                witness.append(replica)
+            continue
         evidence = json.loads(path.read_bytes())
         if (evidence["schema"], evidence["run_id"], evidence["observer"]) != (
             "commit-moonshot-evidence-v1", run_id, replica
@@ -212,37 +225,137 @@ def check_native_proof_counts(directory, run_id, settings, verified):
     return witness
 
 
-def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified, *, sqlite_path=None):
+def signed_measurements(directory, replica, arm, receipt, settings):
+    path = directory / f"observer-{replica}" / "final.json"
+    if digest(path) != receipt["final_sha256"]:
+        raise ValueError("native final receipt changed after replay")
+    body = json.loads(path.read_bytes())["body"]
+    measured = body["measurements"]
+    if (body["observer"] != replica or not body["active"] or body["run_id"] != arm["run_id"]
+            or body["finalized_us"] < arm["freeze_us"] or receipt["admitted"] != len(measured["admitted_us"])
+            or arm["measurement_end_us"] - arm["epoch_us"] != settings["allocation"]["duration_us"]
+            or arm["freeze_us"] - arm["measurement_end_us"] != settings["drain_ms"] * 1000):
+        raise ValueError("signed Moonshot measurement identity or boundary mismatch")
+    if not measured["traffic_windows"]:
+        raise ValueError("native TCP measurement requires signed traffic snapshots")
+    traffic = traffic_windows(
+        {"epoch_us": arm["epoch_us"], "deadline_us": arm["freeze_us"],
+         "traffic_windows": measured["traffic_windows"]},
+        {"measurement_duration_ms": settings["allocation"]["duration_us"] // 1000},
+    )
+    return measured["admitted_us"], traffic
+
+
+def cohort_summary(db, path, settings, arms):
+    """Populate the same exact, censor-aware origin cohort used by the other adapters."""
+    ledgers = {i: {"window_start_us": a["epoch_us"], "window_end_us": a["measurement_end_us"],
+                   "observed_us": a["freeze_us"], "batch_ready_available": False, "output_index_base": 0}
+               for i, a in arms.items()}
+    useful = settings["useful_bytes"]
+
+    def rows(i, stream):
+        if stream == "requests":
+            for rid, sequence, planned, admitted, done in db.execute(
+                    "SELECT id,sequence,planned_us,admitted_us,done FROM expected WHERE origin=? ORDER BY sequence", (i,)):
+                yield {"origin": i, "sequence": sequence, "request_id": rid, "useful_bytes": useful,
+                       "scheduled_us": planned, "admitted_us": admitted, "materialized_us": done}
+        elif stream == "outputs":
+            for rid, origin, ordinal, done in db.execute(
+                    """SELECT id,origin,ordinal,seen.done FROM seen JOIN expected USING(id)
+                       WHERE observer=? AND seen.done<=? ORDER BY ordinal""", (i, arms[i]["freeze_us"])):
+                yield {"origin": origin, "request_id": rid, "useful_bytes": useful,
+                       "output_index": ordinal, "materialized_us": done}
+        elif stream == "batches":
+            for block, count, done in db.execute("SELECT block_id,count,done FROM blocks WHERE observer=?", (i,)):
+                yield {"exact_batch_id": block, "payload_bytes": count * settings["workload_payload_bytes"],
+                       "materialized_us": done}
+
+    cohort = CohortDatabase(path, ledgers)
+    try:
+        cohort.ingest(rows)
+        result = cohort.summarize()
+        result["unadmitted"] = result["scheduled"] - result["admitted"]
+        result["admitted_unfinished"] = result["admitted"] - result["completed"]
+        result["window"]["m_out_boundary"] = "inline block transaction bytes including the 52-byte request identity"
+        return result
+    finally:
+        cohort.close()
+
+
+def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified, *, sqlite_path=None,
+                            observer_arms=None, require_measurements=False):
     """Reduce materialization only after native signed replay has bound each output file."""
     active = settings["active"]
     if set(verified) != {str(i) for i in active}:
         raise ValueError("native replay returned an unexpected observer cohort")
+    arms = {i: arm for i in active} if observer_arms is None else observer_arms
+    measured = any("final_sha256" in receipt for receipt in verified.values())
+    needs_signed = require_measurements or measured or observer_arms is not None
+    if set(arms) != set(active) or (needs_signed and not all(
+            "final_sha256" in receipt for receipt in verified.values())):
+        raise ValueError("missing observer arms or signed Moonshot measurements")
+    if sorted(source["origin"] for source in ingress) != list(range(settings["nodes"])):
+        raise ValueError("incomplete ingress origin population")
+    traffic = {}
     sqlite_path = Path(sqlite_path or (directory / "qualified-output.sqlite"))
     with sqlite_path.open("xb"):
         pass
-    with sqlite3.connect(sqlite_path) as db:
+    with closing(sqlite3.connect(sqlite_path)) as db, db:
         db.executescript("""
-            CREATE TABLE expected (id TEXT PRIMARY KEY, origin INTEGER, planned_us INTEGER);
+            PRAGMA cache_size=-16384;
+            PRAGMA temp_store=FILE;
+            CREATE TABLE expected (id TEXT PRIMARY KEY, origin INTEGER, sequence INTEGER, planned_us INTEGER,
+                                    admitted_us INTEGER, done INTEGER);
+            CREATE UNIQUE INDEX by_origin ON expected(origin,sequence);
             CREATE TABLE canonical (ordinal INTEGER PRIMARY KEY, digest TEXT);
-            CREATE TABLE seen (observer INTEGER, id TEXT, PRIMARY KEY(observer,id));
+            CREATE TABLE seen (observer INTEGER, id TEXT, ordinal INTEGER, done INTEGER,
+                               PRIMARY KEY(observer,id)) WITHOUT ROWID;
+            CREATE TABLE blocks (observer INTEGER, block_id TEXT, count INTEGER, done INTEGER);
             CREATE TABLE local_latency (observer INTEGER, sample_us INTEGER, in_window INTEGER);
         """)
         for source in ingress:
+            i = source["origin"]
+            count = settings["allocation"]["counts"][i]
+            if source["count"] != count:
+                raise ValueError("unexpected scheduled origin count")
             if digest(source["path"]) != source["sha256"]:
                 raise ValueError("controller ingress changed after arming")
+            admissions = []
+            if measured and i in arms:
+                if arms[i]["run_id"] != run_id:
+                    raise ValueError("observer arm belongs to another run")
+                admissions, traffic[str(i)] = signed_measurements(directory, i, arms[i], verified[str(i)], settings)
+                if len(admissions) > count:
+                    raise ValueError("admissions exceed the scheduled population")
+            previous = 0
+            sequence = 0
             with Path(source["path"]).open("rb") as stream:
                 for line in stream:
                     row = json.loads(line)
-                    planned_us = arm["epoch_us"] + row["offset_us"]
-                    db.execute("INSERT INTO expected VALUES (?,?,?)", (row["request_id"], row["origin"], planned_us))
+                    if ((row["origin"], row["sequence"]) != (i, sequence)
+                            or row["offset_us"] != arrival_offset_us(settings["allocation"], i, sequence)):
+                        raise ValueError("unexpected ingress origin, sequence or planned arrival")
+                    planned_us = arms[i]["epoch_us"] + row["offset_us"]
+                    admitted = admissions[sequence] if sequence < len(admissions) else None
+                    if sequence < len(admissions):
+                        if (type(admitted) is not int or admitted < max(previous, planned_us)
+                                or admitted >= arms[i]["measurement_end_us"]):
+                            raise ValueError("admission outside the scheduled measurement interval")
+                        previous = admitted
+                    db.execute("INSERT INTO expected VALUES (?,?,?,?,?,NULL)",
+                               (row["request_id"], i, sequence, planned_us, admitted))
+                    sequence += 1
+            if sequence != count:
+                raise ValueError("incomplete ingress file")
         counts = {}
         for replica in active:
+            local_arm = arms[replica]
             receipt = verified[str(replica)]
             ledger = directory / f"observer-{replica}" / "output.jsonl"
             if digest(ledger) != receipt["output_sha256"]:
                 raise ValueError("native verified output changed before reduction")
             blocks = requests = by_freeze_blocks = by_freeze_requests = 0
-            last_observation = arm["epoch_us"]
+            last_observation = local_arm["epoch_us"]
             with ledger.open("rb") as stream:
                 for line in stream:
                     row = json.loads(line)
@@ -251,7 +364,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                     if row["observed_us"] < last_observation:
                         raise ValueError("invalid signed materialization clock")
                     last_observation = row["observed_us"]
-                    within_freeze = last_observation <= arm["freeze_us"]
+                    within_freeze = last_observation <= local_arm["freeze_us"]
                     body = json.dumps([row["view"], row["block_id"], row["request_ids"]], separators=(",", ":")).encode()
                     block_digest = hashlib.sha256(body).hexdigest()
                     db.execute("INSERT OR IGNORE INTO canonical VALUES (?,?)", (blocks, block_digest))
@@ -259,16 +372,24 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                         raise ValueError(f"observer {replica} disagrees on ordered block {blocks}")
                     blocks += 1
                     by_freeze_blocks += int(within_freeze)
+                    if measured and within_freeze:
+                        db.execute("INSERT INTO blocks VALUES (?,?,?,?)",
+                                   (replica, row["block_id"], len(row["request_ids"]), last_observation))
                     for rid in row["request_ids"]:
-                        planned = db.execute("SELECT origin,planned_us FROM expected WHERE id=?", (rid,)).fetchone()
-                        if planned is None or last_observation < planned[1]:
+                        planned = db.execute("SELECT origin,planned_us,admitted_us FROM expected WHERE id=?", (rid,)).fetchone()
+                        if (planned is None or (measured and planned[2] is None)
+                                or ((observer_arms is None or planned[0] == replica)
+                                    and last_observation < (planned[2] if measured else planned[1]))):
                             raise ValueError("unexpected or prematurely delivered workload request")
-                        if db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (replica, rid)).rowcount:
+                        if db.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?,?)",
+                                      (replica, rid, requests, last_observation)).rowcount:
                             requests += 1
                             by_freeze_requests += int(within_freeze)
                             if within_freeze and planned[0] == replica:
+                                db.execute("UPDATE expected SET done=? WHERE id=?", (last_observation, rid))
                                 db.execute("INSERT INTO local_latency VALUES (?,?,?)",
-                                           (replica, last_observation - planned[1], int(last_observation < arm["measurement_end_us"])))
+                                           (replica, last_observation - planned[1],
+                                            int(last_observation < local_arm["measurement_end_us"])))
             if blocks != receipt["blocks"] or requests != receipt["unique_requests"]:
                 raise ValueError("native verifier counts disagree with signed output")
             counts[str(replica)] = {
@@ -281,7 +402,11 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
         count, mean, window = db.execute(
             "SELECT count(*),avg(sample_us),coalesce(sum(in_window),0) FROM local_latency"
         ).fetchone()
-        if not all(x["ordered_blocks"] for x in counts.values()) or (settings["allocation"]["total_requests"] and not count):
+        progress = (all(x["ordered_blocks"] for x in counts.values())
+                    and (not settings["allocation"]["total_requests"] or count > 0))
+        # Preserve the fault-recovery and legacy qualification gates. A signed,
+        # healthy zero-output trial still contributes a censored cohort to a sweep.
+        if not progress and not (measured and settings["case"] == "healthy"):
             raise ValueError("campaign did not demonstrate materialized progress on every correct replica")
         db.execute("CREATE INDEX latency_order ON local_latency(sample_us)")
         percentile = {}
@@ -291,14 +416,22 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                                 (max(0, rank - 1),)).fetchone()
             percentile[f"p{pct}"] = sample[0] if sample else None
         planned = settings["allocation"]["total_requests"]
-        return {"observers": counts, "planned_requests": planned,
+        result = {"observers": counts, "planned_requests": planned,
+                "progress_qualified": progress,
                 "missing_at_origins_by_freeze": planned - count,
                 "all_planned_materialized_at_every_observer": all(
                     row["first_seen_requests"] == planned for row in counts.values()),
                 "origin_local_delivered": count, "window_origin_local_delivered": window,
                 "window_goodput_tps": window * 1_000_000 / settings["allocation"]["duration_us"],
                 "mean_origin_local_scheduled_to_output_us": mean, "latency_us": percentile,
-                "deadline_us": arm["freeze_us"]}
+                "latency_population": "scheduled to verified output, completed origin requests only",
+                "deadline_us": arm["freeze_us"] if observer_arms is None else None}
+        if measured:
+            cohort = cohort_summary(db, sqlite_path.parent / "cohorts.sqlite", settings, arms)
+            if (cohort["scheduled"], cohort["completed"], cohort["window"]["completion_count"]) != (planned, count, window):
+                raise ValueError("cohort differs from verified output counts")
+            result.update(cohort=cohort, traffic=traffic)
+        return result
 
 
 def run(receipt, directory, settings):
@@ -364,7 +497,9 @@ def run(receipt, directory, settings):
         manifest["view_one_timeout_observers"] = check_native_proof_counts(
             directory, run_id, settings, native["observers"]
         )
-        manifest["reduction"] = reduce_verified_ledgers(directory, run_id, settings, arm, ingress, native["observers"])
+        manifest["reduction"] = reduce_verified_ledgers(
+            directory, run_id, settings, arm, ingress, native["observers"], require_measurements=True
+        )
         manifest["archive_sha256"] = digest(archive_path)
         manifest["verified_native_output_sha256"] = digest(directory / "verified-native-archive.stdout")
         manifest["status"] = "verified"

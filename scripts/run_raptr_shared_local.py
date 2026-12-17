@@ -281,19 +281,21 @@ def validate_build_jobs(value):
     return value
 
 
-def validate_build(binary, stamp, source_root=ROOT):
+def validate_build(binary, stamp, source_root=ROOT, *, installed_common=False):
     from counterpart_artifacts import UNIFIED_FORMAT, verify_unified
     if stamp.get("format") == UNIFIED_FORMAT:
         binary = Path(binary).resolve(strict=True)
-        products = verify_unified(binary.parent / "unified-build.json", stamp, "raptr", Path(source_root).resolve())
+        products = verify_unified(binary.parent / "unified-build.json", stamp, "raptr",
+                                  Path(source_root).resolve(), installed_common=installed_common)
         if binary != products["node"]:
             raise ValueError("expected the unified Raptr and Delugi node")
-        compiled = set(stamp["compiled_repo_inputs"][binary.name])
+        product = "raptr-shared-node"
+        compiled = set(stamp["compiled_repo_inputs"][product])
         for name in ("node/src/shared_main.rs", "core/delugi/src/factory.rs", "core/raptr/node/src/factory.rs"):
             if name not in compiled:
                 raise ValueError(f"unified common node omits {name}")
         return {"format": UNIFIED_FORMAT, "protocols": ["delugi", "raptr"],
-                "binary_sha256": stamp["artifacts"][binary.name]["sha256"],
+                "binary_sha256": stamp["artifacts"][product]["sha256"],
                 "compiled_features": stamp["compiled_features"], "lock_sha256": stamp["lock_sha256"]}
     """A successful compiler exit alone is not an artifact/source binding."""
     source_root, binary = Path(source_root).resolve(), Path(binary).resolve()

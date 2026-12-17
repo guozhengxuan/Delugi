@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import remote_native as remote
+import counterpart_artifacts
 from baselines import simpleit, simpleit_remote
 
 
@@ -21,7 +22,15 @@ from baselines import simpleit, simpleit_remote
 class NativeRemoteLifecycle(unittest.TestCase):
     def test_real_native_prepare_arm_freeze_verify_export_and_secret_sealing(self):
         variant=os.environ['SIMPLEIT_REMOTE_VARIANT']
-        binary,build=simpleit.verify_build(os.environ['SIMPLEIT_REMOTE_RECEIPT'],variant)
+        receipt=Path(os.environ['SIMPLEIT_REMOTE_RECEIPT'])
+        if json.loads(receipt.read_bytes()).get('format')==counterpart_artifacts.UNIFIED_FORMAT:
+            roles,record=counterpart_artifacts.verify_receipt(receipt,variant)
+            binary=roles['node']
+            build={'identity':{'format':record['format'],'profile':variant,
+                               'receipt_sha256':counterpart_artifacts.digest(receipt)},
+                   'binary':record['artifacts'][binary.name]}
+        else:
+            binary,build=simpleit.verify_build(receipt,variant)
         output=os.environ.get('SIMPLEIT_REMOTE_OUTPUT')
         if output:
             base=Path(output).resolve();base.mkdir(parents=True,exist_ok=False)

@@ -17,6 +17,7 @@ def plan(ctx, settings='settings.json', params='parameters.json', output=None):
         path=Path(output)
         with path.open('x') as stream:json.dump(result,stream,indent=2)
     show({'trials':result['plan']['trial_count'],'plan_sha256':result['plan']['plan_sha256'],
+        'maximum_trials':result['plan'].get('maximum_trial_count',result['plan']['trial_count']),
         'no_cloud_calls':True,'resolved':result['resolved'] if not output else str(path)})
 
 
@@ -30,6 +31,19 @@ def create(ctx, settings='settings.json', params='parameters.json'):
 def install(ctx, settings='settings.json', params='parameters.json'):
     """Verify and publish selected pinned artifacts once to the saved testbed."""
     show(Bench(settings,params).install())
+
+
+@task
+def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=False):
+    """Execute local sweep diagnostics from verified binaries, with no cloud calls."""
+    from run_sweep import local as execute, plan_for
+    from bench.config import read
+    if not unshaped_loopback:
+        raise ValueError('local diagnostics require explicit --unshaped-loopback')
+    result=execute(plan_for(read(params)),manifest,output)
+    show(result)
+    if result['status'] in ('failed','interrupted'):
+        raise RuntimeError('local sweep failed, see retained evidence')
 
 
 @task
@@ -53,7 +67,7 @@ def download(ctx, settings='settings.json', params='parameters.json', name=None,
 
 
 @task
-def plot(ctx, settings='settings.json', params='parameters.json', name=None, endpoint='end_to_end', scale='auto'):
+def plot(ctx, settings='settings.json', params='parameters.json', name=None, endpoint='admission', scale='auto'):
     """Plot every selected healthy/fault case, including censoring and failures."""
     from bench.plot import render
     b=Bench(settings,params);parsed=b.logs(name)
@@ -101,7 +115,7 @@ def build_native(ctx, online=False, release=False, jobs=2, work_dir=None, prepar
 
 @task
 def build(ctx, settings='settings.json', nodes=4, revision=None):
-    """Dispatch the historical Delugi/Raptr Linux builder on the saved fleet."""
+    """Build the unified Linux release for all protocols on the saved fleet."""
     from bench.build import execute
     show(execute(settings,'dispatch',nodes,revision))
 
@@ -114,10 +128,10 @@ def build_status(ctx, settings='settings.json'):
 
 
 @task
-def build_collect(ctx, settings='settings.json'):
-    """Download build evidence and update the common artifact in the catalog."""
+def build_collect(ctx, settings='settings.json', verifier_receipt=None):
+    """Download the unified Linux release and bind its local verifier receipt."""
     from bench.build import execute
-    show(execute(settings,'collect'))
+    show(execute(settings,'collect',verifier_receipt=verifier_receipt))
 
 
 @task
