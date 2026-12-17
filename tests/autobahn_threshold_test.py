@@ -356,6 +356,38 @@ class ThresholdPlacement(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing typed slot"):
                     checker.main("ledger", "verifier", ledger, config)
 
+    def test_archive_compares_empty_cuts_across_views_and_unequal_prefixes(self):
+        # The shortest replica stops before slot 2. The other two replicas
+        # must still agree on its cut even when no transactions were emitted.
+        empty = {"native_ordered_headers": [], "requests": [], "cohort_observer": "compact",
+                 "contiguous_headers_materialized": 0, "payload_blocked_headers": 0,
+                 "compact_receipt": {"output_sha256": hashlib.sha256(b"").hexdigest(),
+                                     "output_count": 0, "useful_bytes": 1, "batch_checkpoints": []}}
+        for i in range(3):
+            (self.root / f"ledger-{i}.json").write_text(json.dumps(empty))
+        (self.root/th.PUBLIC).write_text('{"schema":"autobahn-threshold-keys-v2"}')
+        path = self.root / "typed-archive.json"
+        first = f"C 1 {'a'*64}\nS 1 1 fast threshold\n"
+        second = f"C 2 {'b'*64}\nS 2 1 fast threshold\n"
+        for profile in ("autobahn", "autobahn-blips"):
+            index = {"schema": "autobahn-native-output-v1", "profile": profile,
+                     "committee_sha256": "c"*64, "correct": [0, 1, 2]}
+            path.write_text(json.dumps(index))
+            config = json.dumps(dict(index, directory=str(self.root)))
+            def replay(last):
+                with patch.dict(os.environ, th.verifier_environment(self.root, True), clear=True), \
+                        patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()):
+                    run.side_effect = [SimpleNamespace(stdout=x) for x in (first, first+second, first+last)]
+                    checker.main("archive", "verifier", path, config)
+                    self.assertTrue(all(call.args[0][-1] == "--project-cuts" for call in run.call_args_list))
+            replay(second.replace("2 1 fast", "2 2 slow"))
+            with self.assertRaisesRegex(ValueError, "conflicting native cuts at slot 2 on replicas 1 and 2"):
+                replay(f"C 2 {'d'*64}\nS 2 2 fast threshold\n")
+            with self.assertRaisesRegex(ValueError, "missing native cut"):
+                replay("S 2 2 fast threshold\n")
+            with self.assertRaisesRegex(ValueError, "invalid native cut"):
+                replay(second.replace("C 2", "C 3"))
+
     def test_pause_report_does_not_attribute_compact_qcs_to_specific_signers(self):
         (self.root/"committee.json").write_text(json.dumps({"authorities": {member(i): {} for i in range(4)}}))
         (self.root/"keys").mkdir()

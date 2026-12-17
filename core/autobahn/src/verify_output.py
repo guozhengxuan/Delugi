@@ -18,21 +18,38 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
-def replay(verifier, root, replica, ledger, *, compact_qc=False):
-    run = subprocess.run([verifier, root / "committee.json", root / f"observer-{replica}/proofs"],
-                         stdout=subprocess.PIPE, check=True, text=True)
+def replay(verifier, root, replica, ledger, *, compact_qc=False, slot_values=None):
+    command = [verifier, root / "committee.json", root / f"observer-{replica}/proofs"]
+    if slot_values is not None:
+        command.append("--project-cuts")
+    run = subprocess.run(command, stdout=subprocess.PIPE, check=True, text=True)
     canonical = []
     decisions = []
+    cut = None
     for line in run.stdout.splitlines():
         if line.startswith("H "):
             _, slot, height, author, header, parent, batches = line.split(" ", 6)
             canonical.append((int(slot), int(height), author, header, parent, [v for v in batches.split(",") if v]))
+        elif line.startswith("C "):
+            _, slot, fingerprint = line.split(" ")
+            demand(cut is None and int(slot) == len(decisions)+1 and
+                   re.fullmatch(r"[0-9a-f]{64}", fingerprint), "invalid native cut projection")
+            cut = fingerprint
         else:
             label, slot, view, phase, signers = line.split(" ")
             demand(label == "S", "unknown native proof projection")
             demand((signers == "threshold") == compact_qc, "native QC signer projection differs from signature mode")
+            if slot_values is not None:
+                demand(int(slot) == len(decisions)+1 and cut is not None, "missing native cut projection")
+                # Compare every pair of overlapping prefixes, even when a
+                # third replica stopped earlier or the cut carried no data.
+                first, prior = slot_values.setdefault(int(slot), (replica, cut))
+                demand(prior == cut,
+                       f"conflicting native cuts at slot {slot} on replicas {first} and {replica}")
+            cut = None
             decisions.append({"slot":int(slot),"view":int(view),"phase":phase,
                               "signers":None if compact_qc else signers.split(",")})
+    demand(cut is None, "native cut without a slot proof")
     demand(decisions, "missing typed slot proofs")
     observed = [(h["slot"], h["height"], h["author"], h["header_id"], h["parent_id"], h["batches"])
                 for h in ledger["native_ordered_headers"]]
@@ -140,8 +157,10 @@ def main(mode, verifier, input_path, config_json):
         ids = config["correct"]
     rows = []
     prefixes = []
+    slot_values = None if mode == "ledger" else {}
     for i in ids:
-        summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"),compact_qc=compact_qc)
+        summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"),
+                                 compact_qc=compact_qc,slot_values=slot_values)
         rows.append(summary); prefixes.append(prefix)
     longest = max(prefixes,key=len)
     demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")

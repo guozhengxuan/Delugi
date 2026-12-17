@@ -19,6 +19,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let committee_path = args.next().context("expected committee path")?;
     let directory = PathBuf::from(args.next().context("expected slot proof directory")?);
+    let project_cuts = match args.next() {
+        None => false,
+        Some(option) if option == "--project-cuts" => true,
+        Some(_) => anyhow::bail!("unexpected argument"),
+    };
     ensure!(args.next().is_none(), "unexpected arguments");
     let committee = Committee::import(committee_path.to_str().context("invalid committee path")?)?;
     ensure!(!committee.authorities.is_empty(), "empty native committee");
@@ -80,6 +85,15 @@ fn main() -> Result<()> {
                 "invalid native threshold commit or lane tip map"
             );
         }
+        let cut = if project_cuts {
+            Some(
+                message
+                    .committed_cut_fingerprint()
+                    .context("expected a native commit")?,
+            )
+        } else {
+            None
+        };
         let (view, qc, tips) = match message {
             ConsensusMessage::Commit {
                 slot: signed_slot,
@@ -162,6 +176,11 @@ fn main() -> Result<()> {
                 hex(h.parent_cert.header_digest.as_ref()),
                 batches.join(",")
             )?;
+        }
+        // A cut includes old tips and empty lanes that the list of newly
+        // materialized headers alone cannot reconstruct.
+        if let Some(cut) = cut {
+            writeln!(out, "C {slot} {}", hex(cut.as_ref()))?;
         }
         let signers = if crypto::threshold::compact() {
             "threshold".to_owned()

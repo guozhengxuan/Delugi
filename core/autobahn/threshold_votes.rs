@@ -132,6 +132,18 @@ impl Header {
 }
 
 impl ConsensusMessage {
+    /// Offline comparison of decided values across replicas. A new view may
+    /// re-certify the same cut. Normalize the view only for this comparison,
+    /// never for signing or for checking a certificate.
+    pub fn committed_cut_fingerprint(&self) -> Option<Digest> {
+        match self {
+            Self::Commit {
+                slot, proposals, ..
+            } => Some(statement(*slot, 0, proposals)),
+            _ => None,
+        }
+    }
+
     fn cut(&self) -> Digest {
         match self {
             Self::Prepare {

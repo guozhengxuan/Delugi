@@ -236,9 +236,9 @@
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
       "threshold.rs": "d85549d33babcf0f9113e5ae4974e2260e9754daa6d9e8f7da661aa01c81ecc4",
-      "threshold_votes.rs": "d4adcbf98792b190239a1b3f45c040b279c5393afc1db5c7895bf324aea740dd",
-      "verify_native.rs": "44f0a3ffe21b56411d71a6fcb570fbf85488fbc6a3fb87ac40736dd9fc9958c4",
-      "src/verify_output.py": "5dc6b28574539885ea61d4c3ce35e29cae5aaaf3c5f94b9c8dc265e2dad9b83e"
+      "threshold_votes.rs": "9367bbd279357579d9ad6359e1385f0625737ebeea5f56c798b7084a6488ca9d",
+      "verify_native.rs": "493e37c05101c88585d48645fe81d408465ae2d03fbab07470f3a60983b9c0a1",
+      "src/verify_output.py": "4967eb5afc43390427c6036cbd8a593ab596b6bfbb52cd3a8d8e4f416aedc18e"
     }
   }
 }
