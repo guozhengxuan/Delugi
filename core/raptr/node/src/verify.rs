@@ -54,6 +54,104 @@ fn fixed(text: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected32-byte identity"))
 }
 
+/// The queue notification is separate from verified application output. A
+/// pull can remain pending after proof expiry and a notification can precede
+/// output, so neither is a substitute for the replayed origin completion.
+fn check_mempool(
+    requested: Option<config::MempoolPolicy>,
+    profile: &Value,
+    counts: &Value,
+) -> Result<()> {
+    use config::MempoolPolicy;
+    // Historical finite receipts predate this marker. Earlier Figure 4
+    // receipts reported an older subset of the FIFO counters.
+    if requested.is_none()
+        && profile.get("mempool_policy").is_none()
+        && counts["benchmark_mempool"].get("in_ingress").is_none()
+    {
+        return Ok(());
+    }
+    let policy = requested.unwrap_or_default();
+    ensure!(
+        profile.get("mempool_policy") == Some(&serde_json::to_value(policy)?),
+        "effective mempool policy differs from configuration"
+    );
+    if policy == MempoolPolicy::Retained {
+        ensure!(
+            counts.get("benchmark_mempool").is_none(),
+            "retained mempool claims FIFO evidence"
+        );
+        return Ok(());
+    }
+    let pool = &counts["benchmark_mempool"];
+    let in_ingress = uint(pool, "in_ingress")?;
+    let queued = uint(pool, "queued")?;
+    let pending = uint(pool, "pending")?;
+    let pulled = uint(pool, "pulled")?;
+    let committed = uint(pool, "notified_commits")?;
+    let rejected = uint(pool, "notified_rejections")?;
+    let waiting = in_ingress
+        .checked_add(queued)
+        .context("FIFO count overflow")?;
+    ensure!(
+        string(pool, "adapter")? == workload::FIFO_ADAPTER
+            && waiting.checked_add(pulled) == Some(uint(counts, "admitted")?)
+            && waiting.checked_add(pending)
+                == Some(uint(counts, "retained_admitted_transactions")?)
+            && committed
+                .checked_add(rejected)
+                .and_then(|v| v.checked_add(pending))
+                == Some(pulled)
+            && committed <= uint(counts, "native_commit_transactions")?
+            && uint(pool, "returned_transactions")? == uint(pool, "requeued_transactions")?,
+        "inconsistent benchmark FIFO accounting"
+    );
+    uint(pool, "pre_epoch_pulls")?;
+    uint(pool, "cancelled_pulls")?;
+    Ok(())
+}
+
+#[test]
+fn fifo_receipts_conserve_ingress_and_pending_independently_of_outputs() -> Result<()> {
+    use config::MempoolPolicy;
+    let fifo = json!({"mempool_policy":"benchmark_fifo"});
+    let counts = json!({
+        "admitted": 6, "retained_admitted_transactions": 4, "native_commit_transactions": 7,
+        "origin_completed": 0,
+        "benchmark_mempool": {
+            "adapter": workload::FIFO_ADAPTER,
+            "in_ingress": 1, "queued": 2, "pulled": 3, "pending": 1,
+            "notified_commits": 1, "notified_rejections": 1,
+            "pre_epoch_pulls": 1, "cancelled_pulls": 2,
+            "returned_transactions": 2, "requeued_transactions": 2
+        }
+    });
+    check_mempool(None, &fifo, &counts)?;
+    check_mempool(Some(MempoolPolicy::BenchmarkFifo), &fifo, &counts)?;
+    for field in [
+        "in_ingress",
+        "queued",
+        "pulled",
+        "pending",
+        "notified_commits",
+        "notified_rejections",
+        "returned_transactions",
+        "requeued_transactions",
+    ] {
+        let mut bad = counts.clone();
+        bad["benchmark_mempool"][field] = json!(u64::MAX);
+        assert!(check_mempool(None, &fifo, &bad).is_err(), "{field}");
+    }
+    let retained = json!({"mempool_policy":"retained"});
+    assert!(check_mempool(Some(MempoolPolicy::Retained), &fifo, &counts).is_err());
+    assert!(check_mempool(Some(MempoolPolicy::Retained), &retained, &counts).is_err());
+    assert!(check_mempool(None, &fifo, &json!({})).is_err());
+    assert!(check_mempool(None, &json!({}), &counts).is_err());
+    check_mempool(Some(MempoolPolicy::Retained), &retained, &json!({}))?;
+    check_mempool(None, &json!({}), &json!({}))?;
+    Ok(())
+}
+
 /// New receipts carry owned-task evidence. Older immutable schema-1 receipts
 /// predate these fields and remain readable without inventing cleanup evidence.
 fn executor_evidence(body: &Value) -> Result<()> {
@@ -496,6 +594,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     let (profile, hash, size) =
         json_file(&relative(root, "effective-profile.json")?, RECEIPT_LIMIT)?;
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
+    check_mempool(config.mempool_policy, &profile, &body["counts"])?;
     if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
         ensure!(
             profile.get("batch_policy") == Some(&serde_json::to_value(&config.batch_policy)?)

@@ -74,8 +74,8 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
         result['batch_policy'] = batch_policy
     if rotating_omission is not None:
         result['rotating_omission'] = rotating_omission
-    for k,v in raptr_options(node_options or {}).items():
-        result[k]=dict(result.get(k) or {},**v)
+    for k,v in raptr_options({} if node_options is None else node_options).items():
+        result[k]=v if k == 'mempool_policy' else dict(result.get(k) or {},**v)
     return result
 
 

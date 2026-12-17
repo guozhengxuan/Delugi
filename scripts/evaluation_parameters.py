@@ -65,9 +65,13 @@ RAPTR_FIELDS = {
 }
 
 def raptr_options(value):
-    if not isinstance(value,dict) or set(value)-RAPTR_FIELDS.keys():
+    if not isinstance(value,dict) or set(value)-RAPTR_FIELDS.keys()-{'mempool_policy'}:
         raise ValueError('unsupported Raptr node option')
     for group, fields in value.items():
+        if group == 'mempool_policy':
+            if fields not in ('benchmark_fifo', 'retained'):
+                raise ValueError('Raptr mempool_policy must be benchmark_fifo or retained')
+            continue
         if not isinstance(fields,dict) or set(fields)-RAPTR_FIELDS[group].keys():
             raise ValueError('unsupported Raptr '+group+' parameter')
         for name,v in fields.items():

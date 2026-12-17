@@ -2,12 +2,12 @@
 //! an authenticated experiment identity; no Aptos VM execution is claimed.
 use crate::{
     archive::{Journal, Outputs, Rows, Slots},
-    config::{self, Committee, Config},
+    config::{self, Committee, Config, MempoolPolicy},
     dissemination::NativeCommitSink,
     profile,
 };
 use anyhow::{anyhow, ensure, Result};
-use aptos_consensus_types::common::{Author, TransactionInProgress, TransactionSummary};
+use aptos_consensus_types::common::{TransactionInProgress, TransactionSummary};
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 use aptos_types::{
     chain_id::ChainId,
@@ -22,7 +22,7 @@ use raptr_qs::mempool::{QuorumStoreRequest, QuorumStoreResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -73,14 +73,23 @@ pub struct Row {
     pub rejection_event: Option<u64>,
     pub first_materialized_event: Option<u64>,
 }
+pub(crate) const FIFO_ADAPTER: &str = "aptos-node-simple-mempool-fifo-v1";
+
 /// The pinned benchmark wires aptos-node/src/mempool.rs::SimpleMempool
-/// (a4c98047, lines 210–273) instead of the production Aptos mempool. Pulling
+/// (a4c98047, lines 54–83, 210–293, SHA-256
+/// 6af3a816b3015346b42b934c01782ece36ed9579a79dfbd8d88c026d275cf168).
+/// The shared observer replaces HTTP replies and timestamp callbacks. Pulling
 /// consumes the FIFO and tracks only the origin identity until notification.
 /// Keep the shared harness's bounded admission and independent output observer.
 #[derive(Default)]
 struct BenchmarkPool {
     ready: VecDeque<SignedTransaction>,
-    pending: BTreeSet<(Author, u64)>,
+    // Keep the canonical hash along with the upstream sender and sequence.
+    // This adapter has no Aptos VM, and a foreign transaction with a copied
+    // sender and sequence must not free the bounded ingress credit.
+    pending: HashSet<TransactionSummary>,
+    notified_commits: u64,
+    notified_rejections: u64,
     pulled: u64,
     pre_epoch_pulls: u64,
     cancelled_pulls: u64,
@@ -90,15 +99,14 @@ struct BenchmarkPool {
 
 enum Pool {
     Retained(BTreeMap<TransactionSummary, SignedTransaction>),
-    Figure4(BenchmarkPool),
+    Benchmark(BenchmarkPool),
 }
 
 impl Pool {
     fn new(config: &Config) -> Self {
-        if config.deployment_profile.as_deref() == Some(config::FIGURE4_PROFILE) {
-            Self::Figure4(BenchmarkPool::default())
-        } else {
-            Self::Retained(BTreeMap::new())
+        match config.effective_mempool_policy() {
+            MempoolPolicy::BenchmarkFifo => Self::Benchmark(BenchmarkPool::default()),
+            MempoolPolicy::Retained => Self::Retained(BTreeMap::new()),
         }
     }
 
@@ -107,7 +115,7 @@ impl Pool {
             Self::Retained(pool) => {
                 pool.insert(summary(&tx), tx);
             }
-            Self::Figure4(pool) => pool.ready.push_back(tx),
+            Self::Benchmark(pool) => pool.ready.push_back(tx),
         }
     }
 
@@ -119,14 +127,14 @@ impl Pool {
         exclude: &BTreeMap<TransactionSummary, TransactionInProgress>,
     ) -> Result<Vec<SignedTransaction>> {
         let pool = match self {
-            Self::Figure4(pool) => {
+            Self::Benchmark(pool) => {
                 // SimpleMempool ignores the byte hint, fullness and exclusion
                 // map. Native QS supplies the count limit for each pull.
                 let count = max_txns.min(pool.ready.len() as u64) as usize;
                 let mut batch = Vec::with_capacity(count);
                 for tx in pool.ready.drain(..count) {
                     ensure!(
-                        pool.pending.insert((tx.sender(), tx.sequence_number())),
+                        pool.pending.insert(summary(&tx)),
                         "duplicate pending benchmark transaction"
                     );
                     batch.push(tx);
@@ -159,10 +167,26 @@ impl Pool {
         Ok(batch)
     }
 
-    fn settle(&mut self, key: &TransactionSummary) -> bool {
+    fn reject(&mut self, key: &TransactionSummary) -> bool {
         match self {
             Self::Retained(pool) => pool.remove(key).is_some(),
-            Self::Figure4(pool) => pool.pending.remove(&(key.sender, key.sequence_number)),
+            Self::Benchmark(pool) => {
+                let removed = pool.pending.remove(key);
+                pool.notified_rejections += u64::from(removed);
+                removed
+            }
+        }
+    }
+
+    fn commit(&mut self, tx: &SignedTransaction) -> bool {
+        match self {
+            Self::Retained(pool) => pool.remove(&summary(tx)).is_some(),
+            Self::Benchmark(pool) => {
+                // Duplicate and out-of-order callbacks cannot release credit twice.
+                let removed = pool.pending.remove(&summary(tx));
+                pool.notified_commits += u64::from(removed);
+                removed
+            }
         }
     }
 }
@@ -414,6 +438,7 @@ impl Workload {
         id: u32,
         key: &shared_crypto::Keypair,
     ) -> Result<Self> {
+        config.validate_pool_limits()?;
         let private = Ed25519PrivateKey::try_from(key.secret.to_bytes().as_slice())?;
         let public = Ed25519PublicKey::from(&private);
         let sender = shared_crypto_aptos::native_hashing(|| {
@@ -565,21 +590,23 @@ impl Workload {
         match request {
             QuorumStoreRequest::GetBatchRequest(max_txns, max_bytes, non_full, exclude, reply) => {
                 if state.epoch_us == 0 {
-                    if let Pool::Figure4(pool) = &mut state.pool {
+                    if let Pool::Benchmark(pool) = &mut state.pool {
                         pool.pre_epoch_pulls += 1;
                     }
                 }
                 let batch = state.pool.pull(max_txns, max_bytes, non_full, &exclude)?;
                 let response = reply.send(Ok(QuorumStoreResponse::GetBatchResponse(batch)));
-                if let (Pool::Figure4(pool), Err(Ok(QuorumStoreResponse::GetBatchResponse(batch)))) =
-                    (&mut state.pool, response)
+                if let (
+                    Pool::Benchmark(pool),
+                    Err(Ok(QuorumStoreResponse::GetBatchResponse(batch))),
+                ) = (&mut state.pool, response)
                 {
                     pool.cancelled_pulls += 1;
                     pool.returned_transactions += batch.len() as u64;
                     pool.pulled -= batch.len() as u64;
                     for tx in batch.into_iter().rev() {
                         ensure!(
-                            pool.pending.remove(&(tx.sender(), tx.sequence_number())),
+                            pool.pending.remove(&summary(&tx)),
                             "cancelled admission missing from pending tracker"
                         );
                         pool.ready.push_front(tx);
@@ -594,7 +621,7 @@ impl Workload {
                         rejected.sequence_number,
                         rejected.hash,
                     );
-                    if state.pool.settle(&key) {
+                    if state.pool.reject(&key) {
                         state.retained -= 1;
                     }
                 }
@@ -694,7 +721,7 @@ impl Workload {
                     while let Ok((seq, tx)) = rx.try_recv() {
                         // An enqueue that crossed the observation deadline was
                         // tentative only; it must never enter the native pool.
-                        if state.rows.read(seq as usize)?.admitted_us.is_some() {
+                        if !state.frozen && state.rows.read(seq as usize)?.admitted_us.is_some() {
                             state.pool.insert(tx);
                         }
                     }
@@ -851,9 +878,17 @@ impl Workload {
             "unadmitted_first_outputs":state.unadmitted_first_outputs,"native_commit_callbacks":state.native_commits,
             "native_commit_transactions":state.native_commit_transactions,"retained_admitted_transactions":state.retained,
             "ingress_error":state.error});
-        if let Pool::Figure4(pool) = &state.pool {
+        if let Pool::Benchmark(pool) = &state.pool {
+            // A successful admission may still be in the bounded ingress
+            // mailbox at freeze. It remains part of the admitted population.
+            let in_ingress = state
+                .retained
+                .checked_sub(pool.ready.len() + pool.pending.len())
+                .context("FIFO occupancy exceeds retained admissions")?;
             counts["benchmark_mempool"] = json!({
-                "adapter": "aptos-node-simple-mempool-fifo-v1",
+                "adapter": FIFO_ADAPTER, "in_ingress": in_ingress,
+                "notified_commits": pool.notified_commits,
+                "notified_rejections": pool.notified_rejections,
                 "queued": pool.ready.len(), "pulled": pool.pulled, "pending": pool.pending.len(),
                 "pre_epoch_pulls": pool.pre_epoch_pulls, "cancelled_pulls": pool.cancelled_pulls,
                 "returned_transactions": pool.returned_transactions,
@@ -948,7 +983,7 @@ impl NativeCommitSink for Workload {
         state.native_commits += 1;
         state.native_commit_transactions += transactions.len() as u64;
         for tx in transactions {
-            if state.pool.settle(&summary(tx)) {
+            if state.pool.commit(tx) {
                 state.retained -= 1;
             }
         }
@@ -1197,7 +1232,7 @@ mod endpoint_tests {
         for index in [2, 0, 1] {
             pool.insert(fixture.workload.transactions.get(index)?);
         }
-        assert!(!pool.settle(&first));
+        assert!(!pool.commit(&fixture.workload.transactions.get(2)?));
         assert!(pool.pull(0, 0, false, &excluded)?.is_empty());
         let batch = pool.pull(2, 0, false, &excluded)?;
         assert_eq!(batch.len(), 2);
@@ -1206,15 +1241,15 @@ mod endpoint_tests {
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].sequence_number(), 1);
         assert!(pool.pull(450, u64::MAX, true, &excluded)?.is_empty());
-        assert!(pool.settle(&first));
-        assert!(!pool.settle(&first));
-        let Pool::Figure4(state) = pool else { panic!("expected benchmark FIFO") };
+        assert!(pool.commit(&fixture.workload.transactions.get(2)?));
+        assert!(!pool.commit(&fixture.workload.transactions.get(2)?));
+        let Pool::Benchmark(state) = pool else { panic!("expected benchmark FIFO") };
         assert_eq!((state.ready.len(), state.pulled, state.pending.len()), (0, 3, 2));
         Ok(())
     }
 
     #[test]
-    fn figure4_cancelled_pulls_restore_the_fifo_without_poisoning_ingress() -> Result<()> {
+    fn cancelled_pulls_restore_the_default_fifo_without_poisoning_ingress() -> Result<()> {
         fn request(
             limit: u64,
         ) -> (QuorumStoreRequest, futures::channel::oneshot::Receiver<Result<QuorumStoreResponse>>) {
@@ -1225,7 +1260,6 @@ mod endpoint_tests {
         }
         let fixture = PublicationFixture::with_count(4)?;
         let workload = &fixture.workload;
-        workload.state.lock().unwrap().pool = Pool::Figure4(BenchmarkPool::default());
         // A stale empty request must not stop the first admission.
         let (empty, cancelled) = request(450);
         drop(cancelled);
@@ -1254,7 +1288,7 @@ mod endpoint_tests {
             let state = workload.state.lock().unwrap();
             assert!(state.error.is_none());
             assert_eq!(state.retained, 4);
-            let Pool::Figure4(pool) = &state.pool else { unreachable!() };
+            let Pool::Benchmark(pool) = &state.pool else { unreachable!() };
             assert_eq!((pool.pre_epoch_pulls, pool.cancelled_pulls), (2, 2));
             assert_eq!((pool.returned_transactions, pool.requeued_transactions), (2, 2));
             assert_eq!((pool.ready.len(), pool.pending.len(), pool.pulled), (3, 1, 1));
@@ -1269,9 +1303,79 @@ mod endpoint_tests {
     }
 
     #[test]
-    fn ordinary_pool_retains_transactions_and_obeys_qs_hints() -> Result<()> {
+    fn fifo_configuration_preserves_native_batch_split_capacity() -> Result<()> {
         let fixture = PublicationFixture::new()?;
-        let mut pool = Pool::new(&fixture.workload.config);
+        let mut config = (*fixture.workload.config).clone();
+        assert_eq!(
+            config.effective_mempool_policy(),
+            MempoolPolicy::BenchmarkFifo
+        );
+        config.validate_pool_limits()?;
+        let qs = config.quorum_store.get_or_insert_with(Default::default);
+        qs.sender_max_total_txns = 500;
+        qs.sender_max_batch_txns = 100;
+        qs.sender_max_num_batches = 4;
+        assert!(config.validate_pool_limits().is_err());
+        config.quorum_store.as_mut().unwrap().sender_max_num_batches = 5;
+        config.validate_pool_limits()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fifo_commit_releases_once_without_crediting_or_retrying_pending_transactions(
+    ) -> Result<()> {
+        let fixture = PublicationFixture::with_count(5)?;
+        let workload = &fixture.workload;
+        let transactions = {
+            let mut state = workload.state.lock().unwrap();
+            for seq in 0..5 {
+                admit(&mut state, 4, seq, || Ok(()), || 10)?;
+                if seq < 3 {
+                    state.pool.insert(workload.transactions.get(seq as usize)?);
+                }
+            }
+            // Three in the pool, one still in the mailbox, fifth rejected.
+            let batch = state.pool.pull(3, 0, false, &BTreeMap::new())?;
+            assert_eq!(batch.len(), 3);
+            let mut foreign = summary(&batch[0]);
+            foreign.hash = aptos_crypto::HashValue::zero();
+            assert!(!state.pool.reject(&foreign));
+            batch
+        };
+        workload
+            .native_commit(&[transactions[2].clone(), transactions[2].clone()])
+            .await?;
+        // An empty exclusion map after proof expiry does not revive a
+        // successfully handed-off transaction. Its admission remains pending.
+        {
+            let mut state = workload.state.lock().unwrap();
+            assert!(state
+                .pool
+                .pull(100, u64::MAX, true, &BTreeMap::new())?
+                .is_empty());
+            assert_eq!(state.retained, 3);
+        }
+        let (_, rows, output, counts) = workload.freeze();
+        assert!(output.is_empty());
+        assert!(rows[4].rejected_us.is_some());
+        assert_eq!(counts["admitted"], 4);
+        assert_eq!(counts["unfinished"], 4);
+        assert_eq!(counts["origin_completed"], 0);
+        let fifo = &counts["benchmark_mempool"];
+        assert_eq!(fifo["in_ingress"], 1);
+        assert_eq!(fifo["queued"], 0);
+        assert_eq!(fifo["pulled"], 3);
+        assert_eq!(fifo["pending"], 2);
+        assert_eq!(fifo["notified_commits"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_control_preserves_transactions_and_obeys_qs_hints() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        let mut control = (*fixture.workload.config).clone();
+        control.mempool_policy = Some(MempoolPolicy::Retained);
+        let mut pool = Pool::new(&control);
         let tx = fixture.workload.transactions.get(0)?;
         let key = summary(&tx);
         pool.insert(tx);
@@ -1282,7 +1386,7 @@ mod endpoint_tests {
         assert!(pool.pull(2, u64::MAX, false, &empty)?.is_empty());
         assert_eq!(pool.pull(1, u64::MAX, true, &empty)?.len(), 1);
         assert_eq!(pool.pull(1, u64::MAX, true, &empty)?.len(), 1);
-        assert!(pool.settle(&key));
+        assert!(pool.commit(&fixture.workload.transactions.get(0)?));
         assert!(pool.pull(1, u64::MAX, true, &empty)?.is_empty());
         Ok(())
     }

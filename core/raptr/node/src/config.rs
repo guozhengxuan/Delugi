@@ -63,6 +63,16 @@ pub enum BatchPolicy {
     ProofsOnly,
 }
 
+/// Workload adapter only. The pinned benchmark uses SimpleMempool, while
+/// Retained keeps the historical exclusion-aware queue for paired controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MempoolPolicy {
+    #[default]
+    BenchmarkFifo,
+    Retained,
+}
+
 /// The faulty set is fixed. One member at a time restricts its first outgoing
 /// batch per locally observed round to itself and the next scheduled proposer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,12 +161,37 @@ pub struct Config {
     pub payload_fault: Option<PayloadFault>,
     #[serde(default)]
     pub batch_policy: BatchPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mempool_policy: Option<MempoolPolicy>,
     #[serde(default)]
     pub rotating_omission: Option<RotatingOmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_trace: Option<LatencyTraceConfig>,
 }
 impl Config {
+    pub fn effective_mempool_policy(&self) -> MempoolPolicy {
+        self.mempool_policy.unwrap_or_default()
+    }
+
+    // Apply at startup, not historical replay. Earlier signed runs did not
+    // declare their queue and could use the retained adapter with other limits.
+    pub(crate) fn validate_pool_limits(&self) -> Result<()> {
+        if self.effective_mempool_policy() == MempoolPolicy::BenchmarkFifo {
+            // The pinned QS count-only splitter stops at sender_max_num_batches.
+            // SimpleMempool has already consumed the entire pull at that point.
+            let qs = self.quorum_store.clone().unwrap_or_default();
+            ensure!(
+                qs.sender_max_total_txns > 0
+                    && qs.sender_max_total_txns
+                        <= qs
+                            .sender_max_batch_txns
+                            .saturating_mul(qs.sender_max_num_batches),
+                "FIFO pull must fit sender_max_batch_txns * sender_max_num_batches"
+            );
+        }
+        Ok(())
+    }
+
     pub fn parse(bytes: &[u8], id: u32) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
         let n = config.addresses.len();
@@ -165,9 +200,10 @@ impl Config {
         if figure4 {
             ensure!(
                 config.schema == 2
+                    && config.effective_mempool_policy() == MempoolPolicy::BenchmarkFifo
                     && config.payload_fault.is_none()
                     && config.rotating_omission.is_none(),
-                "Figure 4 requires sustained load without other fault injectors"
+                "Figure 4 requires sustained FIFO load without other fault injectors"
             );
         }
         if let Some(schedule) = &config.rotating_omission {
@@ -511,9 +547,14 @@ mod deployment_tests {
                                    "honest_origins": (0..20).collect::<Vec<_>>(),
                                    "spool_limit_bytes": 200_000_000}
         });
-        Config::parse(&serde_json::to_vec(&valid).unwrap(), 19).unwrap();
+        let parsed = Config::parse(&serde_json::to_vec(&valid).unwrap(), 19).unwrap();
+        assert_eq!(
+            parsed.effective_mempool_policy(),
+            MempoolPolicy::BenchmarkFifo
+        );
         for (name, bad) in [
             ("deployment_profile", json!(null)),
+            ("mempool_policy", json!("retained")),
             ("measurement_duration_ms", json!(100_001)),
             ("drain_ms", json!(21_001)),
         ] {
@@ -521,6 +562,39 @@ mod deployment_tests {
             changed[name] = bad;
             assert!(Config::parse(&serde_json::to_vec(&changed).unwrap(), 0).is_err());
         }
+    }
+
+    #[test]
+    fn sustained_private_and_local_fault_runs_share_the_benchmark_fifo() -> Result<()> {
+        use serde_json::json;
+        let mut value = json!({
+            "schema": 2, "epoch": 1, "run_id": "00".repeat(32),
+            "addresses": (1..=4).map(|i| format!("10.0.0.{i}:8000")).collect::<Vec<_>>(),
+            "deployment_profile": "private-ipv4-n4-v1",
+            "key_directory": "keys", "output_directory": "out", "arm_path": "arm.json",
+            "measurement_duration_ms": 1000, "drain_ms": 1000, "delta_ms": 100,
+            "finite_workload": {"counts": [10,0,10,10], "useful_bytes": 32,
+                                "interval_us": 0, "start_delay_ms": 0},
+            "sustained_workload": {"total_honest_input_tps": 30, "honest_origins": [0,2,3],
+                                   "spool_limit_bytes": 1_000_000}
+        });
+        let policy = |v: &serde_json::Value| -> Result<MempoolPolicy> {
+            Ok(Config::parse(&serde_json::to_vec(v)?, 0)?.effective_mempool_policy())
+        };
+        assert_eq!(policy(&value)?, MempoolPolicy::BenchmarkFifo);
+        value["deployment_profile"] = json!(null);
+        value["addresses"] = json!((8000..8004)
+            .map(|p| format!("127.0.0.1:{p}"))
+            .collect::<Vec<_>>());
+        value["payload_fault"] = json!({"node":1,"drop_initial_batch_messages":1});
+        assert_eq!(policy(&value)?, MempoolPolicy::BenchmarkFifo);
+        value["mempool_policy"] = json!("retained");
+        assert_eq!(policy(&value)?, MempoolPolicy::Retained);
+        value["mempool_policy"] = json!("benchmark_fifo");
+        assert_eq!(policy(&value)?, MempoolPolicy::BenchmarkFifo);
+        value["mempool_policy"] = json!("invalid");
+        assert!(policy(&value).is_err());
+        Ok(())
     }
     #[test]
     fn private_placement_is_explicit_and_has_distinct_hosts() {
