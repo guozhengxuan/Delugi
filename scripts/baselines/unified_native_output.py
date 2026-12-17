@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 import deployment_prepare as prep
+import autobahn_threshold as threshold
 import mysticeti_receipts
 import mysticeti_wal
 import native_cohort_store
@@ -86,17 +86,30 @@ def verify_mysticeti(root, replica, cfg):
             "frozen_us": receipt["header"]["frozen_us"]}
 
 
+def capture_threshold(root, replica):
+    fixture = root / "fixture"
+    observer = root / "observer"
+    name = json.loads((fixture / f"key-{replica}.json").read_bytes())["name"]
+    key_hash = threshold.public_hash(fixture)
+    shutil.copyfile(fixture / threshold.PUBLIC, observer / threshold.PUBLIC)
+    return threshold.metrics(observer, name, key_hash)
+
+
 def verify_autobahn(root, replica, cfg, protocol, cli):
     # The integrated verifier expects local-run names. Refer only to this
     # validator's sealed output and public committee, never its signing key.
     committee = root / "observer/committee.json"
     shutil.copyfile(root / "fixture/committee.json", committee)
     journal_sha256 = prep.sha(root / "ledger.json")
+    enabled = cfg.get("threshold_signatures", False)
+    key_hash = threshold.public_hash(root / "observer") if enabled else None
     with tempfile.TemporaryDirectory(dir=root) as temporary:
         directory = Path(temporary)
         ledger = directory / f"ledger-{replica}.json"
         os.link(root / "ledger.json", ledger)
         os.link(committee, directory / "committee.json")
+        if enabled:
+            os.link(root / "observer" / threshold.PUBLIC, directory / threshold.PUBLIC)
         (directory / f"observer-{replica}").symlink_to(root / "observer", target_is_directory=True)
         config = directory / "config.json"
         prep.json_file(config, {"schema": "autobahn-roles-v1", "role": "primary", "profile": protocol,
@@ -104,15 +117,38 @@ def verify_autobahn(root, replica, cfg, protocol, cli):
             "committee_sha256": prep.sha(committee)})
         checked = subprocess.run([cli, "--protocol", protocol, "--config", str(config),
                                   "--verify-workload-ledger", str(ledger)], check=True, timeout=300,
-                                 env=dict(os.environ, DELUGI_AUTOBAHN_PYTHON=sys.executable),
+                                 env=threshold.verifier_environment(directory, enabled),
                                  capture_output=True, text=True)
     proof = json.loads(checked.stdout)
+    threshold.check_proof(proof, key_hash)
     if prep.sha(root / "ledger.json") != journal_sha256:
         raise ValueError("native Autobahn ledger changed during verification")
     if (proof.get("schema") != "autobahn-verified-output-v1" or proof.get("profile") != protocol
             or [row.get("id") for row in proof["replicas"]] != [replica]):
         raise ValueError("wrong Autobahn verifier or replica")
     return {"committee_sha256": prep.sha(committee), "proof": proof, "journal_sha256": journal_sha256}
+
+
+def reconcile_threshold(output, archives, proofs, result):
+    configs = result["configuration_archives"]
+    public = {row["threshold_public_sha256"] for row in configs.values()}
+    if len(public) != 1:
+        raise ValueError("native threshold public keys differ across validators")
+    key_hash, = public
+    observed = {}
+    for i in archives:
+        directory = output / f"host-{i}/observer"
+        if threshold.public_hash(directory) != key_hash:
+            raise ValueError("threshold public file changed in transit")
+        counter = threshold.metrics(directory, configs[str(i)]["authority"], key_hash)
+        if counter != result["hosts"][i]["result"]["threshold_metrics"]:
+            raise ValueError("native threshold counters changed in transit")
+        observed[i] = counter
+    for proof in proofs.values():
+        threshold.check_proof(proof, key_hash)
+    verified = [proof["replicas"][0] for proof in proofs.values()]
+    result.update(threshold_public_sha256=key_hash, native_qc_binds_lane_tip_map=True,
+                  threshold_metrics=threshold.summarize(observed, verified, key_hash))
 
 
 def reconcile(output, protocol, cfg, archives, result):
@@ -159,4 +195,12 @@ def reconcile(output, protocol, cfg, archives, result):
         finite["agreement"]["native_order_fidelity"] = fidelity
         result["agreement"]["native_order_fidelity"] = fidelity
         result["observer_finite_output_receipt"] = finite
+    elif protocol.startswith("autobahn"):
+        enabled = cfg.get("threshold_signatures", False)
+        result.update(signature_mode=threshold.mode(enabled), native_qc_binds_lane_tip_map=False)
+        if enabled:
+            reconcile_threshold(output, archives, proofs, result)
+        else:
+            for proof in proofs.values():
+                threshold.check_proof(proof, None)
     result["native_output"] = observed

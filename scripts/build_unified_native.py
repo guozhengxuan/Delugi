@@ -324,6 +324,7 @@ def prepare(work, upstream, simpleit_checkout, sources):
             for profile, variant in (("autobahn", "normal"), ("autobahn-blips", "blips")):
                 base = dict(author[variant]["base_files_before_port_overlays"],
                             **author[variant]["recovery_overlays_sha256"])
+                base.update(author[variant].get("threshold_overlays_sha256", {}))
                 if (base.keys() != before[profile].keys()
                         or any(base[n] != before[profile][n] for n in base if n not in overlays)):
                     raise ValueError(f"unrecognized native source change in {profile}")

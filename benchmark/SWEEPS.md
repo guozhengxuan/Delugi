@@ -42,6 +42,38 @@ replica and every repeat. The sample raises Raptr's journal ceiling from
 4 GiB to 12 GiB per replica. These are limits, not disk reservations. High
 loads can still exhaust a host or an export limit. Start with a short pilot.
 
+### Autobahn certificate modes
+
+The pinned [standard](https://github.com/neilgiri/autobahn-artifact/blob/6d77e0307e9dc09cc8def2c846a20523646ab4de/primary/src/aggregators.rs)
+and [BLIP](https://github.com/neilgiri/autobahn-artifact/blob/9e8ab2f79ab1c4509620347bcd122c878981168d/primary/src/aggregators.rs)
+artifacts collect individual Ed25519 votes. Both default to `ed25519`.
+To exercise the threshold option described in [Autobahn §5.5.3](https://www.cs.cornell.edu/lorenzo/papers/Suri24Autobahn.pdf#page=10),
+merge these overrides into `node.protocol_options` for a separate campaign.
+
+```json
+{
+  "autobahn": {"threshold_signatures": true},
+  "autobahn-blips": {"threshold_signatures": true}
+}
+```
+
+Use a new unified build for both local and remote trials. The direct local
+runner also accepts `--threshold-signatures`. The experimental
+`ed25519+threshold-bls-v1` mode retains Ed25519 votes for signer attribution
+and adds mandatory BLS12-381 threshold proofs. It measures the cost of both
+authenticators and does not provide compact wire certificates. A trusted
+benchmark dealer generates per-trial keys for equal-stake committees.
+Availability, regular votes and fast commits need ceil(n/3), floor(2n/3)+1
+and n shares respectively. Timeout reports with different contents retain
+individual authentication. See [provenance](../core/autobahn/PROFILES.json).
+
+Check `signature_mode` and the four `threshold_*_lower_bound` columns in
+`summary.csv`. Per-phase counts in the trial manifest cover the primary
+process lifetime, including startup and drain. Snapshot counters can omit
+operations after the last checkpoint. Fast and fallback paths use different
+phases, so a single run can legitimately have zero combinations for one of
+them. Keep results from different modes in separate series.
+
 ### How the extra points are chosen
 
 Remove `bench.refinement` for an entirely fixed grid. With at least two

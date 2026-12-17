@@ -1,0 +1,137 @@
+"""Autobahn's optional additional threshold signatures, setup and evidence."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+PREFIX = "DELUGI_AUTOBAHN_THRESHOLD_"
+PUBLIC = "threshold-public.json"
+METRICS = "threshold-metrics.json"
+PHASES = ("availability", "prepare", "fast", "confirm")
+OPS = ("sign", "verify_share", "combine", "verify_certificate")
+
+
+def check_validator_logs(paths):
+    """A Tokio listener task can fail while its enclosing process stays alive."""
+    for path in paths:
+        with path.open("rb") as stream:
+            if any(b"panicked at " in line or b"Failed to bind TCP port" in line for line in stream):
+                raise RuntimeError(f"Autobahn native task failed in {path.name}")
+
+
+def mode(enabled):
+    if type(enabled) is not bool:
+        raise ValueError("Autobahn threshold_signatures must be a boolean")
+    return "ed25519+threshold-bls-v1" if enabled else "ed25519"
+
+
+def clean_environment(env=None):
+    return {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith(PREFIX)}
+
+
+def authority(name):
+    raw = base64.b64decode(name, validate=True)
+    if len(raw) != 32:
+        raise ValueError("invalid Autobahn authority")
+    return raw.hex()
+
+
+def share(directory, name):
+    return directory / f"threshold-{authority(name)}.json"
+
+
+def _read(path):
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 1024 * 1024:
+        raise ValueError(f"invalid or missing Autobahn {path.name}")
+    return path.read_bytes()
+
+
+def public_hash(directory):
+    return hashlib.sha256(_read(directory / PUBLIC)).hexdigest()
+
+
+def generate(binary, committee, private, run=None):
+    """Run the native dealer once and retain only the public file by the committee."""
+    private.mkdir(mode=0o700)
+    members = json.loads(committee.read_bytes())["authorities"]
+    shares = [share(private, name) for name in members]
+    (run or subprocess.run)([str(binary), "threshold-keys", str(committee), str(private)],
+                            env=clean_environment(), check=True, capture_output=True, timeout=120)
+    public = private / PUBLIC
+    if set(private.iterdir()) != {public, *shares}:
+        raise ValueError("native Autobahn dealer output differs from committee")
+    data = _read(public)
+    keys = json.loads(data)
+    if (set(keys) != {"schema", "members", "availability", "quorum", "fast"}
+            or keys.get("schema") != "autobahn-threshold-keys-v1"
+            or keys.get("members") != sorted(authority(name) for name in members)):
+        raise ValueError("native Autobahn threshold committee differs")
+    for path in shares:
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size or path.stat().st_nlink != 1:
+            raise ValueError("invalid native Autobahn threshold share")
+        path.chmod(0o600)
+    destination = committee.parent / PUBLIC
+    with destination.open("xb") as stream:
+        stream.write(data)
+    return public_hash(committee.parent)
+
+
+def primary_environment(public_dir, private_dir, name, observer):
+    observer.mkdir(mode=0o700, exist_ok=True)
+    secret = share(private_dir, name)
+    if secret.is_symlink() or not secret.is_file() or secret.stat().st_mode & 0o077:
+        raise ValueError("missing or exposed private threshold share")
+    return {PREFIX+"PUBLIC": str(public_dir / PUBLIC), PREFIX+"PRIVATE": str(secret),
+            PREFIX+"METRICS": str(observer / METRICS)}
+
+
+def verifier_environment(directory, enabled):
+    env = clean_environment()
+    env["DELUGI_AUTOBAHN_PYTHON"] = sys.executable
+    if enabled:
+        env[PREFIX+"PUBLIC"] = str(directory / PUBLIC)
+    return env
+
+
+def check_proof(proof, key_hash):
+    enabled = key_hash is not None
+    # Old Ed25519-only archives predate these two metadata fields.
+    if (proof.get("signature_mode", "ed25519") != mode(enabled)
+            or proof.get("native_qc_binds_lane_tip_map", False) is not enabled
+            or proof.get("threshold_public_sha256") != key_hash):
+        raise ValueError("Autobahn typed proof signature mode or public keys differ")
+
+
+def metrics(observer, name, key_hash):
+    row = json.loads(_read(observer / METRICS))
+    if (set(row) != {"schema", "public_sha256", "signer", "phases"}
+            or row["schema"] != "autobahn-threshold-v1" or row["public_sha256"] != key_hash
+            or row["signer"] != authority(name) or set(row["phases"]) != set(PHASES)):
+        raise ValueError("Autobahn threshold counters do not match the validator or public keys")
+    for counts in row["phases"].values():
+        if set(counts) != set(OPS) or any(type(v) is not int or not 0 <= v < 2**64 for v in counts.values()):
+            raise ValueError("invalid Autobahn threshold operation counts")
+    return row
+
+
+def require_consensus_operations(phases):
+    for op in ("sign", "combine", "verify_certificate"):
+        if not any(phases[phase][op] for phase in ("prepare", "fast", "confirm")):
+            raise ValueError(f"Autobahn commits lack successful threshold consensus {op} operations")
+
+
+def summarize(by_replica, verified, key_hash):
+    if (not by_replica or len({row["signer"] for row in by_replica.values()}) != len(by_replica)
+            or any(row["public_sha256"] != key_hash for row in by_replica.values())
+            or not {row["id"] for row in verified} <= set(by_replica)):
+        raise ValueError("Autobahn threshold counters span different committees or omit a validator")
+    phases = {phase: {op: sum(row["phases"][phase][op] for row in by_replica.values())
+                      for op in OPS} for phase in PHASES}
+    totals = {op: sum(phase[op] for phase in phases.values()) for op in OPS}
+    if any(row["complete_slots"] > 0 for row in verified):
+        require_consensus_operations(phases)
+    return {"public_sha256": key_hash, "by_replica": by_replica, "phases": phases, "totals": totals,
+            "scope": "Cumulative lower bounds for successful operations on running native primaries. Snapshots are published at powers of two. Offline verification excluded."}

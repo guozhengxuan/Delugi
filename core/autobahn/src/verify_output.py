@@ -1,6 +1,7 @@
 """Verify an Autobahn full/compact ledger against the native binary's typed slot projection."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -102,6 +103,18 @@ def replay(verifier, root, replica, ledger):
 def main(mode, verifier, input_path, config_json):
     config = json.loads(config_json)
     root = Path(config["directory"]).resolve(strict=True)
+    public = root / "threshold-public.json"
+    supplied = os.environ.get("DELUGI_AUTOBAHN_THRESHOLD_PUBLIC")
+    threshold = supplied is not None
+    demand(not any(name in os.environ for name in (
+        "DELUGI_AUTOBAHN_THRESHOLD_PRIVATE", "DELUGI_AUTOBAHN_THRESHOLD_METRICS")),
+        "offline verification must use only public keys")
+    demand(not public.is_symlink() and public.exists() == threshold,
+           "threshold verification mode and archive disagree")
+    if threshold:
+        demand(public.is_file() and Path(supplied).resolve(strict=True) == public,
+               "threshold public keys must accompany the committee")
+    key_hash = hashlib.sha256(public.read_bytes()).hexdigest() if threshold else None
     archive = Path(input_path).resolve(strict=True)
     demand(archive.parent == root, "ledger/index must belong to the configured run")
     if mode == "ledger":
@@ -120,10 +133,16 @@ def main(mode, verifier, input_path, config_json):
         rows.append(summary); prefixes.append(prefix)
     longest = max(prefixes,key=len)
     demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")
+    if threshold:
+        demand(hashlib.sha256(public.read_bytes()).hexdigest() == key_hash, "threshold public keys changed")
+    scope = ("Native threshold QCs authenticate the lane cut in addition to individual Ed25519 signatures."
+             if threshold else "Native slot/view/phase signatures exclude the proposal map. Correct observer output prefix agreement is checked separately.")
     print(json.dumps({"schema":"autobahn-verified-output-v1","profile":config["profile"],"replicas":rows,
-                      "common_batch_prefix":min(map(len,prefixes)),"native_qc_binds_lane_tip_map":False,
+                      "signature_mode":"ed25519+threshold-bls-v1" if threshold else "ed25519",
+                      "threshold_public_sha256":key_hash,
+                      "common_batch_prefix":min(map(len,prefixes)),"native_qc_binds_lane_tip_map":threshold,
                       "evidence":"Typed native phase QCs, signed lane header chains, retained worker batch bytes and exact application order.",
-                      "scope":"Native slot/view/phase signatures exclude the proposal map. Correct observer output prefix agreement is checked separately."},
+                      "scope":scope},
                      sort_keys=True,separators=(",",":")))
 
 if __name__ == "__main__":

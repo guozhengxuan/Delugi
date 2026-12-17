@@ -1,0 +1,778 @@
+//! Additional BLS12-381 authentication for the two native Autobahn profiles.
+//! One equal-stake committee per process. Share indices are ranks in the sorted
+//! Ed25519 committee, independent of network placement or first-leader swaps.
+use super::{Digest, PublicKey, Signature};
+use blsttc::{
+    PublicKeyG1, PublicKeySetG1, PublicKeyShareG1, SecretKeySet, SecretKeyShare, SignatureG2,
+    SignatureShareG2, PK_SIZE,
+};
+use rand08::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+};
+
+const KEY_SCHEMA: &str = "autobahn-threshold-keys-v1";
+static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Phase {
+    Availability,
+    Prepare,
+    Fast,
+    Confirm,
+}
+
+impl Phase {
+    fn key(self) -> usize {
+        match self {
+            Self::Availability => 0,
+            Self::Prepare | Self::Confirm => 1,
+            Self::Fast => 2,
+        }
+    }
+}
+
+// A successful verification can be reused when a local aggregator clones
+// votes. The marker is private, immutable and never sent or trusted on input.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proof(Box<Payload>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Payload {
+    Share {
+        phase: Phase,
+        signature: SignatureShareG2,
+        fast: Option<SignatureShareG2>,
+        #[serde(skip)]
+        verified: OnceLock<([u8; 32], PublicKey, Digest)>,
+    },
+    Certificate(Phase, SignatureG2),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicConfig {
+    schema: String,
+    members: Vec<String>,
+    availability: String,
+    quorum: String,
+    fast: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateConfig {
+    schema: String,
+    public_sha256: String,
+    signer: String,
+    shares: [[u8; 32]; 3],
+}
+
+struct Key {
+    set: PublicKeySetG1,
+    public_shares: Vec<PublicKeyShareG1>,
+    secret: Option<SecretKeyShare>,
+}
+
+struct Context {
+    members: Vec<PublicKey>,
+    fingerprint: [u8; 32],
+    signer: Option<PublicKey>,
+    keys: [Key; 3],
+    counters: [[AtomicU64; 4]; 4],
+    metrics: Option<PathBuf>,
+    writer: Mutex<()>,
+}
+
+fn membership(mut members: Vec<PublicKey>) -> Result<Vec<PublicKey>, String> {
+    members.sort_unstable();
+    if members.len() < 4 || members.windows(2).any(|w| w[0] == w[1]) {
+        return Err("threshold committee requires at least four distinct members".into());
+    }
+    Ok(members)
+}
+
+fn authorities(members: &[PublicKey]) -> Vec<String> {
+    members.iter().map(|p| hex::encode(p.0)).collect()
+}
+
+// blsttc's threshold is the polynomial degree, one less than the number
+// of shares required. The three counts follow the native Committee methods.
+fn counts(n: usize) -> [usize; 3] {
+    [(n + 2) / 3, 2 * n / 3 + 1, n]
+}
+
+fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|err| format!("cannot create {}: {err}", path.display()))
+}
+
+/// Trusted benchmark dealer. Only the public commitments and one set of
+/// independent secret evaluations per authority are persisted.
+pub fn generate(dir: &Path, members: Vec<PublicKey>) -> Result<(), String> {
+    let members = membership(members)?;
+    let sets = counts(members.len()).map(|count| SecretKeySet::random(count - 1, &mut OsRng));
+    let [availability, quorum, fast] = sets
+        .each_ref()
+        .map(|s| hex::encode(s.public_keys().to_bytes()));
+    let public = PublicConfig {
+        schema: KEY_SCHEMA.into(),
+        members: authorities(&members),
+        availability,
+        quorum,
+        fast,
+    };
+    let bytes = serde_json::to_vec(&public).map_err(|e| e.to_string())?;
+    create(&dir.join("threshold-public.json"), &bytes)?;
+    let public_sha256 = hex::encode(Sha256::digest(&bytes));
+    for (index, signer) in public.members.into_iter().enumerate() {
+        let path = dir.join(format!("threshold-{signer}.json"));
+        let record = PrivateConfig {
+            schema: KEY_SCHEMA.into(),
+            public_sha256: public_sha256.clone(),
+            signer,
+            shares: sets
+                .each_ref()
+                .map(|set| set.secret_key_share(index).to_bytes()),
+        };
+        create(
+            &path,
+            &serde_json::to_vec(&record).map_err(|e| e.to_string())?,
+        )?;
+    }
+    Ok(())
+}
+
+impl Key {
+    fn load(
+        encoded: &str,
+        count: usize,
+        n: usize,
+        own: Option<(usize, [u8; 32])>,
+    ) -> Result<Self, String> {
+        // The fork decodes complete chunks and ignores a partial last chunk.
+        // Reject extra bytes and zero highest-degree commitments explicitly.
+        if encoded.len() != 2 * PK_SIZE * count {
+            return Err("wrong threshold public polynomial length".into());
+        }
+        let bytes = hex::decode(encoded).map_err(|_| "invalid threshold public encoding")?;
+        let zero = PublicKeyG1::default().to_bytes();
+        if bytes[..PK_SIZE] == zero || bytes[bytes.len() - PK_SIZE..] == zero {
+            return Err("zero public key or reduced threshold degree".into());
+        }
+        let set = PublicKeySetG1::from_bytes(bytes).map_err(|_| "invalid threshold commitment")?;
+        if set.threshold() + 1 != count {
+            return Err("threshold degree does not match committee".into());
+        }
+        let public_shares: Vec<_> = (0..n).map(|i| set.public_key_share(i)).collect();
+        let mut distinct = HashSet::from([zero, set.public_key().to_bytes()]);
+        if public_shares
+            .iter()
+            .any(|key| !distinct.insert(key.to_bytes()))
+        {
+            return Err("invalid or repeated public share".into());
+        }
+        let secret = if let Some((index, bytes)) = own {
+            let share = SecretKeyShare::from_bytes(bytes).map_err(|_| "invalid private share")?;
+            if share.public_key_share() != public_shares[index] {
+                return Err("threshold secret does not belong to signer".into());
+            }
+            Some(share)
+        } else {
+            None
+        };
+        Ok(Self {
+            set,
+            public_shares,
+            secret,
+        })
+    }
+}
+
+impl Context {
+    fn load(
+        public: &Path,
+        private: Option<&Path>,
+        members: Vec<PublicKey>,
+        signer: Option<PublicKey>,
+    ) -> Result<Self, String> {
+        let members = membership(members)?;
+        let bytes = fs::read(public).map_err(|e| e.to_string())?;
+        let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
+        let config: PublicConfig =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid public threshold record")?;
+        if config.schema != KEY_SCHEMA || config.members != authorities(&members) {
+            return Err("threshold public record differs from committee".into());
+        }
+        let own = match (signer, private) {
+            (None, None) => None,
+            (Some(me), Some(path)) => {
+                let index = members
+                    .binary_search(&me)
+                    .map_err(|_| "unknown threshold signer")?;
+                let info = path.symlink_metadata().map_err(|e| e.to_string())?;
+                if !info.is_file() || info.permissions().mode() & 0o077 != 0 {
+                    return Err("threshold share must be a private regular file".into());
+                }
+                let key: PrivateConfig =
+                    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                        .map_err(|_| "invalid private threshold record")?;
+                if key.schema != KEY_SCHEMA
+                    || key.signer != hex::encode(me.0)
+                    || key.public_sha256 != hex::encode(fingerprint)
+                {
+                    return Err("threshold keyset or signer mismatch".into());
+                }
+                Some((index, key.shares))
+            }
+            _ => return Err("threshold signer requires exactly one private record".into()),
+        };
+        let n = members.len();
+        let load = |i: usize, s: &str| {
+            Key::load(
+                s,
+                counts(n)[i],
+                n,
+                own.map(|(index, keys)| (index, keys[i])),
+            )
+        };
+        let keys = [
+            load(0, &config.availability)?,
+            load(1, &config.quorum)?,
+            load(2, &config.fast)?,
+        ];
+        if keys
+            .iter()
+            .map(|k| k.set.public_key().to_bytes())
+            .collect::<HashSet<_>>()
+            .len()
+            != 3
+        {
+            return Err("threshold public keys must be distinct".into());
+        }
+        Ok(Self {
+            members,
+            fingerprint,
+            keys,
+            signer,
+            counters: Default::default(),
+            metrics: None,
+            writer: Mutex::new(()),
+        })
+    }
+
+    fn message(&self, phase: Phase, statement: &Digest) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"Autobahn/BLS12-381/v1")
+            .chain_update(self.fingerprint)
+            .chain_update([phase as u8])
+            .chain_update(statement.as_ref())
+            .finalize()
+            .into()
+    }
+
+    fn sign_one(&self, phase: Phase, statement: &Digest) -> SignatureShareG2 {
+        let key = self.keys[phase.key()]
+            .secret
+            .as_ref()
+            .expect("public-only threshold context cannot sign");
+        let result = key.sign_g2(self.message(phase, statement));
+        self.success(phase, Operation::Sign);
+        result
+    }
+
+    fn sign(&self, phase: Phase, statement: &Digest, fast: bool) -> Proof {
+        Proof(Box::new(Payload::Share {
+            phase,
+            signature: self.sign_one(phase, statement),
+            fast: (phase == Phase::Prepare && fast).then(|| self.sign_one(Phase::Fast, statement)),
+            verified: OnceLock::new(),
+        }))
+    }
+
+    fn verify_one(
+        &self,
+        index: usize,
+        phase: Phase,
+        statement: &Digest,
+        share: &SignatureShareG2,
+    ) -> bool {
+        if !self.keys[phase.key()].public_shares[index]
+            .verify(share, self.message(phase, statement))
+        {
+            return false;
+        }
+        self.success(phase, Operation::VerifyShare);
+        true
+    }
+
+    fn checked_share(
+        &self,
+        index: usize,
+        phase: Phase,
+        statement: &Digest,
+        pair: Option<bool>,
+        sig: &Signature,
+    ) -> Option<SignatureShareG2> {
+        let Payload::Share {
+            phase: signed,
+            signature,
+            fast,
+            verified,
+        } = sig.threshold.as_ref()?.0.as_ref()
+        else {
+            return None;
+        };
+        if (fast.is_some() && *signed != Phase::Prepare)
+            || pair.is_some_and(|want| want != fast.is_some())
+        {
+            return None;
+        }
+        let selected = if *signed == phase {
+            *signature
+        } else if phase == Phase::Fast && *signed == Phase::Prepare {
+            (*fast)?
+        } else {
+            return None;
+        };
+        let identity = (self.fingerprint, self.members[index], statement.clone());
+        if verified.get() != Some(&identity) {
+            if !self.verify_one(index, *signed, statement, signature)
+                || fast
+                    .as_ref()
+                    .is_some_and(|s| !self.verify_one(index, Phase::Fast, statement, s))
+            {
+                return None;
+            }
+            let _ = verified.set(identity);
+        }
+        Some(selected)
+    }
+
+    fn indices(&self, phase: Phase, votes: &[(PublicKey, Signature)]) -> Option<Vec<usize>> {
+        if votes.len() < counts(self.members.len())[phase.key()] || votes.len() > self.members.len()
+        {
+            return None;
+        }
+        let mut seen = vec![false; self.members.len()];
+        votes
+            .iter()
+            .map(|(author, _)| {
+                let index = self.members.binary_search(author).ok()?;
+                if std::mem::replace(&mut seen[index], true) {
+                    None
+                } else {
+                    Some(index)
+                }
+            })
+            .collect()
+    }
+
+    fn check_combined(&self, phase: Phase, statement: &Digest, proof: &SignatureG2) -> bool {
+        if !self.keys[phase.key()]
+            .set
+            .public_key()
+            .verify(proof, self.message(phase, statement))
+        {
+            return false;
+        }
+        self.success(phase, Operation::VerifyCertificate);
+        true
+    }
+
+    fn combine(
+        &self,
+        phase: Phase,
+        statement: &Digest,
+        votes: &mut [(PublicKey, Signature)],
+    ) -> Result<(), String> {
+        let indices = self
+            .indices(phase, votes)
+            .ok_or("invalid threshold signer set")?;
+        // Interpolation takes only t+1 points. Validate every included voter,
+        // including surplus votes collected while waiting for the fast timer.
+        let shares: Vec<_> = indices
+            .into_iter()
+            .zip(votes.iter())
+            .map(|(i, (_, sig))| {
+                self.checked_share(i, phase, statement, None, sig)
+                    .map(|s| (i, s))
+                    .ok_or("invalid threshold share")
+            })
+            .collect::<Result<_, _>>()?;
+        let result = self.keys[phase.key()]
+            .set
+            .combine_g2_signatures(shares)
+            .map_err(|_| "threshold interpolation failed")?;
+        if !self.check_combined(phase, statement, &result) {
+            return Err("combined threshold signature failed verification".into());
+        }
+        for (_, sig) in votes.iter_mut() {
+            sig.threshold = None;
+        }
+        votes[0].1.threshold = Some(Proof(Box::new(Payload::Certificate(phase, result))));
+        self.success(phase, Operation::Combine);
+        Ok(())
+    }
+
+    fn verify_certificate(
+        &self,
+        phase: Phase,
+        statement: &Digest,
+        votes: &[(PublicKey, Signature)],
+    ) -> bool {
+        if self.indices(phase, votes).is_none()
+            || votes[1..].iter().any(|(_, s)| s.threshold.is_some())
+        {
+            return false;
+        }
+        matches!(votes[0].1.threshold.as_ref().map(|p| p.0.as_ref()),
+            Some(Payload::Certificate(signed, proof)) if *signed == phase && self.check_combined(phase, statement, proof))
+    }
+}
+
+pub fn initialize(
+    public: &Path,
+    private: Option<&Path>,
+    members: Vec<PublicKey>,
+    me: Option<PublicKey>,
+) -> Result<(), String> {
+    if enabled() {
+        return Err("threshold context already initialized".into());
+    }
+    let mut context = Context::load(public, private, members, me)?;
+    if me.is_some() {
+        context.metrics = std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_METRICS").map(PathBuf::from);
+    }
+    if let Some(path) = &context.metrics {
+        context.write_metrics(path)?;
+    }
+    CONTEXT
+        .set(context)
+        .map_err(|_| "threshold context already initialized")?;
+    Ok(())
+}
+
+pub fn enabled() -> bool {
+    CONTEXT.get().is_some()
+}
+
+fn context() -> &'static Context {
+    CONTEXT
+        .get()
+        .expect("threshold keys have not been initialized")
+}
+
+pub fn sign(phase: Phase, statement: &Digest, fast: bool) -> Proof {
+    context().sign(phase, statement, fast)
+}
+
+pub fn verify_share(
+    author: &PublicKey,
+    phase: Phase,
+    statement: &Digest,
+    fast: bool,
+    sig: &Signature,
+) -> bool {
+    let ctx = context();
+    ctx.members
+        .binary_search(author)
+        .ok()
+        .and_then(|index| {
+            ctx.checked_share(
+                index,
+                phase,
+                statement,
+                Some(phase == Phase::Prepare && fast),
+                sig,
+            )
+        })
+        .is_some()
+}
+
+pub fn combine(
+    phase: Phase,
+    statement: &Digest,
+    votes: &mut [(PublicKey, Signature)],
+) -> Result<(), String> {
+    context().combine(phase, statement, votes)
+}
+
+pub fn verify_certificate(
+    phase: Phase,
+    statement: &Digest,
+    votes: &[(PublicKey, Signature)],
+) -> bool {
+    context().verify_certificate(phase, statement, votes)
+}
+
+enum Operation {
+    Sign,
+    VerifyShare,
+    Combine,
+    VerifyCertificate,
+}
+
+impl Context {
+    // Publish the first successful call in every category, then at powers of
+    // two. Counters are exact in memory, snapshots are cumulative lower bounds.
+    fn success(&self, phase: Phase, operation: Operation) {
+        let count =
+            self.counters[phase as usize][operation as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            if let Some(path) = &self.metrics {
+                if let Err(error) = self.write_metrics(path) {
+                    eprintln!("threshold metrics write failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn write_metrics(&self, path: &Path) -> Result<(), String> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "threshold metrics writer unavailable")?;
+        let row = |phase: Phase| {
+            let values = self.counters[phase as usize]
+                .each_ref()
+                .map(|value| value.load(Ordering::Relaxed));
+            serde_json::json!({"sign":values[0], "verify_share":values[1], "combine":values[2], "verify_certificate":values[3]})
+        };
+        let data = serde_json::json!({
+            "schema":"autobahn-threshold-v1", "public_sha256":hex::encode(self.fingerprint),
+            "signer":self.signer.map(|author| hex::encode(author.0)),
+            "phases":{"availability":row(Phase::Availability), "prepare":row(Phase::Prepare),
+                      "fast":row(Phase::Fast), "confirm":row(Phase::Confirm)}
+        });
+        let temporary = path.with_extension(format!("{}.partial", std::process::id()));
+        create(
+            &temporary,
+            &serde_json::to_vec(&data).map_err(|e| e.to_string())?,
+        )?;
+        fs::rename(temporary, path).map_err(|e| e.to_string())
+    }
+}
+
+pub fn write_metrics(path: &Path) -> Result<(), String> {
+    context().write_metrics(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Phase::*;
+    use super::*;
+    use tempfile::tempdir;
+
+    fn committee() -> Vec<PublicKey> {
+        (1..=4).rev().map(|index| PublicKey([index; 32])).collect()
+    }
+
+    fn private(dir: &Path, me: PublicKey) -> PathBuf {
+        dir.join(format!("threshold-{}.json", hex::encode(me.0)))
+    }
+
+    fn dealer(dir: &Path, members: &[PublicKey]) -> PathBuf {
+        generate(dir, members.to_vec()).unwrap();
+        dir.join("threshold-public.json")
+    }
+
+    fn primary(public: &Path, members: &[PublicKey], me: PublicKey) -> Context {
+        let path = private(public.parent().unwrap(), me);
+        Context::load(public, Some(&path), members.to_vec(), Some(me)).unwrap()
+    }
+
+    #[test]
+    fn dealer_binds_identity_degree_and_secret_to_committee() {
+        assert_eq!(counts(4), [2, 3, 4]);
+        assert_eq!(counts(10), [4, 7, 10]);
+        assert_eq!(counts(50), [17, 34, 50]);
+        let directory = tempdir().unwrap();
+        let dir = directory.path();
+        let members = committee();
+        let public = dealer(dir, &members);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 5);
+        assert!(generate(dir, members.clone()).is_err());
+        let mut wrong = members.clone();
+        wrong[0] = wrong[1];
+        assert!(membership(wrong.clone()).is_err());
+        wrong[0] = PublicKey([12; 32]);
+        assert!(Context::load(&public, None, wrong, None).is_err());
+        let own = private(dir, members[0]);
+        assert_eq!(own.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(Context::load(&public, Some(&own), members.clone(), Some(members[1])).is_err());
+        assert!(Context::load(&public, Some(&own), members.clone(), None).is_err());
+        assert!(Context::load(&public, None, members.clone(), Some(members[0])).is_err());
+
+        let other = private(dir, members[1]);
+        let mut swapped: PrivateConfig = serde_json::from_slice(&fs::read(other).unwrap()).unwrap();
+        swapped.signer = hex::encode(members[0].0);
+        fs::write(&own, serde_json::to_vec(&swapped).unwrap()).unwrap();
+        assert!(Context::load(&public, Some(&own), members.clone(), Some(members[0])).is_err());
+
+        let mut malformed: PublicConfig =
+            serde_json::from_slice(&fs::read(&public).unwrap()).unwrap();
+        malformed.fast = malformed.quorum.clone();
+        fs::write(&public, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(Context::load(&public, None, members, None).is_err());
+    }
+
+    #[test]
+    fn phase_thresholds_and_transcript_are_enforced() {
+        let directory = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let members = committee();
+        let public = dealer(directory.path(), &members);
+        let second = dealer(other.path(), &members);
+        let mut verifier = Context::load(&public, None, members.clone(), None).unwrap();
+        let unrelated = Context::load(&second, None, members.clone(), None).unwrap();
+        let path = directory.path().join("metrics.json");
+        verifier.metrics = Some(path.clone());
+        let holders: Vec<_> = members
+            .iter()
+            .map(|m| primary(&public, &members, *m))
+            .collect();
+        let statement = Digest([11; 32]);
+        let wrong = Digest([12; 32]);
+        for phase in [Availability, Prepare, Fast, Confirm] {
+            let required = counts(members.len())[phase.key()];
+            let mut votes: Vec<_> = holders
+                .iter()
+                .map(|holder| {
+                    let signed = if phase == Fast { Prepare } else { phase };
+                    let proof = holder.sign(signed, &statement, phase == Fast);
+                    (
+                        holder.signer.unwrap(),
+                        Signature {
+                            threshold: Some(proof),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            assert!(verifier
+                .combine(phase, &statement, &mut votes[..required - 1])
+                .is_err());
+            let mut duplicate = votes.clone();
+            duplicate[1] = duplicate[0].clone();
+            assert!(verifier.combine(phase, &statement, &mut duplicate).is_err());
+            let mut invalid = votes.clone();
+            // The last entry is surplus for q and f+1. It must still be checked.
+            invalid[3].1.threshold = invalid[1].1.threshold.clone();
+            assert!(verifier.combine(phase, &statement, &mut invalid).is_err());
+            let mut malformed = votes.clone();
+            malformed[0].1.threshold = None;
+            assert!(verifier.combine(phase, &statement, &mut malformed).is_err());
+            if phase == Fast {
+                let mut slow = votes.clone();
+                verifier
+                    .combine(Prepare, &statement, &mut slow[..3])
+                    .unwrap();
+                assert!(verifier.verify_certificate(Prepare, &statement, &slow[..3]));
+                assert!(!verifier.verify_certificate(Fast, &statement, &slow));
+            }
+            votes.truncate(required);
+            let mut copy = votes.clone();
+            verifier.combine(phase, &statement, &mut votes).unwrap();
+            assert!(votes[1..].iter().all(|v| v.1.threshold.is_none()));
+            assert!(verifier.verify_certificate(phase, &statement, &votes));
+            assert!(!verifier.verify_certificate(phase, &wrong, &votes));
+            assert!(!verifier.verify_certificate(phase, &statement, &votes[..required - 1]));
+            assert!(!unrelated.verify_certificate(phase, &statement, &votes));
+            let other_phase = if phase == Prepare { Confirm } else { Prepare };
+            assert!(!verifier.verify_certificate(other_phase, &statement, &votes));
+            assert!(verifier.combine(other_phase, &wrong, &mut copy).is_err());
+            let mut swapped = votes.clone();
+            swapped.swap(0, 1);
+            assert!(!verifier.verify_certificate(phase, &statement, &swapped));
+            votes[1].1.threshold = copy[0].1.threshold.clone();
+            assert!(!verifier.verify_certificate(phase, &statement, &votes));
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let name = ["availability", "prepare", "fast", "confirm"][phase as usize];
+            assert!(snapshot["phases"][name]["combine"].as_u64().unwrap() > 0);
+            assert!(
+                snapshot["phases"][name]["verify_certificate"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+    }
+
+    // This is the only test that installs a process-wide context. All other
+    // tests use independent contexts and do not depend on the wire layout.
+    #[test]
+    fn opt_in_wire_preserves_ed25519_and_drops_local_verification_cache() {
+        let (author, secret) = super::super::generate_production_keypair();
+        let statement = Digest([41; 32]);
+        let mut sig = Signature::new(&statement, &secret);
+        let legacy = bincode::serialize(&sig).unwrap();
+        assert_eq!(legacy, sig.flatten());
+        let old: Signature = bincode::deserialize(&legacy).unwrap();
+        assert!(old.threshold.is_none() && old.verify(&statement, &author).is_ok());
+        let directory = tempdir().unwrap();
+        let mut members = committee();
+        members[0] = author;
+        let public = dealer(directory.path(), &members);
+        let key = private(directory.path(), author);
+        initialize(&public, Some(&key), members.clone(), Some(author)).unwrap();
+        assert!(enabled());
+        sig.threshold = Some(sign(Prepare, &statement, true));
+        assert!(verify_share(&author, Prepare, &statement, true, &sig));
+        assert!(!verify_share(&author, Confirm, &statement, true, &sig));
+        assert!(!verify_share(&author, Prepare, &statement, false, &sig));
+        assert!(!verify_share(
+            &author,
+            Prepare,
+            &Digest::default(),
+            true,
+            &sig
+        ));
+        assert!(!verify_share(&members[1], Prepare, &statement, true, &sig));
+        let bytes = bincode::serialize(&sig).unwrap();
+        let decoded: Signature = bincode::deserialize(&bytes).unwrap();
+        assert!(matches!(decoded.threshold.as_ref().unwrap().0.as_ref(),
+            Payload::Share { verified, .. } if verified.get().is_none()));
+        assert!(verify_share(&author, Prepare, &statement, true, &decoded));
+        assert!(decoded.verify(&statement, &author).is_ok());
+        let mut votes = vec![(author, decoded)];
+        for &id in &members[1..] {
+            let mut vote = Signature::default();
+            vote.threshold = Some(primary(&public, &members, id).sign(Prepare, &statement, true));
+            votes.push((id, vote));
+        }
+        combine(Fast, &statement, &mut votes).unwrap();
+        let encoded = bincode::serialize(&votes).unwrap();
+        let certificate: Vec<(PublicKey, Signature)> = bincode::deserialize(&encoded).unwrap();
+        assert!(verify_certificate(Fast, &statement, &certificate));
+        assert!(certificate[0].1.verify(&statement, &author).is_ok());
+        let metrics = directory.path().join("snapshot.json");
+        write_metrics(&metrics).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(metrics).unwrap()).unwrap();
+        assert_eq!(snapshot["signer"], hex::encode(author.0));
+        assert_eq!(
+            snapshot["public_sha256"],
+            hex::encode(Sha256::digest(&fs::read(public).unwrap()))
+        );
+        assert_eq!(snapshot["phases"]["fast"]["sign"], 1);
+        assert_eq!(snapshot["phases"]["fast"]["combine"], 1);
+    }
+}

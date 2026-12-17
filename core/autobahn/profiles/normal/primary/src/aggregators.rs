@@ -39,6 +39,7 @@ impl VotesAggregator {
         if self.complete {
             return Ok((true, false));
         }
+        vote.check_availability(header)?;
         let author = vote.author;
         // Ensure it is the first time this authority votes.
         //println!("author is {:?}", author);
@@ -50,13 +51,14 @@ impl VotesAggregator {
         if self.dissemination_weight >= committee.validity_threshold() {
             //self.dissemination_weight = 0;
             if self.diss_cert.is_none() {
-                let dissemination_cert: Certificate = Certificate {
+                let mut dissemination_cert: Certificate = Certificate {
                     author: vote.origin,
                     header_digest: vote.id,
                     height: vote.height,
                     votes: self.votes.clone(),
                 };
 
+                dissemination_cert.seal_availability()?;
                 self.diss_cert = Some(dissemination_cert);
             }
             self.complete = true;

@@ -22,6 +22,15 @@ pub const CHANNEL_CAPACITY: usize = 1_000;
 async fn main() -> Result<()> {
     //std::env::set_var("RUST_BACKTRACE", "1");
     
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).and_then(|s| s.to_str()) == Some("threshold-keys") {
+        anyhow::ensure!(args.len() == 4, "expected committee and private output directory");
+        let committee = Committee::import(args[2].to_str().context("invalid committee path")?)?;
+        anyhow::ensure!(committee.authorities.values().all(|a| a.stake == 1), "threshold mode requires unit stakes");
+        return crypto::threshold::generate(std::path::Path::new(&args[3]),
+            committee.authorities.keys().copied().collect()).map_err(anyhow::Error::msg);
+    }
+
     let matches = App::new(crate_name!())
         .version(crate_version!())
         .about("A research implementation of Sailfish.")
@@ -83,6 +92,19 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     let name = keypair.name;
     let committee =
         Committee::import(committee_file).context("Failed to load the committee information")?;
+
+    if matches.subcommand_name() == Some("primary") {
+        let public = std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_PUBLIC");
+        let private = std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_PRIVATE");
+        if public.is_some() || private.is_some() || std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_METRICS").is_some() {
+            anyhow::ensure!(committee.authorities.values().all(|a| a.stake == 1), "threshold mode requires unit stakes");
+            crypto::threshold::initialize(
+                std::path::Path::new(&public.context("missing threshold public file")?),
+                Some(std::path::Path::new(&private.context("missing threshold share")?)),
+                committee.authorities.keys().copied().collect(), Some(name),
+            ).map_err(anyhow::Error::msg)?;
+        }
+    }
 
     // Load default parameters if none are specified.
     let parameters = match parameters_file {

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 
-def summarize(directory, verifier, profile, correct, paused, signals):
+def summarize(directory, verifier, profile, correct, paused, signals, *, env=None):
     root = Path(directory)
     committee = json.loads((root / "committee.json").read_bytes())
     members = sorted(base64.b64decode(pk, validate=True) for pk in committee["authorities"])
@@ -22,7 +22,7 @@ def summarize(directory, verifier, profile, correct, paused, signals):
             if row["event"]=="complete":
                 completion[row["slot"]]=row["ordered_us"]
         result = subprocess.run([verifier, root/"committee.json", root/f"observer-{replica}/proofs"],
-                                check=True, capture_output=True,text=True)
+                                check=True, capture_output=True,text=True,env=env)
         timeouts = {}
         for match in re.finditer(r"Timeout reached for slot (\d+), view (\d+)", (root/f"primary-{replica}.log").read_text()):
             timeouts.setdefault(int(match[1]), set()).add(int(match[2]))

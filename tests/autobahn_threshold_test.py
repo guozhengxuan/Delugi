@@ -1,0 +1,381 @@
+"""Offline lifecycle checks for the optional native Autobahn signature mode."""
+import base64
+from copy import deepcopy
+from contextlib import redirect_stdout
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import struct
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import remote_native as remote
+import counterpart_artifacts as artifacts
+import build_autobahn_counterpart
+import autobahn_threshold as th
+import autobahn as local
+import sweep_results
+import campaign_execute
+import campaign_adapters
+
+spec = importlib.util.spec_from_file_location("autobahn_output", ROOT/"core/autobahn/src/verify_output.py")
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
+
+
+def member(index):
+    return base64.b64encode(bytes([index]) * 32).decode()
+
+
+def threshold_env(env):
+    return {k for k in env if k.startswith(th.PREFIX)}
+
+
+class ThresholdPlacement(unittest.TestCase):
+    def test_reviewed_native_overlay_hashes(self):
+        package = ROOT / "core/autobahn"
+        metadata = json.loads((package / "PROFILES.json").read_bytes())
+        for name, digest in metadata["threshold_authentication"]["source_sha256"].items():
+            self.assertEqual(artifacts.digest(package / name), digest, name)
+        for profile in ("normal", "blips"):
+            files = metadata["profiles"][profile]["threshold_overlays_sha256"]
+            for name, digest in files.items():
+                self.assertEqual(artifacts.digest(package / "profiles" / profile / name), digest, name)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        inherited = patch.dict(os.environ, {th.PREFIX+k: "stale" for k in ("PRIVATE", "PUBLIC", "METRICS")})
+        inherited.start()
+        self.addCleanup(inherited.stop)
+
+    def dealer(self, argv, **kwargs):
+        self.assertFalse(threshold_env(kwargs["env"]))
+        self.assertEqual(argv[1], "threshold-keys")
+        directory = Path(argv[-1])
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertFalse(directory.stat().st_mode & 0o077)
+        names = json.loads(Path(argv[2]).read_bytes())["authorities"]
+        public = {"schema": "autobahn-threshold-keys-v1", "members": sorted(th.authority(n) for n in names),
+                  "availability": "aa", "quorum": "bb", "fast": "cc"}
+        (directory / th.PUBLIC).write_text(json.dumps(public, indent=2)+"\n")
+        for name in names:
+            th.share(directory, name).write_text("private share fixture")
+        self.assertEqual(th.public_hash(directory), hashlib.sha256((directory / th.PUBLIC).read_bytes()).hexdigest())
+        return SimpleNamespace(stdout="")
+
+    def counters(self, env, name, combines):
+        public = Path(env[th.PREFIX+"PUBLIC"])
+        secret = Path(env[th.PREFIX+"PRIVATE"])
+        self.assertEqual(secret, th.share(secret.parent, name))
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(secret.read_text(), "private share fixture")
+        row = {"schema": "autobahn-threshold-v1", "public_sha256": th.public_hash(public.parent),
+               "signer": th.authority(name), "phases": {p: dict.fromkeys(th.OPS, 0) for p in th.PHASES}}
+        row["phases"]["availability"] = dict.fromkeys(th.OPS, 1)
+        row["phases"]["confirm"].update(sign=1, verify_certificate=1, combine=int(combines))
+        Path(env[th.PREFIX+"METRICS"]).write_text(json.dumps(row))
+        return row
+
+    def verifier(self, argv, **kwargs):
+        env = kwargs["env"]
+        self.assertEqual(threshold_env(env), {th.PREFIX+"PUBLIC"})
+        public = Path(env[th.PREFIX+"PUBLIC"])
+        directory = Path(argv[-1]).parent
+        self.assertEqual(public.parent, directory)
+        self.assertTrue((directory / "committee.json").is_file())
+        config = json.loads(Path(argv[argv.index("--config")+1]).read_bytes())
+        ids = config["correct"] if "--verify-workload-archive" in argv else [int(Path(argv[-1]).stem.split("-")[1])]
+        proof = {"schema": "autobahn-verified-output-v1", "profile": config["profile"],
+                 "native_qc_binds_lane_tip_map": True, "threshold_public_sha256": th.public_hash(directory),
+                 "signature_mode": th.mode(True),
+                 "replicas": [{"id": i, "transactions": 0, "output_sha256": "0"*64, "complete_slots": 1} for i in ids]}
+        return SimpleNamespace(stdout=json.dumps(proof))
+
+    def test_local_runner_uses_matching_shares_and_public_only_verification(self):
+        profile = "autobahn-blips"
+        bundle = {role: self.root/name for role, name in artifacts.UNIFIED_BINARIES[profile].items()}
+        for path in bundle.values():
+            path.touch()
+        receipt = self.root/"receipt.json"
+        receipt.touch()
+        out = self.root/"trial"
+        primaries = []
+
+        def command(argv, **kwargs):
+            if "--keygen" in argv:
+                self.assertFalse(threshold_env(kwargs["env"]))
+                folder = Path(argv[argv.index("--keygen")+1])
+                folder.mkdir()
+                for i in range(4):
+                    (folder/f"key-{i}.json").write_text(json.dumps({"name": member(i), "secret": "fixture"}))
+            elif "threshold-keys" in argv:
+                return self.dealer(argv, **kwargs)
+            else:
+                return self.verifier(argv, **kwargs)
+
+        def launch(argv, env, **kwargs):
+            app = "--origin" in argv
+            if app:
+                self.assertFalse(threshold_env(env))
+                counts = list(map(int, argv[argv.index("--planned-counts")+1].split(",")))
+                index = int(argv[argv.index("--origin")+1])
+                Path(argv[argv.index("--output")+1]).write_text(json.dumps({
+                    "compact_receipt": local.native_receipts.Receipt(counts, 8).finish(),
+                    "admitted_bits": bytes((counts[index]+7)//8).hex()}))
+            else:
+                observer = Path(env["BENCHMARK_OBSERVER_DIR"])
+                observer.mkdir(parents=True, exist_ok=True)
+                (observer/"io.json").write_text('{"window_written_bytes":0,"written_bytes":0}')
+                if observer.name == "primary":
+                    index = int(argv[-1])
+                    primaries.append(index)
+                    name = json.loads((out/f"keys/key-{index}.json").read_bytes())["name"]
+                    self.counters(env, name, index == 0)
+                else:
+                    self.assertFalse(threshold_env(env))
+            return SimpleNamespace(pid=123, poll=lambda: 0 if app else None, wait=lambda **kw: 0,
+                                   terminate=lambda: None)
+
+        args = ["autobahn.py", "--threshold-signatures", "--disruption-artifact", "--silent-first-leader",
+                "--counterpart-receipt", str(receipt), "--output", str(out), "--cohort-observer", "compact"]
+        stamp = {"format": artifacts.UNIFIED_FORMAT, "lock_sha256": "f"*64}
+        with patch.object(sys, "argv", args), patch.object(artifacts, "verify_receipt", return_value=(bundle, stamp)), \
+                patch.object(local, "allocate_base", return_value=9000), patch.object(subprocess, "run", side_effect=command), \
+                patch.object(subprocess, "Popen", side_effect=launch), patch.object(local.time, "sleep"), \
+                patch.object(local.time, "clock_gettime_ns", side_effect=[0, 100*10**9]), patch.object(local.os, "kill"), \
+                patch.object(local.network_delay, "configure_from_environment"), redirect_stdout(io.StringIO()):
+            local.network_delay.configure_from_environment.return_value = None
+            code = local.main()
+        manifest = json.loads((out/"manifest.json").read_bytes())
+        self.assertEqual(code, 0, manifest.get("error"))
+        self.assertEqual(primaries, [0, 2, 3])
+        self.assertFalse((out/"keys").exists())
+        self.assertEqual({p.name for p in out.rglob("threshold-*.json")}, {th.PUBLIC, th.METRICS})
+        self.assertTrue(manifest["native_qc_binds_lane_tip_map"])
+        self.assertEqual(manifest["signature_mode"], "ed25519+threshold-bls-v1")
+        self.assertEqual(manifest["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
+        self.assertFalse(manifest["finite_delivery_observation"]["all_correct_delivered_transactions"])
+
+    def test_remote_per_host_separation_and_transferred_proof_binding(self):
+        for profile in ("autobahn", "autobahn-blips"):
+            out = self.root/profile
+            out.mkdir()
+            ceremony = out/"ceremony"
+            ceremony.mkdir()
+            roles = remote.unified.recipe(profile)["binaries"]
+            cfg = remote.native.settings({"threshold_signatures": True, "faulty": [1],
+                                          "case": "silent-first-leader"}, 4, profile)
+            keys = iter(range(4))
+
+            def command(argv, **kwargs):
+                if argv[1] == "threshold-keys":
+                    return self.dealer(argv, **kwargs)
+                Path(argv[-1]).write_text(json.dumps({"name": member(next(keys))}))
+                return SimpleNamespace(stdout="")
+
+            fixtures = remote.native.generate(profile, ceremony, [f"10.0.0.{i+1}" for i in range(4)],
+                                              roles, cfg, "test", run=command)
+            result = {"configuration_archives": {}, "hosts": {}}
+            archives = {}
+            for i, files in enumerate(fixtures):
+                name = json.loads((ceremony/f"fixture/key-{i}.json").read_bytes())["name"]
+                secret = th.share(ceremony/"fixture/threshold-private", name)
+                self.assertEqual([path for path in files if path.parent.name == "threshold-private"], [secret])
+                result["configuration_archives"][str(i)] = {
+                    "authority": name, "threshold_public_sha256": th.public_hash(ceremony/"fixture")}
+                if i == 1:
+                    continue
+                host = out/f"host-{i}"
+                for path in files:
+                    destination = host/path.relative_to(ceremony)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(path.read_bytes())
+                    destination.chmod(0o600)
+                primary, worker = remote.native.launches(profile, host, i, roles, cfg, sys.executable, 1)
+                self.assertFalse(threshold_env(remote.native.child_environment(profile, worker[2])))
+                self.counters(remote.native.child_environment(profile, primary[2]), name, i == 0)
+                counters = remote.proofs.capture_threshold(host, i)
+                (host/"ledger.json").write_text("{}")
+                with patch.object(subprocess, "run", side_effect=self.verifier):
+                    row = remote.proofs.verify_autobahn(host, i, cfg, profile, "autobahn-node")
+                result["hosts"][i] = {"result": {"threshold_metrics": counters, "native_output": row}}
+                archives[i] = SimpleNamespace(ledgers={i: {"native_evidence": {"sha256": row["journal_sha256"]},
+                    "native_receipt": {"output_count": 0, "output_sha256": "0"*64}}})
+                evidence = list(remote.runtime_evidence.selected_files(host))
+                self.assertIn("observer/threshold-public.json", evidence)
+                self.assertFalse(any("private" in path or "key-" in path for path in evidence))
+            remote.proofs.reconcile(out, profile, cfg, archives, result)
+            self.assertEqual(result["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
+            changed = deepcopy(result)
+            changed["hosts"][0]["result"]["native_output"]["proof"]["signature_mode"] = "ed25519"
+            with self.assertRaisesRegex(ValueError, "signature mode"):
+                remote.proofs.reconcile(out, profile, cfg, archives, changed)
+            (out/"host-0/observer"/th.PUBLIC).write_text("{}")
+            with self.assertRaisesRegex(ValueError, "public file"):
+                remote.proofs.reconcile(out, profile, cfg, archives, result)
+
+    def test_rejects_legacy_downgrade_and_missing_consensus_counters(self):
+        for profile in ("autobahn", "autobahn-blips"):
+            self.assertIs(remote.native.settings({}, 4, profile)["threshold_signatures"], False)
+            with self.assertRaises(ValueError):
+                remote.native.settings({"threshold_signatures": "false"}, 4, profile)
+        self.assertFalse(local.argument_parser().parse_args([]).threshold_signatures)
+        th.check_proof({"native_qc_binds_lane_tip_map": False}, None)
+        with self.assertRaises(ValueError):
+            th.check_proof({"native_qc_binds_lane_tip_map": False}, "e"*64)
+        raw = {"signer": th.authority(member(0)), "public_sha256": "c"*64,
+               "phases": {p: dict.fromkeys(th.OPS, 1) for p in th.PHASES}}
+        for operation in ("sign", "combine", "verify_certificate"):
+            changed = deepcopy(raw)
+            for phase in ("prepare", "fast", "confirm"):
+                changed["phases"][phase][operation] = 0
+            with self.assertRaisesRegex(ValueError, operation):
+                th.summarize({0: changed}, [{"id": 0, "complete_slots": 1}], "c"*64)
+
+    def test_listener_panics_are_fatal_even_when_process_survives(self):
+        log = self.root / "primary-0.log"
+        for error in (b"thread 'tokio-runtime-worker' panicked at receiver.rs:51",
+                      b"Failed to bind TCP port"):
+            log.write_bytes(b"Booted\n" + error + b"\nCommitted B123\n")
+            with self.assertRaisesRegex(RuntimeError, "primary-0.log"):
+                th.check_validator_logs([log])
+        log.write_text("Booted\nTimeout reached for slot 1\nCommitted B123\n")
+        th.check_validator_logs([log])
+
+    def test_reserves_non_ephemeral_native_listener_range(self):
+        with patch.object(local.socket, "socket") as factory:
+            held = []
+            start = local.allocate_base(300, held)
+            self.assertGreaterEqual(start, 12000)
+            self.assertLess(start + 299, 30000)
+            self.assertEqual(len(held), 300)
+            self.assertEqual([args.args[0] for args in factory.return_value.bind.call_args_list],
+                             [("0.0.0.0", port) for port in range(start, start + 300)])
+            factory.return_value.close.assert_not_called()
+
+    def test_config_is_enforced_on_local_remote_and_replay(self):
+        from run_sweep import parameters
+        settings = json.loads((ROOT/"benchmark/configs/sweep.parameters.json").read_bytes())
+        for profile in ("autobahn", "autobahn-blips"):
+            options = settings["node"]["protocol_options"][profile]
+            for enabled in (True, False):
+                options["threshold_signatures"] = enabled
+                trial = campaign_adapters.resolve(parameters(settings), profile, 4, 100)
+                self.assertEqual(trial["effective"]["signature_mode"], th.mode(enabled))
+                args = campaign_adapters.local_command(trial, {"source_build_receipt":"r"}, self.root)
+                self.assertEqual("--threshold-signatures" in args, enabled)
+                self.assertIs(campaign_execute.native_settings(trial)["threshold_signatures"], enabled)
+            options["threshold_signatures"] = 1
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                campaign_adapters.resolve(parameters(settings), profile, 4, 100)
+            options.pop("threshold_signatures")
+        with self.assertRaisesRegex(ValueError, "signature mode"):
+            sweep_results.check_authentication({}, True)
+        counter = {"signer": th.authority(member(0)), "public_sha256": "c"*64,
+                   "phases": {p: dict.fromkeys(th.OPS, 1) for p in th.PHASES}}
+        result = {"signature_mode": th.mode(True), "native_qc_binds_lane_tip_map": True,
+                  "threshold_public_sha256": "c"*64, "threshold_metrics": th.summarize(
+                      {"0": counter}, [{"id": "0", "complete_slots": 1}], "c"*64)}
+        sweep_results.check_authentication(result, True)
+        result["threshold_metrics"]["totals"]["sign"] += 1
+        with self.assertRaisesRegex(ValueError, "summary changed"):
+            sweep_results.check_authentication(result, True)
+
+    def test_embedded_checker_rejects_wrong_mode_or_private_environment(self):
+        directory = self.root
+        ledger = directory/"ledger-0.json"
+        ledger.write_text("{}")
+        args = ("ledger", "native", ledger, json.dumps(
+            {"directory": str(directory), "correct": [0], "profile": "autobahn"}))
+        (directory/th.PUBLIC).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "only public"):
+            checker.main(*args)
+        with patch.dict(os.environ, th.verifier_environment(directory, False), clear=True), \
+                self.assertRaisesRegex(ValueError, "verification mode"):
+            checker.main(*args)
+        with patch.dict(os.environ, th.verifier_environment(directory, True), clear=True), \
+                patch.object(checker, "replay", return_value=({"id": 0}, [])), redirect_stdout(io.StringIO()) as output:
+            checker.main(*args)
+            th.check_proof(json.loads(output.getvalue()), th.public_hash(directory))
+
+
+@unittest.skipUnless(os.environ.get("AUTOBAHN_THRESHOLD_RUN") and os.environ.get("AUTOBAHN_BUILD_RECEIPT"),
+                     "requires both profiles' signed threshold sweep and matching unified build")
+class NativeProofReplay(unittest.TestCase):
+    def test_profile_exports_reuse_the_verified_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for profile in ("autobahn", "autobahn-blips"):
+                out = Path(tmp) / profile
+                build_autobahn_counterpart.build(profile, out, unified_receipt=os.environ["AUTOBAHN_BUILD_RECEIPT"])
+                binaries, record = artifacts.verify_receipt(out / "build-receipt.json", profile)
+                self.assertEqual(record["format"], artifacts.UNIFIED_FORMAT)
+                self.assertEqual(set(binaries), set(artifacts.UNIFIED_BINARIES[profile]))
+
+    def test_phase_and_lane_cut_are_authenticated_in_real_commits(self):
+        """Use copies of actual bincode records. Never modify retained evidence."""
+        root = Path(os.environ["AUTOBAHN_THRESHOLD_RUN"])
+        receipt = Path(os.environ["AUTOBAHN_BUILD_RECEIPT"])
+        state = json.loads((root / "state.json").read_bytes())
+        self.assertEqual(state["status"], "completed")
+        profiles = set()
+        for row in state["rows"]:
+            profile = row["protocol"]
+            if profile not in ("autobahn", "autobahn-blips"):
+                continue
+            profiles.add(profile)
+            directory = root/"trials"/row["trial_id"]/"trial"
+            binary = artifacts.verify_receipt(receipt, profile)[0]["verifier"]
+            env = th.verifier_environment(directory, True)
+            proof = next(directory.glob("observer-*/proofs/slot-1.bin")).read_bytes()
+            # Fixed-width bincode commit, native Ed25519 id, and vote vector.
+            tag, slot, _, count = struct.unpack_from("<IQQ32xQ", proof)
+            self.assertEqual((tag, slot), (2, 1))
+            pos = struct.calcsize("<IQQ32xQ")
+            for index in range(count):
+                name_len, = struct.unpack_from("<Q", proof, pos)
+                pos += 8 + name_len + 64
+                self.assertEqual(proof[pos], int(index == 0))
+                pos += 1
+                if index == 0:
+                    kind, phase = struct.unpack_from("<II", proof, pos)
+                    self.assertEqual(kind, 1)
+                    self.assertIn(phase, (2, 3))
+                    proof_start = pos
+                    pos += 8 + 96
+            lanes, name_len = struct.unpack_from("<QQ", proof, pos)
+            self.assertGreater(lanes, 0)
+            tip_position = pos + 16 + name_len
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "slot-1.bin"
+                def replay(data):
+                    path.write_bytes(data)
+                    return subprocess.run([binary, directory/"committee.json", tmp], env=env,
+                                          capture_output=True, timeout=30)
+                good = replay(proof)
+                self.assertEqual(good.returncode, 0, good.stderr)
+                changed_phase = bytearray(proof)
+                changed_phase[proof_start + 4] ^= 1
+                changed_tip = bytearray(proof)
+                changed_tip[tip_position] ^= 1
+                # Keep every native Ed25519 vote intact and remove only the BLS proof.
+                stripped = proof[:proof_start - 1] + b"\x00" + proof[proof_start + 104:]
+                for data in (changed_phase, changed_tip, stripped):
+                    run = replay(data)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn(b"invalid native threshold commit", run.stderr)
+        self.assertEqual(profiles, {"autobahn", "autobahn-blips"})
+
+
+if __name__ == "__main__":
+    unittest.main()

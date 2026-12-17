@@ -1,0 +1,245 @@
+//! Optional second authenticator for the two artifact profiles. Preserve native
+//! transport IDs (the leader fills the cut after using those IDs as map keys).
+//! Each BLS phase separately binds the completed, order-independent cut.
+use super::{Certificate, ConsensusMessage, Header, Proposal, Timeout, Vote, QC};
+use crate::error::{DagError, DagResult};
+use config::Committee;
+use crypto::{
+    threshold::{self, Phase},
+    Digest, Hash, PublicKey, Signature,
+};
+use ed25519_dalek::{Digest as _, Sha512};
+use std::{collections::HashMap, convert::TryInto};
+
+fn finish(hash: Sha512) -> Digest {
+    Digest(hash.finalize()[..32].try_into().unwrap())
+}
+
+fn statement(slot: u64, view: u64, tips: &HashMap<PublicKey, Proposal>) -> Digest {
+    let mut hash = Sha512::new();
+    hash.update(b"autobahn/cut/v1");
+    hash.update(slot.to_le_bytes());
+    hash.update(view.to_le_bytes());
+    hash.update((tips.len() as u64).to_le_bytes());
+    let mut ordered: Vec<_> = tips.iter().collect();
+    ordered.sort_unstable_by_key(|(author, _)| **author);
+    for (author, proposal) in ordered {
+        hash.update(author.as_ref());
+        hash.update(proposal.height.to_le_bytes());
+        hash.update(proposal.header_digest.as_ref());
+    }
+    finish(hash)
+}
+
+fn availability(author: &PublicKey, height: u64, id: &Digest) -> Digest {
+    let mut hash = Sha512::new();
+    hash.update(b"autobahn/availability/v1");
+    hash.update(author.as_ref());
+    hash.update(height.to_le_bytes());
+    hash.update(id.as_ref());
+    finish(hash)
+}
+
+impl Vote {
+    pub(crate) fn sign_availability(&self, signature: &mut Signature) {
+        if threshold::enabled() {
+            let id = availability(&self.origin, self.height, &self.id);
+            signature.threshold = Some(threshold::sign(Phase::Availability, &id, false));
+        }
+    }
+
+    pub(crate) fn check_availability(&self, header: &Header) -> DagResult<()> {
+        if !threshold::enabled() {
+            return Ok(());
+        }
+        let id = availability(&header.author, header.height, &header.id);
+        if (self.origin, self.height, &self.id) != (header.author, header.height, &header.id)
+            || !threshold::verify_share(
+                &self.author,
+                Phase::Availability,
+                &id,
+                false,
+                &self.signature,
+            )
+        {
+            return Err(DagError::UnexpectedVote(self.id.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl Certificate {
+    fn statement(&self) -> Digest {
+        availability(&self.author, self.height, &self.header_digest)
+    }
+
+    pub(crate) fn seal_availability(&mut self) -> DagResult<()> {
+        if threshold::enabled() {
+            threshold::combine(Phase::Availability, &self.statement(), &mut self.votes)
+                .map_err(|_| DagError::CertificateRequiresQuorum)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_availability(&self) -> DagResult<()> {
+        if !threshold::verify_certificate(Phase::Availability, &self.statement(), &self.votes) {
+            return Err(DagError::CertificateRequiresQuorum);
+        }
+        let mut hash = Sha512::new();
+        hash.update(self.header_digest.as_ref());
+        hash.update(self.height.to_le_bytes());
+        Signature::verify_batch(&finish(hash), &self.votes).map_err(DagError::from)
+    }
+}
+
+impl Header {
+    pub(crate) fn check_threshold_parent(&self) -> DagResult<()> {
+        if !threshold::enabled() || self.parent_cert.height == 0 {
+            return Ok(());
+        }
+        if self.parent_cert.author != self.author
+            || self.parent_cert.height.checked_add(1) != Some(self.height)
+        {
+            return Err(DagError::MalformedHeader(self.id.clone()));
+        }
+        self.parent_cert.verify_availability()
+    }
+}
+
+impl ConsensusMessage {
+    fn cut(&self) -> Digest {
+        match self {
+            Self::Prepare {
+                slot,
+                view,
+                proposals,
+                ..
+            }
+            | Self::Confirm {
+                slot,
+                view,
+                proposals,
+                ..
+            }
+            | Self::Commit {
+                slot,
+                view,
+                proposals,
+                ..
+            } => statement(*slot, *view, proposals),
+        }
+    }
+
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Prepare { .. } => Phase::Prepare,
+            Self::Confirm { .. } => Phase::Confirm,
+            Self::Commit { .. } => unreachable!("commit messages do not collect votes"),
+        }
+    }
+
+    pub(crate) fn sign_cut(&self, sig: &mut Signature, fast: bool) {
+        if threshold::enabled() {
+            sig.threshold = Some(threshold::sign(self.phase(), &self.cut(), fast));
+        }
+    }
+
+    pub(crate) fn check_cut_share(
+        &self,
+        author: &PublicKey,
+        sig: &Signature,
+        try_fast: bool,
+    ) -> DagResult<()> {
+        if threshold::enabled() {
+            let fast = try_fast && matches!(self, Self::Prepare { .. });
+            if !threshold::verify_share(author, self.phase(), &self.cut(), fast, sig) {
+                return Err(DagError::UnexpectedVote(self.digest()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn seal_cut(&self, qc: &mut QC, fast: bool) -> DagResult<()> {
+        if threshold::enabled() {
+            let phase = if fast { Phase::Fast } else { self.phase() };
+            threshold::combine(phase, &self.cut(), &mut qc.votes)
+                .map_err(|_| DagError::InvalidQCTicket)?;
+        }
+        Ok(())
+    }
+
+    /// Consumers check the phase against the native Ed25519 QC id as well.
+    /// A fast commit additionally needs the independent n-of-n key.
+    pub(crate) fn valid_proof(&self, committee: &Committee) -> bool {
+        let (qc, phase, tips) = match self {
+            Self::Confirm { qc, proposals, .. } => (qc, Phase::Prepare, proposals),
+            Self::Commit { qc, proposals, .. } => (
+                qc,
+                if qc.votes.len() == committee.size() {
+                    Phase::Fast
+                } else {
+                    Phase::Confirm
+                },
+                proposals,
+            ),
+            _ => return false,
+        };
+        tips.keys().all(|author| committee.stake(author) > 0)
+            && threshold::verify_certificate(phase, &self.cut(), &qc.votes)
+    }
+
+    pub(crate) fn recovery_id(&self) -> Digest {
+        if threshold::enabled() {
+            self.cut()
+        } else {
+            self.digest()
+        }
+    }
+}
+
+// Distinct timeout reports are still individually authenticated. Bind the
+// reported cut to each author instead of combining non-identical reports.
+impl Timeout {
+    pub(crate) fn bound_report(&self) -> Digest {
+        let mut hash = Sha512::new();
+        hash.update(b"autobahn/timeout/v1");
+        hash.update(self.slot.to_le_bytes());
+        hash.update(self.view.to_le_bytes());
+        hash.update(self.author.as_ref());
+        for claim in [&self.high_qc, &self.high_prop] {
+            if let Some(message) = claim {
+                hash.update([match message {
+                    ConsensusMessage::Prepare { .. } => 1,
+                    ConsensusMessage::Confirm { .. } => 2,
+                    ConsensusMessage::Commit { .. } => 3,
+                }]);
+                hash.update(message.cut().as_ref());
+                hash.update(message.digest().as_ref());
+            } else {
+                hash.update([0]);
+            }
+        }
+        finish(hash)
+    }
+
+    pub(crate) fn valid_claims(&self, committee: &Committee) -> bool {
+        let certified = match &self.high_qc {
+            None => true,
+            Some(m @ ConsensusMessage::Confirm { slot, view, .. }) => {
+                *slot == self.slot && *view <= self.view && super::verify_confirm(m, committee)
+            }
+            Some(m @ ConsensusMessage::Commit { slot, view, .. }) => {
+                *slot == self.slot && *view <= self.view && super::verify_commit(m, committee)
+            }
+            _ => false,
+        };
+        certified
+            && match &self.high_prop {
+                None => true,
+                Some(ConsensusMessage::Prepare { slot, view, .. }) => {
+                    *slot == self.slot && *view <= self.view
+                }
+                _ => false,
+            }
+    }
+}

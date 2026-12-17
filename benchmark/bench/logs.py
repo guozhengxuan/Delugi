@@ -88,6 +88,9 @@ class LogParser:
                 self.network_modes.add(topology)
                 # Reproduce the historical cache schema before adding new columns.
                 try:
+                    if sweep and result.get('status') in sweep_results.SUCCESS and row['protocol'] in ('autobahn','autobahn-blips'):
+                        options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
+                        sweep_results.check_authentication(result, options.get('threshold_signatures', False))
                     enriched = sweep_results.metrics(result, row)
                     cached = enriched if sweep else campaign_execute.metrics(result, row['protocol'])
                 except (KeyError, TypeError, ValueError) as error:

@@ -576,6 +576,9 @@ impl Core {
                 continue;
             }
             let current_instance = opt_curr_instance.unwrap();
+            if !is_loopback {
+                current_instance.check_cut_share(&vote.author, sig, self.use_fast_path)?;
+            }
 
             if !is_loopback && vote.author != self.name {
                 //Verify signature. Could optimize performance by only verifying after forming a batch, and use parallel batch_verification
@@ -656,7 +659,8 @@ impl Core {
                     //self.timers.insert((tc.slot, tc.view + 1));
                 }
 
-                else if let Some(qc) = qc_opt { //If QC = some (i.e. FastPathQC succeed, or SlowPathQC suceed if running without FP)
+                else if let Some(mut qc) = qc_opt {
+                    current_instance.seal_cut(&mut qc, qc_maker.try_fast)?;
                     //println!("QC formed");
                     self.current_qcs_formed += 1;
 
@@ -793,6 +797,9 @@ impl Core {
         }
 
         let current_instance = opt_curr_instance.unwrap();
+        if !is_loopback {
+            current_instance.check_cut_share(&vote.author, &vote.sig, self.use_fast_path)?;
+        }
         //Invariant: All votes contain the same content (i.e. it's not the case that some of them carry things like timeouts etc)
         //Wait to form num_active instance many QCs
         
@@ -834,7 +841,8 @@ impl Core {
                 //self.timers.insert((tc.slot, tc.view + 1));
             }
 
-            else if let Some(qc) = qc_opt { //If QC = some (i.e. FastPathQC succeed, or SlowPathQC suceed if running without FP)
+            else if let Some(mut qc) = qc_opt {
+                current_instance.seal_cut(&mut qc, qc_maker.try_fast)?;
                 //println!("QC formed");
             
                 match current_instance {
@@ -1456,10 +1464,11 @@ impl Core {
 
                 // Indicate that we vote for this instance's prepare message
                 //let sig = Signature::default();
-                let sig = self
+                let mut sig = self
                     .signature_service
                     .request_signature(prepare_message.digest())
                     .await;
+                prepare_message.sign_cut(&mut sig, self.use_fast_path);
                 consensus_sigs.push((*slot, prepare_message.digest(), sig));
                 debug!("Prepare-Vote for slot: {}, view: {},has digest: {}", slot, view, prepare_message.digest());
             }
@@ -1486,10 +1495,11 @@ impl Core {
 
                 // Indicate that we vote for this instance's confirm message
                 //let sig = Signature::default();
-                let sig = self
+                let mut sig = self
                     .signature_service
                     .request_signature(confirm_message.digest())
                     .await;
+                confirm_message.sign_cut(&mut sig, false);
                 consensus_sigs.push((*slot, confirm_message.digest(), sig));
                 debug!("Confirm-Vote for slot: {}, view: {}, qc_dig {:?} -> has digest: {}", slot, view, qc.id , confirm_message.digest());
             }

@@ -1401,9 +1401,16 @@ name = "autobahn-blips-crypto"
 version = "0.1.0"
 dependencies = [
  "base64 0.13.1",
+ "bincode",
+ "blsttc",
  "ed25519-dalek",
+ "hex",
  "rand 0.7.3",
+ "rand 0.8.5",
  "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "tempfile",
  "tokio",
 ]
 
@@ -1536,9 +1543,16 @@ name = "autobahn-crypto"
 version = "0.1.0"
 dependencies = [
  "base64 0.13.1",
+ "bincode",
+ "blsttc",
  "ed25519-dalek",
+ "hex",
  "rand 0.7.3",
+ "rand 0.8.5",
  "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "tempfile",
  "tokio",
 ]
 

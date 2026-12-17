@@ -168,6 +168,8 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
                  for case in cases)
     for p in protocols:
         label, short, color, marker = _profile(p)
+        if any(r['protocol'] == p and r.get('signature_mode') == 'ed25519+threshold-bls-v1' for r in rows):
+            label += ' + threshold BLS'
         handles.append(Line2D([], [], color=color, marker=marker, ms=5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),

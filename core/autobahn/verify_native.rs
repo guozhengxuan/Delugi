@@ -22,6 +22,19 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected arguments");
     let committee = Committee::import(committee_path.to_str().context("invalid committee path")?)?;
     ensure!(!committee.authorities.is_empty(), "empty native committee");
+    if let Some(public) = std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_PUBLIC") {
+        ensure!(
+            committee.authorities.values().all(|a| a.stake == 1),
+            "threshold mode requires unit stakes"
+        );
+        crypto::threshold::initialize(
+            std::path::Path::new(&public),
+            None,
+            committee.authorities.keys().copied().collect(),
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
     let mut slots = BTreeMap::new();
     for file in fs::read_dir(directory)? {
         let file = file?;
@@ -61,6 +74,12 @@ fn main() -> Result<()> {
                 .with_limit(raw.len() as u64)
                 .reject_trailing_bytes()
                 .deserialize(&raw)?;
+        if crypto::threshold::enabled() {
+            ensure!(
+                primary::messages::verify_commit(&message, &committee),
+                "invalid native threshold commit or lane tip map"
+            );
+        }
         let (view, qc, tips) = match message {
             ConsensusMessage::Commit {
                 slot: signed_slot,

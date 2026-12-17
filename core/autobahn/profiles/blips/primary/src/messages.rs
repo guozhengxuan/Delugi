@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryInto;
 use std::fmt;
 
+#[path = "../../../../threshold_votes.rs"]
+mod threshold_votes;
+
 #[cfg(test)]
 #[path = "tests/messages_tests.rs"]
 pub mod messages_tests;
@@ -120,6 +123,9 @@ pub fn transform_commitQC(commit_qc: CommitQC) -> ConsensusMessage {
 }
 
 pub fn verify_commit(consensus_message: &ConsensusMessage, committee: &Committee) -> bool {
+    if crypto::threshold::enabled() && !consensus_message.valid_proof(committee) {
+        return false;
+    }
     
     match consensus_message {
         ConsensusMessage::Commit{ slot, view, qc, proposals } => {
@@ -157,7 +163,6 @@ pub fn verify_commit(consensus_message: &ConsensusMessage, committee: &Committee
                 debug!("ConfirmIDCheck for slot: {}, view: {}, qc_dig {:?} -> has digest: {}", slot, view, prepare_id , confirm_id);
 
                 if confirm_id != qc.id {
-                    panic!("ids don't match");
                     return false;
                 }
                  //Check Sigs. 
@@ -185,6 +190,9 @@ pub fn verify_commit(consensus_message: &ConsensusMessage, committee: &Committee
 //                 true
 
 pub fn verify_confirm(consensus_message: &ConsensusMessage, committee: &Committee) -> bool {
+    if crypto::threshold::enabled() && !consensus_message.valid_proof(committee) {
+        return false;
+    }
     match consensus_message {
         ConsensusMessage::Confirm { slot, view, qc, proposals } => {
 
@@ -518,6 +526,7 @@ impl Header {
 
 
     pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+        self.check_threshold_parent()?;
         // Ensure the header id is well formed.
         ensure!(self.digest() == self.id, DagError::InvalidHeaderId);
 
@@ -753,7 +762,8 @@ impl Vote {
             consensus_votes,
             //consensus_instance: None,
         };
-        let signature = signature_service.request_signature(vote.digest()).await;
+        let mut signature = signature_service.request_signature(vote.digest()).await;
+        vote.sign_availability(&mut signature);
         Self { signature, ..vote }
     }
 
@@ -884,6 +894,9 @@ impl Certificate {
         }
         // Check the embedded header.
         //self.header_digest.verify(committee)?;
+        if crypto::threshold::enabled() {
+            return self.verify_availability();
+        }
 
         // Ensure the certificate has a quorum.
         let mut weight = 0;
@@ -1340,6 +1353,9 @@ impl Timeout {
 
         // Check the signature.
         self.signature.verify(&self.digest(), &self.author)?;
+        if crypto::threshold::enabled() && !self.valid_claims(committee) {
+            return Err(DagError::InvalidQCTicket);
+        }
         // TODO: If it would be winning QC then you need to verify
 
         //NOTE: When verifying TC, we have purged all vote contents besides the winner --> so this step is skipped. Verification is only necessary for the winning proposal
@@ -1350,6 +1366,7 @@ impl Timeout {
 
 impl Hash for Timeout {
     fn digest(&self) -> Digest {
+        if crypto::threshold::enabled() { return self.bound_report(); }
         let mut hasher = Sha512::new();  
         /*hasher.update(self.view.to_le_bytes());
         if let Some(qc_view) = self.vote_high_qc {
@@ -1480,7 +1497,7 @@ impl TC {
                     match prepare {
                         ConsensusMessage::Prepare { slot, view, tc: _, qc_ticket: _, proposals } => {
                             if view > &winning_view{
-                                let weight = prepared_feq.entry(prepare.digest()).or_default();
+                                let weight = prepared_feq.entry(prepare.recovery_id()).or_default();
                                 *weight += committee.stake(&timeout.author);
                 
                                 if *weight >= committee.validity_threshold(){
@@ -1527,6 +1544,8 @@ impl TC {
         let mut weight = 0;
         let mut used = HashSet::new();
         for timeout in self.timeouts.iter() {
+            ensure!(!crypto::threshold::enabled() || (timeout.slot == self.slot && timeout.view == self.view),
+                ConsensusError::QCRequiresQuorum);
             let name = &timeout.author;
             ensure!(!used.contains(name), ConsensusError::AuthorityReuse(*name));
             let voting_rights = committee.stake(name);

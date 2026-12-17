@@ -174,11 +174,58 @@ where
     (public, secret)
 }
 
-/// Represents an ed25519 signature.
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[path = "../../../../threshold.rs"]
+pub mod threshold;
+
+/// The original Ed25519 signature plus an opt-in threshold vote or certificate.
+#[derive(Clone, Default, Debug)]
 pub struct Signature {
     part1: [u8; 32],
     part2: [u8; 32],
+    pub threshold: Option<threshold::Proof>,
+}
+
+// Bincode encodes structs positionally. Even an empty Option would change the
+// native wire format, so select the whole layout before processing any traffic.
+impl Serialize for Signature {
+    fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let enabled = threshold::enabled();
+        let mut wire = serializer.serialize_struct("Signature", if enabled { 3 } else { 2 })?;
+        wire.serialize_field("part1", &self.part1)?;
+        wire.serialize_field("part2", &self.part2)?;
+        if enabled {
+            wire.serialize_field("threshold", &self.threshold)?;
+        } else if self.threshold.is_some() {
+            return Err(ser::Error::custom("threshold proof without initialized keys"));
+        }
+        wire.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Signature {
+    fn deserialize<D: de::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Original {
+            part1: [u8; 32],
+            part2: [u8; 32],
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Extended {
+            part1: [u8; 32],
+            part2: [u8; 32],
+            threshold: Option<threshold::Proof>,
+        }
+        if threshold::enabled() {
+            let Extended { part1, part2, threshold } = Extended::deserialize(decoder)?;
+            Ok(Self { part1, part2, threshold })
+        } else {
+            let Original { part1, part2 } = Original::deserialize(decoder)?;
+            Ok(Self { part1, part2, threshold: None })
+        }
+    }
 }
 
 impl Signature {
@@ -188,7 +235,7 @@ impl Signature {
         let sig = keypair.sign(&digest.0).to_bytes();
         let part1 = sig[..32].try_into().expect("Unexpected signature length");
         let part2 = sig[32..64].try_into().expect("Unexpected signature length");
-        Signature { part1, part2 }
+        Signature { part1, part2, threshold: None }
     }
 
     fn flatten(&self) -> [u8; 64] {

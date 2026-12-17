@@ -43,7 +43,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
     if protocol in ('autobahn','autobahn-blips'):
-        allowed.update(('fast_path_timeout_ms','view_timeout_ms'))
+        allowed.update(('fast_path_timeout_ms','view_timeout_ms','threshold_signatures'))
         if local_ports: allowed.add('leader_pause')
     if local_ports and protocol=='mysticeti-c':
         allowed=allowed | {'data_omission','enable_synchronizer'}
@@ -141,6 +141,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if protocol=='simpleit-mempool':effective['timing'].update(fast_path_ms=max(1,delta//2),car_ms=2*delta)
     elif protocol in ('autobahn','autobahn-blips'):
         effective['storage']='native primary and worker RocksDB; fresh databases'
+        if type(options.get('threshold_signatures', False)) is not bool:
+            raise ValueError('Autobahn threshold_signatures must be a boolean')
+        effective['threshold_signatures']=options.get('threshold_signatures', False)
+        effective['signature_mode']='ed25519+threshold-bls-v1' if effective['threshold_signatures'] else 'ed25519'
         # Native worker counts serialized transaction bytes, including ID metadata.
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else None)
         if count==0:raise ValueError('batch target cannot hold a useful transaction')
@@ -248,6 +252,10 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         args+=['--source-build-receipt',artifacts['source_build_receipt']]
         if p=='autobahn-blips': args+=['--disruption-artifact']
     if p in ('autobahn','autobahn-blips'):
+        if e.get('threshold_signatures'):
+            if not integrated:
+                raise ValueError('threshold signatures require the in-tree Autobahn build')
+            args+=['--threshold-signatures']
         args+=['--batch-bytes',str(e['batching']['native_batch_bytes']),'--ingress-batch-ms',str(e['batching']['max_wait_ms']),
                '--view-timeout-ms',str(e['timing']['timeout_ms']),
                '--fast-path-timeout-ms',str(e['timing']['fast_path_ms'])]

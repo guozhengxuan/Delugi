@@ -30,6 +30,7 @@ import unified_publication as unified
 from native_network import NativeNetwork, observed_wan
 sys.path.insert(0,str(Path(__file__).with_name("baselines")))
 import native_placement as native
+import autobahn_threshold as threshold
 import unified_native_output as proofs
 
 MAX_LEDGER=64*1024**2
@@ -91,6 +92,8 @@ def plan(publication, values):
         hosts,pin,build_recipe,source_hash=legacy_artifacts(publication,protocol)
     values=copy_json(values);network=values.pop("network",None)
     cfg=native.settings(values,len(hosts),protocol)
+    if cfg.get("threshold_signatures") and build_recipe.get("kind")!=unified.KIND:
+        raise ValueError("threshold Autobahn requires a unified Linux publication")
     ips=[host["advertised"].rsplit(":",1)[0] for host in sorted(hosts,key=lambda h:h["replica"])]
     if len(set(ips))!=len(hosts):raise ValueError("one distinct private address per native validator required")
     selected={"schema":1,"protocol":protocol,"nonce":uuid.uuid4().hex,"hosts":hosts,"settings":cfg,"network":network,
@@ -307,7 +310,13 @@ def rpc(request):
     if action=="generate":
         check_artifacts(request)
         selected=native.generate(request["protocol"],root,request["ips"],{name:row["path"] for name,row in request["host"]["native_binaries"].items()},request["settings"],request["nonce"])
-        return {str(i):archive_selected(root,[str(path.relative_to(root)) for path in names],root/f"configuration-{i}.tar","native-configuration",{"replica":i,"nonce":request["nonce"]}) for i,names in enumerate(selected)}
+        generated={str(i):archive_selected(root,[str(path.relative_to(root)) for path in names],root/f"configuration-{i}.tar","native-configuration",{"replica":i,"nonce":request["nonce"]}) for i,names in enumerate(selected)}
+        if request["settings"].get("threshold_signatures"):
+            fixture=root/"fixture"
+            for i,row in generated.items():
+                row.update(threshold_public_sha256=threshold.public_hash(fixture),
+                           authority=json.loads((fixture/f"key-{i}.json").read_bytes())["name"])
+        return generated
     if action=='seal_configuration':
         # Host0 is a temporary ceremony host. Remove all other validators' keys
         # and the TLS CA private key before any validator process starts.
@@ -366,6 +375,8 @@ def rpc(request):
 def run_host(request):
     root=checked_root(request);preflight=check_artifacts(request);cfg=request["settings"];protocol=request["protocol"];index=request["host"]["replica"]
     in_tree=request.get("build_recipe",{}).get("kind")==unified.KIND
+    if cfg.get("threshold_signatures") and not in_tree:
+        raise ValueError("threshold Autobahn requires a unified Linux publication")
     if protocol.startswith('simpleit'):
         from baselines import simpleit_remote
         return simpleit_remote.run_host(request,root,preflight)
@@ -502,7 +513,10 @@ def run_host(request):
         if in_tree and protocol=="mysticeti":
             result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
             frozen_us=result["native_output"]["frozen_us"]
+        if cfg.get("threshold_signatures"):
+            result["threshold_metrics"]=proofs.capture_threshold(root,index)
         if in_tree and protocol.startswith("autobahn") and index in cfg["correct"]:
+            threshold.check_validator_logs((root/"logs").glob("*.log"))
             result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
                 request["host"]["native_binaries"]["cli"]["path"])
         archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
@@ -595,6 +609,8 @@ def execute(selected, output, connection_factory=Connection):
     if selected["runtime_sources"]!={name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES}:raise ValueError("native controller source changed after planning")
     build_recipe=selected["build_recipe"]
     in_tree=build_recipe.get("kind")==unified.KIND
+    if cfg.get("threshold_signatures") and not in_tree:
+        raise ValueError("threshold Autobahn requires a unified Linux publication")
     if in_tree:
         unified.validate_placement(selected)
     else:
@@ -621,6 +637,8 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
 (p/'owner.json').write_text(json.dumps({'nonce':sys.argv[2],'plan_sha256':sys.argv[3]}))
 """
     result={"status":"failed","comparison_eligible":False,"nonce":selected["nonce"],"hosts":{}};network=None
+    if selected["protocol"].startswith("autobahn"):
+        result.update(signature_mode=threshold.mode(cfg.get("threshold_signatures",False)),native_qc_binds_lane_tip_map=False)
     try:
         for host in selected["hosts"]:
             connection=connection_factory(host);connections[host["replica"]]=connection;request=req(host);requests[host["replica"]]=request

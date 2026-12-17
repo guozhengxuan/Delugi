@@ -15,6 +15,7 @@ import cohort_metrics
 from evaluation_parameters import autobahn_fast_path_timeout
 import mysticeti
 import autobahn_cohort
+import autobahn_threshold
 import shoal_cohort
 import shoal_receipts
 import native_faults
@@ -34,6 +35,7 @@ def settings(value, nodes, protocol="autobahn"):
     if protocol in ("autobahn", "autobahn-blips"):
         result["fast_path_timeout_ms"] = None
         result["view_timeout_ms"] = None
+        result["threshold_signatures"] = False
     if protocol.startswith('simpleit'):
         import run_simpleit_local as simpleit
         result['round_timeout_multiplier'] = simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER
@@ -51,6 +53,7 @@ def settings(value, nodes, protocol="autobahn"):
     if any(type(result[k]) is not int or result[k] <= 0 for k in ("rate", "useful_bytes", "bound_ms", "batch_ms", "batch_bytes", "tokio_workers")):
         raise ValueError("positive integer native settings required")
     if protocol in ("autobahn", "autobahn-blips"):
+        autobahn_threshold.mode(result["threshold_signatures"])
         result["fast_path_timeout_ms"] = autobahn_fast_path_timeout(result["bound_ms"], result["fast_path_timeout_ms"])
         view = result["view_timeout_ms"]
         result["view_timeout_ms"] = compact_campaign.integer(
@@ -130,8 +133,10 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
     elif protocol.startswith("autobahn"):
         authorities = {}; keys=[]
         generated=[]
+        if cfg.get("threshold_signatures") and not {"node", "cli", "verifier"} <= set(binaries):
+            raise ValueError("threshold Autobahn requires the unified native verifier")
         for i in range(n):
-            key=fixture/f'ceremony-{i}.json';command([binaries['node'],'generate_keys','--filename',str(key)])
+            key=fixture/f'ceremony-{i}.json';command([binaries['node'],'generate_keys','--filename',str(key)],autobahn_threshold.clean_environment())
             generated.append(json.loads(key.read_text()));key.unlink()
         generated.sort(key=lambda k:base64.b64decode(k['name'],validate=True))
         # Native SemiParallelRR starts at(slot1,view1): rank2 in BTreeMap.
@@ -149,6 +154,11 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
         if protocol == "autobahn-blips": parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         (fixture/"parameters.json").write_text(json.dumps(parameters))
         for i in range(n): selected[i]=[keys[i],fixture/"committee.json",fixture/"parameters.json"]
+        if cfg.get("threshold_signatures"):
+            private=fixture/"threshold-private"
+            autobahn_threshold.generate(binaries["node"],fixture/"committee.json",private,run)
+            for i,files in enumerate(selected):
+                files.extend([fixture/autobahn_threshold.PUBLIC, autobahn_threshold.share(private,generated[i]["name"])])
     elif protocol == "shoal":
         env=os.environ|{"SHOAL_BENCHMARK_VALIDATOR_IPS":",".join(ips)}
         stdout=command([binaries["shoal-fixture"],str(fixture/"genesis"),str(n),str(cfg["batch_bytes"]),str(cfg["batch_ms"]),str(cfg["bound_ms"])],env)
@@ -211,6 +221,11 @@ def launches(protocol, root, replica, binaries, cfg, python, epoch_ns):
             local = env | {"BENCHMARK_OBSERVER_DIR":str(root/"observer"/role)}
             if role == "primary" and "verifier" in binaries:
                 local["DELUGI_AUTOBAHN_SLOT_EVIDENCE"] = str(root/"observer/proofs")
+            if role == "primary" and cfg.get("threshold_signatures"):
+                if "verifier" not in binaries:
+                    raise ValueError("threshold Autobahn requires the unified native verifier")
+                name=json.loads((fixture/f"key-{i}.json").read_bytes())["name"]
+                local.update(autobahn_threshold.primary_environment(fixture,fixture/"threshold-private",name,root/"observer"))
             rows.append((role,base+["--store",str(root/("store-"+role)),*tail],local))
         return rows
     return [("validator",[binaries["aptos-node"],"-f",str(fixture/"genesis"/str(i)/"node.yaml")],env|{"BENCHMARK_COHORT_PATH":str(root/"cohort.jsonl"),"BENCHMARK_RUN_ID":root.name.removeprefix("delugi-native-"),"BENCHMARK_IO_PATH":str(root/"io.json"),"APTOS_DISABLE_TELEMETRY":"1","NO_PROXY":"*","no_proxy":"*"})]
@@ -413,6 +428,7 @@ def collected_shoal_receipt(root, replica, cfg, run_id, epoch_ns, evidence, arch
 def child_environment(protocol, values, inherited=None):
     env={k:v for k,v in (os.environ if inherited is None else inherited).items() if not k.startswith("BENCHMARK_")}
     if protocol.startswith("autobahn"):
+        env=autobahn_threshold.clean_environment(env)
         env.pop("DELUGI_AUTOBAHN_SLOT_EVIDENCE", None)
     env.update(values)
     if protocol=="shoal":

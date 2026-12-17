@@ -67,7 +67,8 @@ def local_result(protocol, trial_directory):
     result = {'status': status, 'protocol': protocol, 'runner_status': manifest['status'],
               'local_manifest_sha256': hashlib.sha256(raw).hexdigest(),
               'reduction': {'cohort': cohort}}
-    for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence'):
+    for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
+                'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map'):
         if key in trial:
             result[key] = trial[key]
     if manifest.get('error'):
@@ -84,6 +85,24 @@ def local_result(protocol, trial_directory):
         if key in reduced:
             result['reduction'][key] = reduced[key]
     return with_output_gaps(result, directory) if status in SUCCESS else result
+
+
+def check_authentication(result, enabled):
+    """Reject silent fallbacks and inconsistent operation counters on replay."""
+    from baselines import autobahn_threshold as auth
+    if result.get('signature_mode', 'ed25519') != auth.mode(enabled):
+        raise ValueError('Autobahn signature mode differs from resolved controls')
+    if not enabled:
+        return
+    counters = result.get('threshold_metrics') or {}
+    fingerprint = result.get('threshold_public_sha256')
+    if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+            or result.get('native_qc_binds_lane_tip_map') is not True or not counters.get('by_replica')):
+        raise ValueError('missing Autobahn threshold authentication evidence')
+    expected = auth.summarize(counters['by_replica'], [], fingerprint)
+    if any(counters.get(k) != expected[k] for k in ('phases', 'totals', 'public_sha256')):
+        raise ValueError('Autobahn threshold operation summary changed')
+    auth.require_consensus_operations(expected['phases'])
 
 
 def with_output_gaps(result, trial_directory):
@@ -237,6 +256,13 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
+    if 'signature_mode' in result:
+        data['signature_mode'] = result['signature_mode']
+        data['native_qc_binds_lane_tip_map'] = result.get('native_qc_binds_lane_tip_map')
+        if result.get('threshold_metrics'):
+            data['threshold_public_sha256'] = result['threshold_public_sha256']
+            for op, count in result['threshold_metrics']['totals'].items():
+                data['threshold_' + op + '_lower_bound'] = count
     for label, name in ENDPOINTS.items():
         endpoint = cohort.get(name) or {}
         data[f'{label}_latency_population'] = endpoint.get('population')
@@ -305,6 +331,11 @@ def grouped(rows):
         attempts = groups[key]
         measured = [r for r in attempts if r['status'] in SUCCESS and r.get('goodput_tps') is not None]
         item = dict(zip(dimensions, key))
+        modes = {r.get('signature_mode', 'ed25519') for r in measured}
+        if len(modes) > 1:
+            raise ValueError('cannot pool trials with different signature modes')
+        if any('signature_mode' in r for r in measured):
+            item['signature_mode'] = next(iter(modes))
         item.update(phase=attempts[0]['phase'], trials=len(attempts), measured_trials=len(measured),
                     failed_trials=sum(r['status'] in ('failed', 'interrupted') for r in attempts),
                     unrun_trials=sum(r['status'] == 'not_run' for r in attempts),

@@ -83,6 +83,7 @@ def native_settings(resolved):
         result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
                       round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
     elif p in ('autobahn','autobahn-blips'):result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
+                                    threshold_signatures=e.get('threshold_signatures',False),
                                     view_timeout_ms=e['timing']['timeout_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
     else:result['batch_ms']=e['batching']['ingress_wakeup_ms']
@@ -142,6 +143,8 @@ def validate_artifacts(config,catalog):
             release_receipts.add(verified['pin']['receipt_sha256'])
             bindings[p] = {'archive':file_binding(item['unified_archive'])}
         else:
+            if config.get('protocol_options',{}).get(p,{}).get('threshold_signatures'):
+                raise ValueError('threshold Autobahn requires a unified Linux publication')
             if p not in NATIVE:
                 raise ValueError(p+' requires a unified Linux archive')
             if set(item)!= {'archive'}:raise ValueError('native artifact requires one built archive')
@@ -488,6 +491,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             result=backend.run(resolved,directory)
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
+                                if 'threshold_signatures' in resolved['effective']:
+                                    sweep_results.check_authentication(result,resolved['effective']['threshold_signatures'])
                                 enriched=sweep_results.with_output_gaps(result,directory)
                                 if enriched is not result or not path.exists():
                                     aliyun_bench.save(path,enriched)
