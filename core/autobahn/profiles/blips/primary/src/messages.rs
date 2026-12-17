@@ -81,7 +81,7 @@ pub struct CommitQC {
     pub slot: Slot,
     view: View,
     qc: QC, //ConfirmQC
-    proposals: HashMap<PublicKey, Proposal>,
+    pub(crate) proposals: HashMap<PublicKey, Proposal>,
 }
 
 impl CommitQC {
@@ -652,7 +652,7 @@ impl ConsensusRequest {
             message,
             sig: Signature::default(),
         };
-        let sig= signature_service.request_signature(req.message.digest()).await;
+        let sig= signature_service.request_signature(req.message.request_statement()).await;
         Self { sig, ..req }
     }
 
@@ -664,7 +664,7 @@ impl ConsensusRequest {
         );
 
         // Check the signature.
-        self.sig.verify(&self.message.digest(), &self.author).map_err(DagError::from)
+        self.sig.verify(&self.message.request_statement(), &self.author).map_err(DagError::from)
     }
 }
 
@@ -1361,27 +1361,16 @@ impl Timeout {
 
         // Check the signature.
         self.signature.verify(&self.digest(), &self.author)?;
-        if crypto::threshold::enabled() && !self.valid_claims(committee) {
+        if !self.valid_claims(committee) {
             return Err(DagError::InvalidQCTicket);
         }
-        // TODO: If it would be winning QC then you need to verify
-
-        //NOTE: When verifying TC, we have purged all vote contents besides the winner --> so this step is skipped. Verification is only necessary for the winning proposal
-
         Ok(())
     }
 }
 
 impl Hash for Timeout {
     fn digest(&self) -> Digest {
-        if crypto::threshold::enabled() { return self.bound_report(); }
-        let mut hasher = Sha512::new();  
-        /*hasher.update(self.view.to_le_bytes());
-        if let Some(qc_view) = self.vote_high_qc {
-            hasher.update(qc_view.to_le_bytes());
-        }*/
-
-        Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
+        self.bound_report()
     }
 }
 
@@ -1431,9 +1420,7 @@ pub struct TC {
 
 impl PartialEq for TC {
     fn eq(&self, other: &Self) -> bool {
-        //self.hash == other.hash && self.view == other.view
-        //*self.winning_proposal == *other.winning_proposal
-        true
+        self.slot == other.slot && self.view == other.view && self.timeouts == other.timeouts
     }
 }
 
@@ -1460,71 +1447,6 @@ impl TC {
         }
     }
 
-    pub fn get_winning_proposals(&self, committee: &Committee) -> HashMap<PublicKey, Proposal> {
-        let mut winning_proposals = HashMap::new();
-        let mut winning_view = 0;
-        let mut prepared_feq: HashMap<Digest, u32> = HashMap::new();
-
-        // Find the timeout message containing the highest QC, and use that as the winning
-        // proposal for the view change
-        for timeout in &self.timeouts {
-            match &timeout.high_qc {
-                Some(qc) => {
-                    match qc {
-                        ConsensusMessage::Confirm {
-                            slot: _,
-                            view: other_view,
-                            qc: _,
-                            proposals,
-                        } => {
-                            // Update the highest QC view if we see a higher one
-                            if other_view > &winning_view {
-                                winning_view = timeout.view;
-                                winning_proposals = proposals.clone();
-                            }
-                        }
-
-                        ConsensusMessage::Commit {
-                            slot: _,
-                            view: _,
-                            qc: _,
-                            proposals,
-                        } => {
-                            // Adopt the proposals of a commit qc
-                            winning_proposals = proposals.clone();
-                            break;
-                        }
-
-                        _ => {}
-                    }
-                }
-                None => {}
-            };
-            match &timeout.high_prop {
-                Some(prepare) => {
-                    match prepare {
-                        ConsensusMessage::Prepare { slot, view, tc: _, qc_ticket: _, proposals } => {
-                            if view > &winning_view{
-                                let weight = prepared_feq.entry(prepare.recovery_id()).or_default();
-                                *weight += committee.stake(&timeout.author);
-                
-                                if *weight >= committee.validity_threshold(){
-                                    winning_view = *view;    
-                                    //Slightly imprecise: The f+1 prepares may have different views. FIXME: We should be using the f+1st smallest (If there is more than f+1 votes => keep upgrading view)
-                                    winning_proposals = proposals.clone();
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                None => {}
-
-            }
-        }
-        winning_proposals
-    }
-
     pub fn determine_winning_proposal(mut self, committee: &Committee) -> Self {
         self
     }
@@ -1543,16 +1465,12 @@ impl TC {
     }
 
     pub fn verify(&self, committee: &Committee) -> ConsensusResult<()> {
-        //genesis TC always valid
-        if Self::genesis(committee) == *self {
-            return Ok(());
-        }
-
-        // Ensure the QC has a quorum.
+        // Initial views use the slot ticket. No TC, including a default
+        // value, can justify a view change without a quorum of signed reports.
         let mut weight = 0;
         let mut used = HashSet::new();
         for timeout in self.timeouts.iter() {
-            ensure!(!crypto::threshold::enabled() || (timeout.slot == self.slot && timeout.view == self.view),
+            ensure!(timeout.slot == self.slot && timeout.view == self.view,
                 ConsensusError::QCRequiresQuorum);
             let name = &timeout.author;
             ensure!(!used.contains(name), ConsensusError::AuthorityReuse(*name));

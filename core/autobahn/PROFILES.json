@@ -123,9 +123,10 @@
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "82a8d9b8aa7b4c104935af0943a8c862fcaf738cffc71378248f2c5e67a3b4e2",
-        "primary/src/aggregators.rs": "7c1d89b9b552ca65210fb8074e40e3df952ba4e92658ed718139077d2afb7985",
-        "primary/src/core.rs": "899bc721ed2ac36bc856a60a8eb14e97c615b0d5869bf6eeb48927c8cb16e351",
-        "primary/src/messages.rs": "4dd01f30831ae5ef26c4192fa7f12609a7b5092989a576ad79ea84765af96c6b"
+        "primary/src/aggregators.rs": "8f98c33a73d887f7bdc99e946ee42e4ba600062ea3c92fbebcd699667afff41f",
+        "primary/src/core.rs": "0da080b0c50e7c31132e6a95d9659deb61ca34c4c8af28ffa610123d8082e0f8",
+        "primary/src/messages.rs": "d08b4c509219b4ac8ed38d089858ee6e3dfe02c07376d935e052f20848f755de",
+        "primary/src/tests/core_tests.rs": "9ba80454d8c4f2d6e85d5b04fbfd0eb3ca194151f597b833a96fe6e3a311b344"
       }
     },
     "blips": {
@@ -222,9 +223,10 @@
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "7203a600782b718572dcd2ad4cae86f32368e9d566383f46e408c13995e8a413",
-        "primary/src/aggregators.rs": "7c1d89b9b552ca65210fb8074e40e3df952ba4e92658ed718139077d2afb7985",
-        "primary/src/core.rs": "b5b1d4de1b21b5a144708c4cbc9c82db156bd5bc5572af179c96b711912752ba",
-        "primary/src/messages.rs": "926e51d8491b65325a4495fc4319a59fa49959d67e9e2a4c203ef76e64c8bba6"
+        "primary/src/aggregators.rs": "8f98c33a73d887f7bdc99e946ee42e4ba600062ea3c92fbebcd699667afff41f",
+        "primary/src/core.rs": "56079be5553b670d3672ff90dbf54009f206ff2c3937dc08cd2145735e8c6d97",
+        "primary/src/messages.rs": "048b9fb80fd7dcf96bbcac64275692f009b50ffe898ea2e267a4505ae20d2fd2",
+        "primary/src/tests/core_tests.rs": "a279d2d8218682aabd75bfda507c699bc0c3474fc631d83030cdb0674cb13e40"
       }
     }
   },
@@ -235,10 +237,19 @@
     "statements": "The availability proof binds lane author, height and header digest. Prepare, confirmation and fast proofs bind slot, view and the canonical cut. Distinct timeout reports stay individually signed.",
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
-      "threshold.rs": "d85549d33babcf0f9113e5ae4974e2260e9754daa6d9e8f7da661aa01c81ecc4",
-      "threshold_votes.rs": "9367bbd279357579d9ad6359e1385f0625737ebeea5f56c798b7084a6488ca9d",
+      "threshold.rs": "bd6dad31fed9766c15ae0af224b2cb509c31923e1bbbd6cc1285efc414808000",
+      "threshold_votes.rs": "b93c7f2d45d6aca3c91a3a20509df756b344f4a1c1ade72a70bbb8d1ac2fa4ea",
       "verify_native.rs": "493e37c05101c88585d48645fe81d408465ae2d03fbab07470f3a60983b9c0a1",
-      "src/verify_output.py": "4967eb5afc43390427c6036cbd8a593ab596b6bfbb52cd3a8d8e4f416aedc18e"
+      "src/verify_output.py": "4967eb5afc43390427c6036cbd8a593ab596b6bfbb52cd3a8d8e4f416aedc18e",
+      "first_view_timer.rs": "52294c6d616cf6d2bd38378ece1419e5d2a0a07c1f774a35d9033dbfba9360e2",
+      "view_change.rs": "cb0d0ad75ffdb61f90c0e93f1ac9d36ddb0cadb7ae367e6c3f49a8dac74a0648"
     }
+  },
+  "view_change": {
+    "reference": "Autobahn SOSP 2024, sections 5.3 and 5.4 and Appendix A.1. Native artifact slot and view numbering begins at one.",
+    "paper": "https://www.cs.cornell.edu/lorenzo/papers/Suri24Autobahn.pdf#page=9",
+    "adaptations": "Both profiles close voting on timeout, relay at the validity threshold and advance on a verified timeout certificate. Leader requests and individual timeout reports authenticate their full lane cuts. A deferred proposal rechecks its ticket and slot state. Recovery weighs each distinct signer at the highest supported view of the same cut across views, with PrepareQC priority on ties. A valid commit can arrive late but cannot replace a different decided cut.",
+    "compatibility": "The threshold-bls-v2 certificate statements and archived decisions are unchanged. The request and timeout wrappers require all live replicas to use the same integration revision. Native Ed25519-only QC signatures retain historical slot, view and phase IDs without lane-cut authentication. Prefer threshold-bls-v2 for safety evaluation.",
+    "regressions": "Healthy four-node slot 2028 and 2135 observations motivated timeout, late-vote and cut selection tests. These are implementation corrections to the integrated profiles."
   }
 }

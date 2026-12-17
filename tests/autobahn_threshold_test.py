@@ -85,7 +85,7 @@ class ThresholdPlacement(unittest.TestCase):
         row = {"schema": "autobahn-threshold-v1", "public_sha256": th.public_hash(public.parent),
                "signer": th.authority(name), "phases": {p: dict.fromkeys(th.OPS, 0) for p in th.PHASES}}
         row["phases"]["availability"] = dict.fromkeys(th.OPS, 1)
-        row["phases"]["confirm"].update(sign=1, verify_certificate=1, combine=int(combines))
+        row["phases"]["confirm"].update(sign=1, verify_share=1, verify_certificate=1, combine=int(combines))
         Path(env[th.PREFIX+"METRICS"]).write_text(json.dumps(row))
         return row
 
@@ -241,12 +241,16 @@ class ThresholdPlacement(unittest.TestCase):
             th.check_proof({"native_qc_binds_lane_tip_map": False}, "e"*64)
         raw = {"signer": th.authority(member(0)), "public_sha256": "c"*64,
                "phases": {p: dict.fromkeys(th.OPS, 1) for p in th.PHASES}}
-        for operation in ("sign", "combine", "verify_certificate"):
+        for operation in th.OPS:
             changed = deepcopy(raw)
             for phase in ("prepare", "fast", "confirm"):
                 changed["phases"][phase][operation] = 0
             with self.assertRaisesRegex(ValueError, operation):
                 th.summarize({0: changed}, [{"id": 0, "complete_slots": 1}], "c"*64)
+            changed = deepcopy(raw)
+            changed["phases"]["availability"][operation] = 0
+            with self.assertRaisesRegex(ValueError, "availability " + operation):
+                th.summarize({0: changed}, [{"id": 0, "complete_slots": 1, "transactions": 1}], "c"*64)
 
     def test_listener_panics_are_fatal_even_when_process_survives(self):
         log = self.root / "primary-0.log"

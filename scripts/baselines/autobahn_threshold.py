@@ -55,7 +55,7 @@ def public_hash(directory):
     return hashlib.sha256(_read(directory / PUBLIC)).hexdigest()
 
 
-def generate(binary, committee, private, run=None):
+def generate(binary, committee, private, run=None, *, schema="autobahn-threshold-keys-v2"):
     """Run the native dealer once and retain only the public file by the committee."""
     private.mkdir(mode=0o700)
     members = json.loads(committee.read_bytes())["authorities"]
@@ -68,7 +68,7 @@ def generate(binary, committee, private, run=None):
     data = _read(public)
     keys = json.loads(data)
     if (set(keys) != {"schema", "members", "availability", "quorum", "fast"}
-            or keys.get("schema") != "autobahn-threshold-keys-v2"
+            or keys.get("schema") != schema
             or keys.get("members") != sorted(authority(name) for name in members)):
         raise ValueError("native Autobahn threshold committee differs")
     for path in shares:
@@ -121,7 +121,7 @@ def metrics(observer, name, key_hash):
 
 
 def require_consensus_operations(phases):
-    for op in ("sign", "combine", "verify_certificate"):
+    for op in OPS:
         if not any(phases[phase][op] for phase in ("prepare", "fast", "confirm")):
             raise ValueError(f"Autobahn commits lack successful threshold consensus {op} operations")
 
@@ -136,5 +136,9 @@ def summarize(by_replica, verified, key_hash):
     totals = {op: sum(phase[op] for phase in phases.values()) for op in OPS}
     if any(row["complete_slots"] > 0 for row in verified):
         require_consensus_operations(phases)
+    if any(row.get("transactions", 0) > 0 for row in verified):
+        for op in OPS:
+            if not phases["availability"][op]:
+                raise ValueError(f"Autobahn outputs lack successful threshold availability {op} operations")
     return {"public_sha256": key_hash, "by_replica": by_replica, "phases": phases, "totals": totals,
             "scope": "Cumulative lower bounds for successful operations on running native primaries. Snapshots are published at powers of two. Offline verification excluded."}

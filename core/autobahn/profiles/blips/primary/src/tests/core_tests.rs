@@ -48,17 +48,19 @@ async fn process_header() {
     let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
     let timeout_delay = 1000;
 
     // Spawn the core.
@@ -87,6 +89,14 @@ async fn process_header() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
     // Send a header to the core.
@@ -139,18 +149,20 @@ async fn process_header_missing_parent() {
     let mut store = Store::new(path).unwrap();
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -178,6 +190,14 @@ async fn process_header_missing_parent() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
     let header_one = header();
@@ -221,18 +241,20 @@ async fn process_header_invalid_height() {
     let mut store = Store::new(path).unwrap();
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee(),
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee().clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -260,6 +282,14 @@ async fn process_header_invalid_height() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
     // Send a header to the core.
@@ -306,18 +336,20 @@ async fn process_header_missing_payload() {
     let mut store = Store::new(path).unwrap();
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee(),
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee().clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -345,6 +377,14 @@ async fn process_header_missing_payload() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
     // Send a header to the core.
@@ -389,18 +429,20 @@ async fn process_votes() {
     let mut store = Store::new(path).unwrap();
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -428,6 +470,14 @@ async fn process_votes() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -498,18 +548,20 @@ async fn process_certificates() {
     let mut store = Store::new(path).unwrap();
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee(),
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee().clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -537,6 +589,14 @@ async fn process_certificates() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -615,18 +675,20 @@ async fn process_prepare() {
     //let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -654,6 +716,14 @@ async fn process_prepare() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -745,18 +815,20 @@ async fn generate_confirm() {
     //let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -784,6 +856,14 @@ async fn generate_confirm() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -891,19 +971,21 @@ async fn generate_commit() {
     //let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -931,6 +1013,14 @@ async fn generate_commit() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -1043,7 +1133,7 @@ async fn generate_commit() {
 
 
                     //println!("awaiting committer");
-                    let receive_commit_message = rx_committer.recv().await.unwrap();
+                    let (receive_commit_message, _write_to_log) = rx_committer.recv().await.unwrap();
                     match receive_commit_message {
                         ConsensusMessage::Commit { slot: slot2, view: view2, qc: qc2, proposals: proposals2 } => {
                             assert_eq!(slot1, slot2);
@@ -1094,18 +1184,20 @@ async fn generate_pipelined_prepare() {
     //let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -1133,6 +1225,14 @@ async fn generate_pipelined_prepare() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -1260,18 +1360,20 @@ async fn local_timeout_view() {
     let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 1000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -1299,6 +1401,14 @@ async fn local_timeout_view() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -1348,18 +1458,20 @@ async fn sync_missing_proposals() {
     //let handle = listener(address);
 
     // Make a synchronizer for the core.
+    let parameters = Parameters::default();
     let synchronizer = Synchronizer::new(
         name,
         &committee,
         store.clone(),
         /* tx_header_waiter */ tx_sync_headers,
         /* tx_certificate_waiter */ tx_sync_certificates,
+        parameters.use_fast_sync,
     );
 
     let leader_elector = LeaderElector::new(committee.clone());
     let timeout_delay = 100000;
 
-    let parameters = Parameters::default();
+    let (tx_async, _rx_async) = channel(1);
 
     // Spawn the core.
     Core::spawn(
@@ -1387,6 +1499,14 @@ async fn sync_missing_proposals() {
         parameters.fast_path_timeout,
         parameters.use_ride_share,
         parameters.car_timeout,
+        parameters.simulate_asynchrony,
+        parameters.asynchrony_type,
+        parameters.asynchrony_start,
+        parameters.asynchrony_duration,
+        parameters.affected_nodes,
+        parameters.egress_penalty,
+        parameters.use_exponential_timeouts,
+        tx_async,
     );
 
 
@@ -1408,6 +1528,8 @@ async fn sync_missing_proposals() {
         rx_sync_headers, 
         tx_headers_loopback, 
         tx_header_waiter_instances,
+        parameters.use_fast_sync,
+        parameters.use_optimistic_tips,
     );
 
     // Send headers to the core, so they won't request sync

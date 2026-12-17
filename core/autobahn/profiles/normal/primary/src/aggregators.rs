@@ -171,6 +171,10 @@ pub struct TCMaker {
 }
 
 impl TCMaker {
+    pub(crate) fn should_relay(&self, committee: &Committee, me: PublicKey) -> bool {
+        self.weight >= committee.validity_threshold() && !self.used.contains(&me)
+    }
+
     pub fn new() -> Self {
         Self {
             weight: 0,

@@ -132,6 +132,16 @@ impl Header {
 }
 
 impl ConsensusMessage {
+    // The native request ID is a routing key independent of lane tips.
+    // Authenticate the actual proposal as well, leaving QC wire IDs intact.
+    pub(super) fn request_statement(&self) -> Digest {
+        let mut hash = Sha512::new();
+        hash.update(b"autobahn/request/v1");
+        hash.update(self.digest().as_ref());
+        hash.update(self.cut().as_ref());
+        finish(hash)
+    }
+
     /// Offline comparison of decided values across replicas. A new view may
     /// re-certify the same cut. Normalize the view only for this comparison,
     /// never for signing or for checking a certificate.
@@ -221,16 +231,47 @@ impl ConsensusMessage {
             ),
             _ => return false,
         };
-        tips.keys().all(|author| committee.stake(author) > 0)
+        tips.len() == committee.size()
+            && tips.keys().all(|author| committee.stake(author) > 0)
             && threshold::verify_certificate(phase, &self.cut(), &qc.votes)
     }
+}
 
-    pub(crate) fn recovery_id(&self) -> Digest {
-        if threshold::enabled() {
-            self.cut()
-        } else {
-            self.digest()
+impl super::TC {
+    // Invoke only on verified, distinct TIMEOUTs. Normalize the view when
+    // grouping reports, but retain every reported view for ranking.
+    pub fn get_winning_proposals(&self, committee: &Committee) -> HashMap<PublicKey, Proposal> {
+        let mut cuts = HashMap::new();
+        let mut reports = Vec::new();
+        let mut certified = None;
+        for timeout in &self.timeouts {
+            match &timeout.high_qc {
+                Some(ConsensusMessage::Commit { proposals, .. }) => return proposals.clone(),
+                Some(ConsensusMessage::Confirm {
+                    view, proposals, ..
+                }) => {
+                    let key = statement(self.slot, 0, proposals);
+                    cuts.insert(key.clone(), proposals);
+                    certified = certified.max(Some((*view, key)));
+                }
+                _ => {}
+            }
+            if let Some(ConsensusMessage::Prepare {
+                view, proposals, ..
+            }) = &timeout.high_prop
+            {
+                let key = statement(self.slot, 0, proposals);
+                cuts.insert(key.clone(), proposals);
+                reports.push((*view, key, committee.stake(&timeout.author)));
+            }
         }
+        crate::core::first_view_timer::recovery_winner(
+            reports,
+            certified,
+            committee.validity_threshold(),
+        )
+        .map(|key| cuts[&key].clone())
+        .unwrap_or_default()
     }
 }
 
@@ -260,23 +301,150 @@ impl Timeout {
     }
 
     pub(crate) fn valid_claims(&self, committee: &Committee) -> bool {
+        if self.slot == 0
+            || self.view == 0
+            || self
+                .slot
+                .checked_add(self.view)
+                .and_then(|v| v.checked_add(1))
+                .is_none()
+        {
+            return false;
+        }
+        let valid = |slot: u64, view: u64, proposals: &HashMap<PublicKey, Proposal>| {
+            slot == self.slot
+                && (1..=self.view).contains(&view)
+                && proposals.len() == committee.size()
+                && proposals.keys().all(|author| committee.stake(author) > 0)
+        };
         let certified = match &self.high_qc {
             None => true,
-            Some(m @ ConsensusMessage::Confirm { slot, view, .. }) => {
-                *slot == self.slot && *view <= self.view && super::verify_confirm(m, committee)
-            }
-            Some(m @ ConsensusMessage::Commit { slot, view, .. }) => {
-                *slot == self.slot && *view <= self.view && super::verify_commit(m, committee)
-            }
+            Some(
+                m @ ConsensusMessage::Confirm {
+                    slot,
+                    view,
+                    proposals,
+                    ..
+                },
+            ) => valid(*slot, *view, proposals) && super::verify_confirm(m, committee),
+            Some(
+                m @ ConsensusMessage::Commit {
+                    slot,
+                    view,
+                    proposals,
+                    ..
+                },
+            ) => valid(*slot, *view, proposals) && super::verify_commit(m, committee),
             _ => false,
         };
         certified
             && match &self.high_prop {
                 None => true,
-                Some(ConsensusMessage::Prepare { slot, view, .. }) => {
-                    *slot == self.slot && *view <= self.view
-                }
+                Some(ConsensusMessage::Prepare {
+                    slot,
+                    view,
+                    proposals,
+                    tc,
+                    qc_ticket,
+                }) => tc.is_none() && qc_ticket.is_none() && valid(*slot, *view, proposals),
                 _ => false,
             }
+    }
+}
+
+#[cfg(test)]
+mod view_change_tests {
+    use super::*;
+    use crate::common::{committee, keys};
+    use crate::messages::TC;
+
+    #[test]
+    fn timeout_certificates_require_distinct_signed_reports_for_the_same_slot_and_view() {
+        let voters = keys();
+        let committee = committee();
+        let reports = |i: usize, view| {
+            let (key, secret) = &voters[i];
+            Timeout::new_from_key(None, None, 2028, view, *key, secret)
+        };
+        let mut tc = TC {
+            slot: 2028,
+            view: 1,
+            timeouts: vec![reports(0, 1), reports(1, 1)],
+        };
+        assert!(TC::default().verify(&committee).is_err());
+        assert!(tc.verify(&committee).is_err());
+        tc.timeouts.push(reports(0, 1));
+        assert!(tc.verify(&committee).is_err());
+        tc.timeouts[2] = reports(2, 2);
+        assert!(tc.verify(&committee).is_err());
+        tc.timeouts[2] = reports(2, 1);
+        assert!(tc.verify(&committee).is_ok());
+        tc.slot = 2135;
+        assert!(tc.verify(&committee).is_err());
+        for timeout in &mut tc.timeouts {
+            timeout.slot = tc.slot;
+        }
+        assert!(tc.verify(&committee).is_err());
+    }
+
+    #[test]
+    fn recovery_matches_same_cut_across_views_and_authenticates_the_complete_map() {
+        let voters = keys();
+        let committee = committee();
+        let cut = |heights: [u64; 4]| {
+            voters
+                .iter()
+                .zip(heights.iter())
+                .map(|((key, _), &height)| {
+                    (
+                        *key,
+                        Proposal {
+                            height,
+                            header_digest: Digest([height as u8; 32]),
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let first = cut([1801, 1799, 1799, 1799]);
+        let later = cut([1801, 1800, 1800, 1799]);
+        let proposal = |view, proposals| ConsensusMessage::Prepare {
+            slot: 2028,
+            view,
+            tc: None,
+            qc_ticket: None,
+            proposals,
+        };
+        assert_ne!(
+            proposal(1, first.clone()).request_statement(),
+            proposal(1, later.clone()).request_statement()
+        );
+        let mut tc = TC {
+            slot: 2028,
+            view: 3,
+            timeouts: Vec::new(),
+        };
+        for (i, value) in [
+            proposal(3, later.clone()),
+            proposal(2, first.clone()),
+            proposal(1, first.clone()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (key, secret) = &voters[i];
+            tc.timeouts.push(Timeout::new_from_key(
+                Some(value.clone()),
+                None,
+                2028,
+                3,
+                *key,
+                secret,
+            ));
+        }
+        assert!(tc.verify(&committee).is_ok());
+        assert_eq!(tc.get_winning_proposals(&committee), first);
+        tc.timeouts[2].high_prop = Some(proposal(1, later));
+        assert!(tc.verify(&committee).is_err());
     }
 }

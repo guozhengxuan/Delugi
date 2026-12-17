@@ -115,6 +115,19 @@ fn counts(n: usize) -> [usize; 3] {
     [(n + 2) / 3, 2 * n / 3 + 1, n]
 }
 
+/// An independent key domain for the authenticated Simple-IT experiment.
+/// For n=50 the cut-selection threshold is 33, distinct from n-f=34.
+/// An Autobahn primary never accepts this schema, even for the same members.
+const SIMPLEIT_SCHEMA: &str = "simpleit-mempool-threshold-v1";
+fn required(schema: &str, n: usize) -> [usize; 3] {
+    if schema == SIMPLEIT_SCHEMA {
+        let f = (n - 1) / 3;
+        [f + 1, n - f, 2 * f + 1]
+    } else {
+        counts(n)
+    }
+}
+
 fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
     OpenOptions::new()
         .write(true)
@@ -128,13 +141,22 @@ fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Trusted benchmark dealer. Only the public commitments and one set of
 /// independent secret evaluations per authority are persisted.
 pub fn generate(dir: &Path, members: Vec<PublicKey>) -> Result<(), String> {
+    dealer(dir, members, KEY_SCHEMA)
+}
+
+pub fn generate_simpleit(dir: &Path, members: Vec<PublicKey>) -> Result<(), String> {
+    dealer(dir, members, SIMPLEIT_SCHEMA)
+}
+
+fn dealer(dir: &Path, members: Vec<PublicKey>, schema: &str) -> Result<(), String> {
     let members = membership(members)?;
-    let sets = counts(members.len()).map(|count| SecretKeySet::random(count - 1, &mut OsRng));
+    let sets =
+        required(schema, members.len()).map(|count| SecretKeySet::random(count - 1, &mut OsRng));
     let [availability, quorum, fast] = sets
         .each_ref()
         .map(|s| hex::encode(s.public_keys().to_bytes()));
     let public = PublicConfig {
-        schema: KEY_SCHEMA.into(),
+        schema: schema.into(),
         members: authorities(&members),
         availability,
         quorum,
@@ -146,7 +168,7 @@ pub fn generate(dir: &Path, members: Vec<PublicKey>) -> Result<(), String> {
     for (index, signer) in public.members.into_iter().enumerate() {
         let path = dir.join(format!("threshold-{signer}.json"));
         let record = PrivateConfig {
-            schema: KEY_SCHEMA.into(),
+            schema: schema.into(),
             public_sha256: public_sha256.clone(),
             signer,
             shares: sets
@@ -214,16 +236,26 @@ impl Context {
         members: Vec<PublicKey>,
         signer: Option<PublicKey>,
     ) -> Result<Self, String> {
+        Self::load_suite(public, private, members, signer, KEY_SCHEMA)
+    }
+
+    fn load_suite(
+        public: &Path,
+        private: Option<&Path>,
+        members: Vec<PublicKey>,
+        signer: Option<PublicKey>,
+        schema: &str,
+    ) -> Result<Self, String> {
         let members = membership(members)?;
         let bytes = fs::read(public).map_err(|e| e.to_string())?;
         let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
         let config: PublicConfig =
             serde_json::from_slice(&bytes).map_err(|_| "invalid public threshold record")?;
         let compact = match config.schema.as_str() {
-            KEY_SCHEMA => true,
+            key if key == schema => true,
             // Historical dual-signature evidence is readable by offline
             // verifiers. Never let a live trial silently switch back to it.
-            DUAL_SCHEMA if signer.is_none() && private.is_none() => false,
+            DUAL_SCHEMA if schema == KEY_SCHEMA && signer.is_none() && private.is_none() => false,
             _ => return Err("unsupported threshold key schema for this role".into()),
         };
         if config.members != authorities(&members) {
@@ -242,7 +274,7 @@ impl Context {
                 let key: PrivateConfig =
                     serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                         .map_err(|_| "invalid private threshold record")?;
-                if key.schema != KEY_SCHEMA
+                if key.schema != schema
                     || key.signer != hex::encode(me.0)
                     || key.public_sha256 != hex::encode(fingerprint)
                 {
@@ -256,7 +288,7 @@ impl Context {
         let load = |i: usize, s: &str| {
             Key::load(
                 s,
-                counts(n)[i],
+                required(schema, n)[i],
                 n,
                 own.map(|(index, keys)| (index, keys[i])),
             )
@@ -379,7 +411,8 @@ impl Context {
     }
 
     fn indices(&self, phase: Phase, votes: &[(PublicKey, Signature)]) -> Option<Vec<usize>> {
-        if votes.len() < counts(self.members.len())[phase.key()] || votes.len() > self.members.len()
+        if votes.len() < self.keys[phase.key()].set.threshold() + 1
+            || votes.len() > self.members.len()
         {
             return None;
         }
@@ -475,8 +508,26 @@ pub fn initialize(
     if enabled() {
         return Err("threshold context already initialized".into());
     }
-    let mut context = Context::load(public, private, members, me)?;
-    if me.is_some() {
+    install(Context::load(public, private, members, me)?)
+}
+
+pub fn initialize_simpleit(
+    public: &Path,
+    private: Option<&Path>,
+    members: Vec<PublicKey>,
+    me: Option<PublicKey>,
+) -> Result<(), String> {
+    install(Context::load_suite(
+        public,
+        private,
+        members,
+        me,
+        SIMPLEIT_SCHEMA,
+    )?)
+}
+
+fn install(mut context: Context) -> Result<(), String> {
+    if context.signer.is_some() {
         context.metrics = std::env::var_os("DELUGI_AUTOBAHN_THRESHOLD_METRICS").map(PathBuf::from);
     }
     if let Some(path) = &context.metrics {
@@ -490,6 +541,10 @@ pub fn initialize(
 
 pub fn enabled() -> bool {
     CONTEXT.get().is_some()
+}
+
+pub fn member_count() -> usize {
+    context().members.len()
 }
 
 pub fn compact() -> bool {
@@ -586,7 +641,7 @@ pub fn certificate_phase(votes: &[(PublicKey, Signature)]) -> Option<Phase> {
 /// for the original Ed25519 and archived dual-signature formats.
 pub fn certificate_count(votes: &[(PublicKey, Signature)]) -> usize {
     if compact() {
-        certificate_phase(votes).map_or(0, |phase| counts(context().members.len())[phase.key()])
+        certificate_phase(votes).map_or(0, |phase| context().keys[phase.key()].set.threshold() + 1)
     } else {
         votes.len()
     }
@@ -801,10 +856,62 @@ mod tests {
     }
 
     #[test]
+    fn independent_simpleit_keys_reject_undersized_or_cross_domain_votes() {
+        let dir = tempdir().unwrap();
+        let members = committee();
+        generate_simpleit(dir.path(), members.clone()).unwrap();
+        let public = dir.path().join("threshold-public.json");
+        assert!(Context::load(&public, None, members.clone(), None).is_err());
+        let verifier =
+            Context::load_suite(&public, None, members.clone(), None, SIMPLEIT_SCHEMA).unwrap();
+        let holders: Vec<_> = members
+            .iter()
+            .map(|me| {
+                Context::load_suite(
+                    &public,
+                    Some(&private(dir.path(), *me)),
+                    members.clone(),
+                    Some(*me),
+                    SIMPLEIT_SCHEMA,
+                )
+                .unwrap()
+            })
+            .collect();
+        let digest = Digest([48; 32]);
+        for (phase, minimum) in [(Availability, 2), (Prepare, 3), (Confirm, 3)] {
+            let mut votes: Vec<_> = holders
+                .iter()
+                .take(minimum)
+                .map(|holder| {
+                    (
+                        holder.signer.unwrap(),
+                        Signature {
+                            threshold: Some(holder.sign(phase, &digest, false)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            assert!(verifier
+                .combine(phase, &digest, &mut votes[..minimum - 1].to_vec())
+                .is_err());
+            let mut duplicate = votes.clone();
+            duplicate[1] = duplicate[0].clone();
+            assert!(verifier.combine(phase, &digest, &mut duplicate).is_err());
+            verifier.combine(phase, &digest, &mut votes).unwrap();
+            assert!(verifier.verify_certificate(phase, &digest, &votes));
+            assert!(!verifier.verify_certificate(phase, &Digest([47; 32]), &votes));
+            let other = if phase == Prepare { Confirm } else { Prepare };
+            assert!(!verifier.verify_certificate(other, &digest, &votes));
+        }
+    }
+
+    #[test]
     fn dealer_binds_identity_degree_and_secret_to_committee() {
         assert_eq!(counts(4), [2, 3, 4]);
         assert_eq!(counts(10), [4, 7, 10]);
         assert_eq!(counts(50), [17, 34, 50]);
+        assert_eq!(required(SIMPLEIT_SCHEMA, 50), [17, 34, 33]);
         let directory = tempdir().unwrap();
         let dir = directory.path();
         let members = committee();

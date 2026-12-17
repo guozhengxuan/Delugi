@@ -8,9 +8,42 @@ pub(crate) enum TicketEvent {
 #[derive(Default)]
 pub(crate) struct FirstViewTickets {
     votes: HashMap<u64, HashSet<u64>>,
+    confirmed: HashMap<u64, u64>,
+    // Timeout closes voting immediately, even while the TC is still forming.
+    // The closed view may continue collecting TIMEOUTs and accept a valid COMMIT.
+    closed_through: HashMap<u64, u64>,
 }
 
 impl FirstViewTickets {
+    pub(crate) fn open(&self, slot: u64, view: u64, current: u64, committed: bool) -> bool {
+        view == current && !committed && !self.closed(slot, view)
+    }
+
+    pub(crate) fn closed(&self, slot: u64, view: u64) -> bool {
+        view <= self.closed_through.get(&slot).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn close(&mut self, slot: u64, view: u64) -> bool {
+        let last = self.closed_through.entry(slot).or_default();
+        if view <= *last {
+            return false;
+        }
+        *last = view;
+        true
+    }
+
+    pub(crate) fn can_prepare(&self, slot: u64, view: u64) -> bool {
+        !self.has_voted(slot, view) && !self.has_confirmed(slot, view)
+    }
+
+    pub(crate) fn has_confirmed(&self, slot: u64, view: u64) -> bool {
+        self.confirmed.get(&slot).is_some_and(|last| *last >= view)
+    }
+
+    pub(crate) fn confirm(&mut self, slot: u64, view: u64) {
+        self.confirmed.insert(slot, view);
+    }
+
     pub(crate) fn has_voted(&self, slot: u64, view: u64) -> bool {
         self.votes
             .get(&slot)
@@ -33,6 +66,9 @@ impl FirstViewTickets {
                 [Some(slot + 1), None]
             }
             TicketEvent::Committed { slot } => {
+                self.closed_through.remove(&slot);
+                self.confirmed.remove(&slot);
+                self.votes.remove(&slot);
                 // COMMIT(s) supplies the s+k window ticket and proves PREPARE(s) for s+1.
                 [Some(slot + k), (k > 1).then(|| slot + 1)]
             }
@@ -40,13 +76,46 @@ impl FirstViewTickets {
         candidates.map(|candidate| {
             let slot = candidate?;
             let predecessor = slot - 1;
-            let ready = !commits.contains_key(&slot)
-                && views.get(&slot).copied().unwrap_or(1) <= 1
-                && (self.votes.contains_key(&predecessor) || commits.contains_key(&predecessor))
+            let ready = self.open(
+                slot,
+                1,
+                views.get(&slot).copied().unwrap_or(1),
+                commits.contains_key(&slot),
+            ) && (self.votes.contains_key(&predecessor)
+                || commits.contains_key(&predecessor))
                 && (slot <= k || commits.contains_key(&(slot - k)));
             (ready && timers.insert((slot, 1))).then_some(slot)
         })
     }
+}
+
+// Autobahn §5.3 and Appendix A.1. A fast decision is represented in any
+// subsequent TC by at least f+1 matching cuts, possibly at different views.
+// The supported view is the highest floor met by enough distinct reporters.
+// A PrepareQC at the same view takes priority. The caller has authenticated
+// the TC and checked unique signers before extracting these candidates.
+pub(crate) fn recovery_winner<K: Ord + Clone>(
+    mut reports: Vec<(u64, K, u32)>,
+    certified: Option<(u64, K)>,
+    validity: u32,
+) -> Option<K> {
+    use std::collections::BTreeMap;
+    reports.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut support = BTreeMap::new();
+    for (view, cut, weight) in reports {
+        if certified
+            .as_ref()
+            .is_some_and(|(qc_view, _)| *qc_view >= view)
+        {
+            break;
+        }
+        let count = support.entry(cut.clone()).or_insert(0u32);
+        *count += weight;
+        if *count >= validity {
+            return Some(cut);
+        }
+    }
+    certified.map(|(_, cut)| cut)
 }
 
 #[cfg(test)]
@@ -74,6 +143,56 @@ mod tests {
                 .copied()
                 .collect()
         }
+    }
+
+    #[test]
+    fn timeout_closes_local_and_deferred_voting_before_a_tc_forms() {
+        for slot in [2028, 2135] {
+            let mut tickets = FirstViewTickets::default();
+            assert!(tickets.open(slot, 1, 1, false));
+            assert!(tickets.close(slot, 1));
+            assert!(!tickets.close(slot, 1));
+            // Delayed proposal, synchronization completion and fast timer.
+            assert!(!tickets.open(slot, 1, 1, false));
+            assert!(!tickets.open(slot, 1, 2, false));
+            assert!(!tickets.open(slot, 2, 1, false));
+            assert!(tickets.open(slot, 2, 2, false));
+            assert!(!tickets.open(slot, 2, 2, true));
+            assert!(tickets.open(slot + 1, 1, 1, false));
+            tickets.confirm(slot, 2);
+            assert!(tickets.has_confirmed(slot, 2));
+            assert!(!tickets.can_prepare(slot, 2));
+            assert!(tickets.can_prepare(slot, 3));
+        }
+    }
+
+    #[test]
+    fn timeout_recovery_carries_both_recorded_fast_cuts_through_later_views() {
+        for (first, later) in [
+            ([1801, 1799, 1799, 1799], [1801, 1800, 1800, 1799]),
+            ([1818, 1817, 1821, 1816], [1818, 1818, 1821, 1817]),
+        ] {
+            // A TC of three includes at least two correct reporters. A later
+            // report of the same cut must still contribute to that support.
+            for other in 0..3 {
+                let mut tc = vec![(1, first, 1), (3, first, 1), (3, later, 1)];
+                tc.rotate_left(other);
+                assert_eq!(recovery_winner(tc, None, 2), Some(first));
+            }
+        }
+    }
+
+    #[test]
+    fn certified_view_wins_ties_but_cannot_hide_a_higher_supported_cut() {
+        let reports = vec![(4, 10, 1), (3, 10, 1), (4, 20, 1)];
+        for view in [3, 4] {
+            assert_eq!(
+                recovery_winner(reports.clone(), Some((view, 30)), 2),
+                Some(30)
+            );
+        }
+        assert_eq!(recovery_winner(reports, Some((2, 30)), 2), Some(10));
+        assert_eq!(recovery_winner(vec![(2, 10, 1)], None, 2), None);
     }
 
     #[test]

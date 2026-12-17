@@ -40,7 +40,9 @@ use std::cmp::max;
 pub mod core_tests;
 
 #[path = "../../../../first_view_timer.rs"]
-mod first_view_timer;
+pub(crate) mod first_view_timer;
+#[path = "../../../../view_change.rs"]
+mod view_change;
 use self::first_view_timer::{FirstViewTickets, TicketEvent};
 
 pub struct Core {
@@ -576,6 +578,9 @@ impl Core {
                 continue;
             }
             let current_instance = opt_curr_instance.unwrap();
+            if !self.collecting(current_instance) {
+                continue;
+            }
             if !is_loopback {
                 current_instance.check_cut_share(&vote.author, sig, self.use_fast_path)?;
             }
@@ -797,6 +802,9 @@ impl Core {
         }
 
         let current_instance = opt_curr_instance.unwrap();
+        if !self.collecting(current_instance) {
+            return Ok(());
+        }
         if !is_loopback {
             current_instance.check_cut_share(&vote.author, &vote.sig, self.use_fast_path)?;
         }
@@ -914,6 +922,9 @@ impl Core {
     #[async_recursion]
     async fn send_consensus_req(&mut self, mut consensus_message: ConsensusMessage) -> DagResult<()> {
 
+        if !matches!(consensus_message, ConsensusMessage::Commit { .. }) && !self.collecting(&consensus_message) {
+            return Ok(());
+        }
         self.set_consensus_proposal(&mut consensus_message);
        
         match &consensus_message {
@@ -1123,96 +1134,6 @@ impl Core {
         }
     }
 
-    // TODO: Double check these checks are good enough
-    #[async_recursion]
-    async fn is_valid(&mut self, consensus_message: &ConsensusMessage) -> bool {
-        match consensus_message {
-            ConsensusMessage::Prepare { slot, view, tc, qc_ticket, proposals } => {
-                
-                // NOTE: There are two cases: view = 1, and view > 1
-                // For view = 1 the leader can propose "anything", coverage is
-                // enforced on a best effort basis
-                // For view > 1, the leader must justify its prepare message with
-                // a TC from the previous view, so that proposals that could have committed
-                // are recovered
-                let mut ticket_valid: bool = true;
-                match tc {
-                    Some(tc) => {
-                        // Ensure tc is valid
-                        if tc.view + 1 != *view {
-                            return false;
-                        }
-                        ticket_valid = tc.verify(&self.committee).is_ok();
-                        
-                        let winning_proposals = tc.get_winning_proposals(&self.committee);
-                        if !winning_proposals.is_empty() {
-                            for (pk, proposal) in proposals {
-                                ticket_valid = ticket_valid && proposal.eq(winning_proposals.get(&pk).unwrap());
-                            }
-                        }
-                    },
-                    None => {
-                        // Any prepare is valid for view 1 //TODO: Add option for sequential ticket enforcement + bounding
-                        if !self.use_parallel_proposals {
-                            panic!("Parallel proposals should be true");
-                        }
-                        //Check if QC_ticket valid:
-                        if *slot > self.k { 
-                            debug!("Checking QC Ticket");
-                            if !self.committed_slots.contains_key(&(slot-self.k)) { //If we have it locally don't need to verify
-                                debug!("Verify QC Ticket");
-                                //Process CommitMessage
-                                let commit_qc = qc_ticket.as_ref().unwrap();
-                                let commit_message = transform_commitQC(commit_qc.clone());
-                                if commit_qc.slot + self.k != *slot {
-                                    return false;
-                                }
-                                ticket_valid = self.is_valid(&commit_message).await;
-                                debug!("Verify QC Ticket: {}", ticket_valid);
-                                //self.process_commit_message(commit_message, &Header::default()).await.expect("QC Ticket valid"); //TODO: process if unseen..
-                            }
-                            //if locally committed, do nothing.
-                        }
-                        ticket_valid = ticket_valid && *view == 1;
-                    },
-                };
-
-                let curr_view = self.views.get(slot).unwrap_or(&0);
-                if curr_view < view {
-                    self.views.insert(*slot, *view);
-                }
-
-                // Ensure that we haven't already voted in this slot, view, that the ticket is
-                // valid, and we are in the same view
-                !self.first_view_tickets.has_voted(*slot, *view) && ticket_valid && self.views.get(slot).unwrap() == view
-            },
-            ConsensusMessage::Confirm { slot, view, qc, proposals: _ } => {
-                debug!("try to unwrap slot");
-                
-                let curr_view = self.views.get(slot).unwrap_or(&0);
-                if curr_view <= view {
-                    if verify_confirm(consensus_message, &self.committee){
-                        self.views.insert(*slot, *view);
-                        return true;
-                    }
-                    
-                }
-                return false;
-
-                // Ensure that the QC is valid, and that we are in the same view
-               //qc.verify(&self.committee).is_ok() && self.views.get(slot).unwrap() == view
-                //self.views.get(slot).unwrap() == view && verify_confirm(consensus_message, &self.committee)
-            },
-            ConsensusMessage::Commit { slot, view, qc, proposals } => {
-                verify_commit(consensus_message, &self.committee)
-                
-                // Ensure that the QC is valid, and that we are in the same view
-                //qc.verify(&self.committee).is_ok() && self.views.get(slot).unwrap() == view
-                //self.views.get(slot).unwrap() == view && verify_commit(consensus_message, &self.committee)
-            },
-        }
-    }
-
     async fn is_consensus_ready(&mut self, header: &Header) -> bool {
         let mut is_ready = true;
         for (_, consensus_message) in &header.consensus_messages {
@@ -1250,7 +1171,7 @@ impl Core {
         for (_, consensus_message) in &header.consensus_messages {
             //println!("processing instance");
             debug!("processing instance");
-            if self.is_valid(consensus_message).await {
+            if self.valid_request(consensus_message, header.author) {
                 match consensus_message {
                     ConsensusMessage::Prepare {
                         slot,
@@ -1294,52 +1215,18 @@ impl Core {
     }
 
     async fn process_consensus_request(&mut self, consensus_req: ConsensusRequest) -> DagResult<()> {
-    
-        
-        let consensus_message = &consensus_req.message;
-        debug!("received consensus request for slot");
-
-        match consensus_message {
-            ConsensusMessage::Prepare { slot, view: _, tc: _, qc_ticket: _, proposals,} 
-            => {
-                debug!("processing prepare in slot {:?} with proposal {:?}", slot, proposals);
-            },
-            ConsensusMessage::Confirm {
-                slot,
-                view: _,
-                qc: _,
-                proposals,
-            } => {
-                debug!("processing confirm in slot {:?} with proposal {:?}", slot, proposals);
-            },
-            ConsensusMessage::Commit {
-                slot,
-                view: _,
-                qc: _,
-                proposals: _,
-            } => {
-                debug!("processing commit in slot {:?}", slot);
-            }
-        }
-        let dig = consensus_message.digest();
-        match &consensus_message { //TODO: Re-factor ConsensusMessages to all have slot/view, option for TC/QC, and a type.
-            ConsensusMessage::Prepare {slot, view, tc: _, qc_ticket: _, proposals: _, } => {self.consensus_instances.insert((*slot, dig.clone()), consensus_message.clone());},  
-            ConsensusMessage::Confirm {slot, view, qc: _, proposals: _, } => {self.consensus_instances.insert((*slot, dig.clone()), consensus_message.clone());},  
-            _ => {},
-        };
-
-        debug!("try to verify");
-        let mut valid = true;
-        if consensus_req.author != self.name {
-            consensus_req.verify(&self.committee)?; 
-            debug!("check validity");
-            valid = self.is_valid(&consensus_message).await;
-        }
-
-        if !valid {
+        let message = &consensus_req.message;
+        consensus_req.verify(&self.committee)?;
+        if !self.valid_request(message, consensus_req.author) {
             return Ok(());
         }
-
+        // Only a leader collects these votes. A stale peer message cannot
+        // replace the cut indexed by a native (slot, view, phase) routing ID.
+        if consensus_req.author == self.name {
+            if let ConsensusMessage::Prepare { slot, .. } | ConsensusMessage::Confirm { slot, .. } = message {
+                self.consensus_instances.entry((*slot, message.digest())).or_insert_with(|| message.clone());
+            }
+        }
         self.process_consensus_message(consensus_req.message, consensus_req.author).await
     }
 
@@ -1442,6 +1329,9 @@ impl Core {
 
                 // Check if this prepare message can be used for a ticket to propose in the next slot
                 // TODO: Remove from process_header
+                if !self.voting_open(*slot, *view) || !self.first_view_tickets.can_prepare(*slot, *view) {
+                    return;
+                }
                 let x = self.is_prepare_ticket_ready(prepare_message).await;
                 // if !self.is_prepare_ticket_ready(prepare_message).await.unwrap() {
                 //     //println!("prepare ticket not ready");
@@ -1492,6 +1382,10 @@ impl Core {
             } => {
                 // Already checked that we were in the right view from validity checks, so just
                 // insert into our local high_qc map
+                if !self.voting_open(*slot, *view) || self.first_view_tickets.has_confirmed(*slot, *view) {
+                    return;
+                }
+                self.first_view_tickets.confirm(*slot, *view);
                 self.high_qcs.insert(*slot, confirm_message.clone());
 
                 // Indicate that we vote for this instance's confirm message
@@ -1538,6 +1432,19 @@ impl Core {
                 qc,
                 proposals,
             } => {
+                // Valid commits may arrive after a timeout or a higher view.
+                // Preserve the first cut and its in-flight synchronization.
+                if let Some(decided) = self.committed_slots.get(slot) {
+                    if &decided.proposals != proposals {
+                        error!("Conflicting certified cuts in slot {}", slot);
+                        return Err(DagError::InvalidQCTicket);
+                    }
+                    return Ok(());
+                }
+                self.timers.remove(&(*slot, self.views.get(slot).copied().unwrap_or(1)));
+                self.high_qcs.remove(slot);
+                self.high_proposals.remove(slot);
+                self.tc_makers.remove(&(*slot, *view));
                 debug!("Try to commit slot {}", slot);
                 // Start simulating async once slot 1 is committed
                 if self.simulate_asynchrony && *slot == 1 {
@@ -1631,7 +1538,8 @@ impl Core {
                     self.process_header(header, false).await?;
                 }
                 else{
-                    if self.first_view_tickets.has_voted(*slot, *view){ //Don't prepare twice
+                    // The view may have closed while its missing payload was fetched.
+                    if !self.valid_request(&consensus_message, header.author) {
                         return Ok(());
                     }
                     self.process_consensus_message(consensus_message, header.author).await? 
@@ -1641,7 +1549,10 @@ impl Core {
                 // Don't need to do anything for the confirm case, since proposals will be
                 // sent to the committer once a commit message is received
             },
-            ConsensusMessage::Commit { slot: _, view: _, qc: _, proposals: _ } => {
+            ConsensusMessage::Commit { slot, proposals, .. } => {
+                if self.committed_slots.get(slot).map(|value| &value.proposals) != Some(proposals) {
+                    return Err(DagError::InvalidQCTicket);
+                }
                 // Send the commit message to the committer to order everything
                 self.tx_committer
                     .send(consensus_message)
@@ -1654,17 +1565,17 @@ impl Core {
 
     async fn process_forwarded_message(&mut self, consensus_message: ConsensusMessage) -> DagResult<()> {
         match &consensus_message {
-            ConsensusMessage::Prepare { slot: _, view: _, tc: _, qc_ticket: _, proposals: _ } => {
-                // We have a ticket for instance (slot + 1, 1), so check if we have enough coverage
-                // to send a prepare message, otherwise buffer it
-                self.is_prepare_ticket_ready(&consensus_message).await?;
-                 
-            },
+            // This transport forwards certified commits. New PREPARE tickets
+            // require the authenticated leader request on the normal path.
+            ConsensusMessage::Prepare { .. } => return Err(DagError::InvalidQCTicket),
             ConsensusMessage::Commit { slot: _, view: _, qc: _, proposals: _ } => {
                 // Process any forwarded commit messages
                 // NOTE: Used "dummy header" for second argument for now, header doesn't matter since proposal syncing
                 // does not block processing the header, only prepare messages do
-                self.process_commit_message(consensus_message, &self.current_header.clone());
+                if !verify_commit(&consensus_message, &self.committee) {
+                    return Err(DagError::InvalidQCTicket);
+                }
+                self.process_commit_message(consensus_message, &self.current_header.clone()).await?;
             },
             _ => {}
         }
@@ -1701,226 +1612,24 @@ impl Core {
     }
 
 
-    async fn local_timeout_round(&mut self, slot: Slot, view: View) -> DagResult<()> {
-        warn!("Timeout reached for slot {}, view {}", slot, view);
-        //println!("timeout was triggered");
+    fn calculate_timeout(&self, _slot: Slot, _view: View) -> u64 {
+        self.timeout_delay
+    }
 
-        //If timer was cancelled, ignore  -- Note: technically redundant with commit check below, but currently we do not insert CommitQC's... TODO: Need to insert these so we can avoid joining view change and just reply.
-        if !self.timers.contains(&(slot, view)) {
-            debug!("Timer for slot {}, view {} is obsolete. Has been cancelled", slot, view);
-            return Ok(())
-        }
-
-        // If timing out a smaller view than the current view, ignore
-        match self.views.get(&slot) {
-            Some(v) => {
-                if *v > view {
-                    debug!("Timer for slot {}, view {} is obsolete. Have moved to view {}", slot, view, *v);
-                    return Ok(());
-                }
-            },
-            None => {},
-        };
-
-        // If we have already committed then ignore the timeout
-        match self.high_qcs.get(&slot) {
-            Some(message) => {
-                match message {
-                    ConsensusMessage::Commit { slot: _, view: _, qc: _, proposals: _ } => {
-                        return Ok(())
-                    },
-                    _ => {},
-
-                }
-            }
-            None => {},
-        };
-
-        debug!("Sending Timeout for slot {}, view {}", slot, view);
-        // Make a timeout message.for the slot, view, containing the highest QC this replica has
-        // seen
-        let timeout = Timeout::new(
-            slot,
-            view,
-            self.high_qcs.get(&slot).cloned(),
-            self.high_proposals.get(&slot).cloned(),
-            self.name,
-            self.signature_service.clone(),
-        )
-        .await;
-        debug!("Created Timeout: {:?}", timeout);
-
-        // Broadcast the timeout message.
-        debug!("Broadcasting Timeout: {:?}", timeout);
-        let addresses = self
-            .committee
-            .others_primaries(&self.name)
-            .iter()
-            .map(|(_, x)| x.primary_to_primary)
-            .collect();
+    async fn broadcast_timeout(&mut self, timeout: &Timeout) {
+        let addresses = self.committee.others_primaries(&self.name)
+            .iter().map(|(_, x)| x.primary_to_primary).collect();
         let message = bincode::serialize(&PrimaryMessage::Timeout(timeout.clone()))
             .expect("Failed to serialize timeout message");
-        let handlers = self.network
-            .broadcast(addresses, Bytes::from(message))
-            .await;
-
-        self.consensus_cancel_handlers
-            .entry(slot)
-            .or_insert_with(Vec::new)
-            .extend(handlers);
-
-        //println!("Processed our own timeout");
-        // Process our message.
-        self.handle_timeout(&timeout).await
-    }
-
-    async fn handle_timeout(&mut self, timeout: &Timeout) -> DagResult<()> {
-        debug!("Processing timeout {:?}", timeout);
-
-        // TODO: If already committed then don't need to verify, just forward commit
-
-        // Don't process timeout messages for old views
-        match self.views.get(&timeout.slot) {
-            Some(view) => {
-                if timeout.view < *view {
-                    return Ok(());
-                }
-            }
-            _ => {}
-        };
-
-        if self.committed_slots.contains_key(&timeout.slot) {
-            //TODO: Forward CommitQC instead.
-            return Ok(());
-        }
-
-        // Ensure the timeout is well formed.
-        timeout.verify(&self.committee)?;
-
-        // If we haven't seen a timeout for this slot, view, then create a new TC maker for it.
-        if self.tc_makers.get(&(timeout.slot, timeout.view)).is_none() {
-            self.tc_makers
-                .insert((timeout.slot, timeout.view), TCMaker::new());
-        }
-
-        // Otherwise, get the TC maker for this slot, view.
-        let tc_maker = self
-            .tc_makers
-            .get_mut(&(timeout.slot, timeout.view))
-            .unwrap();
-
-        //println!("got tc maker");
-
-        // Add the new vote to our aggregator and see if we have a quorum.
-        if let Some(tc) = tc_maker.append(timeout.clone(), &self.committee)? {
-            debug!("Assembled TimeoutCertificate {:?}", tc);
-
-            // Try to advance the view
-            self.views.insert(timeout.slot, timeout.view + 1);
-
-            // Start the new view timer
-            let timer = Timer::new(tc.slot, tc.view + 1, self.timeout_delay);
-            self.timer_futures.push(Box::pin(timer));
-            self.timers.insert((tc.slot, tc.view + 1));
-
-            // Broadcast the TC.
-            // TODO: Low priority: If you see f+1 timeouts then join the mutiny
-
-            //FIXME: Don't need to broadcast TC if we join mutiny upon seeing f+1 timeouts.
-            // debug!("Broadcasting {:?}", tc);
-            // let addresses = self
-            //     .committee
-            //     .others_primaries(&self.name)
-            //     .iter()
-            //     .map(|(_, x)| x.primary_to_primary)
-            //     .collect();
-            // let message = bincode::serialize(&PrimaryMessage::TC(tc.clone()))
-            //     .expect("Failed to serialize timeout certificate");
-            // let handlers = self.network
-            //     .broadcast(addresses, Bytes::from(message))
-            //     .await;
-
-            // self.consensus_cancel_handlers
-            //     .entry(slot)
-            //     .or_insert_with(Vec::new)
-            //     .extend(handlers);
-
-            // Generate a new prepare if we are the next leader.
-            self.generate_prepare_from_tc(&tc).await?;
-        }
-        //println!("return from handle timeout");
-        Ok(())
-    }
-
-    async fn generate_prepare_from_tc(&mut self, tc: &TC) -> DagResult<()> {
-        // Make a new prepare message if we are the next leader.
-        if self.name == self.leader_elector.get_leader(tc.slot, tc.view + 1) {
-
-            debug!("IsLeader. Start prepare from TC");
-            let winning_proposals = tc.get_winning_proposals(&self.committee);
-
-            debug!("winning proposals: {:?}", winning_proposals);
-            
-
-            // If there is no QC we have to propose, then use our current tips for our proposal => happens later
-            // if winning_proposals.is_empty() {
-            //     winning_proposals = self.current_proposal_tips.clone();
-            // }
-
-            // Create a prepare message for the next view, containing the ticket and proposals
-            // TODO: Low priority can make winning proposals empty
-            let prepare_message: ConsensusMessage = ConsensusMessage::Prepare {
-                slot: tc.slot,
-                view: tc.view + 1,
-                tc: Some(tc.clone()),
-                qc_ticket: None,
-                proposals: winning_proposals.clone(),
-            };
-            if self.use_ride_share {
-                self.tx_info
-                .send(prepare_message.clone())
-                .await
-                .expect("Failed to send consensus instance");
-            }
-            else{
-                self.send_consensus_req(prepare_message).await?;
-            }
-           
-
-            // A TC could be a ticket for the next slot
-            // NOTE: This is TC Ticket optimization code, commented out for now
-            /*if !self.already_proposed_slots.contains(&(timeout.slot + 1))
-                && self.enough_coverage(&ticket.proposals, &winning_proposals)
-            {
-                let new_prepare_instance = ConsensusMessage::Prepare {
-                    slot: timeout.slot + 1,
-                    view: 1,
-                    tc: None,
-                    proposals: winning_proposals,
-                };
-                self.already_proposed_slots.insert(timeout.slot + 1);
-                self.tx_info
-                    .send(new_prepare_instance)
-                    .await
-                    .expect("failed to send info to proposer");
-            } else {
-                // Otherwise add the ticket to the queue, and wait later until there
-                // are enough new certificates to propose
-                self.prepare_tickets.push_back(prepare_instance);
-            }*/
-        }
-        Ok(())
-    }
-
-    async fn handle_tc(&mut self, tc: &TC) -> DagResult<()> {
-        debug!("Processing TC {:?}", tc);
-        // Generate a new prepare if we are the next leader.
-        self.generate_prepare_from_tc(tc).await?;
-
-        Ok(())
+        let handlers = self.network.broadcast(addresses, Bytes::from(message)).await;
+        self.consensus_cancel_handlers.entry(timeout.slot).or_default().extend(handlers);
     }
 
     fn sanitize_header(&mut self, header: &Header) -> DagResult<()> {
+        ensure!(
+            self.use_ride_share || header.consensus_messages.is_empty(),
+            DagError::InvalidHeaderId
+        );
         ensure!(
             self.gc_round <= header.height,
             DagError::HeaderTooOld(header.id.clone(), header.height)
