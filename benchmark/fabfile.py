@@ -161,7 +161,7 @@ def stop(ctx, settings='settings.json', params='parameters.json'):
 
 @task
 def destroy(ctx, settings='settings.json', params='parameters.json'):
-    """Delete only this testbed's instances and owned security groups."""
+    """Release this testbed's owned EIPs, packages, instances and security groups."""
     show(manage(settings,'destroy'))
 
 

@@ -10,8 +10,9 @@ import json
 from pathlib import Path
 import time
 import uuid
-from .config import read, ROOT
+from .config import read, ROOT, shared_fleet
 import alibaba_deployment as cloud
+import alibaba_bandwidth_quotas
 import deployment_prepare as prep
 import compact_campaign as contract
 import wan_overlay
@@ -26,7 +27,9 @@ class InstanceManager:
         self.root=None;self.record=None
 
     def identity(self):
-        return contract.digest({'testbed':self.selected,
+        # Probe duration and cutoffs bind the campaign, not the physical fleet.
+        placement={k:v for k,v in self.selected.items() if k!='bandwidth_test'}
+        return contract.digest({'testbed':placement,
             'deployment':{k:v for k,v in self.settings.data.items() if k not in ('testbeds','artifacts','keep_alive')},
             'leases':[read(p) for p in self.selected['lease_plans']]})
 
@@ -39,11 +42,25 @@ class InstanceManager:
     def save(self):
         cloud.save(self.root/'testbed.json',self.record)
 
-    def create(self):
+    def create(self, *, run_binding=None):
+        self.failed_setup = None
+        try:
+            return self._create(run_binding)
+        except BaseException:
+            # Explicit create and build tasks also use this entry point.
+            # Release only our own failed new setup, after dropping its lock.
+            if self.failed_setup is not None:
+                self.action('destroy', expected_root=self.failed_setup)
+            raise
+
+    def _create(self, run_binding=None):
         if self.selected is None:raise ValueError('no configuration for this committee')
         self.base.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.base/'lifecycle'):
             previous=self.load()
+            if run_binding is not None and run_binding.exists():
+                if not previous or previous.get('closed') or read(run_binding)['directory'] != str(self.root):
+                    raise ValueError('campaign already bound to a different or closed testbed')
             if previous and not previous.get('closed'):
                 if previous['identity']!=self.identity():
                     raise ValueError('live deployment settings changed; destroy the saved testbed before reconfiguring it')
@@ -68,6 +85,8 @@ class InstanceManager:
                 actual={x['InstanceId']:x.get('PublicIpAddress',{}).get('IpAddress',[None])[0] for x in live}
                 if actual!=expected or any(x['Status']!='Running' for x in live):
                     raise ValueError('saved fleet changed or stopped; inspect it before reuse')
+                if run_binding is not None:
+                    cloud.save(run_binding, {'directory':str(self.root)})
                 return inventory
             if self.selected['inventory']:
                 inventory=read(self.selected['inventory']);prep.validate_hosts(inventory)
@@ -78,10 +97,15 @@ class InstanceManager:
                 cloud.save(self.root/'inventory.json',inventory)
                 self.record['status']='ready';self.save();return inventory
             try:
+                # Persist the exact campaign target under the lifecycle lock,
+                # before any paid action. The current pointer can later move.
+                if run_binding is not None:
+                    cloud.save(run_binding, {'directory':str(self.root)})
                 return self._acquire()
             except BaseException:
                 # Keep exact lease identities even if creation had an unknown
                 # outcome. destroy() recovers them through the original tokens.
+                self.failed_setup=self.root
                 self.record['status']='setup_failed';self.save()
                 raise
 
@@ -89,6 +113,8 @@ class InstanceManager:
         from alibaba_host_keys import inspect_keys
         timeout=self.settings.data['timeouts'];ssh=self.settings.data['ssh']
         leases=[cloud.Lease(p) for p in self.record['leases']]
+        if shared_fleet([l.plan for l in leases], self.selected):
+            self._shared_preflight(leases)
         all_instances=[];known_parts=[]
         for i,lease in enumerate(leases):
             if not lease.state.get('batches') or any('ids' not in b for b in lease.state['batches']):
@@ -99,6 +125,9 @@ class InstanceManager:
                 if len(live)==lease.plan['maximum_instances'] and all(x['Status']=='Running' for x in live):break
                 time.sleep(timeout['poll_s'])
             else:raise TimeoutError('saved fleet did not become Running')
+            if cloud.shared(lease.plan) and not lease.state.get('shared_network', {}).get('ready'):
+                live=lease.attach_network()
+                deadline=time.monotonic()+timeout['provision_s']
             auth=self.root/f'host-auth-{i}'
             while time.monotonic()<deadline:
                 if inspect_keys(lease.path,auth)['status']=='verified':break
@@ -124,6 +153,37 @@ class InstanceManager:
         prep.validate_hosts(inventory);cloud.save(self.root/'inventory.json',inventory)
         self.record.update(status='ready',expires_at=min(l.state['expires_at'] for l in leases));self.save()
         return inventory
+
+    def _shared_preflight(self, leases):
+        """Test the whole fleet, before launching even the first region."""
+        from campaign_budget import Ledger
+        demand = {}
+        budget = leases[0].plan['campaign_budget']
+        ledger = Ledger(budget['path'])
+        with ledger.locked():
+            state = ledger._load()
+            if state['authorization_sha256'] != budget['authorization_sha256']:
+                raise ValueError('aggregate budget authorization changed')
+            available = ledger.summary(state)['available_fen']
+        required = 0
+        for lease in leases:
+            p = lease.plan
+            if lease.state['run_id'] not in state['leases']:
+                required += cloud.reservation_fen(p)
+            count = p['maximum_instances']
+            per = min(count, p['shared_bandwidth']['eips_per_package'])
+            groups = (lease.state.get('shared_network') or {}).get('groups', [])
+            # A lost RPC response without an ID is charged against headroom
+            # until reconciliation. Retrying must never allocate a new token.
+            issued = sum(bool(e.get('id')) for group in groups for e in group['eips'])
+            packages = sum(bool(group.get('id')) for group in groups)
+            demand[p['region']] = (count-issued, (count+per-1)//per-packages, per)
+        if required > available:
+            raise ValueError('aggregate budget cannot cover every regional lease including metered traffic')
+        report = alibaba_bandwidth_quotas.inspect(leases[0].plan['settings'], demand)
+        cloud.save(self.root/'bandwidth-quotas.json', report)
+        if not report['passed']:
+            raise ValueError(', '.join(report['blockers']))
 
     def _overlay(self, hosts, leases):
         from common_sustained_remote import all_ok
@@ -171,24 +231,36 @@ class InstanceManager:
         if not record['leases']:return float('inf')
         return (datetime.fromisoformat(record['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()
 
-    def action(self, action):
+    def action(self, action, *, expected_root=None):
         if action not in ('start','stop','destroy','info'):raise ValueError('unknown lifecycle action')
         self.base.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.base/'lifecycle'):
             if self.load() is None:return {'status':'absent'}
+            if expected_root is not None and expected_root != self.root:
+                raise ValueError('saved testbed was replaced, refusing cleanup of another lease')
             if action=='info':return self.record
             results=[]
-            for path in self.record['leases']:
-                lease=cloud.Lease(path)
-                if action=='destroy':
-                    deadline=time.monotonic()+self.settings.data['timeouts']['provision_s']
-                    while time.monotonic()<deadline:
-                        result=lease.destroy()
-                        if result.get('closed'):break
-                        time.sleep(self.settings.data['timeouts']['poll_s'])
-                    else:raise TimeoutError('owned deletion not confirmed; exact state retained')
-                else:result=getattr(lease,action)()
-                results.append(result)
+            failures=[]
+            for index,path in enumerate(self.record['leases']):
+                try:
+                    lease=cloud.Lease(path)
+                    if action=='destroy':
+                        deadline=time.monotonic()+self.settings.data['timeouts']['provision_s']
+                        while time.monotonic()<deadline:
+                            result=lease.destroy()
+                            if result.get('closed'):break
+                            time.sleep(self.settings.data['timeouts']['poll_s'])
+                        else:raise TimeoutError('owned deletion not confirmed; exact state retained')
+                    else:result=getattr(lease,action)()
+                    results.append(result)
+                except Exception as exc:
+                    if action!='destroy':raise
+                    failures.append({'index':index,'error_type':type(exc).__name__})
+            if failures:
+                self.record.update(status='cleanup_pending',cleanup_failures=failures)
+                self.save()
+                raise RuntimeError(f'cleanup pending for regional leases {failures}, reconcile saved ledgers')
+            self.record.pop('cleanup_failures',None)
             if action=='destroy':self.record.update(closed=True,status='closed')
             elif action=='stop':self.record['status']='stopped'
             elif action=='start':self.record['status']='preparing'

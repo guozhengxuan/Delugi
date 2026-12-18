@@ -36,20 +36,20 @@ def catalog_keys(protocols):
     return {'common' if p in ('raptr','delugi') else p for p in protocols}
 
 
-def check_lease_window(plan, nodes, leases, remaining, *, observed_wan=False):
+def check_lease_window(plan, nodes, leases, remaining, *, observed_wan=False, bandwidth_probe_s=0):
     """Reject impossible plans. Startup, collection and verification require additional margin."""
     config = plan['config']
     count = sum(t['nodes']==nodes for t in plan['trials'])
     if 'refinement' in config:
         count += config['refinement']['max_points'] * len(config['protocols']) * config['repeats']
     seconds = config['duration']['measure_s'] + config['duration']['drain_s']
-    required = max(count*seconds, (count-1)*seconds + remaining)
+    required = max(count*seconds, (count-1)*seconds + remaining) + bandwidth_probe_s
     if any(lease['lifetime_hours']*3600 < required for lease in leases):
         raise ValueError(f'lease too short for {count} possible n={nodes} trials and remaining-time guard '
                          f'({required} seconds before setup and collection)')
-    if observed_wan and any(lease['internet_max_bandwidth_out'] < config['network']['validator_egress_mbps']
+    if observed_wan and any(lease['internet_max_bandwidth_out'] != config['network']['validator_egress_mbps']
                             for lease in leases):
-        raise ValueError('requested WAN egress exceeds the saved provider bandwidth')
+        raise ValueError('observed WAN egress must match the saved provider bandwidth exactly')
 
 
 def error_summary(error):
@@ -292,9 +292,38 @@ def dispatch_order(plan, state, n, state_path):
     yield from (t for t in base if t['case']!='healthy')
 
 
+def bandwidth_evidence(plan, state, output):
+    """Check the frozen fleet probe even on a completed campaign or offline replay."""
+    required = state['identity'].get('bandwidth_requirements', {})
+    evidence, passed = [], set()
+    for i, claim in enumerate(state.get('bandwidth_checks', [])):
+        n = claim['nodes']
+        path = output/'network'/f'bandwidth-{n}-{i}.json'
+        if not path.is_file() or path.is_symlink() or prep.sha(path) != claim['sha256']:
+            raise ValueError('bandwidth qualification missing or changed')
+        test = read(path)
+        if (test['nodes'] != n or test['plan_sha256'] != plan['plan_sha256']
+                or test['target_mbps'] != plan['config']['network']['validator_egress_mbps']
+                or test['options'] != required.get(str(n)) or test['passed'] is not claim['passed']
+                or (test['passed'] and (test['errors'] or len(test['hosts']) != n))):
+            raise ValueError('bandwidth qualification inconsistent with campaign')
+        if test['passed'] is True:
+            import wan_bandwidth
+            wan_bandwidth.verify_pass(test)
+            passed.add(str(n))
+        evidence.append({k:test[k] for k in
+            ('nodes','passed','target_mbps','options','hosts','errors','inventory_sha256')})
+    for n in required:
+        ran = any(str(row['nodes']) == n and row.get('result') for row in state['rows'])
+        if n not in passed and (ran or state['status'].startswith('completed')):
+            raise ValueError('missing passed bandwidth qualification')
+    return evidence
+
+
 def check_progress(plan, state, output):
     """Authenticate persisted inputs before a resume can schedule additional trials."""
     import sweep_results
+    bandwidth_evidence(plan, state, output)
     expected = {t['id']: trial_row(t, plan) for t in load_refinement.trials(plan, state)}
     for row in state['rows']:
         target = expected.pop(row['trial_id'], None)
@@ -439,6 +468,11 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
     contract.validate_plan(plan);bindings=validate(plan,authorization)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True,mode=0o700)
     identity={'plan_sha256':plan['plan_sha256'],'authorization_sha256':contract.digest(authorization),'bindings':bindings}
+    testbeds = authorization.get('settings', {}).get('testbeds', {})
+    required = {str(n):testbeds[str(n)]['bandwidth_test'] for n in plan['config']['committees']
+                if 'bandwidth_test' in testbeds.get(str(n), {})}
+    if required:
+        identity['bandwidth_requirements'] = required
     with cloud.lease_lock(output/'campaign'):
         state_path=output/'state.json'
         if state_path.exists():
@@ -461,6 +495,16 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                 retain_unrun(state,plan);state['status']='interrupted'
                 table(state['rows'],output/'results.csv');aliyun_bench.save(state_path,state)
             raise RuntimeError('previous trial was in flight; fleet cleaned, evidence retained; no implicit rerun')
+        # A controller may disappear during the metered probe, or between the
+        # final result and teardown. Never replay traffic on ambiguous state.
+        for key, fleet in state['fleets'].items():
+            if key in required and fleet.get('state') in ('acquiring','active','qualifying'):
+                state['fleets'][key] = backend.release(int(key))
+                state['status'] = 'interrupted'
+                retain_unrun(state,plan)
+                table(state['rows'],output/'results.csv')
+                aliyun_bench.save(state_path,state)
+                raise RuntimeError('interrupted WAN campaign cleaned up without replaying the probe')
         if state['status'] in ('failed','interrupted'):
             return state
         if state.get('sweep_schema') != 1:
@@ -479,6 +523,22 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                     state['fleets'][str(n)]={'state':'active'};aliyun_bench.save(state_path,state)
                     # Publish once, before any measurement, then reuse artifacts.
                     for p in plan['config']['protocols']:backend.publish(n,p)
+                    if str(n) in required:
+                        state['fleets'][str(n)] = {'state':'qualifying'}
+                        aliyun_bench.save(state_path,state)
+                        target = plan['config']['network']['validator_egress_mbps']
+                        report = backend.qualify_bandwidth(n, target)
+                        if report is None:
+                            raise RuntimeError('required bandwidth qualification absent')
+                        checks = state.setdefault('bandwidth_checks', [])
+                        path = output/'network'/f'bandwidth-{n}-{len(checks)}.json'
+                        aliyun_bench.save(path, report)
+                        checks.append({'nodes':n, 'passed':report['passed'], **file_binding(path)})
+                        state['fleets'][str(n)] = {'state':'active'}
+                        aliyun_bench.save(state_path, state)
+                        bandwidth_evidence(plan, state, output)
+                        if report['passed'] is not True:
+                            raise RuntimeError('WAN bandwidth qualification failed before the next trial')
                     for trial in itertools.chain((first,),pending):
                         if backend.remaining(n)<minimum_remaining_s:raise TimeoutError('lease has insufficient remaining time for preparation, verification, export and cleanup')
                         rate=trial['total_honest_input_tps'] or fault_rate(state['rows'],plan['config'],n)

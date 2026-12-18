@@ -1,2 +1,4 @@
 # Match Loom/benchmark's ECS SDK; workload orchestration uses Python stdlib + SSH.
 alibabacloud_ecs20140526==4.1.8
+alibabacloud_vpc20160428==6.6.6
+alibabacloud_quotas20200510==1.4.0

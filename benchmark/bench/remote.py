@@ -11,6 +11,7 @@ import campaign_execute as execution
 import compact_campaign as contract
 import deployment_prepare as prep
 import remote_native
+import wan_bandwidth
 
 
 class Backend:
@@ -19,10 +20,18 @@ class Backend:
         self.catalog=read(authorization['catalog']);self.managers={};self.publishers={};self.inventories={}
         self.failed=False;self.manager_factory=manager_factory
 
+    def _run_binding(self, nodes):
+        if (self.authorization.get('kind') == 'delugi-fabric-run-v1'
+                and 'bandwidth_test' in self.settings.data['testbeds'][str(nodes)]
+                and self.settings.data['testbeds'][str(nodes)]['lease_plans']):
+            return self.root/'fleet-identities'/f'{nodes}.json'
+        return None
+
     def acquire(self,nodes):
         manager=self.manager_factory(self.settings,nodes);self.managers[nodes]=manager
         try:
-            inventory=manager.create()
+            binding=self._run_binding(nodes)
+            inventory=manager.create(run_binding=binding) if binding else manager.create()
             self.inventories[nodes]=inventory
             return inventory
         except BaseException:
@@ -44,6 +53,28 @@ class Backend:
 
     def remaining(self,nodes):return self.managers[nodes].remaining()
 
+    def qualify_bandwidth(self, nodes, target):
+        """One bounded preflight on the actual inventory before any trials."""
+        opts = self.settings.data['testbeds'][str(nodes)].get('bandwidth_test')
+        if opts is None:
+            return None
+        try:
+            if self.remaining(nodes) < (self.settings.data['timeouts']['minimum_remaining_s']
+                                        + wan_bandwidth.timeout_s(opts)):
+                raise TimeoutError('insufficient lease time for WAN preflight and cleanup')
+            hosts = self.inventories[nodes]['hosts']
+            if len(hosts) != nodes:
+                raise ValueError('incomplete WAN qualification fleet')
+            report = wan_bandwidth.qualify(hosts, target, options=opts)
+            report.update(plan_sha256=self.authorization['plan_sha256'],
+                          inventory_sha256=contract.digest(self.inventories[nodes]), nodes=nodes)
+            if report['passed'] is not True:
+                self.failed = True
+            return report
+        except BaseException:
+            self.failed = True
+            raise
+
     def run(self,resolved,output):
         n=resolved['nodes'];p=resolved['protocol'];published=self.publish(n,p)
         mode=self.settings.data['testbeds'][str(n)]['network_mode']
@@ -61,7 +92,17 @@ class Backend:
         if nodes in self.managers and self.settings.data['keep_alive'] and not self.failed:
             remaining=manager.remaining()
             finite=math.isfinite(remaining)
+            if any(cloud.shared(read(p)) for p in self.settings.data['testbeds'][str(nodes)]['lease_plans']):
+                return {'status':'retained','expires_in_s':remaining if finite else None,
+                        'provider_auto_release':False, 'ecs_auto_release':finite,
+                        'cleanup':'Explicit destroy required for EIPs and bandwidth packages'}
             return {'status':'retained','expires_in_s':remaining if finite else None,'provider_auto_release':finite}
+        binding=self._run_binding(nodes)
+        if binding is not None:
+            if not binding.exists():
+                # Rejected before this attempt acquired the current fleet.
+                return {'status':'unbound'}
+            return manager.action('destroy',expected_root=Path(read(binding)['directory']))
         return manager.action('destroy')
 
 
@@ -79,8 +120,10 @@ class Bench:
         for n in self.plan['config']['committees']:
             t = self.settings.data['testbeds'][str(n)]
             if t['lease_plans']:
+                probe_s = wan_bandwidth.timeout_s(t['bandwidth_test']) if 'bandwidth_test' in t else 0
                 execution.check_lease_window(self.plan,n,[cloud.validate_plan(read(p)) for p in t['lease_plans']],
-                    self.settings.data['timeouts']['minimum_remaining_s'],observed_wan=t['network_mode']=='observed-wan-v1')
+                    self.settings.data['timeouts']['minimum_remaining_s'],observed_wan=t['network_mode']=='observed-wan-v1',
+                    bandwidth_probe_s=probe_s)
         catalog=read(self.settings.data['artifacts'])
         selected=execution.catalog_keys(self.plan['config']['protocols'])
         if not selected<=set(catalog):raise ValueError('saved artifact catalog lacks selected implementations')
@@ -140,6 +183,8 @@ class Bench:
             'settings':copy.deepcopy(self.settings.data),
             'controller_sources':{str(p.relative_to(ROOT)):prep.sha(p) for folder in ('benchmark','scripts')
                                   for p in sorted((ROOT/folder).rglob('*.py'))}}
+        auth['lease_hashes'] = {p:prep.sha(p) for t in self.settings.data['testbeds'].values()
+                                for p in t['lease_plans']}
         def validate(plan,authorization):
             if plan!=self.plan or authorization!=auth:raise ValueError('run identity changed')
             if self.validate()!=bindings:raise ValueError('artifact changed after planning')

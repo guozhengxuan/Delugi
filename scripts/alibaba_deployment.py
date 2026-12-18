@@ -18,6 +18,8 @@ import re
 from pathlib import Path
 import uuid
 
+from alibaba_bandwidth_quotas import METER
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -65,6 +67,48 @@ def serialized_action(method):
     return locked
 
 
+def shared(plan):
+    return plan.get('internet_charge_type') == METER
+
+
+def ecs_network(plan):
+    """RunInstances and DescribePrice use the ECS meter, never the package meter."""
+    return dict(internet_charge_type='PayByBandwidth',
+                internet_max_bandwidth_out=0 if shared(plan) else plan['internet_max_bandwidth_out'])
+
+
+def _shared_budget(plan):
+    from decimal import Decimal
+    options = plan.get('shared_bandwidth')
+    if (not isinstance(options, dict)
+            or set(options) != {'eips_per_package', 'cny_per_gb', 'traffic_budget_cny'}
+            or type(options['eips_per_package']) is not int or options['eips_per_package'] not in (1, 2)):
+        raise ValueError('shared bandwidth needs one or two EIPs per package and explicit traffic pricing')
+    # Reserve at least the larger of China-site BGP tier-one and legacy
+    # dominant-traffic prices. No assumption about CDT migration or free GB.
+    minimum = {'eu-west-1': 0.50, 'eu-central-1': 0.50,
+               'ap-southeast-1': 0.75, 'ap-northeast-2': 0.80}.get(plan.get('region'))
+    if (minimum is None or any(type(options[k]) not in (int, float) or not math.isfinite(options[k])
+                               for k in ('cny_per_gb', 'traffic_budget_cny'))
+            or options['cny_per_gb'] < minimum or not 0 < options['traffic_budget_cny'] <= 1_000_000):
+        raise ValueError('missing reviewed regional CNY price or traffic reservation')
+    # At 1 Gbit/s a node can transfer 450 decimal GB per hour per direction.
+    # Each package is billed on the larger direction. Include setup, probe,
+    # idle, trials, drain and collection through the entire lease, not just TPS windows.
+    full = (Decimal(450) * plan['maximum_instances'] * Decimal(str(plan['lifetime_hours']))
+            * Decimal(str(options['cny_per_gb'])))
+    if Decimal(str(options['traffic_budget_cny'])) < full:
+        raise ValueError('traffic reservation must cover full-rate dominant traffic over the entire lease')
+
+
+def reservation_fen(plan):
+    from decimal import Decimal, ROUND_CEILING
+    amount = Decimal(str(plan['budget_cny']))
+    if shared(plan):
+        amount += Decimal(str(plan['shared_bandwidth']['traffic_budget_cny']))
+    return int((amount * 100).to_integral_value(rounding=ROUND_CEILING))
+
+
 def validate_plan(plan):
     if not all(type(plan.get(k)) in (int, float) and math.isfinite(plan[k]) for k in
                ('lifetime_hours', 'budget_cny', 'hourly_quote_cny', 'cost_margin_cny')):
@@ -98,9 +142,14 @@ def validate_plan(plan):
         raise ValueError('positive live quote and cost margin required')
     bandwidth = 20 if wan else 5
     selected_bandwidth=plan.get('internet_max_bandwidth_out')
-    valid_bandwidth=(type(selected_bandwidth) is int and 1<=selected_bandwidth<=1000) if configurable else selected_bandwidth==bandwidth
-    if plan.get('internet_charge_type') != 'PayByBandwidth' or not valid_bandwidth:
-        raise ValueError('fixed PayByBandwidth egress must match the selected profile (configured range1..1000Mbps)')
+    if shared(plan):
+        if not configurable or type(selected_bandwidth) is not int or selected_bandwidth != 1000:
+            raise ValueError('shared bandwidth requires configured-evaluation-v1 at 1000 Mbps')
+        _shared_budget(plan)
+    elif ('shared_bandwidth' in plan or plan.get('internet_charge_type') != 'PayByBandwidth'
+          or type(selected_bandwidth) is not int
+          or not (1 <= selected_bandwidth <= 100 if configurable else selected_bandwidth == bandwidth)):
+        raise ValueError('fixed PayByBandwidth egress must match the selected profile (configured range 1..100 Mbps)')
     maximum_compute = plan['maximum_instances'] * plan['lifetime_hours'] * plan['hourly_quote_cny']
     if maximum_compute + plan['cost_margin_cny'] > plan['budget_cny']:
         raise ValueError('worst-case instance/disk/fixed-bandwidth quote exceeds budget after margin')
@@ -166,6 +215,9 @@ class Lease:
         self.client = Client(Config(access_key_id=credentials['AccessKey ID'],
             access_key_secret=credentials['AccessKey Secret'], region_id=self.plan['region'],
             endpoint=f"ecs.{self.plan['region']}.aliyuncs.com", read_timeout=20000, connect_timeout=20000))
+        if shared(self.plan):
+            import alibaba_shared
+            self.vpc = alibaba_shared.client(credentials, self.plan['region'])
 
     def call(self, method, request):
         response = getattr(self.client, method + '_with_options')(request, self.options).to_map()['body']
@@ -180,8 +232,7 @@ class Lease:
         response = self.call('describe_price', m.DescribePriceRequest(
             region_id=p['region'], image_id=p['image_id'], instance_type=p['instance_type'],
             resource_type='instance', price_unit='Hour', period=1, amount=1,
-            instance_network_type='vpc', internet_charge_type=p['internet_charge_type'],
-            internet_max_bandwidth_out=p['internet_max_bandwidth_out'],
+            instance_network_type='vpc', **ecs_network(p),
             system_disk=m.DescribePriceRequestSystemDisk(category='cloud_essd', size=p['system_disk_gib'])))
         price = response.get('PriceInfo', {}).get('Price', {})
         trade = price.get('TradePrice')
@@ -204,7 +255,6 @@ class Lease:
         if self.plan.get('profile') not in ('compact-n10-n50-v1', 'wan-n4-verification-v1', 'configured-evaluation-v1'):
             return None
         import campaign_budget
-        from decimal import Decimal, ROUND_CEILING
         if amount != self.plan['maximum_instances']:
             raise ValueError('compact lease launches its fixed committee in one batch')
         selected = self.plan['campaign_budget']
@@ -213,7 +263,7 @@ class Lease:
             state = ledger._load()
             if state['authorization_sha256'] != selected['authorization_sha256']:
                 raise ValueError('aggregate budget authorization changed')
-        upper = int((Decimal(str(self.plan['budget_cny'])) * 100).to_integral_value(rounding=ROUND_CEILING))
+        upper = reservation_fen(self.plan)
         run = self.state['run_id']
         snapshot = ledger.reserve(run, upper, campaign_budget.digest(self.plan))
         status = snapshot['leases'][run]['status']
@@ -244,6 +294,17 @@ class Lease:
         expiry = datetime.fromisoformat(self.state['expires_at'].replace('Z', '+00:00'))
         if expiry - utcnow() < timedelta(minutes=35):
             raise ValueError('insufficient lease time left to safely launch')
+        if shared(self.plan) and not pending:
+            # Guard standalone regional launches as well as the fleet-wide
+            # check. A replay of the original token must still recover lost IDs.
+            import alibaba_bandwidth_quotas
+            k = min(amount, self.plan['shared_bandwidth']['eips_per_package'])
+            report = alibaba_bandwidth_quotas.inspect(
+                self.plan['settings'], {self.plan['region']: (amount, (amount+k-1)//k, k)})
+            self.state['bandwidth_quota'] = report
+            save(self.path, self.state)
+            if not report['passed']:
+                raise ValueError(', '.join(report['blockers']))
         self._verify_fresh_price()
         budget_ledger = self._reserve_campaign(amount)
         m, p, run = self.models, self.plan, self.state['run_id']
@@ -285,8 +346,7 @@ class Lease:
         response = self.call('run_instances', m.RunInstancesRequest(
             region_id=p['region'], image_id=p['image_id'], instance_type=p['instance_type'],
             v_switch_id=p['vswitch_id'], security_group_id=group, key_pair_name=p['key_pair'],
-            instance_charge_type='PostPaid', internet_charge_type=p['internet_charge_type'],
-            internet_max_bandwidth_out=p['internet_max_bandwidth_out'], internet_max_bandwidth_in=100,
+            instance_charge_type='PostPaid', **ecs_network(p),
             system_disk=m.RunInstancesRequestSystemDisk(category='cloud_essd', size=p['system_disk_gib']),
             amount=amount, min_amount=amount, client_token=batch['client_token'],
             auto_release_time=self.state['expires_at'], instance_name='Delugi-' + run,
@@ -300,7 +360,7 @@ class Lease:
             budget_ledger.launched(run, batch['ids'])
         return {'ids': batch['ids'], 'expires_at': self.state['expires_at']}
 
-    def _refresh(self):
+    def _refresh(self, *, verify=True):
         ids = [item for batch in self.state.get('batches', []) for item in batch.get('ids', [])]
         if not ids:
             return []
@@ -321,11 +381,23 @@ class Lease:
         response = self.call('describe_instances', self.models.DescribeInstancesRequest(
             region_id=self.plan['region'], instance_ids=json.dumps(ids), page_size=100))
         instances = owned_instances(response['Instances']['Instance'], self.state['run_id'], ids)
-        self.state['instances'] = [{k: item.get(k) for k in ('InstanceId', 'Status', 'PublicIpAddress',
+        rows = [{k: item.get(k) for k in ('InstanceId', 'Status', 'PublicIpAddress',
+            'EipAddress', 'InternetChargeType', 'InternetMaxBandwidthIn', 'InternetMaxBandwidthOut',
             'VpcAttributes', 'Cpu', 'Memory', 'ZoneId', 'CreationTime', 'AutoReleaseTime', 'Tags')}
             for item in instances]
+        if verify and shared(self.plan) and self.state.get('shared_network', {}).get('ready'):
+            import alibaba_shared
+            return alibaba_shared.Network(self).verify(rows)
+        self.state['instances'] = rows
         save(self.path, self.state)
         return self.state['instances']
+
+    @serialized_action
+    def attach_network(self):
+        if not shared(self.plan):
+            raise ValueError('a shared bandwidth lease is required')
+        import alibaba_shared
+        return alibaba_shared.Network(self).ensure(self._refresh(verify=False))
 
     @serialized_action
     def refresh(self):
@@ -414,7 +486,15 @@ class Lease:
             raise ValueError('resolve uncertain create result before cleanup')
         if self.state.get('closed'):
             return {'closed': True}
-        instances = self._refresh()
+        if shared(self.plan):
+            # An expired ECS or a partial attachment must not strand charged
+            # standalone resources. Verify their ownership independently.
+            if self.state.get('shared_network'):
+                import alibaba_shared
+                alibaba_shared.Network(self).destroy()
+            instances = self._refresh(verify=False)
+        else:
+            instances = self._refresh()
         if instances:
             self.call('delete_instances', self.models.DeleteInstancesRequest(region_id=self.plan['region'],
                 instance_id=[item['InstanceId'] for item in instances], force=True))

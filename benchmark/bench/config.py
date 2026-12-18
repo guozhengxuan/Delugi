@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'scripts'))
 import compact_campaign as campaign
 import campaign_adapters as adapters
+import wan_bandwidth
 from evaluation_parameters import WAN_TRANSPORT
 
 
@@ -83,7 +84,8 @@ class Settings:
         if not isinstance(self.data['testbeds'],dict):raise ValueError('testbeds must be a map keyed by committee size')
         for key,t in self.data['testbeds'].items():
             if key not in ('4','10','50'):raise ValueError('unsupported committee')
-            campaign.fields(t,('lease_plans','inventory','network_mode','overlay'),'testbed')
+            extra = ('bandwidth_test',) if isinstance(t,dict) and 'bandwidth_test' in t else ()
+            campaign.fields(t,('lease_plans','inventory','network_mode','overlay',*extra),'testbed')
             if t['network_mode'] not in ('controlled','observed-wan-v1'):raise ValueError('unknown network mode')
             if bool(t['lease_plans'])==bool(t['inventory']):raise ValueError('choose lease plans or an existing inventory')
             if not isinstance(t['lease_plans'],list):raise ValueError('lease_plans must be a list')
@@ -92,6 +94,10 @@ class Settings:
             if t['overlay'] is not None:
                 import wan_overlay
                 t['overlay']=wan_overlay.settings(t['overlay'],int(key))
+            if extra:
+                if t['network_mode'] != 'observed-wan-v1':
+                    raise ValueError('the bandwidth probe requires an observed WAN')
+                t['bandwidth_test'] = wan_bandwidth.settings(t['bandwidth_test'])
 
     def plan(self, params):
         plan=campaign.create_plan(parameters(params))
@@ -107,7 +113,28 @@ class Settings:
                 if sum(p['maximum_instances'] for p in leases)!=n:raise ValueError('saved regional leases must cover the exact committee')
                 if len({p['region'] for p in leases})>1 and t['overlay'] is None:
                     raise ValueError('cross-region leases require the saved overlay configuration')
+                if shared_fleet(leases, t):
+                    if plan['config']['network']['validator_egress_mbps'] != 1000:
+                        raise ValueError('shared EIP meter and benchmark must both use 1000 Mbps')
+                    t['bandwidth_test'] = wan_bandwidth.settings(t.get('bandwidth_test'))
+            if 'bandwidth_test' in t and t['bandwidth_test']['port'] in self.data['ports'].values():
+                raise ValueError('bandwidth test requires a separate port')
         return plan,resolved
+
+
+def shared_fleet(leases, testbed):
+    """Check the chain of trust and the common public path before any SDK calls."""
+    import alibaba_deployment as cloud
+    if not any(cloud.shared(p) for p in leases):
+        return False
+    if (not all(cloud.shared(p) for p in leases) or not testbed.get('overlay')
+            or testbed['network_mode'] != 'observed-wan-v1'):
+        raise ValueError('shared EIPs require an all-shared observed-WAN overlay')
+    if (len({p['region'] for p in leases}) != len(leases)
+            or len({str(Path(p['settings']).expanduser().resolve()) for p in leases}) != 1
+            or any(p['campaign_budget'] != leases[0]['campaign_budget'] for p in leases)):
+        raise ValueError('one shared regional lease per region, one account and one aggregate ledger required')
+    return True
 
 
 def example_parameters(nodes=4):
@@ -153,8 +180,14 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     if bool(leases)==bool(inventory):raise ValueError('import saved regional leases OR an existing authenticated inventory')
     n=sum(p['maximum_instances'] for p in leases) if leases else len(read(inventory)['hosts'])
     if n not in (4,10,50):raise ValueError('supported testbed sizes are 4,10,50')
-    cross=len({p['region'] for p in leases})>1
+    shared=any(cloud.shared(p) for p in leases)
+    cross=shared or len({p['region'] for p in leases})>1
     params=example_parameters(n)
+    if shared:
+        if n == 50:
+            params=read(ROOT/'benchmark/parameters.shared-1gbps.example.json')
+        params['node'].update(egress_mbps=1000,delay_ms=0)
+        params['node']['protocol_options']['delugi']['proposal_compression']='off'
     if state_directory is None:
         state_home=Path(os.environ.get('XDG_STATE_HOME',''))
         if not state_home.is_absolute():
@@ -178,6 +211,13 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         'ssh':{'user':'root','python':'/usr/bin/python3','interface':'eth0','connect_timeout_s':60,'keepalive_s':10,'keepalive_count':3},
         'ports':{'consensus':port,'control':port+1},'resources':{'cpus':[0,1,2,3],'memory_bytes':16*2**30},
         'timeouts':{'provision_s':600,'poll_s':5,'install_s':900,'minimum_remaining_s':1800},'keep_alive':True}
+    if shared:
+        testbed=data['testbeds'][str(n)]
+        shared_fleet(leases,testbed)
+        testbed['bandwidth_test']=wan_bandwidth.settings()
+        # ECS expiry does not release EIPs or packages. Default to explicit
+        # teardown immediately after the entire sweep.
+        data['keep_alive']=False
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),
         'state_directory':str(private),'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}

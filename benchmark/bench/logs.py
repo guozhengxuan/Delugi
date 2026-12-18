@@ -27,6 +27,10 @@ class LogParser:
         self.plan=read(self.directory/'plan.json')
         if self.state['identity']['plan_sha256']!=self.plan['plan_sha256']:
             raise ParseError('logs and campaign plan differ')
+        try:
+            self.bandwidth_checks = campaign_execute.bandwidth_evidence(self.plan,self.state,self.directory)
+        except (ValueError, KeyError, TypeError) as error:
+            raise ParseError(f'invalid bandwidth evidence: {error}') from error
         sweep = self.state.get('sweep_schema') == 1
         if sweep and compact_campaign.digest({k: v for k, v in self.plan.items()
                                               if k != 'plan_sha256'}) != self.plan['plan_sha256']:
@@ -181,6 +185,8 @@ class LogParser:
                   'added_delay_ms':self.plan['config'].get('network',{}).get('added_one_way_delay_ms'),
                   'network_modes':sorted(self.network_modes)}}
         data['refinements'] = self.state.get('refinements', {})
+        if self.bandwidth_checks:
+            data['bandwidth_checks'] = self.bandwidth_checks
         if self.network_modes == {'loopback'}:
             data['parameters'].update(egress_mbps=None, added_delay_ms=0)
         reports = sweep_results.export_reports(data, output, plan=self.plan)

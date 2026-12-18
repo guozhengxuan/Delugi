@@ -328,6 +328,10 @@ comparing silent leaders because the view timer can dominate latency.
 
 ## Remote deployment
 
+For 1,000 Mbps per validator with metered Aliyun EIPs, use the
+[shared bandwidth profile](SHARED_BANDWIDTH.md). It adds a fleet quota check,
+separate traffic reservations and a measured WAN test before the sweep.
+
 Use a private [settings file](settings.example.json) with a testbed for each
 committee. Select an authenticated inventory or reviewed Alibaba Cloud lease
 plans whose instance counts sum to that committee size. Multi-region leases

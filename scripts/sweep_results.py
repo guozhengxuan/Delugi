@@ -506,7 +506,8 @@ def export_reports(state, directory, *, plan=None):
     rows = trial_rows(state, plan)
     by_rate = grouped(rows)
     report = {k: state[k] for k in ('status', 'source', 'parameters', 'measurement_duration_s',
-                                    'drain_s', 'refinements', 'synthetic', 'comparison_eligible') if k in state}
+                                    'drain_s', 'refinements', 'synthetic', 'comparison_eligible',
+                                    'bandwidth_checks') if k in state}
     if plan:
         duration = plan['config']['duration']
         report.setdefault('measurement_duration_s', duration['measure_s'])
