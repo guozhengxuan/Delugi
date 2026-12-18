@@ -334,6 +334,8 @@ def adapter_command(case, config, directory, inventory_path=None):
                         command += ["--publish-to-replica", str(recipient)]
             if protocol == "autobahn" and fault.get("omit_repair", False):
                 command += ["--omit-repair"]
+        if protocol == "autobahn" and "use_fast_path" in tuning:
+            command.append("--fast-path" if tuning["use_fast_path"] else "--no-fast-path")
         if protocol == "autobahn" and "fast_path_timeout_ms" in tuning:
             command += ["--fast-path-timeout-ms", str(tuning["fast_path_timeout_ms"])]
         if protocol in ("autobahn", "shoal") and "batch_bytes" in tuning:
@@ -451,6 +453,11 @@ def validate_result(case, config, data, *, calibration=None, after_calibration=N
     """Same native comparison, artifact and timing gates as the small driver."""
     try:
         tuning = case.get("tuning", config.get("native_tuning", {}).get(case["protocol"], {}))
+        if case["protocol"] == "autobahn":
+            # Historical runs predate this field and always enabled the fast path.
+            actual = data.get("settings", {}).get("use_fast_path", True)
+            if actual is not tuning.get("use_fast_path", True):
+                raise ValueError("Autobahn fast path differs from campaign preset")
         cohort_backlog(data["comparison"])
         comparison = validate_comparison(data, case["protocol"], case["rate"], None,
             config["warmup_seconds"], config["measurement_seconds"], tuning.get("ingress_batch_ms", 10),

@@ -153,11 +153,14 @@ class UnifiedNativeEvidence(unittest.TestCase):
             self.assertTrue((directory / "observer-0/proofs").samefile(host / "observer/proofs"))
             self.assertEqual(config["committee_sha256"], remote.prep.sha(directory / "committee.json"))
             proof = {"schema": "autobahn-verified-output-v1", "profile": protocol,
-                     "replicas": [{"id": 0, "transactions": 1, "output_sha256": "a"*64}]}
+                     "replicas": [{"id": 0, "transactions": 1, "output_sha256": "a"*64,
+                                   "complete_slots": 1, "fast_slots": 1, "slow_slots": 0}]}
             return SimpleNamespace(stdout=json.dumps(proof))
 
         with patch.object(subprocess, "run", side_effect=verify):
             row = proofs.verify_autobahn(host, 0, cfg, protocol, "autobahn-node")
+            with self.assertRaisesRegex(ValueError, "disabled fast path"):
+                proofs.verify_autobahn(host, 0, dict(cfg, use_fast_path=False), protocol, "autobahn-node")
         ledger = {"native_evidence": {"sha256": row["journal_sha256"]},
                   "native_receipt": {"output_count": 1, "output_sha256": "a"*64}}
         archives = {0: SimpleNamespace(ledgers={0: ledger})}

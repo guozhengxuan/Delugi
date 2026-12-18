@@ -126,6 +126,7 @@ def verify_autobahn(root, replica, cfg, protocol, cli):
     if (proof.get("schema") != "autobahn-verified-output-v1" or proof.get("profile") != protocol
             or [row.get("id") for row in proof["replicas"]] != [replica]):
         raise ValueError("wrong Autobahn verifier or replica")
+    threshold.check_fast_path(proof["replicas"], cfg.get("use_fast_path", True))
     return {"committee_sha256": prep.sha(committee), "proof": proof, "journal_sha256": journal_sha256}
 
 
@@ -147,7 +148,7 @@ def reconcile_threshold(output, archives, proofs, result):
     for proof in proofs.values():
         threshold.check_proof(proof, key_hash)
     verified = [proof["replicas"][0] for proof in proofs.values()]
-    result.update(threshold_public_sha256=key_hash, native_qc_binds_lane_tip_map=True,
+    result.update(threshold_public_sha256=key_hash,
                   threshold_metrics=threshold.summarize(observed, verified, key_hash))
 
 
@@ -197,11 +198,15 @@ def reconcile(output, protocol, cfg, archives, result):
         result["observer_finite_output_receipt"] = finite
     elif protocol.startswith("autobahn"):
         enabled = cfg.get("threshold_signatures", False)
-        result.update(signature_mode=threshold.mode(enabled), native_qc_binds_lane_tip_map=False,
-                      qc_signer_identities_available=not enabled)
+        use_fast_path = cfg.get("use_fast_path", True)
         if enabled:
             reconcile_threshold(output, archives, proofs, result)
         else:
             for proof in proofs.values():
                 threshold.check_proof(proof, None)
+        verified = [proof["replicas"][0] for proof in proofs.values()]
+        phases = result["threshold_metrics"]["phases"] if enabled else None
+        threshold.check_fast_path(verified, use_fast_path, phases)
+        result.update(signature_mode=threshold.mode(enabled), native_qc_binds_lane_tip_map=enabled,
+                      qc_signer_identities_available=not enabled, use_fast_path=use_fast_path)
     result["native_output"] = observed

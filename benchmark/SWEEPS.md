@@ -42,6 +42,68 @@ replica and every repeat. The sample raises Raptr's journal ceiling from
 4 GiB to 12 GiB per replica. These are limits, not disk reservations. High
 loads can still exhaust a host or an export limit. Start with a short pilot.
 
+### Threshold dissemination and signature-free Simple-IT ordering
+
+The [matched authentication settings](configs/threshold-mempool.options.json)
+select threshold dissemination for Simple-IT Mempool, compact BLS for Autobahn
+and BLIP, and the Opt-RBC round timeout of 8Δ. Use the same settings for
+local and remote sweeps. To create a separate parameter file from a reviewed
+Fabric configuration, run this from the repository root.
+
+```sh
+python3 -B - "$PARAMS" "$WORK/threshold.parameters.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = json.loads(Path(sys.argv[1]).read_bytes())
+options = json.loads(Path("benchmark/configs/threshold-mempool.options.json").read_bytes())
+for name in p["bench"]["protocols"]:
+    if name in options:
+        p["node"]["protocol_options"].setdefault(name, {}).update(options[name])
+with Path(sys.argv[2]).open("x") as out:
+    json.dump(p, out, indent=2)
+PY
+PARAMS="$WORK/threshold.parameters.json"
+python3 -B scripts/run_sweep.py --params "$PARAMS"
+```
+
+The preset keeps the selected protocols, workload, network, and reviewed
+specification. Include `autobahn-blips` in `bench.protocols` to run BLIP.
+Keep the [paper's signature-free Mempool](https://arxiv.org/pdf/2606.14404#page=3)
+as a separate reference by setting both threshold options to false.
+
+For `simpleit-mempool`, campaign option `threshold_signatures: true` implies
+`threshold_lanes_only: true`. A conflicting scope fails during planning.
+The direct local runner needs **both** `--threshold-signatures` and
+`--threshold-lanes-only`. The local full-BLS control remains separate.
+Simple-IT Dispersed has no Autobahn mempool and rejects these options.
+
+With a unified Linux release, the ceremony host generates one set of public
+commitments and distributes one private share per validator. The remote
+verifier checks the signed workload and decision transcript. The controller
+checks agreement on the output prefix, public commitments and operation
+counts. In the Simple-IT adaptation, signed batch support requires f+1,
+selection requires 2f+1 and lane advancement requires n−f. At 50 validators
+the separate 33-share selection key uses the counter named `fast`. It has
+no relation to a fast consensus commit. Cut votes and DECIDE retain native
+signature-free ordering over authenticated channels.
+
+### Autobahn fast commits
+
+Set `use_fast_path` independently for `autobahn` and `autobahn-blips`.
+It defaults to true. The direct runner accepts `--fast-path` and
+`--no-fast-path`. With the switch on, a unanimous Prepare quorum can
+skip Confirm. Turning it off requires Confirm and suppresses unanimous
+BLS shares. Optimistic tips stay enabled in both settings. The bound Δ,
+view timeout and configured grace are unchanged. The grace applies only
+when waiting for unanimity. Use separate output directories for the two
+policies and inspect per-replica `fast_slots` and `slow_slots` in the verified
+evidence. Counts from different replicas can describe the same slot.
+
+Simple-IT uses its own Opt-RBC ordering. The inherited Autobahn configuration
+fields are unused in its pinned consensus code. For this profile
+`use_fast_path: false` records that distinction and `true` is rejected.
+Changing to Bracha-RBC would require a different implementation.
+
 ### Autobahn certificate modes
 
 The pinned [standard](https://github.com/neilgiri/autobahn-artifact/blob/6d77e0307e9dc09cc8def2c846a20523646ab4de/primary/src/aggregators.rs)

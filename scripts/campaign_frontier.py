@@ -17,7 +17,7 @@ import campaign_resources
 TUNABLE = {
     "delugi": {"ingress_batch_ms", "max_batch_transactions", "arrival_queue_capacity", "ordering_mode", "resource_profile"},
     "mysticeti": {"ingress_batch_ms"},
-    "autobahn": {"ingress_batch_ms", "batch_bytes", "fast_path_timeout_ms"},
+    "autobahn": {"ingress_batch_ms", "batch_bytes", "fast_path_timeout_ms", "use_fast_path"},
     "shoal": {"ingress_batch_ms", "batch_bytes"},
     "raptr": {"ingress_batch_ms"},
 }
@@ -44,7 +44,10 @@ def tuning_options(config, protocol):
         if not set(params) <= TUNABLE[protocol]:
             raise ValueError(f"{protocol} tuning contains an unsupported native parameter")
         for key, value in params.items():
-            if key in ("ordering_mode", "resource_profile"):
+            if key == "use_fast_path":
+                if type(value) is not bool:
+                    raise ValueError("Autobahn use_fast_path must be a boolean")
+            elif key in ("ordering_mode", "resource_profile"):
                 if not isinstance(value, str) or not value:
                     raise ValueError("named native tuning choices must be nonempty strings")
             elif type(value) is not int or value <= 0:

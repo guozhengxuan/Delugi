@@ -77,6 +77,16 @@ class SimpleITThreshold(unittest.TestCase):
             write(lanes_only=True)
             evidence = runner.threshold_metrics(folder, lanes, members)
             self.assertEqual(evidence["totals"], dict.fromkeys(backend.OPS, 8))
+            rows = evidence["by_replica"]
+            self.assertEqual(runner.summarize_threshold(rows, lanes), evidence)
+            remote = {i: row for i, row in rows.items() if i != "1"}
+            recovery = dict(lanes, case="silent-first-leader")
+            self.assertEqual(runner.summarize_threshold(remote, recovery)["totals"], dict.fromkeys(backend.OPS, 6))
+            self.assertEqual(runner.summarize_threshold(rows, recovery), evidence)
+            with self.assertRaisesRegex(ValueError, "validator"):
+                runner.summarize_threshold(remote, lanes)
+            with self.assertRaisesRegex(ValueError, "validator"):
+                runner.summarize_threshold({i: row for i, row in rows.items() if i != "0"}, recovery)
             with self.assertRaisesRegex(ValueError, "confirm"):
                 runner.threshold_metrics(folder, run, members)
             for phase in ("availability", "prepare"):

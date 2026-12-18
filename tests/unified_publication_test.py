@@ -123,6 +123,18 @@ class UnifiedPublication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ELF"):
             self.package("autobahn-blips")
 
+    def test_unified_signature_scope_and_fast_path_are_bound_before_ssh(self):
+        for profile in ('simpleit-mempool','autobahn','autobahn-blips'):
+            publication = self.publish(profile)
+            for fast in ([False] if profile=='simpleit-mempool' else [True,False]):
+                selected = remote.plan(publication, dict(warmup=0,threshold_signatures=True,use_fast_path=fast))
+                unified.validate_placement(selected)
+                self.assertTrue(selected['settings']['threshold_signatures'])
+                self.assertIs(selected['settings']['use_fast_path'],fast)
+                if profile=='simpleit-mempool':
+                    self.assertIs(selected['settings']['threshold_lanes_only'],True)
+                    self.assertEqual(set(selected['hosts'][0]['native_binaries']),{'cli','node'})
+
     def test_archive_integrity_and_role_binding(self):
         publication = self.publish("autobahn")
         archive = self.root / "autobahn.tar"

@@ -21,6 +21,15 @@ from baselines import simpleit, simpleit_remote
     'requires a pinned native Simple-IT executable')
 class NativeRemoteLifecycle(unittest.TestCase):
     def test_real_native_prepare_arm_freeze_verify_export_and_secret_sealing(self):
+        self.exercise(False)
+
+    def test_threshold_mempool_and_native_ordering(self):
+        if (os.environ['SIMPLEIT_REMOTE_VARIANT']!='simpleit-mempool' or
+                json.loads(Path(os.environ['SIMPLEIT_REMOTE_RECEIPT']).read_bytes()).get('format')!=counterpart_artifacts.UNIFIED_FORMAT):
+            self.skipTest('requires a unified Mempool build')
+        self.exercise(True)
+
+    def exercise(self, threshold):
         variant=os.environ['SIMPLEIT_REMOTE_VARIANT']
         receipt=Path(os.environ['SIMPLEIT_REMOTE_RECEIPT'])
         if json.loads(receipt.read_bytes()).get('format')==counterpart_artifacts.UNIFIED_FORMAT:
@@ -33,40 +42,60 @@ class NativeRemoteLifecycle(unittest.TestCase):
             binary,build=simpleit.verify_build(receipt,variant)
         output=os.environ.get('SIMPLEIT_REMOTE_OUTPUT')
         if output:
+            if threshold:output+='-lanes'
             base=Path(output).resolve();base.mkdir(parents=True,exist_ok=False)
         else:
-            tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);base=Path(tmp.name)
+            tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);base=Path(tmp.name).resolve()
         # These are the exact remote port assignments. Refuse an occupied port.
         sockets=[]
         try:
             for port in range(9000,9024):
-                s=socket.socket();s.bind(('127.0.0.1',port));sockets.append(s)
+                s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                s.bind(('127.0.0.1',port));sockets.append(s)
         finally:
             for s in sockets:s.close()
         cfg=remote.native.settings({'population_profile':'compact-n10-n50-v1','rate':1001,'duration':2,
-            'drain':1,'warmup':0,'batch_bytes':65536,'useful_bytes':128},4,variant)
+            'drain':1,'warmup':0,'batch_bytes':65536,'useful_bytes':128,
+            **({'threshold_signatures':True} if threshold else {})},4,variant)
         ceremony=base/'ceremony';ceremony.mkdir()
         nonce='a'*32
-        selected=simpleit_remote.generate(variant,ceremony,['127.0.0.1']*4,{'node':str(binary)},cfg,nonce)
+        binaries={'node':{'path':str(binary)}}
+        if threshold:binaries['cli']={'path':str(roles['cli'])}
+        generate={'protocol':variant,'nonce':nonce,'settings':cfg,'ips':['127.0.0.1']*4,
+                  'host':{'replica':0,'native_binaries':binaries},'action':'generate'}
+        with patch.object(remote,'checked_root',return_value=ceremony),patch.object(remote,'check_artifacts'):
+            generated=remote.rpc(generate)
         roots=[];requests=[]
         for i in range(4):
             root=base/f'host-{i}';root.mkdir();roots.append(root)
-            for path in selected[i]:
-                dest=root/path.relative_to(ceremony);dest.parent.mkdir(parents=True,exist_ok=True)
-                raw=path.read_bytes()
-                if path.suffix=='.json':raw=raw.replace(str(ceremony).encode(),str(root).encode())
-                dest.write_bytes(raw);dest.chmod(0o600)
+            (root/'incoming').mkdir()
+            shutil.copyfile(ceremony/f'configuration-{i}.tar',root/'configuration.tar')
+            with patch.object(remote,'checked_root',return_value=root):
+                remote.rpc({'action':'install','replica':i,'nonce':nonce,'sha256':generated[str(i)]['sha256']})
+            # Real hosts share one absolute path. Relocate that path and its
+            # workload digest only for the separate directories on loopback.
+            for path in (root/'fixture').rglob('*.json'):
+                path.write_bytes(path.read_bytes().replace(str(ceremony).encode(),str(root).encode()))
+            if threshold:
+                fixture=root/'fixture'
+                config=fixture/'public-config.json'
+                public=json.loads(config.read_bytes())
+                public['replicas'][i]['workload_sha256']=remote.prep.sha(fixture/f'workload-{i}.json')
+                config.write_text(json.dumps(public))
+                share=remote.threshold.share(fixture/'private-keys/threshold',generated[str(i)]['authority'])
+                self.assertEqual(list(share.parent.iterdir()),[share])
+                self.assertEqual(share.stat().st_mode&0o077,0)
             self.assertEqual(len(list((root/'fixture/private-keys').glob('*.json'))),1)
             self.assertFalse((root/'fixture/private-tls/controller-ca.key').exists())
             requests.append({'protocol':variant,'nonce':nonce,'plan_sha256':'b'*64,'settings':cfg,
-                'host':{'replica':i,'native_binaries':{'node':{'path':str(binary)}}}})
-        archive=remote.archive_selected(ceremony,[str(p.relative_to(ceremony)) for p in selected[0]],
-            ceremony/'configuration-0.tar','native-configuration',{'replica':0,'nonce':nonce})
+                'host':{'replica':i,'native_binaries':binaries}})
+        archive=generated['0']
         with patch.object(remote,'checked_root',return_value=ceremony):
             sealed=remote.rpc(requests[0]|{'action':'seal_configuration','sha256':archive['sha256']})
             self.assertTrue(sealed['sealed'])
             self.assertEqual(remote.rpc(requests[0]|{'action':'seal_configuration','sha256':archive['sha256']}),sealed)
         self.assertEqual(len(list((ceremony/'fixture/private-keys').glob('*.json'))),1)
+        if threshold:self.assertEqual(len(list((ceremony/'fixture/private-keys/threshold').glob('*.json'))),1)
         self.assertFalse((ceremony/'fixture/private-tls/controller-ca.key').exists())
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             futures=[pool.submit(simpleit_remote.run_host,r,root,{'test':'native macOS lifecycle; Linux resource wrapper separately tested'}) for r,root in zip(requests,roots)]
@@ -82,16 +111,39 @@ class NativeRemoteLifecycle(unittest.TestCase):
             finally:
                 for request,root in zip(requests,roots):
                     if not (root/'abort.json').exists():remote.publish_startup(root,'abort.json',remote.startup_identity(request)|{'state':'abort_requested'})
-        checked=simpleit_remote.verify_collected(base,cfg,set(range(4)))
+        hosts={i:{'result':json.loads((root/'result.json').read_bytes())} for i,root in enumerate(roots)}
+        exported=base/'exported';exported.mkdir()
+        for i,root in enumerate(roots):
+            names=list(remote.runtime_evidence.selected_files(root))+simpleit_remote.evidence_files(root,i)
+            self.assertFalse(any('/private-' in name or 'configuration.tar' in name for name in names))
+            metadata=remote.startup_identity(requests[i])
+            destination=exported/f'host-{i}';destination.mkdir()
+            with tempfile.TemporaryFile() as stream:
+                remote.runtime_evidence.pack(root,names,stream,metadata)
+                stream.seek(0)
+                remote.runtime_evidence.unpack(stream,destination,expected_metadata=metadata)
+        checked=simpleit_remote.verify_collected(exported,cfg,set(range(4)),ceremony=generated,hosts=hosts)
+        if threshold:
+            phases=checked['threshold_metrics']['phases']
+            for phase in ('availability','prepare'):
+                self.assertTrue(all(phases[phase].values()))
+            self.assertFalse(any(phases['confirm'].values()))
         self.assertTrue(checked['exact_native_prefix_agreement'])
         archives=[]
-        for i,root in enumerate(roots):
+        for i in range(4):
+            root=exported/f'host-{i}'
             names=simpleit_remote.evidence_files(root,i)
             self.assertTrue(any(name.endswith('final.json') for name in names))
             self.assertFalse(any('/private-' in name for name in names))
+            if threshold:
+                self.assertIn(f'fixture/threshold-{i}/threshold-metrics.json',names)
+                self.assertIn(f'fixture/observer-{i}/decisions.jsonl',names)
+                self.assertGreater(hosts[i]['result']['native_verification']['distinct_decide_quorums'],0)
             archives.append(remote.native.native_cohort_store.ShardedArchive(root/'cohorts/index.json'))
         result=remote.native.reduce_archives(archives,cfg,base)
         self.assertEqual(result['cohort']['scheduled'],2002)
+        self.assertEqual(sum(h['result']['native_verification']['populations']['offered']
+                             for h in hosts.values()),2002)
         (base/'acceptance.json').write_text(json.dumps({'status':'passed','build':build['identity'],
             'binary_sha256':build['binary']['sha256'],'scheduled':2002,'native_output':checked,'comparison_eligible':False},indent=2)+'\n')
 

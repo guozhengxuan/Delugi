@@ -82,8 +82,12 @@ def native_settings(resolved):
     if p.startswith('simpleit'):
         result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
                       round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
+        if p=='simpleit-mempool':
+            from baselines import simpleit_remote
+            result.update(simpleit_remote.mempool_controls(e))
     elif p in ('autobahn','autobahn-blips'):result.update(batch_bytes=e['batching']['native_batch_bytes'],batch_ms=e['batching']['max_wait_ms'],
                                     threshold_signatures=e.get('threshold_signatures',False),
+                                    use_fast_path=e['use_fast_path'],
                                     view_timeout_ms=e['timing']['timeout_ms'],
                                     fast_path_timeout_ms=e['timing']['fast_path_ms'])
     else:result.update(batch_ms=e['batching']['ingress_wakeup_ms'],leader_timeout_ms=e['timing']['leader_timeout_ms'])
@@ -144,7 +148,7 @@ def validate_artifacts(config,catalog):
             bindings[p] = {'archive':file_binding(item['unified_archive'])}
         else:
             if config.get('protocol_options',{}).get(p,{}).get('threshold_signatures'):
-                raise ValueError('threshold Autobahn requires a unified Linux publication')
+                raise ValueError('threshold signatures require a unified Linux publication')
             if p not in NATIVE:
                 raise ValueError(p+' requires a unified Linux archive')
             if set(item)!= {'archive'}:raise ValueError('native artifact requires one built archive')
@@ -301,6 +305,8 @@ def check_progress(plan, state, output):
             if path.is_symlink() or prep.sha(path) != row['result']['sha256']:
                 raise ValueError('saved trial result changed')
             saved = json.loads(path.read_bytes())
+            if saved.get('status') in sweep_results.SUCCESS:
+                sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
                 raise ValueError('saved trial metrics changed')
         elif row['status'] in ('passed','completed'):
@@ -493,8 +499,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             result=backend.run(resolved,directory)
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
-                                if 'threshold_signatures' in resolved['effective']:
-                                    sweep_results.check_authentication(result,resolved['effective']['threshold_signatures'])
+                                sweep_results.check_controls(result,row,resolved['effective'])
                                 enriched=sweep_results.with_output_gaps(result,directory)
                                 if enriched is not result or not path.exists():
                                     aliyun_bench.save(path,enriched)

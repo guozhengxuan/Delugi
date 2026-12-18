@@ -38,9 +38,15 @@ def round_timeout_ms(delta_ms, multiplier):
     return multiplier * delta_ms
 
 
-def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER):
+def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,
+               use_fast_path=None):
     if variant not in ROUND_TIMEOUT_FIELDS or nodes not in (4,10,50):
         raise ValueError('explicit supported Simple-IT variant and committee required')
+    if use_fast_path is not None:
+        if variant != 'simpleit-mempool':
+            raise ValueError('use_fast_path is unsupported for Simple-IT Dispersed')
+        if use_fast_path is not False:
+            raise ValueError('Simple-IT Mempool uses Opt-RBC ordering and only accepts use_fast_path=false')
     for v,lo,hi,name in ((useful_bytes,1,4096,'useful bytes'),(batch_bytes,useful_bytes,16*1024**2,'batch bytes')):
         compact_campaign.integer(v,lo,hi,name)
     wire_size=useful_bytes+52
@@ -51,8 +57,11 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_m
     # Only Dispersed uses max_header_delay for round expiration.
     cfg[ROUND_TIMEOUT_FIELDS[variant]]=round_timeout_ms(delta_ms,round_timeout_multiplier)
     if variant=='simpleit-mempool':
-        cfg.update(use_optimistic_tips=True,use_parallel_proposals=True,k=4,
-            use_fast_path=True,fast_path_timeout=max(1,delta_ms//2),use_ride_share=False,
+        # The native schema requires these inherited Autobahn fields, but
+        # the pinned Simple-IT cut path never reads them. Record the inactive
+        # flags accurately. CutVote and DECIDE still use the same Opt-RBC gates.
+        cfg.update(use_optimistic_tips=False,use_parallel_proposals=True,k=4,
+            use_fast_path=False,fast_path_timeout=max(1,delta_ms//2),use_ride_share=False,
             car_timeout=2*delta_ms,simulate_asynchrony=False,asynchrony_start=20000,
             asynchrony_duration=10000,crash_on_proposal=0,crash_duration=0)
     else:
@@ -63,7 +72,7 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_m
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
             useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None,
             round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,threshold_signatures=False,
-            threshold_lanes_only=False):
+            threshold_lanes_only=False,use_fast_path=None):
     directory=Path(directory).resolve()
     if type(threshold_signatures) is not bool or (threshold_signatures and variant != 'simpleit-mempool'):
         raise ValueError('experimental threshold signatures require Simple-IT Mempool')
@@ -72,7 +81,8 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
-    params=parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,round_timeout_multiplier=round_timeout_multiplier)
+    params=parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,
+                      round_timeout_multiplier=round_timeout_multiplier,use_fast_path=use_fast_path)
     keys=directory/'private-keys'
     if public_cli:
         subprocess.run([str(public_cli),'--protocol',variant,'--keygen',str(keys),'--nodes',str(nodes)],
@@ -126,6 +136,8 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
         if case=='missing-data':cfg['payload_fault']={'source':0,'recipient':1,'initial_headers':3}
         path=directory/f'workload-{i}.json';atomic_json(path,cfg);configs.append(path)
     return {'schema':1,'variant':variant,'run_id':run_id,'nodes':nodes,'correct':correct,
+            'ordering_rbc':'opt-rbc',
+            **({'use_fast_path':params['use_fast_path']} if variant=='simpleit-mempool' else {}),
             'signature_mode':'simpleit-mempool-threshold-v1' if key_hash else 'native',
             'threshold_lanes_only':threshold_lanes_only,
             'threshold_public_sha256':key_hash,
@@ -277,7 +289,17 @@ def threshold_metrics(directory, run, members):
         raise ValueError('Simple-IT threshold commitments changed')
     rows = {str(i): threshold.metrics(directory/f'threshold-{i}', member, key_hash)
             for i, member in enumerate(members)}
-    summary = threshold.summarize(rows, [], key_hash)
+    return summarize_threshold(rows, run)
+
+
+def summarize_threshold(rows, run):
+    """Apply the same operation checks to local and remote native counters."""
+    replicas = {str(i) for i in range(run['nodes'])}
+    # The remote supervisor excludes the first leader stopped at readiness.
+    # The local runner also collects that replica's startup snapshot.
+    if set(rows) != replicas and not (run['case'] == 'silent-first-leader' and set(rows) == replicas - {'1'}):
+        raise ValueError('Simple-IT threshold counters must cover every running validator')
+    summary = threshold.summarize(rows, [], run['threshold_public_sha256'])
     summary['phase_mapping'] = {
         'availability': 'f+1 lane support',
         'prepare': 'n-f lane advancement and cut votes, distinct statements',
@@ -415,6 +437,8 @@ def main():
                    help='Experimental BLS-authenticated Mempool votes, requires the unified build')
     p.add_argument('--threshold-lanes-only', action='store_true',
                    help='With --threshold-signatures, authenticate only dissemination votes')
+    p.add_argument('--no-fast-path', dest='use_fast_path', action='store_false', default=None,
+                   help='Require Mempool with Autobahn fast consensus disabled. Simple-IT uses Opt-RBC.')
     receipt_group=p.add_mutually_exclusive_group(required=True)
     receipt_group.add_argument('--build-receipt',type=Path)
     receipt_group.add_argument('--source-build-receipt',type=Path)
@@ -427,6 +451,8 @@ def main():
                    help='Round timeout in multiples of Δ (default %(default)s for legacy replay, '
                         f'{OPT_RBC_ROUND_TIMEOUT_MULTIPLIER} for the Opt-RBC paper timer in both variants)')
     a=vars(p.parse_args());source=a.pop('source_build_receipt');receipt=a.pop('build_receipt') or source;variant=a.pop('variant');directory=a.pop('output')
+    if a['use_fast_path'] is not None and variant!='simpleit-mempool':
+        p.error('--no-fast-path applies only to Simple-IT Mempool')
     result=execute(receipt,variant,directory,source_build=bool(source),**a)
     print(json.dumps({'status':result['status'],'error':result.get('error'),'manifest':str(directory/'manifest.json')}))
     return 0 if result['status']=='completed' else 1

@@ -84,6 +84,8 @@ def argument_parser():
     p.add_argument("--drain",type=float,default=2);p.add_argument("--deadline-ms",type=float,default=1000)
     p.add_argument("--rate",type=int,default=400);p.add_argument("--useful-bytes",type=int,default=472)
     p.add_argument("--ingress-batch-ms",type=int,default=10);p.add_argument("--batch-bytes",type=int,default=500_000)
+    p.add_argument("--fast-path", action=argparse.BooleanOptionalAction, dest="use_fast_path", default=True,
+                   help="Allow unanimous Prepare votes to skip Confirm (default enabled). Optimistic lane tips remain enabled.")
     p.add_argument("--fast-path-timeout-ms",type=int,help="Grace after a prepare quorum before taking the slow path (default: max(1, bound_ms // 4))")
     p.add_argument("--view-timeout-ms",type=int,help="Native view-change timer in milliseconds (default: bound_ms). Set to 10 times the one-way delay bound for the paper's Lemma 8 setting.")
     p.add_argument("--bound-ms",type=int,default=100);p.add_argument("--nodes",type=int,default=4)
@@ -158,7 +160,7 @@ def main():
     target=artifact.ROOT/"benchmark/.cache"/("autobahn-blips-target" if args.disruption_artifact else "autobahn-target")
     output=(args.output or new_run_path("autobahn-native")).resolve();output.mkdir(parents=True,exist_ok=False)
     manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"counterpart_receipt":str(args.counterpart_receipt) if bundle else None,"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
-    manifest.update(signature_mode=threshold.mode(args.threshold_signatures),threshold_public_sha256=None,
+    manifest.update(use_fast_path=args.use_fast_path,signature_mode=threshold.mode(args.threshold_signatures),threshold_public_sha256=None,
                     native_qc_binds_lane_tip_map=False)
     runner_files=[Path(__file__),Path(threshold.__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),
                   Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",
@@ -225,7 +227,7 @@ def main():
             private_dir=Path(private.name)/"shares"
             key_hash=threshold.generate(binary,output/"committee.json",private_dir)
             manifest["threshold_public_sha256"]=key_hash
-        parameters={"timeout_delay":view_timeout,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
+        parameters={"timeout_delay":view_timeout,"header_size":32,"max_header_delay":args.ingress_batch_ms,"gc_depth":50,"sync_retry_delay":args.bound_ms,"sync_retry_nodes":3,"batch_size":args.batch_bytes,"max_batch_delay":args.ingress_batch_ms,"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":args.use_fast_path,"fast_path_timeout":fast_path_timeout_ms,"use_ride_share":False,"car_timeout":args.bound_ms,"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if args.disruption_artifact:
             parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         config.NodeParameters(parameters).print(str(output/"parameters.json"))
@@ -241,6 +243,7 @@ def main():
                 "encoded_transaction_bytes":args.useful_bytes+40,"batch_size_bytes":args.batch_bytes,
                 "max_batch_delay_ms":args.ingress_batch_ms,"header_size_bytes":parameters["header_size"],
                 "max_header_delay_ms":parameters["max_header_delay"],"consensus_timeout_ms":parameters["timeout_delay"],
+                "use_fast_path":parameters["use_fast_path"],"use_optimistic_tips":parameters["use_optimistic_tips"],
                 "fast_path_timeout_ms":parameters["fast_path_timeout"],"car_timeout_ms":parameters["car_timeout"],
                 "sync_retry_delay_ms":parameters["sync_retry_delay"],"max_open_parallel_slots":parameters["k"],
                 "max_payloads_per_proposal":None,"max_payloads_support":"native cut refers to lane tips; no matching count cap",
@@ -413,6 +416,7 @@ def main():
                     counters={i:threshold.metrics(output/f"observer-{i}",keys[i].name,key_hash) for i in running}
                     manifest["threshold_metrics"]=threshold.summarize(counters,verified,key_hash)
                     manifest["native_qc_binds_lane_tip_map"]=True
+                threshold.check_fast_path(verified,args.use_fast_path,manifest.get("threshold_metrics",{}).get("phases"))
                 manifest["finite_delivery_observation"]={"all_correct_delivered_transactions":all(row["transactions"]>0 for row in verified),
                     "all_correct_verified_slots":all(row["complete_slots"]>0 for row in verified),
                     "transaction_prefix_lengths":[row["transactions"] for row in verified]}

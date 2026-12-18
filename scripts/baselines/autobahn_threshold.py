@@ -108,6 +108,34 @@ def check_proof(proof, key_hash):
         raise ValueError("Autobahn typed proof signature mode or public keys differ")
 
 
+def check_fast_path(verified, use_fast_path, phases=None):
+    """Check the requested policy against typed commits and optional cluster-wide BLS counters."""
+    if type(use_fast_path) is not bool or not verified:
+        raise ValueError("missing Autobahn fast-path policy or verified slots")
+    for row in verified:
+        total, fast, slow = (row.get(key) for key in ("complete_slots", "fast_slots", "slow_slots"))
+        if (any(type(n) is not int or n < 0 for n in (total, fast, slow))
+                or not total or fast + slow != total):
+            raise ValueError("inconsistent Autobahn fast/slow slot counts")
+        if fast and not use_fast_path:
+            raise ValueError("Autobahn fast commit despite disabled fast path")
+    if phases is None:
+        return
+    # An enabled fast path may legitimately time out on every slot. Disabling
+    # it must suppress the extra n-of-n share even if no fast QC ever formed.
+    if not use_fast_path and any(phases["fast"].values()):
+        raise ValueError("Autobahn fast threshold operations despite disabled fast path")
+    if use_fast_path:
+        for op in ("sign", "verify_share"):
+            if not phases["fast"][op]:
+                raise ValueError(f"Autobahn fast path enabled without threshold fast {op} operations")
+    for phase, slots in (("fast", "fast_slots"), ("prepare", "slow_slots"), ("confirm", "slow_slots")):
+        if any(row[slots] for row in verified):
+            for op in OPS:
+                if not phases[phase][op]:
+                    raise ValueError(f"Autobahn commits lack successful threshold {phase} {op} operations")
+
+
 def metrics(observer, name, key_hash):
     row = json.loads(_read(observer / METRICS))
     if (set(row) != {"schema", "public_sha256", "signer", "phases"}

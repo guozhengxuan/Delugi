@@ -110,10 +110,9 @@ class LogParser:
                 self.network_modes.add(topology)
                 # Reproduce the historical cache schema before adding new columns.
                 try:
-                    if sweep and result.get('status') in sweep_results.SUCCESS and row['protocol'] in ('autobahn','autobahn-blips'):
+                    if sweep and result.get('status') in sweep_results.SUCCESS:
                         options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
-                        sweep_results.check_authentication(result, options.get('threshold_signatures', False),
-                                                           recorded_mode=effective.get('signature_mode'))
+                        sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)
                     cached = enriched if sweep else campaign_execute.metrics(result, row['protocol'])
                 except (KeyError, TypeError, ValueError) as error:
@@ -150,6 +149,10 @@ class LogParser:
             label = r['protocol']
             if r.get('signature_mode'):
                 label += f" ({r['signature_mode']})"
+            if r.get('threshold_lanes_only'):
+                label += " (mempool only)"
+            if r['protocol'].startswith('autobahn') and r.get('use_fast_path') is False:
+                label += " (fast path off)"
             lines.append(f"{label}  {r['nodes']}  {r['case']}  {r.get('repeat')}  {r['status']}  "
                          f"{r['rate']} / {number(r.get('admission_tps'))} / {number(r.get('goodput_tps'))}  "
                          f"{latency(r, 'admission')} / {latency(r, 'end_to_end')}  "

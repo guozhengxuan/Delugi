@@ -27,16 +27,25 @@ def _profile(protocol):
 
 
 def _signature_label(protocol, rows):
+    observed = [r for r in rows if r['protocol']==protocol and r['status'] in results.SUCCESS]
+    if protocol == 'simpleit-mempool':
+        modes = {(r.get('signature_mode','native'),r.get('threshold_lanes_only',False)) for r in observed}
+        if len(modes)>1:
+            raise ValueError('cannot draw one Simple-IT curve across different signature scopes')
+        mode, lanes = next(iter(modes), ('native',False))
+        return '' if mode=='native' else (' (lane BLS)' if lanes else ' (lane and ordering BLS)')
     if protocol not in ('autobahn', 'autobahn-blips'):
         return ''
     from baselines import autobahn_threshold as auth
-    modes = {r.get('signature_mode', 'ed25519') for r in rows if r['protocol'] == protocol
-             and r['status'] in results.SUCCESS}
+    fast = {r.get('use_fast_path',True) for r in observed}
+    if len(fast)>1:
+        raise ValueError('cannot draw one Autobahn curve across different fast-path settings')
+    modes = {r.get('signature_mode', 'ed25519') for r in observed}
     if len(modes) > 1:
         raise ValueError('cannot draw one Autobahn curve across different signature modes')
     mode = next(iter(modes), 'ed25519')
     return {'ed25519': '', auth.COMPACT_MODE: ' (compact BLS)',
-            auth.LEGACY_DUAL_MODE: ' + threshold BLS'}[mode]
+            auth.LEGACY_DUAL_MODE: ' + threshold BLS'}[mode] + (' (fast path off)' if fast=={False} else '')
 
 
 def _scale(groups, endpoint, scale):

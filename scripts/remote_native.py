@@ -93,7 +93,7 @@ def plan(publication, values):
     values=copy_json(values);network=values.pop("network",None)
     cfg=native.settings(values,len(hosts),protocol)
     if cfg.get("threshold_signatures") and build_recipe.get("kind")!=unified.KIND:
-        raise ValueError("threshold Autobahn requires a unified Linux publication")
+        raise ValueError("threshold signatures require a unified Linux publication")
     ips=[host["advertised"].rsplit(":",1)[0] for host in sorted(hosts,key=lambda h:h["replica"])]
     if len(set(ips))!=len(hosts):raise ValueError("one distinct private address per native validator required")
     selected={"schema":1,"protocol":protocol,"nonce":uuid.uuid4().hex,"hosts":hosts,"settings":cfg,"network":network,
@@ -313,9 +313,11 @@ def rpc(request):
         generated={str(i):archive_selected(root,[str(path.relative_to(root)) for path in names],root/f"configuration-{i}.tar","native-configuration",{"replica":i,"nonce":request["nonce"]}) for i,names in enumerate(selected)}
         if request["settings"].get("threshold_signatures"):
             fixture=root/"fixture"
+            from baselines import simpleit_remote
             for i,row in generated.items():
                 row.update(threshold_public_sha256=threshold.public_hash(fixture),
-                           authority=json.loads((fixture/f"key-{i}.json").read_bytes())["name"])
+                           authority=simpleit_remote.authority(fixture,int(i)) if request['protocol']=='simpleit-mempool'
+                           else json.loads((fixture/f"key-{i}.json").read_bytes())["name"])
         return generated
     if action=='seal_configuration':
         # Host0 is a temporary ceremony host. Remove all other validators' keys
@@ -376,7 +378,7 @@ def run_host(request):
     root=checked_root(request);preflight=check_artifacts(request);cfg=request["settings"];protocol=request["protocol"];index=request["host"]["replica"]
     in_tree=request.get("build_recipe",{}).get("kind")==unified.KIND
     if cfg.get("threshold_signatures") and not in_tree:
-        raise ValueError("threshold Autobahn requires a unified Linux publication")
+        raise ValueError("threshold signatures require a unified Linux publication")
     if protocol.startswith('simpleit'):
         from baselines import simpleit_remote
         return simpleit_remote.run_host(request,root,preflight)
@@ -610,7 +612,7 @@ def execute(selected, output, connection_factory=Connection):
     build_recipe=selected["build_recipe"]
     in_tree=build_recipe.get("kind")==unified.KIND
     if cfg.get("threshold_signatures") and not in_tree:
-        raise ValueError("threshold Autobahn requires a unified Linux publication")
+        raise ValueError("threshold signatures require a unified Linux publication")
     if in_tree:
         unified.validate_placement(selected)
     else:
@@ -638,7 +640,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
 """
     result={"status":"failed","comparison_eligible":False,"nonce":selected["nonce"],"hosts":{}};network=None
     if selected["protocol"].startswith("autobahn"):
-        result.update(signature_mode=threshold.mode(cfg.get("threshold_signatures",False)),native_qc_binds_lane_tip_map=False)
+        result.update(signature_mode=threshold.mode(cfg.get("threshold_signatures",False)),
+                      use_fast_path=cfg["use_fast_path"],native_qc_binds_lane_tip_map=False)
+    elif selected["protocol"]=="simpleit-mempool":
+        from baselines import simpleit_remote
+        result.update(simpleit_remote.profile(cfg))
     try:
         for host in selected["hosts"]:
             connection=connection_factory(host);connections[host["replica"]]=connection;request=req(host);requests[host["replica"]]=request
@@ -759,7 +765,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         if set(archives)!=expected:raise RuntimeError("one or more native hosts failed; partial evidence retained")
         if selected['protocol'].startswith('simpleit'):
             from baselines import simpleit_remote
-            result['native_output']=simpleit_remote.verify_collected(output,cfg,expected)
+            evidence=simpleit_remote.verify_collected(output,cfg,expected,ceremony=generated,hosts=result['hosts'])
+            if cfg.get('threshold_signatures'):
+                for key in ('threshold_metrics','threshold_public_sha256'):
+                    result[key]=evidence.pop(key)
+            result['native_output']=evidence
         result.update(native.reduce_archives([archives[i] for i in sorted(archives)],selected["settings"],output),status="completed")
         if in_tree and not selected["protocol"].startswith("simpleit"):
             proofs.reconcile(output,selected["protocol"],cfg,archives,result)

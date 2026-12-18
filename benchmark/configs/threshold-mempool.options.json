@@ -1,0 +1,16 @@
+{
+  "simpleit-mempool": {
+    "threshold_signatures": true,
+    "threshold_lanes_only": true,
+    "use_fast_path": false,
+    "round_timeout_multiplier": 8
+  },
+  "autobahn": {
+    "threshold_signatures": true,
+    "use_fast_path": true
+  },
+  "autobahn-blips": {
+    "threshold_signatures": true,
+    "use_fast_path": true
+  }
+}

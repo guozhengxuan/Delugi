@@ -76,7 +76,7 @@ class ThresholdPlacement(unittest.TestCase):
         self.assertEqual(th.public_hash(directory), hashlib.sha256((directory / th.PUBLIC).read_bytes()).hexdigest())
         return SimpleNamespace(stdout="")
 
-    def counters(self, env, name, combines):
+    def counters(self, env, name, combines, *, try_fast=False):
         public = Path(env[th.PREFIX+"PUBLIC"])
         secret = Path(env[th.PREFIX+"PRIVATE"])
         self.assertEqual(secret, th.share(secret.parent, name))
@@ -85,7 +85,10 @@ class ThresholdPlacement(unittest.TestCase):
         row = {"schema": "autobahn-threshold-v1", "public_sha256": th.public_hash(public.parent),
                "signer": th.authority(name), "phases": {p: dict.fromkeys(th.OPS, 0) for p in th.PHASES}}
         row["phases"]["availability"] = dict.fromkeys(th.OPS, 1)
-        row["phases"]["confirm"].update(sign=1, verify_share=1, verify_certificate=1, combine=int(combines))
+        for phase in ("prepare", "confirm"):
+            row["phases"][phase].update(sign=1, verify_share=1, verify_certificate=1, combine=int(combines))
+        if try_fast:
+            row["phases"]["fast"].update(sign=1, verify_share=1)
         Path(env[th.PREFIX+"METRICS"]).write_text(json.dumps(row))
         return row
 
@@ -101,7 +104,8 @@ class ThresholdPlacement(unittest.TestCase):
         proof = {"schema": "autobahn-verified-output-v1", "profile": config["profile"],
                  "native_qc_binds_lane_tip_map": True, "threshold_public_sha256": th.public_hash(directory),
                  "signature_mode": th.mode(True), "qc_signer_identities_available": False,
-                 "replicas": [{"id": i, "transactions": 0, "output_sha256": "0"*64, "complete_slots": 1} for i in ids]}
+                 "replicas": [{"id": i, "transactions": 0, "output_sha256": "0"*64, "complete_slots": 1,
+                               "fast_slots": 0, "slow_slots": 1} for i in ids]}
         return SimpleNamespace(stdout=json.dumps(proof))
 
     def test_local_runner_uses_matching_shares_and_public_only_verification(self):
@@ -149,7 +153,7 @@ class ThresholdPlacement(unittest.TestCase):
             return SimpleNamespace(pid=123, poll=lambda: 0 if app else None, wait=lambda **kw: 0,
                                    terminate=lambda: None)
 
-        args = ["autobahn.py", "--threshold-signatures", "--disruption-artifact", "--silent-first-leader",
+        args = ["autobahn.py", "--threshold-signatures", "--disruption-artifact", "--silent-first-leader", "--no-fast-path",
                 "--counterpart-receipt", str(receipt), "--output", str(out), "--cohort-observer", "compact"]
         stamp = {"format": artifacts.UNIFIED_FORMAT, "lock_sha256": "f"*64}
         with patch.object(sys, "argv", args), patch.object(artifacts, "verify_receipt", return_value=(bundle, stamp)), \
@@ -165,6 +169,11 @@ class ThresholdPlacement(unittest.TestCase):
         self.assertFalse((out/"keys").exists())
         self.assertEqual({p.name for p in out.rglob("threshold-*.json")}, {th.PUBLIC, th.METRICS})
         self.assertTrue(manifest["native_qc_binds_lane_tip_map"])
+        self.assertIs(manifest["use_fast_path"], False)
+        self.assertIs(manifest["effective_parameters"]["use_fast_path"], False)
+        params = json.loads((out/"parameters.json").read_bytes())
+        self.assertIs(params["use_fast_path"], False)
+        self.assertIs(params["use_optimistic_tips"], True)
         self.assertEqual(manifest["signature_mode"], "threshold-bls-v2")
         self.assertIs(manifest["qc_signer_identities_available"], False)
         self.assertEqual(manifest["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
@@ -207,7 +216,7 @@ class ThresholdPlacement(unittest.TestCase):
                     destination.chmod(0o600)
                 primary, worker = remote.native.launches(profile, host, i, roles, cfg, sys.executable, 1)
                 self.assertFalse(threshold_env(remote.native.child_environment(profile, worker[2])))
-                self.counters(remote.native.child_environment(profile, primary[2]), name, i == 0)
+                self.counters(remote.native.child_environment(profile, primary[2]), name, i == 0, try_fast=True)
                 counters = remote.proofs.capture_threshold(host, i)
                 (host/"ledger.json").write_text("{}")
                 with patch.object(subprocess, "run", side_effect=self.verifier):
@@ -221,14 +230,53 @@ class ThresholdPlacement(unittest.TestCase):
             remote.proofs.reconcile(out, profile, cfg, archives, result)
             self.assertEqual(result["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
             self.assertEqual(result["signature_mode"], "threshold-bls-v2")
+            self.assertIs(result["native_qc_binds_lane_tip_map"], True)
+            self.assertIs(result["use_fast_path"], True)
             self.assertIs(result["qc_signer_identities_available"], False)
             changed = deepcopy(result)
             changed["hosts"][0]["result"]["native_output"]["proof"]["signature_mode"] = "ed25519"
             with self.assertRaisesRegex(ValueError, "signature mode"):
                 remote.proofs.reconcile(out, profile, cfg, archives, changed)
+            changed = deepcopy(result)
+            changed["hosts"][0]["result"]["native_output"]["proof"]["replicas"][0].update(fast_slots=1, slow_slots=0)
+            with self.assertRaisesRegex(ValueError, "disabled fast path"):
+                remote.proofs.reconcile(out, profile, dict(cfg, use_fast_path=False), archives, changed)
             (out/"host-0/observer"/th.PUBLIC).write_text("{}")
             with self.assertRaisesRegex(ValueError, "public file"):
                 remote.proofs.reconcile(out, profile, cfg, archives, result)
+
+    def test_fast_path_policy_and_phase_evidence(self):
+        parser = local.argument_parser()
+        for variant in ([], ["--disruption-artifact"]):
+            self.assertIs(parser.parse_args(variant).use_fast_path, True)
+            self.assertIs(parser.parse_args(variant + ["--fast-path"]).use_fast_path, True)
+            self.assertIs(parser.parse_args(variant + ["--no-fast-path"]).use_fast_path, False)
+        slow = [{"complete_slots": 2, "slow_slots": 2, "fast_slots": 0}]
+        mixed = [{"complete_slots": 2, "slow_slots": 1, "fast_slots": 1}]
+        phases = {phase: dict.fromkeys(th.OPS, int(phase != "fast")) for phase in th.PHASES}
+        th.check_fast_path(slow, False, phases)
+        th.check_fast_path(mixed, True)  # native Ed25519
+        with self.assertRaisesRegex(ValueError, "disabled fast path"):
+            th.check_fast_path(mixed, False)
+        with self.assertRaisesRegex(ValueError, "fast sign"):
+            th.check_fast_path(slow, True, phases)
+        for phase in ("prepare", "confirm"):
+            for op in th.OPS:
+                missing = deepcopy(phases)
+                missing[phase][op] = 0
+                with self.assertRaisesRegex(ValueError, phase+" "+op):
+                    th.check_fast_path(slow, False, missing)
+        phases["fast"].update(sign=1, verify_share=1)
+        th.check_fast_path(slow, True, phases)  # every grace period may expire
+        with self.assertRaisesRegex(ValueError, "fast combine"):
+            th.check_fast_path(mixed, True, phases)
+        phases["fast"] = dict.fromkeys(th.OPS, 1)
+        th.check_fast_path(mixed, True, phases)
+        with self.assertRaisesRegex(ValueError, "fast threshold operations"):
+            th.check_fast_path(slow, False, phases)
+        for bad in (dict(slow[0], slow_slots=0), dict(slow[0], fast_slots=False), {"complete_slots": 2}):
+            with self.assertRaisesRegex(ValueError, "slot counts"):
+                th.check_fast_path([bad], False)
 
     def test_rejects_legacy_downgrade_and_missing_consensus_counters(self):
         for profile in ("autobahn", "autobahn-blips"):

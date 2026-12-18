@@ -42,8 +42,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
+    if protocol=='simpleit-mempool':
+        allowed.update(('threshold_signatures','threshold_lanes_only','use_fast_path'))
     if protocol in ('autobahn','autobahn-blips'):
-        allowed.update(('fast_path_timeout_ms','view_timeout_ms','threshold_signatures'))
+        allowed.update(('fast_path_timeout_ms','view_timeout_ms','threshold_signatures','use_fast_path'))
         if local_ports: allowed.add('leader_pause')
     if protocol=='mysticeti-c':
         allowed.add('leader_timeout_ms')
@@ -140,12 +142,17 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['timing'].update(round_timeout_multiplier=multiplier,round_timeout_field=field,
             round_timeout_ms=native[field],paper_round_timeout_multiplier=simpleit.OPT_RBC_ROUND_TIMEOUT_MULTIPLIER,
             repair_retry_ms=delta)
-        if protocol=='simpleit-mempool':effective['timing'].update(fast_path_ms=max(1,delta//2),car_ms=2*delta)
+        if protocol=='simpleit-mempool':
+            from baselines import simpleit_remote
+            effective.update(simpleit_remote.profile(options))
     elif protocol in ('autobahn','autobahn-blips'):
         effective['storage']='native primary and worker RocksDB; fresh databases'
         from baselines import autobahn_threshold
         effective['threshold_signatures']=options.get('threshold_signatures', False)
         effective['signature_mode']=autobahn_threshold.mode(effective['threshold_signatures'])
+        effective['use_fast_path']=options.get('use_fast_path', True)
+        if type(effective['use_fast_path']) is not bool:
+            raise ValueError('Autobahn use_fast_path must be a boolean')
         # Native worker counts serialized transaction bytes, including ID metadata.
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else None)
         if count==0:raise ValueError('batch target cannot hold a useful transaction')
@@ -252,6 +259,12 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
     if p.startswith('simpleit'):
         if set(artifacts) not in ({'build_receipt'}, {'source_build_receipt'}):raise ValueError('exact Simple-IT build receipt required')
         key=next(iter(artifacts))
+        if p=='simpleit-mempool':
+            base+=['--no-fast-path']
+            if e['threshold_signatures']:
+                if key!='source_build_receipt':
+                    raise ValueError('Simple-IT threshold mempool requires the unified build')
+                base+=['--threshold-signatures','--threshold-lanes-only']
         return base+['--variant',p,'--'+key.replace('_','-'),artifacts[key],'--output',out,'--case',case,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d),
@@ -267,6 +280,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         args+=['--source-build-receipt',artifacts['source_build_receipt']]
         if p=='autobahn-blips': args+=['--disruption-artifact']
     if p in ('autobahn','autobahn-blips'):
+        args+=['--fast-path' if e['use_fast_path'] else '--no-fast-path']
         if e.get('threshold_signatures'):
             if not integrated:
                 raise ValueError('threshold signatures require the in-tree Autobahn build')

@@ -69,9 +69,17 @@ def local_result(protocol, trial_directory):
               'reduction': {'cohort': cohort}}
     for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
                 'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map',
-                'qc_signer_identities_available'):
+                'qc_signer_identities_available', 'use_fast_path'):
         if key in trial:
             result[key] = trial[key]
+    if protocol == 'simpleit-mempool':
+        run = trial.get('run', {})
+        for key in ('signature_mode','threshold_lanes_only','threshold_public_sha256','ordering_rbc','use_fast_path'):
+            if key in run:
+                result[key] = run[key]
+    elif protocol.startswith('autobahn') and 'native_output_evidence' in trial:
+        result['slot_counts'] = [{k: proof[k] for k in ('id','complete_slots','fast_slots','slow_slots')}
+                                 for proof in trial['native_output_evidence']['replicas']]
     if manifest.get('error'):
         result['error'] = manifest['error']
     comparison = trial.get('comparison', {})
@@ -112,6 +120,46 @@ def check_authentication(result, enabled, *, recorded_mode=None):
     if any(counters.get(k) != expected[k] for k in ('phases', 'totals', 'public_sha256')):
         raise ValueError('Autobahn threshold operation summary changed')
     auth.require_consensus_operations(expected['phases'])
+
+
+def check_controls(result, row, options, *, recorded_mode=None):
+    """Check the requested signing scope and fast-path policy on live runs and replay."""
+    p = row['protocol']
+    if p in ('autobahn','autobahn-blips'):
+        from baselines import autobahn_threshold as auth
+        enabled = options.get('threshold_signatures',False)
+        check_authentication(result, enabled, recorded_mode=recorded_mode)
+        fast = options.get('use_fast_path',True)
+        if result.get('use_fast_path',True) is not fast or type(fast) is not bool:
+            raise ValueError('Autobahn fast-path setting differs from requested policy')
+        # Legacy Ed25519 cache runs may have no unified typed verifier.
+        if 'slot_counts' in result or 'native_output' in result or not fast:
+            slots = result.get('slot_counts')
+            if slots is None:
+                slots = [r['proof']['replicas'][0] for r in result.get('native_output',{}).values()]
+            auth.check_fast_path(slots,fast,result['threshold_metrics']['phases'] if enabled else None)
+    elif p == 'simpleit-mempool':
+        from baselines import simpleit_remote
+        expected = simpleit_remote.profile(options)
+        if (recorded_mode not in (None,expected['signature_mode'])
+                or result.get('signature_mode','native') != expected['signature_mode']
+                or result.get('threshold_lanes_only',False) is not expected['threshold_lanes_only']
+                or result.get('use_fast_path',False) is not False or result.get('ordering_rbc','opt-rbc')!='opt-rbc'):
+            raise ValueError('Simple-IT mempool signature scope or ordering differs from requested policy')
+        if not expected['threshold_signatures']:
+            if result.get('threshold_public_sha256') or result.get('threshold_metrics'):
+                raise ValueError('unexpected Simple-IT threshold evidence in native run')
+            return
+        from run_simpleit_local import summarize_threshold
+        fingerprint = result.get('threshold_public_sha256')
+        counters = result.get('threshold_metrics') or {}
+        if (not isinstance(fingerprint,str) or len(fingerprint)!=64 or not counters.get('by_replica')
+                or result.get('ordering_rbc')!='opt-rbc' or result.get('use_fast_path') is not False):
+            raise ValueError('missing Simple-IT threshold deployment evidence')
+        summary = summarize_threshold(counters['by_replica'], dict(nodes=row['nodes'],case=row['case'],
+                                     threshold_public_sha256=fingerprint,threshold_lanes_only=True))
+        if counters != summary:
+            raise ValueError('Simple-IT threshold operation summary changed')
 
 
 def with_output_gaps(result, trial_directory):
@@ -265,6 +313,9 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
+    for key in ('threshold_lanes_only','use_fast_path','ordering_rbc'):
+        if key in result:
+            data[key]=result[key]
     if 'signature_mode' in result:
         data['signature_mode'] = result['signature_mode']
         data['native_qc_binds_lane_tip_map'] = result.get('native_qc_binds_lane_tip_map')
@@ -353,6 +404,12 @@ def grouped(rows):
             raise ValueError('cannot pool trials with different signature modes')
         if any('signature_mode' in r for r in measured):
             item['signature_mode'] = next(iter(modes))
+        for field in ('threshold_lanes_only','use_fast_path','ordering_rbc'):
+            if any(field in r for r in measured):
+                policies = {r.get(field) for r in measured}
+                if len(policies) != 1:
+                    raise ValueError(f'cannot pool trials with different {field} controls')
+                item[field] = next(iter(policies))
         item.update(phase=attempts[0]['phase'], trials=len(attempts), measured_trials=len(measured),
                     failed_trials=sum(r['status'] in ('failed', 'interrupted') for r in attempts),
                     unrun_trials=sum(r['status'] == 'not_run' for r in attempts),

@@ -36,11 +36,15 @@ def settings(value, nodes, protocol="autobahn"):
         result["fast_path_timeout_ms"] = None
         result["view_timeout_ms"] = None
         result["threshold_signatures"] = False
+        result["use_fast_path"] = True
     if protocol == "mysticeti":
         result["leader_timeout_ms"] = None
     if protocol.startswith('simpleit'):
         import run_simpleit_local as simpleit
         result['round_timeout_multiplier'] = simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER
+    if protocol == 'simpleit-mempool':
+        from baselines import simpleit_remote
+        result.update(simpleit_remote.mempool_controls(value))
     if set(value) - set(result): raise ValueError("unsupported native placement setting")
     result.update(value)
     if protocol == "mysticeti":
@@ -58,6 +62,8 @@ def settings(value, nodes, protocol="autobahn"):
         raise ValueError("positive integer native settings required")
     if protocol in ("autobahn", "autobahn-blips"):
         autobahn_threshold.mode(result["threshold_signatures"])
+        if type(result["use_fast_path"]) is not bool:
+            raise ValueError("Autobahn use_fast_path must be a boolean")
         result["fast_path_timeout_ms"] = autobahn_fast_path_timeout(result["bound_ms"], result["fast_path_timeout_ms"])
         view = result["view_timeout_ms"]
         result["view_timeout_ms"] = compact_campaign.integer(
@@ -154,7 +160,7 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
                 "primary":{"primary_to_primary":f"{ip}:{port+1}","worker_to_primary":f"127.0.0.1:{port+2}"},
                 "workers":{"0":{"primary_to_worker":f"127.0.0.1:{port+3}","transactions":f"127.0.0.1:{port+4}","worker_to_worker":f"{ip}:{port+5}"}}}
         (fixture/"committee.json").write_text(json.dumps({"authorities":authorities}))
-        parameters={"timeout_delay":cfg["view_timeout_ms"],"header_size":32,"max_header_delay":cfg["batch_ms"],"gc_depth":50,"sync_retry_delay":cfg["bound_ms"],"sync_retry_nodes":3,"batch_size":cfg["batch_bytes"],"max_batch_delay":cfg["batch_ms"],"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":True,"fast_path_timeout":cfg["fast_path_timeout_ms"],"use_ride_share":False,"car_timeout":cfg["bound_ms"],"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
+        parameters={"timeout_delay":cfg["view_timeout_ms"],"header_size":32,"max_header_delay":cfg["batch_ms"],"gc_depth":50,"sync_retry_delay":cfg["bound_ms"],"sync_retry_nodes":3,"batch_size":cfg["batch_bytes"],"max_batch_delay":cfg["batch_ms"],"use_optimistic_tips":True,"use_parallel_proposals":True,"k":4,"use_fast_path":cfg["use_fast_path"],"fast_path_timeout":cfg["fast_path_timeout_ms"],"use_ride_share":False,"car_timeout":cfg["bound_ms"],"simulate_asynchrony":False,"asynchrony_start":15000,"asynchrony_duration":3000}
         if protocol == "autobahn-blips": parameters.update(asynchrony_type=[],asynchrony_start=[],asynchrony_duration=[],affected_nodes=[],egress_penalty=0,use_fast_sync=False,use_exponential_timeouts=False)
         (fixture/"parameters.json").write_text(json.dumps(parameters))
         for i in range(n): selected[i]=[keys[i],fixture/"committee.json",fixture/"parameters.json"]

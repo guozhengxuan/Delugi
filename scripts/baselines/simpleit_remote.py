@@ -5,26 +5,86 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
+import tempfile
 import time
+from baselines import autobahn_threshold as threshold
+
+
+def mempool_controls(options):
+    """Remote campaigns keep the pinned Opt-RBC ordering signature-free."""
+    enabled = options.get('threshold_signatures', False)
+    lanes = options.get('threshold_lanes_only', enabled)
+    if type(enabled) is not bool or lanes is not enabled:
+        raise ValueError('Simple-IT threshold_signatures and threshold_lanes_only must be matching booleans')
+    if options.get('use_fast_path', False) is not False:
+        raise ValueError('Simple-IT Mempool uses Opt-RBC ordering and only accepts use_fast_path=false')
+    return dict(threshold_signatures=enabled, threshold_lanes_only=lanes, use_fast_path=False)
+
+
+def profile(options):
+    controls = mempool_controls(options)
+    return dict(**controls, signature_mode='simpleit-mempool-threshold-v1' if controls['threshold_signatures']
+                else 'native', ordering_rbc='opt-rbc')
+
+
+def authority(fixture, index):
+    # Native identities are sorted *after* generating the key files.
+    members = json.loads((fixture/'committee.json').read_bytes())['authorities']
+    name = sorted(members, key=threshold.authority)[index]
+    if members[name]['node_id'] != index:
+        raise ValueError('Simple-IT committee identity differs from configured validator')
+    return name
+
+
+def check_scope(fixture, i, cfg, run):
+    """Bind each replica's signed workload policy to the controller's selection."""
+    workload = json.loads((fixture/f'workload-{i}.json').read_bytes())
+    requested = profile(cfg)
+    key_hash = threshold.public_hash(fixture) if requested['threshold_signatures'] else None
+    if (run['variant'] != 'simpleit-mempool' or run['case'] != cfg['case']
+            or run['nodes'] != len(cfg['counts']) or workload['id'] != i
+            or workload['run_id'] != run['run_id']
+            or run['signature_mode'] != requested['signature_mode']
+            or run['ordering_rbc'] != requested['ordering_rbc']
+            or run['use_fast_path'] is not False or run['parameters']['use_fast_path'] is not False
+            or json.loads((fixture/'parameters.json').read_bytes()) != run['parameters']
+            or run['threshold_lanes_only'] is not requested['threshold_lanes_only']
+            or workload.get('threshold_lanes_only',False) is not requested['threshold_lanes_only']
+            or run['threshold_public_sha256'] != key_hash or workload.get('threshold_public_sha256') != key_hash):
+        raise ValueError('Simple-IT signing scope or ordering policy differs from requested deployment')
+    name = authority(fixture, i)
+    if workload['members'][i] != threshold.authority(name):
+        raise ValueError('Simple-IT workload identity differs from committee')
+    return name, key_hash
 
 
 def generate(protocol,root,ips,binaries,cfg,run_id):
-    from run_simpleit_local import DEFAULT_ROUND_TIMEOUT_MULTIPLIER, prepare
+    from run_simpleit_local import DEFAULT_ROUND_TIMEOUT_MULTIPLIER, prepare, public_configuration
     from run_raptr_shared_local import atomic_json
     root=Path(root);fixture=root/'fixture';fixture.mkdir(mode=0o700)
     addresses=[f'{ip}:{9000+6*i+j}' for i,ip in enumerate(ips) for j in range(6)]
+    controls=mempool_controls(cfg) if protocol=='simpleit-mempool' else {}
+    if controls.get('threshold_signatures') and 'cli' not in binaries:
+        raise ValueError('Simple-IT threshold deployment requires the unified native verifier')
     run=prepare(Path(binaries['node']),protocol,fixture,nodes=len(ips),rate=cfg['rate'],
         duration_ms=round(cfg['duration']*1000),drain_ms=round(cfg['drain']*1000),
         useful_bytes=cfg['useful_bytes'],batch_bytes=cfg['batch_bytes'],delta_ms=cfg['bound_ms'],
         round_timeout_multiplier=cfg.get('round_timeout_multiplier',DEFAULT_ROUND_TIMEOUT_MULTIPLIER),
-        case=cfg['case'],addresses=addresses,run_id=run_id+run_id)
+        case=cfg['case'],addresses=addresses,run_id=run_id+run_id,**controls)
     atomic_json(fixture/'remote-run.json',run)
+    if controls.get('threshold_signatures'):
+        public, _ = public_configuration(run, fixture)
     selected=[]
     for i in range(len(ips)):
         tls=fixture/'private-tls'/f'node-{i}'
         selected.append([fixture/'committee.json',fixture/'parameters.json',fixture/'remote-run.json',
             Path(run['native_keys'][i]),Path(run['configurations'][i]),
             *[tls/name for name in ('tls.json','ca.pem','certificate.pem','key.pem')]])
+        if controls.get('threshold_signatures'):
+            name=authority(fixture,i)
+            selected[-1].extend([public, fixture/threshold.PUBLIC,
+                threshold.share(fixture/'private-keys/threshold',name)])
     return selected
 
 
@@ -35,12 +95,17 @@ def run_host(request,root,preflight):
     root=Path(root);fixture=root/'fixture';cfg=request['settings'];i=request['host']['replica']
     run=json.loads((fixture/'remote-run.json').read_text());config=fixture/f'workload-{i}.json'
     binary=request['host']['native_binaries']['node']['path'];observer=fixture/f'observer-{i}'
-    env={k:v for k,v in os.environ.items() if not k.startswith(('DELUGI_SIMPLEIT_','BENCHMARK_'))
+    env={k:v for k,v in threshold.clean_environment().items() if not k.startswith(('DELUGI_SIMPLEIT_','BENCHMARK_'))
          and k.lower() not in ('http_proxy','https_proxy','all_proxy')}
     env.update(DELUGI_SIMPLEIT_TLS=run['tls_configurations'][str(i)],DELUGI_SIMPLEIT_WORKLOAD=str(config),TOKIO_WORKER_THREADS=str(cfg['tokio_workers']))
     result={'status':'failed','replica':i,'preflight':preflight,'comparison_eligible':False}
     process=None;events=[];started=time.monotonic();(root/'logs').mkdir()
     try:
+        if request['protocol']=='simpleit-mempool':
+            name,key_hash=check_scope(fixture,i,cfg,run)
+            if key_hash:
+                env.update(threshold.primary_environment(fixture,fixture/'private-keys/threshold',
+                                                         name,fixture/f'threshold-{i}'))
         with (root/'logs/validator.log').open('xb') as log:
             argv=[binary,'-vv','run','--edkeys',run['native_keys'][i],'--committee',str(fixture/'committee.json'),
                 '--parameters',str(fixture/'parameters.json'),'--store',str(root/'store'),'primary']
@@ -81,33 +146,58 @@ def run_host(request,root,preflight):
                 # The atomic final file denotes frozen observer state. Stop the
                 # native process before offline work; its cleanup is still owned.
                 os.kill(process.pid,signal.SIGSTOP)
-                verified=subprocess.run([binary,'verify_evaluation','--configuration',str(config),'--directory',str(observer)],
-                    capture_output=True,text=True,timeout=300)
+                if cfg.get('threshold_signatures'):
+                    # The unified verifier runs native signed-workload verification
+                    # and replays the authenticated, signature-free DECIDE transcript.
+                    result['threshold_metrics']=threshold.metrics(fixture/f'threshold-{i}',name,key_hash)
+                    command=[request['host']['native_binaries']['cli']['path'],'--protocol',request['protocol'],
+                             '--config',str(fixture/'public-config.json'),'--verify-workload-ledger',str(observer/'final.json')]
+                else:
+                    command=[binary,'verify_evaluation','--configuration',str(config),'--directory',str(observer)]
+                # The embedded transcript checker invokes python3 by name. Bind
+                # it to the preflighted interpreter even on hosts whose system
+                # python3 predates hashlib.file_digest (Python 3.11).
+                with tempfile.TemporaryDirectory(dir=root) as tools:
+                    verify_env=threshold.clean_environment()
+                    if cfg.get('threshold_signatures'):
+                        (Path(tools)/'python3').symlink_to(sys.executable)
+                        verify_env['PATH']=tools+os.pathsep+verify_env.get('PATH',os.defpath)
+                    verified=subprocess.run(command,env=verify_env,capture_output=True,text=True,timeout=300)
                 (root/'verification.stdout').write_text(verified.stdout);(root/'verification.stderr').write_text(verified.stderr)
                 if verified.returncode:raise ValueError('typed native Simple-IT verification failed')
                 result['native_verification']=json.loads(verified.stdout)
-                if not result['native_verification'].get('verified') or result['native_verification']['last_round']<4:raise ValueError('native round-4 progress absent')
+                proof=result['native_verification']
+                if proof.get('verified') is not True or proof.get('id')!=i:
+                    raise ValueError('Simple-IT verification does not match the running validator')
+                if cfg.get('threshold_signatures') and (proof['run_id']!=run['run_id'] or
+                        proof['variant']!=request['protocol'] or proof['distinct_decide_quorums']<1):
+                    raise ValueError('Simple-IT DECIDE quorum replay failed')
                 body=json.loads((observer/'final.json').read_text())['body']
+                # The unified ledger verifier returns DECIDE counts. Preserve the
+                # signed population fields used by the remote offered-rate reducer.
+                proof['populations']=body['populations']
                 store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
                 try:
                     store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),
                         'observed_us':deadline,'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
                     for row in journal(observer/'requests.jsonl',max_line=16384):
                         store.put(i,'requests',{k:row[k] for k in ('origin','sequence','request_id','useful_bytes','scheduled_us','admitted_us','batch_ready_us','materialized_us')}|{'rejected_us':row['rejected_us'] or row['cancelled_us']})
-                    ordinal=0
+                    ordinal=last_round=0
                     for row in journal(observer/'output.jsonl'):
+                        last_round=row['round']
                         seen=[tx for tx in row['transactions'] if tx['first_seen']]
                         if seen:
                             store.put(i,'batches',{'exact_batch_id':row['header'],'payload_bytes':len(bytes.fromhex(row['native_header_bincode_hex'])),'materialized_us':row['materialized_us']})
                         for tx in seen:
                             store.put(i,'outputs',{'request_id':tx['request_id'],'origin':tx['origin'],'sequence':tx['sequence'],
                                 'useful_bytes':cfg['useful_bytes'],'output_index':ordinal,'exact_batch_id':row['header'],'materialized_us':row['materialized_us']});ordinal+=1
+                    if last_round<4:raise ValueError('native round-4 progress absent')
+                    proof['last_round']=last_round
                     archive=store.archive(root/'cohorts')
                 finally:store.close()
                 result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],
                     cohort_archive={'path':'cohorts/index.json','sha256':archive.index_sha256,'schema':2},
-                    evidence_sha256={str((observer/name).relative_to(root)):remote.prep.sha(observer/name)
-                        for name in ('final.json','requests.jsonl','output.jsonl')})
+                    evidence_sha256={path:remote.prep.sha(root/path) for path in evidence_files(root,i)})
     except BaseException as error:result.update(status='failed',error=f'{type(error).__name__}: {error}')
     finally:
         if process is not None and process.poll() is None:
@@ -123,21 +213,46 @@ def evidence_files(root,replica):
     root=Path(root);observer=root/'fixture'/f'observer-{replica}'
     return [str(p.relative_to(root)) for p in [root/'fixture'/f'workload-{replica}.json',
         root/'fixture/remote-run.json',root/'fixture/parameters.json',root/'fixture/committee.json',
-        *[observer/name for name in ('ready.json','final.json','requests.jsonl','output.jsonl')]] if p.is_file()]
+        root/'fixture/public-config.json',root/'fixture'/threshold.PUBLIC,
+        root/'fixture'/f'threshold-{replica}'/threshold.METRICS,
+        *[observer/name for name in ('ready.json','final.json','requests.jsonl','output.jsonl','decisions.jsonl')]] if p.is_file()]
 
 
-def verify_collected(output,cfg,expected):
+def verify_collected(output,cfg,expected,*,ceremony=None,hosts=None):
     import sqlite3
     import deployment_prepare as prep
     from run_raptr_sustained import journal
+    if cfg.get('threshold_signatures'):
+        members={str(i) for i in range(len(cfg['counts']))}
+        if (not ceremony or set(ceremony)!=members
+                or len({r['threshold_public_sha256'] for r in ceremony.values()})!=1
+                or len({r['authority'] for r in ceremony.values()})!=len(members)):
+            raise ValueError('inconsistent Simple-IT threshold ceremony')
     output=Path(output);db=sqlite3.connect(output/'native-prefix.sqlite')
     db.execute('PRAGMA cache_size=-8192');db.execute('CREATE TABLE output(replica,ordinal,identity,PRIMARY KEY(replica,ordinal))')
-    bodies={}
+    bodies={};counters={};run_id=None
     try:
         for i in sorted(expected):
             root=output/f'host-{i}';result=json.loads((root/'result.json').read_text())
+            if hosts is not None and hosts[i]['result']!=result:
+                raise ValueError('Simple-IT exported receipt differs from host status')
+            if set(result['evidence_sha256'])!=set(evidence_files(root,i)):
+                raise ValueError('Simple-IT evidence inventory changed')
             for name,digest in result['evidence_sha256'].items():
                 if prep.sha(root/name)!=digest:raise ValueError('collected typed native evidence changed')
+            if cfg.get('threshold_signatures'):
+                fixture=root/'fixture'
+                run=json.loads((fixture/'remote-run.json').read_bytes())
+                name,key_hash=check_scope(fixture,i,cfg,run)
+                if run_id is None:run_id=run['run_id']
+                if (run['run_id']!=run_id or not (fixture/f'observer-{i}/decisions.jsonl').is_file()
+                        or not (fixture/'public-config.json').is_file()
+                        or ceremony[str(i)]['authority']!=name
+                        or ceremony[str(i)]['threshold_public_sha256']!=key_hash):
+                    raise ValueError('Simple-IT evidence differs from threshold key ceremony')
+                counters[str(i)]=threshold.metrics(fixture/f'threshold-{i}',name,key_hash)
+                if counters[str(i)]!=result['threshold_metrics']:
+                    raise ValueError('Simple-IT threshold counters changed in transit')
             observer=root/'fixture'/f'observer-{i}';bodies[i]=json.loads((observer/'final.json').read_text())['body']
             for row in journal(observer/'output.jsonl'):
                 db.execute('INSERT INTO output VALUES (?,?,?)',(i,row['ordinal'],json.dumps([row['round'],row['header'],row['native_header_bincode_hex']],separators=(',',':'))))
@@ -150,5 +265,9 @@ def verify_collected(output,cfg,expected):
             delivered={r['header'] for r in journal(output/'host-1/fixture/observer-1/output.jsonl') if r['header'] in missing}
             if not missing or not missing<=repaired&delivered:raise ValueError('native omitted payload recovery is incomplete')
             recovery={'headers':sorted(missing),'native_repair_and_materialization':True}
-        return {'exact_native_prefix_agreement':True,'payload_recovery':recovery,'comparison_eligible':False}
+        evidence={'exact_native_prefix_agreement':True,'payload_recovery':recovery,'comparison_eligible':False}
+        if cfg.get('threshold_signatures'):
+            from run_simpleit_local import summarize_threshold
+            evidence.update(threshold_metrics=summarize_threshold(counters,run),threshold_public_sha256=key_hash)
+        return evidence
     finally:db.commit();db.close()

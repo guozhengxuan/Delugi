@@ -18,6 +18,31 @@ import campaign_execute as campaign
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_mempool_has_no_autobahn_fast_consensus(self):
+        args = ('simpleit-mempool', 4, 512, 65536, 100)
+        default = runner.parameters(*args)
+        self.assertIs(default['use_fast_path'], False)
+        self.assertIs(default['use_optimistic_tips'], False)
+        self.assertEqual(runner.parameters(*args, use_fast_path=False), default)
+        for invalid in (True, 0, 'false', 1):
+            with self.assertRaisesRegex(ValueError, 'use_fast_path'):
+                runner.prepare(None, 'simpleit-mempool', '.', use_fast_path=invalid)
+        for flag in (True, False):
+            with self.assertRaisesRegex(ValueError, 'Dispersed'):
+                runner.prepare(None, 'simpleit-dispersed', '.', use_fast_path=flag)
+
+    def test_no_fast_path_assertion_is_mempool_only(self):
+        args = ['runner', '--variant', 'simpleit-mempool', '--no-fast-path',
+                '--source-build-receipt', '/fixture/receipt', '--output', '/fixture/out']
+        with patch.object(sys, 'argv', args), patch.object(runner, 'execute', return_value={'status':'completed'}) as run, \
+                patch('builtins.print'), patch.object(sys, 'stderr'):
+            self.assertEqual(runner.main(), 0)
+            self.assertIs(run.call_args.kwargs['use_fast_path'], False)
+            args[2] = 'simpleit-dispersed'
+            with self.assertRaises(SystemExit):
+                runner.main()
+            run.assert_called_once()
+
     def test_opt_rbc_scales_only_the_round_timer(self):
         for variant, field in (('simpleit-mempool', 'timeout_delay'),
                                ('simpleit-dispersed', 'max_header_delay')):
@@ -83,7 +108,13 @@ class ConfigurationTests(unittest.TestCase):
                 native.generate(variant, root, ['127.0.0.1']*4, {'node':'fixture'}, cfg, '1'*32)
                 fixture = Path(root)/'fixture'
                 self.assertEqual(json.loads((fixture/'parameters.json').read_text()), cell['effective']['native_parameters'])
-                mapping = json.loads((fixture/'remote-run.json').read_text())['timer_mapping']
+                run = json.loads((fixture/'remote-run.json').read_text())
+                self.assertEqual(run['ordering_rbc'], 'opt-rbc')
+                if variant == 'simpleit-mempool':
+                    self.assertIs(run['use_fast_path'], False)
+                else:
+                    self.assertNotIn('use_fast_path', run)
+                mapping = run['timer_mapping']
                 self.assertEqual(mapping['round_timeout_multiplier'], 8)
                 self.assertEqual(mapping['native_round_timeout_ms'], 8000)
                 self.assertEqual(mapping['round_timeout_field'], cell['effective']['timing']['round_timeout_field'])
