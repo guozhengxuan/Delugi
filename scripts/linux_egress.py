@@ -50,7 +50,10 @@ def commands(config, major):
          'delay',str(config['delay_ms'])+'ms','limit',str(config['queue_packets'])],
     ]
     matches = {(p['ip'], 'dst_port', p['port']) for p in config['peers']}
-    matches |= {(p['ip'], 'src_port', port) for p in config['peers'] for port in config['local_ports']}
+    # Count each reverse path once per host and local role, including ACKs
+    # addressed to ephemeral ports. This matches linux_netem's rule budget.
+    peer_ips = {p['ip'] for p in config['peers']}
+    matches.update((ip, 'src_port', port) for ip in peer_ips for port in config['local_ports'])
     for pref, (ip, field, port) in enumerate(sorted(matches), 1000):
         result.append(['tc','filter','add','dev',dev,'parent',root,'protocol','ip','pref',str(pref),
                        'flower','skip_hw','dst_ip',ip+'/32','ip_proto','tcp',field,str(port),'classid',group])

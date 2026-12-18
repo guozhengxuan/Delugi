@@ -31,6 +31,9 @@ import time
 STATE_ROOT = Path("/run/delugi-netem")
 MAX_REQUEST_BYTES = 65536
 QUEUE_LIMIT_PACKETS = 10000
+# Native Simple-IT and Autobahn advertise three TCP roles per remote validator.
+# Check the wire list before deduplication, then bound the actual filters below.
+MAX_PEER_ENDPOINTS = (50 - 1) * 3
 MAX_RULES = 1024
 NONCE = re.compile(r"[0-9a-f]{32}\Z")
 INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
@@ -64,8 +67,8 @@ def validate_request(request):
         return value
 
     raw_peers = request.get("peers")
-    if not isinstance(raw_peers, list) or not 1 <= len(raw_peers) <= 128:
-        raise NetemError("peers must contain 1 to 128 IPv4 TCP endpoints")
+    if not isinstance(raw_peers, list) or not 1 <= len(raw_peers) <= MAX_PEER_ENDPOINTS:
+        raise NetemError(f"peers must contain 1 to {MAX_PEER_ENDPOINTS} IPv4 TCP endpoints")
     peers = set()
     for peer in raw_peers:
         if not isinstance(peer, dict) or set(peer) != {"ip", "port"}:

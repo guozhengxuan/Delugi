@@ -53,9 +53,10 @@ class NativePlacement(unittest.TestCase):
                                                    for p in (0, 1, 5)])
                 remote.validate_network(plan)
                 shape.assert_not_called()
-            plan["network"]["mode"] = "controlled"
-            with self.assertRaisesRegex(remote.linux_netem.NetemError, "128 IPv4"):
-                remote.validate_network(plan)
+            for rate in (100, 1000):
+                with self.subTest(protocol=protocol, controlled_mbps=rate):
+                    plan["network"].update(mode="controlled", rate_mbps=rate)
+                    remote.validate_network(plan)
 
     def test_observed_wan_rejects_changed_addresses_roles_and_controls(self):
         plan = self.wan_plan("autobahn")
