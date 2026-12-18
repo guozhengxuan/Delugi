@@ -10,6 +10,23 @@ rates per protocol give 30 to 45 trials. The observed WAN has no injected
 delay. The common 2,000 ms bound remains provisional until measurements
 under load support it.
 
+## Five-region placement
+
+Place 10 validators in each of Frankfurt, London, Singapore, Tokyo and
+Seoul. Each region uses five 2,000 Mbps shared packages with two EIPs per
+package. Confirm the account supports standard BGP, dominant-traffic billing,
+the required package count and the per-EIP limit in each region. Also check
+zonal quota and availability for ten `ecs.g9i.xlarge` instances, the regional
+VPC, vSwitch, image and a matching SSH key pair under the configured name.
+An offline plan cannot establish availability or account eligibility.
+
+Set `LOOM` to the absolute path of a private copy of Loom's settings outside
+Git. Before moving the copy, resolve `key.path` and `key.accesskey` against
+the original settings directory and store the absolute paths. Keep the key
+files in place. Set `instances.regions` in the copy to
+`["eu-central-1", "eu-west-1", "ap-southeast-1", "ap-northeast-1", "ap-northeast-2"]`.
+Use the same copy for the account check and offline import.
+
 ## Check the account without provisioning
 
 Use the Python environment from [requirements.txt](requirements.txt).
@@ -18,7 +35,18 @@ path referenced by Loom. It prints counts and quota metadata only.
 
 ```sh
 python3 scripts/alibaba_bandwidth_quotas.py \
-  --settings "$HOME/gitrepo/Loom/benchmark/settings.json" \
+  --settings "$LOOM" \
+  --region eu-central-1=10 --region eu-west-1=10 \
+  --region ap-southeast-1=10 --region ap-northeast-1=10 --region ap-northeast-2=10
+```
+
+For the four-region fallback, use a separate settings copy and lease set
+covering Frankfurt, London, Singapore and Seoul. The original placement
+uses 26 packages across these four regions.
+
+```sh
+python3 scripts/alibaba_bandwidth_quotas.py \
+  --settings "$LOOM" \
   --region eu-central-1=13 --region eu-west-1=13 \
   --region ap-southeast-1=12 --region ap-northeast-2=12
 ```
@@ -37,24 +65,37 @@ regional stock and pricing before authorizing provision.
 Keep one reviewed `configured-evaluation-v1` lease per region in private
 storage, all with the same Loom account and campaign budget ledger.
 Use the following fields in addition to the existing ECS, placement, SSH,
-expiry, price and authorization fields. The example covers 13 Frankfurt
+expiry, price and authorization fields. The example covers 10 Tokyo
 validators for one hour. It contains no authorization to spend.
 
 ```json
 {
   "profile": "configured-evaluation-v1",
-  "region": "eu-central-1",
-  "maximum_instances": 13,
+  "region": "ap-northeast-1",
+  "maximum_instances": 10,
   "lifetime_hours": 1,
   "internet_charge_type": "PayByDominantTraffic",
   "internet_max_bandwidth_out": 1000,
   "shared_bandwidth": {
     "eips_per_package": 2,
-    "cny_per_gb": 0.50,
-    "traffic_budget_cny": 2925
+    "cny_per_gb": 0.70,
+    "traffic_budget_cny": 3150
   }
 }
 ```
+
+### Five-region traffic budget
+
+| Region | Validators / EIPs | Packages | Planning floor in CNY/GB | Traffic reserve per hour in CNY |
+| --- | ---: | ---: | ---: | ---: |
+| Frankfurt | 10 | 5 | 0.50 | 2,250 |
+| London | 10 | 5 | 0.50 | 2,250 |
+| Singapore | 10 | 5 | 0.75 | 3,375 |
+| Tokyo | 10 | 5 | 0.70 | 3,150 |
+| Seoul | 10 | 5 | 0.80 | 3,600 |
+| Total | 50 | 25 | | 14,625 |
+
+### Four-region fallback traffic budget
 
 | Region | Validators / EIPs | Packages | Planning floor in CNY/GB | Traffic reserve per hour in CNY |
 | --- | ---: | ---: | ---: | ---: |
@@ -63,6 +104,8 @@ validators for one hour. It contains no authorization to spend.
 | Singapore | 12 | 6 | 0.75 | 4,050 |
 | Seoul | 12 | 6 | 0.80 | 4,320 |
 | Total | 50 | 26 | | 14,220 |
+
+### Budget and offline planning for either placement
 
 Aliyun [meters the larger direction per package](https://help.aliyun.com/zh/internet-shared-bandwidth/product-overview/pay-by-dominant-data-transfer).
 Use the higher of the reviewed account price and the planning floor. Reserve
@@ -74,8 +117,10 @@ until confirmed deletion determine the bill. The ledger cannot enforce a
 provider-side spending limit. Leave time for Linux setup, publication, startup,
 verification, retries and teardown beyond the trial windows.
 
-To import reviewed leases and resolve the plan offline, use a fresh private
-directory and the comma-separated absolute lease paths in `LEASES`.
+To import reviewed leases and resolve the plan offline, set `WORK` to a fresh
+absolute private directory for each placement. Set `LEASES` to the comma-separated
+absolute paths of the matching regional leases. Retain the regional placement
+with the workload plan. The workload digest alone does not identify the regions.
 
 ```sh
 cd benchmark

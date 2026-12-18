@@ -82,6 +82,56 @@ class SharedController(unittest.TestCase):
                 quotas.inspect(self.loom,{})
         self.assertNotIn('sensitive',str(cm.exception))
 
+    def test_tokyo_standard_bgp_price_and_full_lease_reserve(self):
+        base=dict(self.leases[0].plan,region='ap-northeast-1',maximum_instances=10)
+        options=dict(eips_per_package=2,cny_per_gb=.70,traffic_budget_cny=3150)
+        plan=dict(base,shared_bandwidth=options)
+        self.assertEqual(cloud.reservation_fen(cloud.validate_plan(plan)),(3150+75)*100)
+        with self.assertRaisesRegex(ValueError,'regional CNY'):
+            cloud.validate_plan(dict(base,shared_bandwidth=dict(options,cny_per_gb=.69)))
+        with self.assertRaisesRegex(ValueError,'full-rate'):
+            cloud.validate_plan(dict(base,shared_bandwidth=dict(options,traffic_budget_cny=3149.99)))
+        with self.assertRaisesRegex(ValueError,'full-rate'):
+            cloud.validate_plan(dict(plan,lifetime_hours=2))
+
+    def test_five_region_import_budget_and_quota_preflight(self):
+        prices={'eu-central-1':(.50,2250),'eu-west-1':(.50,2250),'ap-southeast-1':(.75,3375),
+                'ap-northeast-1':(.70,3150),'ap-northeast-2':(.80,3600)}
+        private=self.root/'five-regions.json'
+        original=config.read(self.loom)
+        original['instances']['regions']=list(prices)
+        cloud.save(private,original)
+        paths=[]
+        for region,(rate,reserve) in prices.items():
+            plan=dict(self.leases[0].plan,settings=str(private),region=region,maximum_instances=10,
+                      shared_bandwidth=dict(eips_per_package=2,cny_per_gb=rate,traffic_budget_cny=reserve))
+            paths.append(self.root/f'{region}.json')
+            cloud.save(paths[-1],plan)
+        with patch.object(cloud,'Lease',side_effect=AssertionError('no SDK')):
+            files=config.initialize(self.root/'import',private,paths,state_directory=self.root/'state')
+        settings=config.Settings(files['settings'])
+        params=config.read(files['parameters'])
+        self.assertEqual(params['bench']['nodes'],[50])
+        self.assertEqual(params['node']['egress_mbps'],1000)
+        self.assertEqual(params['node']['protocol_options']['delugi']['proposal_compression'],'off')
+        self.assertEqual(config.read(self.loom)['instances']['regions'],list(REGIONS))
+        frozen=settings.data['loom_settings']
+        self.assertEqual(config.read(frozen)['instances']['regions'],list(prices))
+        testbed=settings.data['testbeds']['50']
+        plans=[config.read(path) for path in testbed['lease_plans']]
+        self.assertTrue(config.shared_fleet(plans,testbed))
+        self.assertEqual([p['region'] for p in plans],list(prices))
+        self.assertEqual({p['settings'] for p in plans},{frozen})
+        self.assertEqual(sum(map(cloud.reservation_fen,plans)),(14625+5*75)*100)
+        leases=[SimpleNamespace(plan=p,state={'run_id':p['region']}) for p in plans]
+        with patch.object(quotas,'inspect',side_effect=lambda p,d:quotas.check(FakeQuotas(60,10),d)) as check:
+            self.manager._shared_preflight(leases)
+        demand={region:(10,5,2) for region in prices}
+        check.assert_called_once_with(frozen,demand)
+        self.assertFalse(quotas.check(FakeQuotas(60,11),demand)['passed'])
+        self.assertFalse(quotas.check(FakeQuotas(60,packages=6),demand)['passed'])
+        self.assertFalse(self.ledger.snapshot()['leases'])
+
     def test_entire_fleet_precedes_first_launch_and_skips_known_allocations(self):
         for lease in self.leases:lease.launch=Mock()
         self.manager.settings.data.update(timeouts={},ssh={})

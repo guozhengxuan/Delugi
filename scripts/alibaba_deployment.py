@@ -86,8 +86,8 @@ def _shared_budget(plan):
         raise ValueError('shared bandwidth needs one or two EIPs per package and explicit traffic pricing')
     # Reserve at least the larger of China-site BGP tier-one and legacy
     # dominant-traffic prices. No assumption about CDT migration or free GB.
-    minimum = {'eu-west-1': 0.50, 'eu-central-1': 0.50,
-               'ap-southeast-1': 0.75, 'ap-northeast-2': 0.80}.get(plan.get('region'))
+    minimum = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
+               'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}.get(plan.get('region'))
     if (minimum is None or any(type(options[k]) not in (int, float) or not math.isfinite(options[k])
                                for k in ('cny_per_gb', 'traffic_budget_cny'))
             or options['cny_per_gb'] < minimum or not 0 < options['traffic_budget_cny'] <= 1_000_000):
