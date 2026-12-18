@@ -333,13 +333,19 @@ impl Config {
         }
         let n = self.public_keys.len();
         let local20 = self.resource_profile == wire::ResourceProfile::LocalFigure4N20V1;
-        if local20 && (n != 20 || !self.loopback_only() || self.sustained.is_none()
-            || self.fault.is_some() || self.silent.is_some()) {
-            return Err("the Figure 4 profile requires 20 local sustained replicas without other faults".into());
+        if local20
+            && (n != 20
+                || !self.loopback_only()
+                || self.sustained.is_none()
+                || self.fault.is_some()
+                || self.silent.is_some())
+        {
+            return Err(
+                "the Figure 4 profile requires 20 local sustained replicas without other faults"
+                    .into(),
+            );
         }
-        if schedule.is_recovery() && !local20 && (n < 4 || (n - 1) % 3 != 0) {
-            return Err("recovery requires n = 3f + 1 with f >= 1".into());
-        }
+        schedule.validate_recovery_profile(n, self.resource_profile)?;
         if let Some(load) = &self.sustained {
             if load
                 .total_rate
@@ -967,7 +973,10 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|fault| fault.omits(self.id, peer, kind, (now - start) / 1000))
         }) || shared_network::omission::omit(
-            self.origin.elapsed().as_micros() as u64, peer as usize, kind, bytes,
+            self.origin.elapsed().as_micros() as u64,
+            peer as usize,
+            kind,
+            bytes,
         );
         if omit {
             self.fault_dropped
@@ -1510,6 +1519,7 @@ impl Runtime {
             "output_timestamps":self.node.output_observed_us.len(),"batch_timestamps":self.node.batch_observed_us.len()});
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
+        self.node.ordering.record_recovery_committee(&mut snapshot);
         snapshot["observation_trigger"] = json!("round_entry");
         snapshot["batch_output_identity"] = json!("delugi-producer-height-v1");
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
@@ -1547,8 +1557,10 @@ impl Runtime {
         snapshot["storage"] = json!(self.node.store.storage_snapshot());
         snapshot["construction"] = json!(self.node.construction_metrics);
         snapshot["progress_pacing_ms"] = json!(self.config.progress_pacing_ms);
+        snapshot["resource_profile"] = json!(self.config.resource_profile);
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
+        self.node.ordering.record_recovery_committee(&mut snapshot);
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
         snapshot
     }
@@ -1676,7 +1688,9 @@ impl Runtime {
                 self.load.start_us =
                     Some(self.origin.elapsed().as_micros() as u64 + requested - wall);
                 let config = self.config.sustained.as_ref().unwrap();
-                shared_network::omission::arm(self.load.start_us.unwrap() + config.warmup_ms * 1000);
+                shared_network::omission::arm(
+                    self.load.start_us.unwrap() + config.warmup_ms * 1000,
+                );
                 self.load.next_batch_us = config.batch_ms * 1000;
                 if config.is_origin(self.id) {
                     let manifest = config.manifest(
@@ -2006,8 +2020,10 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     let committee = config.validate(id)?;
     shared_network::omission::init(
         id as usize,
-        config.loopback_only() && config.sustained.is_some()
-            && config.silent.is_none() && config.fault.is_none(),
+        config.loopback_only()
+            && config.sustained.is_some()
+            && config.silent.is_none()
+            && config.fault.is_none(),
     )?;
     let schedule = config.ordering_schedule()?;
     match schedule {
@@ -2766,10 +2782,56 @@ mod tests {
             changed.progress_pacing_ms = None;
             changed.round_barrier_ms = Some(50);
             assert!(changed.validate(0).is_err());
-            let mut changed = config.clone();
-            changed.public_keys.resize(50, Vec::new());
-            changed.resource_profile = wire::ResourceProfile::Complete64MibN50V1;
-            assert!(changed.validate(0).unwrap_err().contains("3f + 1"));
+        }
+    }
+
+    #[test]
+    fn fifty_recovery_requires_the_complete_profile_and_signed_schedule() {
+        let mut config = ordering_config();
+        config.public_keys = (0..50)
+            .map(|id| wire::fixture_key(id).public.to_bytes().to_vec())
+            .collect();
+        config.key_files = (0..50)
+            .map(|id| PathBuf::from(format!("{id}.key")))
+            .collect();
+        config.addresses = (1..=50)
+            .map(|id| format!("192.0.2.{id}:12001").parse().unwrap())
+            .collect();
+        config.control_addresses = (0..50)
+            .map(|id| format!("127.0.0.1:{}", 13000 + id).parse().unwrap())
+            .collect();
+        config.bound_ms = 1000;
+        config.max_runtime_ms = 60000;
+        config.resource_profile = wire::ResourceProfile::Complete64MibN50V1;
+        let legacy = config.validate(0).unwrap();
+        config.ordering_mode = Some(OrderingMode::Recovery);
+        let c = config.validate(0).unwrap();
+        assert_eq!(c.recovery_binding(), Some(("recovery", 1000, 4)));
+        assert_eq!(c.context, config.validate(49).unwrap().context);
+        let prog = wire::sign(
+            &wire::fixture_key(49),
+            49,
+            wire::Statement {
+                context: c.context.clone(),
+                kind: wire::Kind::Prog,
+                round: 1,
+                digest: None,
+            },
+        );
+        c.verify_statement(&prog).unwrap();
+        assert!(legacy.verify_statement(&prog).is_err());
+        for mode in [OrderingMode::RecoveryTimers, OrderingMode::RecoveryStrict] {
+            config.ordering_mode = Some(mode);
+            assert!(config.validate(0).is_err());
+        }
+        config.ordering_mode = Some(OrderingMode::Recovery);
+        for profile in [
+            wire::ResourceProfile::Legacy1MibV1,
+            wire::ResourceProfile::Complete32MibN31V1,
+            wire::ResourceProfile::LocalFigure4N20V1,
+        ] {
+            config.resource_profile = profile;
+            assert!(config.validate(0).is_err());
         }
     }
 

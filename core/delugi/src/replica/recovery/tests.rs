@@ -4,7 +4,12 @@ use super::*;
 
 fn replica(size: Id, mode: OrderingSchedule) -> Replica {
     let keys = (0..size).map(|i| wire::fixture_key(i).public).collect();
-    let mut c = Committee::new([58; 32], keys).unwrap();
+    let mut c = if size == 50 {
+        Committee::with_profile([58; 32], keys, wire::ResourceProfile::Complete64MibN50V1)
+    } else {
+        Committee::new([58; 32], keys)
+    }
+    .unwrap();
     c.bind_recovery(mode.recovery_tag().unwrap(), 100, 1);
     let id = size - 1;
     let mut n = Replica::new(
@@ -40,6 +45,109 @@ fn noticed(effects: &[Effect], expected: &str, r: u64) -> bool {
         matches!(e,
         Effect::Notice { kind, round } if kind == expected && *round == r)
     })
+}
+
+#[test]
+fn fifty_recovery_amplifies_at_seventeen_but_admits_and_commits_only_at_thirty_four() {
+    let mut n = replica(50, OrderingSchedule::Recovery);
+    let mut snapshot = json!({});
+    n.record_recovery_committee(&mut snapshot);
+    assert_eq!(
+        snapshot["recovery_committee"],
+        json!({"nodes":50, "faults":16, "quorum":34, "amplification":17})
+    );
+    wave(&mut n, 10, 2, &(0..16).collect::<Vec<_>>());
+    assert!(!n.progress_sent.contains(&2));
+    wave(&mut n, 10, 2, &[16]);
+    assert!(n.progress_sent.contains(&2));
+    wave(&mut n, 10, 2, &(17..32).collect::<Vec<_>>());
+    assert_eq!(n.progress[&2].len(), 33); // Includes our echo.
+    assert_eq!(n.current, 1);
+    wave(&mut n, 10, 2, &[32]);
+    assert_eq!(n.current, 3);
+    assert_eq!(n.main_timers[&1].deadline, 510);
+
+    let body = proposal(&n, 1, b"fifty");
+    let d = wire::proposal_digest(&body.header.body);
+    n.receive(20, Message::Propose(body)).unwrap();
+    for id in 0..32 {
+        n.receive(30, vote(&n, id, d)).unwrap();
+    }
+    assert_eq!(n.votes[&(1, d)].len(), 33);
+    assert_eq!(n.terminal(1), Terminal::Open);
+    n.receive(30, vote(&n, 32, d)).unwrap();
+    assert_eq!(n.terminal(1), Terminal::Cer(d));
+    let mut proof = n.own_reports()[&1].proofs[0].clone();
+    history::verify_proof(&n.committee, &proof).unwrap();
+    assert_eq!(proof.triggers.len(), 34);
+    proof.triggers.pop();
+    assert!(history::verify_proof(&n.committee, &proof).is_err());
+    for id in 0..32 {
+        let s = statement(&n, id, Kind::Cer, 1, Some(d));
+        n.receive(40, Message::Cer(s)).unwrap();
+    }
+    assert_eq!(n.cers[&(1, d)].len(), 33);
+    assert_eq!(n.committed(1), None);
+    let last = statement(&n, 32, Kind::Cer, 1, Some(d));
+    n.receive(40, Message::Cer(last)).unwrap();
+    assert_eq!(n.committed(1), Some(d));
+    assert_eq!(n.last_delivered(), 1);
+}
+
+#[test]
+fn fifty_closures_arm_catchup_at_seventeen_and_release_cutoff_and_cursor_at_thirty_four() {
+    let mut n = replica(50, OrderingSchedule::Recovery);
+    wave(&mut n, 10, 4, &(0..33).collect::<Vec<_>>());
+    assert_eq!(n.current, 5);
+    for id in 0..34 {
+        let s = statement(&n, id, Kind::ClosedNoVote, 1, None);
+        n.receive(20, Message::Closed(s)).unwrap();
+        assert_eq!(n.catchup_deadline(1), (id >= 16).then_some(320));
+        if id < 33 {
+            assert!(!n.progress_sent.contains(&5));
+            assert_eq!(n.last_delivered(), 0);
+        }
+    }
+    assert!(n.progress_sent.contains(&5));
+    assert!(matches!(n.exclusion_proof(1), Some(Exclusion::Strict(p)) if p.len() == 34));
+    assert_eq!(n.last_delivered(), 1);
+    assert_eq!(n.statuses()[&1], Status::Undecided);
+    n.tick(319).unwrap();
+    assert_eq!(n.terminal(1), Terminal::Open);
+    n.tick(320).unwrap();
+    assert_eq!(n.terminal(1), Terminal::NoCer);
+}
+
+#[test]
+fn fifty_mixed_exclusion_needs_thirty_two_non_supporters_after_removing_leader() {
+    let mut n = replica(50, OrderingSchedule::Recovery);
+    wave(&mut n, 10, 2, &(0..33).collect::<Vec<_>>());
+    let a = proposal(&n, 1, b"A");
+    let b = proposal(&n, 1, b"B");
+    let da = wire::proposal_digest(&a.header.body);
+    let db = wire::proposal_digest(&b.header.body);
+    let dc = wire::proposal_digest(&proposal(&n, 1, b"C").header.body);
+    n.receive(20, Message::Propose(a)).unwrap(); // local id 49 votes A
+    n.receive(21, Message::Propose(b)).unwrap();
+    assert_eq!(n.terminal(1), Terminal::NoCer);
+    for id in 0..48 {
+        let d = match id {
+            1..=16 => da,
+            17..=32 => db,
+            _ => dc,
+        };
+        n.receive(22, vote(&n, id, d)).unwrap();
+    }
+    // The leader's vote cannot raise t-m. A:17, B:16, C:15 leave 31.
+    assert_eq!(n.last_delivered(), 0);
+    n.receive(23, vote(&n, 48, dc)).unwrap();
+    let Some(Exclusion::Mixed { statements, .. }) = n.exclusion_proof(1) else {
+        panic!("49 - 17 = 32 non-supporters exclude every 34-vote quorum");
+    };
+    assert_eq!(statements.len(), 49);
+    assert!(statements.iter().all(|s| s.signer != 0));
+    assert_eq!(n.last_delivered(), 1);
+    assert_eq!(n.statuses()[&1], Status::Undecided);
 }
 
 #[test]

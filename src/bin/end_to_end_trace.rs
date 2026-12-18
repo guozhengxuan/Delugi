@@ -7,7 +7,7 @@ fn main() {
 }
 fn execute() -> Result<(), String> {
     use delugi::replica::OrderingSchedule;
-    let mut ordering = OrderingSchedule::Canonical;
+    let mut ordering = OrderingSchedule::Recovery;
     let mut c = Config::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

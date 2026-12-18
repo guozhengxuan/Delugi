@@ -2133,6 +2133,29 @@ impl OrderingSchedule {
     pub fn is_recovery(self) -> bool {
         self.recovery_tag().is_some()
     }
+
+    /// The process and in-memory replica must accept the same recovery domains.
+    /// For 50 validators only the complete schedule is qualified. As elsewhere,
+    /// f = floor((n-1)/3), so n-f = 34 and f+1 = 17. Never substitute 2f+1.
+    pub(crate) fn validate_recovery_profile(
+        self,
+        n: usize,
+        profile: wire::ResourceProfile,
+    ) -> Result<(), String> {
+        if !self.is_recovery()
+            || (n >= 4 && (n - 1) % 3 == 0)
+            || (n == 20 && profile == wire::ResourceProfile::LocalFigure4N20V1)
+        {
+            return Ok(());
+        }
+        if n == 50 {
+            if self == Self::Recovery && profile == wire::ResourceProfile::Complete64MibN50V1 {
+                return Ok(());
+            }
+            return Err("n=50 requires full recovery and complete-64mib-n50-v1".into());
+        }
+        Err("recovery requires n = 3f + 1 with f >= 1 or an explicit n=20/50 profile".into())
+    }
 }
 
 /// Output scheduling gate, separate from both canonical outcome timers.
@@ -2400,11 +2423,10 @@ impl Replica {
             return Err("ordering profile or delay differs from signed committee context".into());
         }
         if schedule.is_recovery() {
-            if (self.committee.keys.len() - 1) % 3 != 0
-                && self.committee.resource_profile() != crate::wire::ResourceProfile::LocalFigure4N20V1
-            {
-                return Err("recovery requires n = 3f + 1".into());
-            }
+            schedule.validate_recovery_profile(
+                self.committee.keys.len(),
+                self.committee.resource_profile(),
+            )?;
             self.recovery = Some(recovery::Recovery::new(schedule));
         }
         self.round_barriers = match schedule {
@@ -2458,6 +2480,18 @@ impl Replica {
     }
     fn amplification(&self) -> usize {
         (self.committee.keys.len() - 1) / 3 + 1
+    }
+    /// Export the actual ordering thresholds for the extended committee.
+    pub(crate) fn record_recovery_committee(&self, snapshot: &mut Value) {
+        let nodes = self.committee.keys.len();
+        if nodes == 50 && self.ordering_schedule() == OrderingSchedule::Recovery {
+            snapshot["recovery_committee"] = json!({
+                "nodes": nodes,
+                "faults": nodes - self.quorum(),
+                "quorum": self.quorum(),
+                "amplification": self.amplification(),
+            });
+        }
     }
     fn leader(&self, r: u64) -> Id {
         ((r - 1) % self.committee.keys.len() as u64) as Id

@@ -825,7 +825,8 @@ mod tests {
             },
         );
         let digest = wire::proposal_digest(&header.body);
-        let cers = (0..3)
+        let n = config.committee.keys.len();
+        let cers = (0..(n - (n - 1) / 3) as Id)
             .map(|id| {
                 wire::sign(
                     &fixture_key(id),
@@ -850,6 +851,50 @@ mod tests {
             })
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn fifty_recovery_requires_thirty_four_observations_chains_and_cers_but_seventeen_witnesses() {
+        let mut c = Committee::with_profile(
+            [71; 32],
+            (0..50).map(|id| fixture_key(id).public).collect(),
+            wire::ResourceProfile::Complete64MibN50V1,
+        )
+        .unwrap();
+        c.bind_recovery("recovery", 100, 4);
+        let mut store = BatchStore::new(c.clone(), 4).unwrap();
+        let cfg = AvailabilityConfig::new(c, 4).unwrap();
+        let genesis = base(&cfg, 1);
+        store.produce(&fixture_key(0), 0, vec![1]).unwrap();
+        let pool: Vec<_> = (0..34)
+            .map(|id| cfg.observe(1, id, &fixture_key(id), &mut store).unwrap())
+            .collect();
+        assert!(cfg
+            .try_construct(&genesis, &pool[..33], &store, None)
+            .unwrap()
+            .is_none());
+        let (x, mut pi) = decoded(&cfg, &genesis, &pool, &store);
+        assert_eq!(x.targets[0].height, 1);
+        assert_eq!(pi.witness_ids(0).unwrap().len(), 17);
+        cfg.verify_availability(1, &x, &pi).unwrap();
+        let mut short = pi.clone();
+        short.pool.pop();
+        assert!(cfg.verify_availability(1, &x, &short).is_err());
+        let mut short = pi.clone();
+        short.coordinates[0].as_mut().unwrap().witnesses.pop();
+        assert!(cfg.verify_availability(1, &x, &short).is_err());
+        pi.coordinates[34..].fill(None);
+        cfg.verify_availability(1, &x, &pi).unwrap();
+        pi.coordinates[33] = None;
+        assert!(cfg.verify_availability(1, &x, &pi).is_err());
+
+        let mut b = certified(&cfg, 1, 2, x.targets);
+        cfg.verify_named_base(&b).unwrap();
+        let mut cert: BaseCertificate = wire::decode(&b.authentication).unwrap();
+        assert_eq!(cert.cers.len(), 34);
+        cert.cers.pop();
+        b.authentication = wire::encode(&cert).unwrap();
+        assert!(cfg.verify_named_base(&b).is_err());
     }
 
     #[test]
@@ -938,7 +983,7 @@ mod tests {
     #[test]
     fn profile_excludes_zero_fault_committees() {
         // VerifyBase retains the specification's f=0/genesis guard, while
-        // this fixed ordering profile explicitly supports n=3f+1 >=4 only.
+        // every supported ordering profile requires f >= 1.
         assert!(Committee::new([71; 32], vec![fixture_key(0).public]).is_err());
     }
     #[test]

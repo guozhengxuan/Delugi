@@ -66,7 +66,7 @@ struct Harness {
     committee: Committee,
     availability: AvailabilityConfig,
     nodes: Vec<Node>,
-    silent: Option<Id>,
+    silent: BTreeSet<Id>,
     delta: u64,
     extra_closed_delay: u64,
     now: u64,
@@ -90,16 +90,29 @@ impl Harness {
     }
 
     fn with_schedule(silent: Option<Id>, rounds: u64, schedule: OrderingSchedule) -> Self {
-        let mut committee = Committee::new(
+        let mut run = Self::with_members(N, rounds, schedule);
+        run.silent.extend(silent);
+        run
+    }
+
+    fn with_members(members: Id, rounds: u64, schedule: OrderingSchedule) -> Self {
+        let mut committee = Committee::with_profile(
             [91; 32],
-            (0..N).map(|id| wire::fixture_key(id).public).collect(),
+            (0..members)
+                .map(|id| wire::fixture_key(id).public)
+                .collect(),
+            if members == 50 {
+                wire::ResourceProfile::Complete64MibN50V1
+            } else {
+                wire::ResourceProfile::Legacy1MibV1
+            },
         )
         .unwrap();
         if let Some(tag) = schedule.recovery_tag() {
             committee.bind_recovery(tag, BOUND, 4);
         }
         let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
-        let nodes = (0..N)
+        let nodes = (0..members)
             .map(|id| {
                 let mut node = Node::new(
                     committee.clone(),
@@ -119,7 +132,7 @@ impl Harness {
             committee,
             availability,
             nodes,
-            silent,
+            silent: BTreeSet::new(),
             delta: DELTA,
             extra_closed_delay: 0,
             now: 0,
@@ -152,8 +165,8 @@ impl Harness {
     }
 
     fn workload(&mut self, batches: u64, interval: u64) {
-        for id in 0..N {
-            if self.silent == Some(id) {
+        for id in 0..self.nodes.len() as Id {
+            if self.silent.contains(&id) {
                 continue;
             }
             for height in 1..=batches {
@@ -184,7 +197,10 @@ impl Harness {
         } else {
             self.delta
         };
-        for recipient in to.map_or_else(|| (0..N).collect::<Vec<_>>(), |id| vec![id]) {
+        for recipient in to.map_or_else(
+            || (0..self.nodes.len() as Id).collect::<Vec<_>>(),
+            |id| vec![id],
+        ) {
             if recipient != from {
                 self.schedule(
                     self.now + delay,
@@ -242,7 +258,7 @@ impl Harness {
                 Event::Start(id) | Event::Timer(id) | Event::Produce(id, _) => *id,
                 Event::Deliver { to, .. } => *to,
             };
-            if self.silent == Some(id) {
+            if self.silent.contains(&id) {
                 continue;
             }
             let effects = match event {
@@ -288,6 +304,18 @@ impl Harness {
             steps += 1;
             assert!(steps < 1_000_000, "unbounded fixture event production");
         }
+    }
+
+    fn advance_until(&mut self, reached: impl Fn(&Self) -> bool) {
+        // Step by complete delivery waves, without prescribing a recovery time.
+        for _ in 0..512 {
+            if reached(self) {
+                return;
+            }
+            let (&(at, _), _) = self.events.first_key_value().expect("no pending events");
+            self.run_until(at);
+        }
+        panic!("pipeline stalled\n{}", self.step_trace());
     }
 
     fn step_trace(&self) -> String {
@@ -366,12 +394,16 @@ impl Harness {
     }
 
     fn assert_typed_causality(&self) {
+        let n = self.nodes.len();
+        let f = (n - 1) / 3;
+        let quorum = n - f;
+        let leader = |round: u64| ((round - 1) % n as u64) as Id;
         for ((id, kind, round), at) in &self.notices {
             if kind == "admission" && *round > 1 {
                 assert!(
                     self.statement_signers(*id, Kind::Prog, round - 1, None, *at)
                         .len()
-                        >= 3,
+                        >= quorum,
                     "admission needs a same-round PROG quorum"
                 );
             }
@@ -431,7 +463,7 @@ impl Harness {
                         // one of its own amplification-trigger signatures.
                         cers.remove(&sent.from);
                         assert!(
-                            votes.len() >= 3 || cers.len() >= 2,
+                            votes.len() >= quorum || cers.len() > f,
                             "CER lacks typed trigger quorum"
                         );
                     }
@@ -472,10 +504,10 @@ impl Harness {
                             .ordering_schedule()
                             .is_recovery()
                         {
-                            assert_eq!(proof.pool.len(), 3);
+                            assert_eq!(proof.pool.len(), quorum);
                             assert!(proof.pool.iter().any(|o| o.signer == sent.from));
                         }
-                        assert!((3..=N as usize).contains(
+                        assert!((quorum..=n).contains(
                             &proof
                                 .pool
                                 .iter()
@@ -499,7 +531,7 @@ impl Harness {
                                     .map(|h| h.signer)
                                     .collect::<BTreeSet<_>>()
                                     .len(),
-                                3
+                                quorum
                             );
                             for header in reports {
                                 assert_eq!(header.body.horizon, round - 3);
@@ -516,10 +548,67 @@ impl Harness {
             assert!(
                 self.statement_signers(*id, Kind::Cer, *round, Some(*digest), *at)
                     .len()
-                    >= 3,
+                    >= quorum,
                 "direct commitment lacks a same-digest CER quorum"
             );
         }
+    }
+}
+
+// Full n=50 signed fan-out is expensive in debug. Run this explicitly for qualification.
+#[test]
+#[ignore = "50-member signed committee qualification"]
+fn fifty_recovery_materializes_through_history_with_and_without_sixteen_silent_members() {
+    for mute in [false, true] {
+        let mut run = Harness::with_members(50, 4, OrderingSchedule::Recovery);
+        if mute {
+            // Silence L(1) and 15 more members. L(2)..L(4) remain correct.
+            run.silent.insert(0);
+            run.silent.extend(35..50);
+        }
+        let active: Vec<_> = (0..50).filter(|i| !run.silent.contains(i)).collect();
+        run.workload(1, 0);
+        run.advance_until(|r| {
+            active.iter().all(|&id| {
+                let node = &r.nodes[id as usize];
+                node.ordering.last_delivered() >= 4 && node.executed.len() == active.len()
+            })
+        });
+        let first = &run.nodes[active[0] as usize];
+        let expected: Vec<_> = if mute {
+            vec![2, 3, 4]
+        } else {
+            vec![1, 2, 3, 4]
+        };
+        for &id in &active {
+            let node = &run.nodes[id as usize];
+            let delivered = node.ordering.deliveries();
+            assert_eq!(delivered, first.ordering.deliveries());
+            assert_eq!(
+                delivered.iter().map(|d| d.round).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(node.state_hash(), first.state_hash());
+            assert_eq!(node.executed.len(), active.len());
+            for &r in &expected {
+                let (at, d) = run.commits[&(id, r)];
+                let signers = run.statement_signers(id, Kind::Cer, r, Some(d), at);
+                assert!(signers.len() >= 34);
+                if mute {
+                    assert_eq!(signers.len(), 34);
+                }
+            }
+        }
+        let proposals = run.sends(3, "PROPOSE", 4);
+        assert_eq!(proposals.len(), 1);
+        let Packet::Ordering(Message::Propose(p)) = &proposals[0].packet else {
+            unreachable!()
+        };
+        let History::Evidence { reports, .. } = &p.history else {
+            panic!("round 4 must be anchored by HISTORY3(1)");
+        };
+        assert_eq!(reports.len(), 34);
+        assert!(reports.iter().all(|h| h.body.horizon == 1));
     }
 }
 
@@ -754,7 +843,7 @@ fn withholding_leader(schedule: OrderingSchedule) -> (Harness, Proposal, Proposa
     let mut run = Harness::with_schedule(None, 4, schedule);
     run.workload(1, 0);
     run.run_until(3 * DELTA);
-    run.silent = Some(0);
+    run.silent.insert(0);
     run.events.retain(|_, event| {
         !matches!(
             event,
@@ -827,6 +916,103 @@ fn recovery_selective_proposal_without_equivocation_still_needs_an_anchor() {
     }
     run.report_first_successor("selective");
     run.assert_typed_causality();
+}
+
+#[test]
+fn recovery_distance_is_tight_at_3f_for_spaced_faults() {
+    // Exercise both the bootstrap cutoff and a target after a healthy rotation.
+    for (f, rotations) in [(2, 0), (3, 1)] {
+        let n = 3 * f + 1;
+        let j = 1 + rotations * u64::from(n);
+        let anchor = j + u64::from(3 * f);
+        let mut run = Harness::with_members(n, anchor, OrderingSchedule::Recovery);
+        run.workload(1, 0);
+        run.advance_until(|r| !r.sends(0, "PROPOSE", j).is_empty());
+
+        // The first faulty leader sends one valid proposal only to f+1 correct
+        // voters. Suppress its own outbound vote. The other faulty leaders
+        // stay silent at j+3, j+6, ... and all prior traffic stays in flight.
+        run.silent.extend((0..3 * f).step_by(3));
+        let correct: BTreeSet<_> = (0..n).filter(|id| !run.silent.contains(id)).collect();
+        let voters: BTreeSet<_> = correct.iter().take(f as usize + 1).copied().collect();
+        run.events.retain(|_, event| match event {
+            Event::Deliver {
+                from: 0,
+                to,
+                packet,
+                ..
+            } => match packet.key() {
+                ("PROPOSE", r) if r == j => voters.contains(to),
+                ("VOTE", r) if r == j => false,
+                _ => true,
+            },
+            _ => true,
+        });
+        let Packet::Ordering(Message::Propose(p)) = &run.sends(0, "PROPOSE", j)[0].packet else {
+            unreachable!()
+        };
+        let digest = wire::proposal_digest(&p.header.body);
+
+        // Before the final CERs arrive, every intervening correct proposal
+        // has committed. Later gaps even have strict promise quorums, which
+        // cannot change the backward scan or release anything past j.
+        run.advance_until(|r| {
+            correct
+                .iter()
+                .all(|&id| !r.sends(id, "CER", anchor).is_empty())
+        });
+        for &id in &correct {
+            let node = &run.nodes[id as usize];
+            assert_eq!(
+                run.statement_signers(id, Kind::Vote, j, Some(digest), run.now),
+                voters
+            );
+            // The distance counts the last anchor used, even if admission is ahead.
+            assert!(node.ordering.current_round() >= anchor + 2);
+            assert_eq!(node.ordering.last_delivered(), j - 1);
+            assert!(node.ordering.exclusion_proof(j).is_none());
+            assert!(!run.commits.contains_key(&(id, anchor)));
+            for gap in (j..anchor).step_by(3) {
+                assert_eq!(node.ordering.statuses()[&gap], Status::Undecided);
+                if gap > j {
+                    assert_eq!(
+                        run.statement_signers(id, Kind::ClosedNoVote, gap, None, run.now),
+                        correct
+                    );
+                }
+                for r in [gap + 1, gap + 2] {
+                    assert!(run.commits.contains_key(&(id, r)));
+                }
+            }
+        }
+
+        run.advance_until(|r| {
+            correct
+                .iter()
+                .all(|&id| r.commits.contains_key(&(id, anchor)))
+        });
+        let expected: Vec<_> = (j..=anchor)
+            .filter(|&r| r == anchor || (r - j) % 3 != 0)
+            .collect();
+        for &id in &correct {
+            let node = &run.nodes[id as usize];
+            assert_eq!(node.ordering.last_delivered(), anchor);
+            for gap in (j..anchor).step_by(3) {
+                assert_eq!(node.ordering.statuses()[&gap], Status::Skip);
+                assert!(node.ordering.exclusion_proof(gap).is_none());
+            }
+            assert_eq!(
+                node.ordering
+                    .deliveries()
+                    .iter()
+                    .map(|d| d.round)
+                    .filter(|&r| r >= j)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        run.assert_typed_causality();
+    }
 }
 
 #[test]

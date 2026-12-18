@@ -642,7 +642,9 @@ impl Committee {
             || ((n - 1) % 3 != 0 && !selected_fifty && !local_twenty)
             || n > Id::MAX as usize
         {
-            return Err("committee requires n = 3f + 1 >= 4, or the explicit n=20 or n=50 profile".into());
+            return Err(
+                "committee requires n = 3f + 1 >= 4, or the explicit n=20 or n=50 profile".into(),
+            );
         }
         if n > resource_profile.max_committee_members() {
             return Err("committee exceeds the selected resource profile".into());

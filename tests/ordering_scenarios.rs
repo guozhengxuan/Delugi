@@ -1,5 +1,6 @@
 //! Multi-replica ordering scenarios using signed wire packets and virtual time.
 use delugi::history::{self, Entry, History};
+use delugi::replica::OrderingSchedule;
 use delugi::scanner::Status;
 use delugi::simulation::{self, Config, DelayRule, Run};
 use delugi::slot::Terminal;
@@ -19,10 +20,7 @@ fn successful(run: &Run, expected: &[u64]) {
         if run.config.silent == Some(id as u32) {
             continue;
         }
-        assert_eq!(
-            node.ordering_schedule(),
-            delugi::replica::OrderingSchedule::Canonical
-        );
+        assert_eq!(node.ordering_schedule(), OrderingSchedule::Canonical);
         assert_eq!(rounds(node), expected, "replica {id}");
         if let Some(deliveries) = first {
             assert_eq!(node.deliveries(), deliveries);
@@ -35,6 +33,38 @@ fn successful(run: &Run, expected: &[u64]) {
         }
     }
     assert_eq!(run.summary()["pass"], true);
+}
+
+#[test]
+fn recovery_fixture_releases_the_suffix_before_the_first_available_anchor() {
+    let run = simulation::run_with_ordering(
+        Config {
+            silent: Some(0),
+            rounds: 3, // No proposal at round 4 can settle round 1.
+            until: 240,
+            ..Config::default()
+        },
+        OrderingSchedule::Recovery,
+    )
+    .unwrap();
+    assert_eq!(run.summary()["pass"], true);
+    for node in &run.nodes[1..] {
+        assert_eq!(node.ordering_schedule(), OrderingSchedule::Recovery);
+        assert_eq!(node.statuses()[&1], Status::Undecided);
+        assert!(node.exclusion_proof(1).is_some());
+        assert_eq!(rounds(node), [2, 3]);
+    }
+
+    // A real signed report must verify only in the matching recovery context.
+    let report = &run.nodes[1].own_reports()[&1];
+    let mut committee = Committee::new(
+        [2; 32],
+        (0..4).map(|id| wire::fixture_key(id).public).collect(),
+    )
+    .unwrap();
+    assert!(history::verify_report(&committee, report).is_err());
+    committee.bind_recovery("recovery", run.config.bound, 4);
+    history::verify_report(&committee, report).unwrap();
 }
 
 #[test]

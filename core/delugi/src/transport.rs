@@ -164,7 +164,16 @@ impl SettingsProvider for wire::ResourceProfile {
         let mut settings = TransportSettings::default();
         if !matches!(profile, wire::ResourceProfile::Legacy1MibV1) {
             settings.max_inflight_bytes = 2 * (profile.max_wire_bytes() + MAX_AUTH_BYTES + 8);
-            settings.max_outstanding_bytes = 1024 * 1024 * 1024;
+            // The transport divides this ceiling evenly across peer queues.
+            // Each of the 49 writers must be able to retain one framed 64 MiB
+            // message. This bounds reservations, not a startup allocation.
+            let gib = 1024 * 1024 * 1024;
+            settings.max_outstanding_bytes = if profile == wire::ResourceProfile::Complete64MibN50V1
+            {
+                4usize.saturating_mul(gib)
+            } else {
+                gib
+            };
             settings.max_inbox_bytes = 128 * 1024 * 1024;
             settings.max_read_buffer_bytes = 128 * 1024 * 1024;
             settings.frame_read_timeout = Duration::from_secs(30);
@@ -756,6 +765,24 @@ mod tests {
         .is_err());
         assert!(verify_frame(&c, 1, &frame.bytes[4..frame.bytes.len() - 1]).is_err());
         assert!(verify_frame(&c, 1, &[255; 20]).is_err());
+    }
+
+    #[test]
+    fn fifty_default_transport_can_retain_a_maximum_frame_for_every_peer() {
+        let c = Committee::with_profile(
+            [71; 32],
+            (0..50).map(|id| wire::fixture_key(id).public).collect(),
+            wire::ResourceProfile::Complete64MibN50V1,
+        )
+        .unwrap();
+        let settings = TransportSettings::for_committee(&c);
+        let peers = c.keys.len() - 1;
+        let frame = maximum_frame_bytes(&c) + 4;
+        assert!(settings.max_outstanding_bytes / peers >= frame);
+        assert!(settings.max_reader_connections >= peers);
+        assert!(settings.max_inflight_bytes >= frame);
+        assert!(settings.max_inbox_bytes >= c.max_wire_bytes());
+        assert!(settings.max_read_buffer_bytes >= maximum_frame_bytes(&c));
     }
 
     #[test]

@@ -180,10 +180,18 @@ mod tests {
     }
 
     fn header(round: u64, entries: Entries, value: &[u8]) -> (Digest, Signed<Header>) {
-        let committee = committee();
-        let leader = ((round - 1) % 4) as Id;
+        header_for(&committee(), round, entries, value)
+    }
+
+    fn header_for(
+        committee: &Committee,
+        round: u64,
+        entries: Entries,
+        value: &[u8],
+    ) -> (Digest, Signed<Header>) {
+        let leader = ((round - 1) % committee.keys.len() as u64) as Id;
         let body = Header {
-            context: committee.context,
+            context: committee.context.clone(),
             round,
             value_hash: hash(&value.to_vec()),
             witness_hash: hash(&Vec::<u8>::new()),
@@ -206,6 +214,109 @@ mod tests {
         let (digest, signed) = header(round, entries, &round.to_le_bytes());
         headers.insert((round, digest), signed);
         digest
+    }
+
+    // Appendix D.4 measures the ordinary scan horizon, independent of clocks,
+    // earlier cursor positions and vote exclusion. Use one successful rotation
+    // before faults start, so even the first target exercises nonempty history.
+    fn recovery_committee(n: u64) -> Committee {
+        let keys = (0..n as Id).map(|id| fixture_key(id).public).collect();
+        let mut c = if n == 50 {
+            Committee::with_profile(
+                [31; 32],
+                keys,
+                crate::wire::ResourceProfile::Complete64MibN50V1,
+            )
+        } else {
+            Committee::new([31; 32], keys)
+        }
+        .unwrap();
+        c.bind_recovery("recovery", 100, 4);
+        c
+    }
+
+    fn recovery_snapshot(
+        c: &Committee,
+        faulty: u64,
+    ) -> (
+        BTreeMap<u64, Digest>,
+        BTreeMap<(u64, Digest), Signed<Header>>,
+    ) {
+        let n = c.keys.len() as u64;
+        let mut direct = BTreeMap::new();
+        let mut headers = BTreeMap::new();
+        for round in 1..3 * n {
+            let leader = (round - 1) % n;
+            if round > n && faulty & (1 << leader) != 0 {
+                continue;
+            }
+            // Only correct leaders certify in the suffix. Each signed summary
+            // therefore uses the latest such digest and its two predecessors.
+            let horizon = round.saturating_sub(3);
+            let mut entries = negative(horizon);
+            if let Some((&pivot, &digest)) = direct.range(..=horizon).next_back() {
+                entries.pivot = pivot;
+                entries.digest = Some(digest);
+                for r in pivot.saturating_sub(2).max(1)..pivot {
+                    let decision = direct.get(&r).copied().map_or(Entry::NoCer, Entry::Cer);
+                    entries.previous.push((r, decision));
+                }
+            }
+            let (digest, signed) = header_for(c, round, entries, &round.to_le_bytes());
+            c.verify_header(&signed).unwrap();
+            direct.insert(round, digest);
+            headers.insert((round, digest), signed);
+        }
+        (direct, headers)
+    }
+
+    #[test]
+    fn recovery_distance_is_at_most_3f_for_every_small_fault_placement_and_start() {
+        for f in 1..=3 {
+            let n = 3 * f + 1;
+            let c = recovery_committee(n);
+            for faulty in (0..1u64 << n).filter(|mask| u64::from(mask.count_ones()) <= f) {
+                let (direct, headers) = recovery_snapshot(&c, faulty);
+                // Each possible starting leader gets its own truncated scan.
+                for j in n + 1..=2 * n {
+                    let statuses = scan_from(j, j + 3 * f, &direct, &headers);
+                    let expected = direct.get(&j).copied().map_or(Status::Skip, Status::Commit);
+                    assert_eq!(statuses[&j], expected, "f={f}, faulty={faulty:#b}, j={j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_distance_reaches_3f_when_every_third_leader_fails() {
+        // At n=50, j+48 is still in the same rotation even with 16 faults.
+        for (n, f) in [(4, 1), (7, 2), (10, 3), (13, 4), (22, 7), (50, 16)] {
+            let c = recovery_committee(n);
+            let j = c.keys.len() as u64 + 1;
+            let last = j + 3 * f;
+            let faulty = (0..f).fold(0, |mask, i| mask | (1 << (3 * i)));
+            let (direct, mut headers) = recovery_snapshot(&c, faulty);
+            // The direct commits between failures cannot bypass j+3, j+6, ...
+            for h in j..last {
+                assert_eq!(
+                    scan_from(j, h, &direct, &headers)[&j],
+                    Status::Undecided,
+                    "f={f}, H={h}"
+                );
+            }
+            assert_eq!(
+                scan_from(j, last, &direct, &headers)[&j],
+                Status::Skip,
+                "f={f}"
+            );
+
+            // A certificate at the bound still needs its matching summary.
+            let digest = direct[&last];
+            headers.remove(&(last, digest)).unwrap();
+            let pending = scan_from(j, last, &direct, &headers);
+            assert_eq!(pending[&last], Status::Commit(digest));
+            assert_eq!(pending[&j], Status::Undecided);
+        }
     }
 
     // Frozen pre-suffix implementation, independent of scan/scan_from.

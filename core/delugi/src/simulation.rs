@@ -4,7 +4,7 @@
 //! queued by (arrival tick, insertion sequence), decoded, and then verified by
 //! the receiving replica. These experiments measure neither CPU nor transport
 //! performance. The observation horizon stops the scheduler, never round entry.
-use crate::replica::{Effect, Replica};
+use crate::replica::{Effect, OrderingSchedule, Replica};
 use crate::scanner::Status;
 use crate::wire::{self, Committee, Message};
 use serde::Serialize;
@@ -104,6 +104,11 @@ fn external_validity(round: u64, value: &[u8], witness: &[u8]) -> bool {
 }
 
 pub fn run(config: Config) -> Result<Run, String> {
+    run_with_ordering(config, OrderingSchedule::Canonical)
+}
+
+/// Run the ordering fixture with the selected schedule and its signing domain.
+pub fn run_with_ordering(config: Config, ordering: OrderingSchedule) -> Result<Run, String> {
     if config.delta == 0 || config.delta >= config.bound {
         return Err("require 0 < delta < bound".into());
     }
@@ -117,7 +122,11 @@ pub fn run(config: Config) -> Result<Run, String> {
         return Err("this fixture supports 4 or 7 replicas".into());
     }
     let keys: Vec<_> = (0..config.nodes).map(wire::fixture_key).collect();
-    let committee = Committee::new([2; 32], keys.iter().map(|key| key.public).collect())?;
+    let mut committee = Committee::new([2; 32], keys.iter().map(|key| key.public).collect())?;
+    if let Some(tag) = ordering.recovery_tag() {
+        // Ordering uses fixture inputs. Bind the same chunk capacity as the composed fixture.
+        committee.bind_recovery(tag, config.bound, 4);
+    }
     let nodes = keys
         .into_iter()
         .enumerate()
@@ -126,16 +135,18 @@ pub fn run(config: Config) -> Result<Run, String> {
                 .filter(|r| (r - 1) % u64::from(config.nodes) == id as u64)
                 .map(|r| (r, input(r)))
                 .collect();
-            Replica::new(
+            let mut node = Replica::new(
                 committee.clone(),
                 id as u32,
                 key,
                 config.bound,
                 inputs,
                 external_validity,
-            )
+            );
+            node.configure_ordering(ordering)?;
+            Ok(node)
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     let mut run = Run {
         config,
         nodes,
@@ -328,6 +339,7 @@ impl Run {
                 && (1..=self.config.rounds).all(|r| {
                     self.config.silent != Some(((r - 1) % u64::from(self.config.nodes)) as u32)
                         || node.statuses().get(&r) == Some(&Status::Skip)
+                        || (node.last_delivered() >= r && node.exclusion_proof(r).is_some())
                 })
         });
         let bytes: usize = self.sends.iter().map(|s| s.bytes).sum();

@@ -617,14 +617,15 @@ pub fn verify_workload_archive(config: &Config, index_path: &Path) -> Result<Val
         })?;
     }
     Ok(
-        json!({"verified":true,"identity_version":2,"archive_schema":2,"index_sha256":hash(&raw),
+        json!({"verified":true,"identity_version":if load.global_arrivals {3} else {2},"archive_schema":2,"index_sha256":hash(&raw),
         "signed_manifests":signed_manifests,"verified_requests":verified_requests,
         "verified_output_rows":verified_outputs,"verified_exact_batch_rows":verified_batches,
         "authentication":"strict Ed25519 manifests and canonical SHA256 request contents; exact schedule/population, bounded hashed pages and stream indexes",
         "consistency":"cross-stream admission/output joins and exact-ID deduplication are checked separately by disk-backed reducer",
         "resource_contract":{"max_manifest_bytes":MAX_MANIFEST,"max_page_bytes":MAX_PAGE,
             "max_index_line_bytes":MAX_LINE,"max_page_entries":MAX_ENTRIES,"max_row_bytes":MAX_ROW,"aggregate_byte_limit":null,
-            "working_state":"one bounded page and at most 31 manifest headers; replica runtime state remains O(N)"}}),
+            "manifest_header_limit":committee.keys.len(),
+            "working_state":"one bounded page and at most one manifest header per member; replica runtime state remains O(N)"}}),
     )
 }
 
@@ -643,28 +644,44 @@ mod tests {
         }
     }
     impl Fixture {
-        fn new(change: &str) -> Self {
+        fn setup(n: Id) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "delugi-ledger-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&root).unwrap();
-            let config: Config = serde_json::from_value(json!({
+            let mut config: Config = serde_json::from_value(json!({
                 "instance":vec![1u8;32],
-                "addresses":["127.0.0.1:12001","127.0.0.1:12002","127.0.0.1:12003","127.0.0.1:12004"],
-                "control_addresses":["127.0.0.1:12005","127.0.0.1:12006","127.0.0.1:12007","127.0.0.1:12008"],
+                "addresses":(0..n).map(|id|format!("127.0.0.1:{}",12001+id)).collect::<Vec<_>>(),
+                "control_addresses":(0..n).map(|id|format!("127.0.0.1:{}",12001+n+id)).collect::<Vec<_>>(),
                 "control_token":"01234567890123456789012345678901",
-                "public_keys":(0..4).map(|id|wire::fixture_key(id).public.to_bytes().to_vec()).collect::<Vec<_>>(),
-                "key_files":["0.key","1.key","2.key","3.key"],"bound_ms":100,"chunk_capacity":4,
+                "public_keys":(0..n).map(|id|wire::fixture_key(id).public.to_bytes().to_vec()).collect::<Vec<_>>(),
+                "key_files":(0..n).map(|id|format!("{id}.key")).collect::<Vec<_>>(),"bound_ms":100,"chunk_capacity":4,
                 "workload_rounds":4,"silent":null,"max_runtime_ms":5000,
                 "sustained":{"rate_per_replica":3,"transaction_bytes":64,"useful_bytes":4,
                     "batch_ms":10,"warmup_ms":0,"measurement_ms":1000}
             })).unwrap();
+            if n == 50 {
+                config.resource_profile = wire::ResourceProfile::Complete64MibN50V1;
+                config.ordering_mode = Some(crate::process::OrderingMode::Recovery);
+                let load = config.sustained.as_mut().unwrap();
+                load.global_arrivals = true;
+                load.total_rate = Some(load.rate_per_replica * u64::from(n));
+            }
+            Self { root, config }
+        }
+        fn new(change: &str) -> Self {
+            Self::detailed(4, change)
+        }
+        fn detailed(n: Id, change: &str) -> Self {
+            let fixture = Self::setup(n);
+            let root = &fixture.root;
+            let config = &fixture.config;
             let load = config.sustained.as_ref().unwrap();
             let mut replicas = json!({});
-            for id in 0..4 {
-                let manifest = load.manifest(config.instance, id, 4, 900);
+            for id in 0..n {
+                let manifest = load.manifest(config.instance, id, n as usize, 900);
                 let mut signed =
                     serde_json::to_value(wire::sign(&wire::fixture_key(id), id, manifest.clone()))
                         .unwrap();
@@ -731,14 +748,14 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            Self { root, config }
+            fixture
         }
         fn verify(&self) -> Result<Value, String> {
             verify_workload_archive(&self.config, &self.root.join("index.json"))
         }
     }
-    fn receipt_fixture(change: &str) -> Fixture {
-        let mut fixture = Fixture::new("");
+    fn receipt_fixture(n: Id, change: &str) -> Fixture {
+        let mut fixture = Fixture::setup(n);
         fixture.config.observer_mode = workload::ObserverMode::Compact;
         if change == "empty" {
             let load = fixture.config.sustained.as_mut().unwrap();
@@ -747,8 +764,8 @@ mod tests {
         }
         let load = fixture.config.sustained.as_ref().unwrap();
         let mut replicas = json!({});
-        for id in 0..4 {
-            let count = load.arrival_count(id, 4);
+        for id in 0..n {
+            let count = load.arrival_count(id, n as usize);
             let mut membership = workload::AdmissionReceipt::new(count);
             if count > 0 {
                 membership.admitted.insert(0);
@@ -769,20 +786,20 @@ mod tests {
             }
             let mut streams = Vec::new();
             let mut paths = Vec::new();
-            for origin in 0..4 {
-                let mut bitmap = workload::Bitmap::new(load.arrival_count(origin, 4));
+            for origin in 0..n {
+                let mut bitmap = workload::Bitmap::new(load.arrival_count(origin, n as usize));
                 if count > 0 {
                     bitmap.insert(0);
                     bitmap.insert(1);
                 }
-                let path = format!("receipt-{id}-materialized-{origin}.bits");
+                let path = format!("replica-{id}-materialized-{origin}.bits");
                 fs::write(fixture.root.join(&path), &bitmap.bytes).unwrap();
                 streams.push(bitmap.descriptor("materialized", origin));
                 paths.push(json!({"name":"materialized","origin":origin,"path":path}));
             }
             for name in ["admitted", "rejected", "ready", "completed", "seen_output"] {
                 let bitmap = membership.bitmap(name).unwrap();
-                let path = format!("receipt-{id}-{name}.bits");
+                let path = format!("replica-{id}-{name}-{id}.bits");
                 fs::write(fixture.root.join(&path), &bitmap.bytes).unwrap();
                 streams.push(bitmap.descriptor(name, id));
                 paths.push(json!({"name":name,"origin":id,"path":path}));
@@ -794,10 +811,10 @@ mod tests {
                 manifest: Some(wire::sign(
                     &wire::fixture_key(id),
                     id,
-                    load.manifest(fixture.config.instance, id, 4, 900),
+                    load.manifest(fixture.config.instance, id, n as usize, 900),
                 )),
                 scheduled: if count > 0 { 2 } else { 0 },
-                output_count: if count > 0 { 8 } else { 0 },
+                output_count: if count > 0 { 2 * u64::from(n) } else { 0 },
                 output_fingerprint: if count > 0 {
                     [8; 32]
                 } else {
@@ -834,7 +851,7 @@ mod tests {
         )
         .unwrap();
         if change == "hash" {
-            fs::write(fixture.root.join("receipt-0-admitted.bits"), [0]).unwrap();
+            fs::write(fixture.root.join("replica-0-admitted-0.bits"), [0]).unwrap();
         }
         if change == "mode" {
             fixture.config.observer_mode = workload::ObserverMode::Full;
@@ -844,11 +861,36 @@ mod tests {
     #[test]
     fn authenticates_compact_receipts_without_detailed_rows_including_empty_population() {
         for change in ["", "empty"] {
-            let fixture = receipt_fixture(change);
+            let fixture = receipt_fixture(4, change);
             let verified = fixture.verify().unwrap();
             assert_eq!(verified["schema"], 3);
             assert_eq!(verified["verified_streams"], 36);
         }
+    }
+    #[test]
+    fn fifty_recovery_verifies_all_observer_streams_and_rejects_last_receipt_tampering() {
+        let fixture = receipt_fixture(50, "");
+        let path = fixture.root.join("index.json");
+        let raw = fs::read(&path).unwrap();
+        let mut index: Value = serde_json::from_slice(&raw).unwrap();
+        // Match the two compact-JSON limits in scripts/observer_receipts.py.
+        let headers: usize = index["replicas"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|entry| serde_json::to_vec(&entry["receipt"]).unwrap().len())
+            .sum();
+        assert!(headers <= 768 * 1024);
+        assert!(raw.len() as u64 <= MAX_MANIFEST);
+        let verified = fixture.verify().unwrap();
+        assert_eq!(verified["index_sha256"], hash(&raw));
+        assert_eq!(verified["verified_streams"], 2_750);
+
+        // This counter is otherwise unconstrained for a nonempty receipt.
+        // Changing it must invalidate replica 49's signature.
+        index["replicas"]["49"]["receipt"]["body"]["m_out_bytes"] = json!(124);
+        fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert_eq!(fixture.verify().unwrap_err(), "invalid Ed25519 signature");
     }
     #[test]
     fn receipt_verifier_rejects_signature_hash_population_padding_and_eligibility_changes() {
@@ -862,7 +904,7 @@ mod tests {
             "mode",
         ] {
             assert!(
-                receipt_fixture(change).verify().is_err(),
+                receipt_fixture(4, change).verify().is_err(),
                 "accepted {change}"
             );
         }
@@ -891,9 +933,18 @@ mod tests {
         assert!(request_times(&row, 5, 5, false).is_err());
     }
     #[test]
+    fn fifty_authenticates_detailed_global_arrivals_and_reports_actual_population() {
+        let result = Fixture::detailed(50, "").verify().unwrap();
+        assert_eq!(result["identity_version"], 3);
+        assert_eq!(result["verified_requests"], 150);
+        assert_eq!(result["signed_manifests"], 50);
+        assert_eq!(result["resource_contract"]["manifest_header_limit"], 50);
+    }
+    #[test]
     fn authenticates_multiple_pages_without_whole_population_buffer() {
         let fixture = Fixture::new("");
         let result = fixture.verify().unwrap();
+        assert_eq!(result["identity_version"], 2);
         assert_eq!(result["verified_requests"], 12);
         assert_eq!(result["signed_manifests"], 4);
         assert!(result["resource_contract"]["aggregate_byte_limit"].is_null());

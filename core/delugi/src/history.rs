@@ -708,6 +708,37 @@ mod tests {
     }
 
     #[test]
+    fn fifty_recovery_history_requires_thirty_four_reports_and_seventeen_cer_triggers() {
+        let mut c = Committee::with_profile(
+            [31; 32],
+            (0..50).map(|id| fixture_key(id).public).collect(),
+            crate::wire::ResourceProfile::Complete64MibN50V1,
+        )
+        .unwrap();
+        c.bind_recovery("recovery", 100, 4);
+        let reports: Vec<_> = (0..34).map(|id| report(&c, id, 1, &[])).collect();
+        assert!(build_history(&c, 4, &reports[..33], &[]).is_err());
+        let mut history = build_history(&c, 4, &reports, &[]).unwrap();
+        verify_history(&c, 4, &history).unwrap();
+        let History::Evidence { reports, .. } = &mut history else {
+            panic!("round 4 must carry reports through round 1");
+        };
+        reports.pop();
+        assert!(verify_history(&c, 4, &history).is_err());
+
+        let digest = [2; 32];
+        let mut proof = CerProof {
+            cer: statement(&c, 49, Kind::Cer, 1, digest),
+            triggers: (0..17)
+                .map(|id| statement(&c, id, Kind::Cer, 1, digest))
+                .collect(),
+        };
+        verify_proof(&c, &proof).unwrap();
+        proof.triggers.pop();
+        assert!(verify_proof(&c, &proof).is_err());
+    }
+
+    #[test]
     fn amplification_proof_uses_f_plus_one_cers_without_inventing_causal_checks() {
         let c = committee();
         let mut p = proof(&c, 0, 1);
