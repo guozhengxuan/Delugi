@@ -41,8 +41,8 @@ class Refinement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'3f'):
             run_sweep.plan_for(self.params)
         self.params['bench']['protocols'].remove('delugi')
-        with self.assertRaisesRegex(ValueError,'3f'):
-            run_sweep.plan_for(self.params)
+        # The explicit n=50 Moonshot extension participates on the same grid.
+        self.assertEqual(run_sweep.plan_for(self.params)['trial_count'],126)
         self.params['bench']['protocols'].remove('commit-moonshot')
         self.assertEqual(run_sweep.plan_for(self.params)['trial_count'],108)
 

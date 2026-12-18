@@ -94,6 +94,19 @@ def fake_output(root, cfg, i, fault):
 
 
 class MoonshotRemoteTest(unittest.TestCase):
+    def test_fifty_requires_all_34_votes_even_with_a_silent_leader(self):
+        for case in ("healthy", "silent-first-leader"):
+            trial = campaign(case, n=50)
+            trial["effective"]["network"]["added_one_way_delay_ms"] = 0
+            with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(50)):
+                selected = remote.plan(trial, PUBLICATION, "observed-wan-v1")
+                self.assertEqual(selected["settings"]["quorum"], 34)
+                self.assertEqual(selected["settings"]["f"], 16)
+                self.assertEqual(len(selected["settings"]["active"]), 50 if case == "healthy" else 49)
+                trial["effective"]["committee"]["quorum"] = 33
+                with self.assertRaisesRegex(ValueError, "quorum"):
+                    remote.plan(trial, PUBLICATION, "observed-wan-v1")
+
     def test_remote_plan_uses_resolution_and_rejects_inconsistent_publication(self):
         trial = campaign(n=10)
         trial["effective"]["network"]["added_one_way_delay_ms"] = 0

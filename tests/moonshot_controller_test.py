@@ -20,7 +20,9 @@ class MoonshotControllerTests(unittest.TestCase):
         for n in (4, 10):
             settings = self.settings("healthy", n)
             self.assertEqual(settings["quorum"], 2 * settings["f"] + 1)
-        for n in (5, 50):
+        extended = self.settings("healthy", 50)
+        self.assertEqual((extended["f"], extended["quorum"]), (16, 34))
+        for n in (5, 6, 47, 48):
             with self.assertRaisesRegex(ValueError, "committee of 3f"):
                 self.settings("healthy", n)
 

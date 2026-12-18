@@ -318,11 +318,7 @@ impl MoonshotConfig {
 }
 
 pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
-    if nodes < 4 || (nodes - 1) % 3 != 0 {
-        return Err(format!(
-            "Commit Moonshot --keygen requires explicit n = 3f + 1 (n >= 4); got nodes = {nodes}"
-        ));
-    }
+    Committee::fault_bound(nodes)?;
     fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let mut public_keys = Vec::with_capacity(nodes);
     for i in 0..nodes {

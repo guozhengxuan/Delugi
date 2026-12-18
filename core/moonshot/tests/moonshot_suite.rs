@@ -510,14 +510,244 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
 }
 
 #[test]
-fn negative_controls_reject_non_3f_plus_1_and_mixed_or_forged_certificates() {
-    let tmp = TempDirGuard::new("neg");
-    // n=50 is not 3f+1 -> explicitly rejected!
-    assert!(MoonshotFactory.generate_keys(tmp.path(), 50).is_err());
-    assert!(MoonshotFactory.generate_keys(tmp.path(), 5).is_err());
-    // n=4 and n=7 are 3f+1 -> accepted!
-    assert!(MoonshotFactory.generate_keys(tmp.path(), 4).is_ok());
+#[ignore = "opt-in 50-validator qualification, run with --release --ignored"]
+fn fifty_validator_in_memory_workers_and_signed_public_replay() {
+    assert!(
+        !cfg!(debug_assertions),
+        "run this qualification with --release"
+    );
+    const N: usize = 50;
+    const USEFUL: usize = 256;
+    let tmp = TempDirGuard::new("fifty-workers");
+    let keys = keygen(tmp.path(), N).unwrap();
+    let run = [0x5a; 32];
+    let mut nodes = Vec::with_capacity(N);
+    let mut request_ids = Vec::with_capacity(N);
+    for i in 0..N {
+        let id = i as NodeId;
+        // Match run_moonshot_local.scheduled_request with one request per origin.
+        let mut payload = b"DLG-MS01".to_vec();
+        payload.extend_from_slice(&run);
+        payload.extend_from_slice(&id.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        let seed = sha256(&payload);
+        payload.extend(seed.iter().copied().cycle().take(USEFUL));
+        assert_eq!(payload.len(), 52 + USEFUL);
+        let row = IngressRow {
+            origin: id,
+            sequence: 0,
+            offset_us: i as u64 * 20_000,
+            request_id: hex_encode(&sha256(&payload)),
+            payload_hex: hex_encode(&payload),
+        };
+        let mut bytes = serde_json::to_vec(&row).unwrap();
+        bytes.push(b'\n');
+        request_ids.push(row.request_id);
+        let ingress_path = tmp.path().join(format!("ingress-{i}.jsonl"));
+        fs::write(&ingress_path, &bytes).unwrap();
+        nodes.push(MoonshotNodeEntry {
+            id,
+            address: ([127, 0, 0, 1], 21000 + i as u16).into(),
+            public_key: keys["public_keys"][i].as_str().unwrap().to_owned(),
+            key_path: tmp.path().join(format!("node-{i}.json")),
+            ingress_path,
+            ingress_sha256: hex_encode(&sha256(&bytes)),
+            observer_dir: tmp.path().join(format!("observer-{i}")),
+        });
+    }
+    let cfg = MoonshotConfig {
+        schema: "commit-moonshot-local-v1".to_owned(),
+        protocol: "commit-moonshot".to_owned(),
+        run_id: hex_encode(&run),
+        nodes,
+        active: (0..N as NodeId).collect(),
+        arm_path: tmp.path().join("arm.json"),
+        delta_ms: 1000,
+        view_timeout_multiplier: 3,
+        max_block_txs: 128,
+        useful_bytes: USEFUL,
+        duration_us: 1_000_000,
+        drain_us: 6_000_000,
+        total_rate: N as u64,
+        transport: TransportConfig::default(),
+        max_wire_bytes: 4 * 1024 * 1024,
+    };
+    let config = serde_json::to_vec(&cfg).unwrap();
+    let epoch_us = monotonic_us() + 500_000;
+    let arm = ArmFile {
+        run_id: cfg.run_id.clone(),
+        epoch_us,
+        measurement_end_us: epoch_us + cfg.duration_us,
+        freeze_us: epoch_us + cfg.duration_us + cfg.drain_us,
+    };
+    let arm_bytes = serde_json::to_vec(&arm).unwrap();
+    fs::write(&cfg.arm_path, &arm_bytes).unwrap();
+    let receipts = run_in_memory_cluster(&config).expect("authenticated 50-worker mesh");
+    assert_eq!(receipts.len(), N);
 
+    // The replay must work from public evidence after private keys are removed.
+    for node in &cfg.nodes {
+        fs::remove_file(&node.key_path).unwrap();
+    }
+    let index = ArchiveVerifyIndex {
+        schema: "commit-moonshot-archive-v1".to_owned(),
+        run_id: cfg.run_id.clone(),
+        config_sha256: hex_encode(&sha256(&config)),
+        arm_sha256: hex_encode(&sha256(&arm_bytes)),
+        observers: cfg.active.clone(),
+    };
+    let path = tmp.path().join("archive.json");
+    fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let summary = verify_workload_archive(&config, &path).expect("signed common-prefix replay");
+    assert_eq!(summary["verified_observers"], serde_json::json!(cfg.active));
+    let mut minimum = N as u64;
+    let mut maximum = 0;
+    for node in &cfg.nodes {
+        let obs = &summary["observers"][node.id.to_string()];
+        assert_eq!(obs["active"], true);
+        assert_eq!(obs["verified_proof_summaries"], true);
+        let count = obs["unique_requests"].as_u64().unwrap();
+        assert!(count > 0, "observer {} has no committed requests", node.id);
+        let output = fs::read_to_string(node.observer_dir.join("output.jsonl")).unwrap();
+        let ids: Vec<_> = output
+            .lines()
+            .flat_map(|line| serde_json::from_str::<OutputRow>(line).unwrap().request_ids)
+            .collect();
+        assert_eq!(ids.len() as u64, count);
+        assert_eq!(ids[0], request_ids[0]);
+        assert!(ids.iter().all(|id| request_ids.contains(id)));
+        minimum = minimum.min(count);
+        maximum = maximum.max(count);
+    }
+    eprintln!("Verified {N} signed observers, {minimum}..={maximum} committed requests each");
+}
+
+#[test]
+fn committee_and_keygen_allow_only_paper_sizes_and_fifty() {
+    let tmp = TempDirGuard::new("sizes");
+    let (committee, _) = test_committee(52);
+    for n in [0, 1, 3, 5, 8, 48, 51] {
+        assert!(MoonshotFactory.generate_keys(tmp.path(), n).is_err());
+        assert!(Committee::new(committee.public_keys_bytes[..n].to_vec()).is_err());
+    }
+    for n in [4, 7, 10, 49, 50] {
+        let raw = MoonshotFactory
+            .generate_keys(&tmp.path().join(n.to_string()), n)
+            .unwrap();
+        let keys: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let public = keys["public_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pk| hex_decode_32(pk.as_str().unwrap()).unwrap())
+            .collect();
+        let c = Committee::new(public).unwrap();
+        assert_eq!(c.n, n);
+        assert_eq!(c.f, (n - 1) / 3);
+        assert_eq!(c.quorum, if n == 50 { 34 } else { 2 * c.f + 1 });
+        assert_eq!(c.amplification, c.f + 1);
+        assert_eq!(c.leader(n as u64), (n - 1) as NodeId);
+        assert_eq!(c.leader(n as u64 + 1), 0);
+    }
+}
+
+#[test]
+fn fifty_validators_require_34_distinct_prepare_and_commit_votes() {
+    let (committee, keys) = test_committee(50);
+    let mut node = MoonshotEngine::new(49, committee.clone(), keys[49].clone(), 1);
+    let block = Block::new(1, 1, node.genesis.id, 0, vec![vec![1]]);
+    node.store_block(block.clone());
+
+    let prepare = |i: usize| {
+        WireMessage::PrepareVote(PrepareVote::new_signed(
+            VoteKind::Normal,
+            1,
+            block.id,
+            &keys[i],
+        ))
+    };
+    for i in 0..33 {
+        node.on_message(i as NodeId, prepare(i)).unwrap();
+    }
+    node.on_message(0, prepare(0)).unwrap();
+    assert!(node.retained_prepare_qcs().is_empty());
+    assert_eq!(node.current_view, 1);
+    node.on_message(33, prepare(33)).unwrap();
+    assert_eq!(node.current_view, 2);
+    assert_eq!(node.lock_qc.votes.len(), 34);
+    node.lock_qc.verify(&committee, &node.genesis.id).unwrap();
+
+    // The prepare QC also causes validator 49 to cast its own commit vote.
+    let commit = |i: usize| WireMessage::CommitVote(CommitVote::new_signed(1, block.id, &keys[i]));
+    for i in 0..32 {
+        let step = node.on_message(i as NodeId, commit(i)).unwrap();
+        assert!(step.committed.is_empty());
+    }
+    assert!(node.on_message(0, commit(0)).unwrap().committed.is_empty());
+    assert!(node.retained_commit_qcs().is_empty());
+    let step = node.on_message(32, commit(32)).unwrap();
+    assert_eq!(step.committed.len(), 1);
+    assert_eq!(step.committed[0].block, block);
+    let mut qc = node.retained_commit_qcs().pop().unwrap();
+    assert_eq!(qc.votes.len(), 34);
+    qc.verify(&committee).unwrap();
+    qc.votes.pop();
+    assert!(qc.verify(&committee).is_err());
+    qc.votes.push(qc.votes[0]);
+    assert!(qc.verify(&committee).is_err());
+
+    // Verification uses the same strong threshold for all three prepare kinds.
+    let voters: Vec<NodeId> = (0..34).collect();
+    let child = Block::new(2, 2, block.id, 1, vec![]);
+    for kind in [VoteKind::Normal, VoteKind::Optimistic, VoteKind::Fallback] {
+        let mut qc = make_qc(kind, 2, child.id, &voters, &keys);
+        qc.verify(&committee, &node.genesis.id).unwrap();
+        qc.votes.pop();
+        assert!(qc.verify(&committee, &node.genesis.id).is_err());
+        qc.votes.push(qc.votes[0]);
+        assert!(qc.verify(&committee, &node.genesis.id).is_err());
+    }
+}
+
+#[test]
+fn fifty_validators_amplify_at_17_timeouts_and_advance_at_34() {
+    let (committee, keys) = test_committee(50);
+    let mut node = MoonshotEngine::new(49, committee.clone(), keys[49].clone(), 1);
+    let genesis = node.lock_qc.clone();
+    let timeout =
+        |i: usize| WireMessage::Timeout(TimeoutMsg::new_signed(1, genesis.clone(), &keys[i]));
+    for i in 0..16 {
+        let step = node.on_message(i as NodeId, timeout(i)).unwrap();
+        assert!(step.outbound.is_empty());
+    }
+    assert!(node.on_message(0, timeout(0)).unwrap().outbound.is_empty());
+    assert_eq!(node.timeout_view, 0);
+    let step = node.on_message(16, timeout(16)).unwrap();
+    assert_eq!(node.timeout_view, 1);
+    assert!(step.outbound.iter().any(|msg| matches!(
+        &msg.message, WireMessage::Timeout(t) if t.voter == 49 && t.view == 1
+    )));
+
+    // 32 external senders plus the locally amplified timeout still fall short.
+    for i in 17..32 {
+        node.on_message(i as NodeId, timeout(i)).unwrap();
+    }
+    assert_eq!(node.current_view, 1);
+    assert!(node.retained_tcs().is_empty());
+    let step = node.on_message(32, timeout(32)).unwrap();
+    assert_eq!(node.current_view, 2);
+    assert_eq!(step.reset_view_timer_for, Some(2));
+    let mut tc = node.retained_tcs().pop().unwrap();
+    assert_eq!(tc.timeouts.len(), 34);
+    tc.verify(&committee, &node.genesis.id).unwrap();
+    tc.timeouts.pop();
+    assert!(tc.verify(&committee, &node.genesis.id).is_err());
+    tc.timeouts.push(tc.timeouts[0].clone());
+    assert!(tc.verify(&committee, &node.genesis.id).is_err());
+}
+
+#[test]
+fn negative_controls_reject_mixed_or_forged_certificates() {
     let (committee, kps) = test_committee(4);
     let genesis = Block::genesis();
     let blk = Block::new(1, 1, genesis.id, 0, vec![]);

@@ -171,14 +171,20 @@ pub struct Committee {
 }
 
 impl Committee {
-    /// Enforce explicit DSN 2024 `n = 3f + 1` (`n >= 4` and `(n - 1) % 3 == 0`).
-    pub fn new(public_keys_bytes: Vec<[u8; 32]>) -> Result<Self, String> {
-        let n = public_keys_bytes.len();
-        if n < 4 || (n - 1) % 3 != 0 {
+    /// The paper specializes to n = 3f + 1. Our only extension is the
+    /// 50-validator experiment with n = 3f + 2 and f = 16.
+    pub(crate) fn fault_bound(n: usize) -> Result<usize, String> {
+        if n < 4 || (n % 3 != 1 && n != 50) {
             return Err(format!(
-                "Commit Moonshot requires explicit n = 3f + 1 (n >= 4); got n = {n}"
+                "Commit Moonshot requires n = 3f + 1 (n >= 4) or n = 50, got n = {n}"
             ));
         }
+        Ok((n - 1) / 3)
+    }
+
+    pub fn new(public_keys_bytes: Vec<[u8; 32]>) -> Result<Self, String> {
+        let n = public_keys_bytes.len();
+        let f = Self::fault_bound(n)?;
         let mut seen = BTreeSet::new();
         let mut public_keys = Vec::with_capacity(n);
         for (idx, raw) in public_keys_bytes.iter().enumerate() {
@@ -189,11 +195,12 @@ impl Committee {
                 .map_err(|e| format!("invalid Ed25519 public key at {idx}: {e}"))?;
             public_keys.push(pk);
         }
-        let f = (n - 1) / 3;
         Ok(Self {
             n,
             f,
-            quorum: 2 * f + 1,
+            // At n=50, two 33-vote sets could intersect in only the 16
+            // faulty validators. Two 34-vote sets overlap in at least 18.
+            quorum: n - f,
             amplification: f + 1,
             public_keys_bytes,
             public_keys,

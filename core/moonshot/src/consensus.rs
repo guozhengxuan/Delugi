@@ -3,7 +3,7 @@
 //! Owns all view transitions, homogeneous prepare quorums (`opt-vote`, `vote`, `fb-vote`),
 //! continuous lock updates, Bracha `f+1` and `TC` timeout amplification, Direct & Indirect
 //! Pre-commit (`CommitVote`), Chained consecutive-view 2-QC commits, Alternative Direct
-//! `2f+1` `CommitVote` commits, missing-ancestor block buffering/repair, and idempotent
+//! `n-f` `CommitVote` commits, missing-ancestor block buffering/repair, and idempotent
 //! ancestor-first block delivery.
 
 use crate::types::{

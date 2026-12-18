@@ -26,7 +26,7 @@ ordering mode must agree with the reviewed wire profile.
 
 | Setting | Meaning |
 | --- | --- |
-| `bench.protocols`, `bench.nodes` | Select implementations and committees. All eight support 4 and 10. Exclude Commit Moonshot and the Delugi recovery profile at 50 because they require n = 3f + 1. |
+| `bench.protocols`, `bench.nodes` | Select implementations and committees. All eight support 4 and 10. At 50, Commit Moonshot uses the experimental 34-vote extension below. Delugi recovery requires a reviewed specification and runtime for the selected size. |
 | `bench.rate` | One to six distinct increasing integers in 1–80,000 tx/s. The generator distributes arrivals across honest origins. |
 | `bench.runs`, `duration`, `drain` | 1–10 repeats per cell, 1–60 measurement seconds, 0–15 drain seconds. No offered warmup. |
 | `bench.tx_size` | Useful transaction bytes before protocol-specific envelopes and signatures. The example uses 512. |
@@ -41,6 +41,16 @@ time for startup, verification, downloads and cleanup. Plan storage for every
 replica and every repeat. The sample raises Raptr's journal ceiling from
 4 GiB to 12 GiB per replica. These are limits, not disk reservations. High
 loads can still exhaust a host or an export limit. Start with a short pilot.
+
+### Commit Moonshot at 50
+
+The [paper](https://arxiv.org/pdf/2401.01791v2#page=3) specializes its proofs
+to n = 3f + 1. The separate [50-validator extension](../core/moonshot/PROVENANCE.json)
+sets f = 16. Each prepare certificate, timeout certificate and direct commit
+requires 34 distinct signed votes (n − f), including with a silent leader.
+Only the timeout relay uses 17 messages (f + 1). Two quorums overlap in at
+least 18 voters, including at least two honest voters. Any two arbitrary
+17-member honest subsets may be disjoint. Report this as an adaptation.
 
 ### Threshold dissemination and signature-free Simple-IT ordering
 

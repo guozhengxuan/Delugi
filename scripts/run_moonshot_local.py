@@ -33,8 +33,8 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
-    if nodes % 3 != 1:
-        raise ValueError("Moonshot requires a committee of 3f+1")
+    if nodes % 3 != 1 and nodes != 50:
+        raise ValueError("Moonshot requires a committee of 3f+1 or the n=50, f=16, q=34 extension")
     integer(duration_ms, 1, 60000, "measurement ms")
     integer(drain_ms, 0, 15000, "drain ms")
     integer(useful_bytes, 1, 4096, "useful transaction bytes")

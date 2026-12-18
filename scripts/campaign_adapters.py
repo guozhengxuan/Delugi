@@ -14,7 +14,7 @@ NATIVE='compact-n10-n50-v1'
 
 def capabilities(protocol):
     if protocol not in contract.ALL_PROTOCOLS:raise ValueError('unknown principal adapter')
-    return {'protocol':protocol,'committee_sizes':[4,10] if protocol=='commit-moonshot' else [4,10,50],
+    return {'protocol':protocol,'committee_sizes':[4,10,50],
         'independent_global_arrivals':True,'measurement_admission_cutoff':True,
         'useful_transaction_bytes':True,'native_timer_mapping':True,
         'batch_byte_target':protocol in ('delugi','simpleit-mempool','simpleit-dispersed','autobahn','autobahn-blips'),
@@ -38,7 +38,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
-            raise ValueError('Commit Moonshot requires its 3f+1 committee and a healthy or silent-first-leader case')
+            raise ValueError('Commit Moonshot requires 4, 10 or 50 members and a healthy or silent-first-leader case')
         allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
@@ -166,7 +166,9 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     elif protocol=='commit-moonshot':
         maximum=contract.integer(options.get('max_block_txs'),1,1_000_000,'Moonshot max_block_txs')
         f=(nodes-1)//3
-        effective.update(implementation='paper-derived Rust', committee={'nodes':nodes,'f':f,'quorum':2*f+1})
+        effective.update(implementation='paper-derived Rust', committee={'nodes':nodes,'f':f,'quorum':nodes-f})
+        if nodes == 50:
+            effective['implementation']='paper-derived Rust with experimental n=50, f=16, q=34 extension'
         effective['storage']='fresh in-memory consensus state; local signed observer files'
         effective['max_wire_bytes']=contract.integer(options.get('max_wire_bytes',4*1024**2),64*1024,2**32-1-85,'Moonshot maximum wire payload')
         effective['batching']={'policy':'transactions included directly in leader block'}

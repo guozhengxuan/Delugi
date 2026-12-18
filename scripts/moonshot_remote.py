@@ -39,8 +39,8 @@ REPLAY_SECONDS = 600
 
 def plan(resolved, published, network_mode):
     from common_sustained_remote import network_settings
-    if resolved["protocol"] != PROFILE or resolved["nodes"] not in (4, 10):
-        raise ValueError("Moonshot deployment requires an explicit 3f+1 campaign committee")
+    if resolved["protocol"] != PROFILE or resolved["nodes"] not in (4, 10, 50):
+        raise ValueError("Moonshot deployment requires 4, 10 or 50 validators")
     e = resolved["effective"]
     if e["duration"].get("warmup_s", 0) != 0:
         raise ValueError("Moonshot requires zero warmup")
@@ -50,6 +50,8 @@ def plan(resolved, published, network_mode):
         e["proposal_budget"]["max_transactions"], resolved["case"], e["timing"]["view_timeout_multiplier"],
         e.get("transport"), e["max_wire_bytes"],
     )
+    if e.get("committee") != {k: settings[k] for k in ("nodes", "f", "quorum")}:
+        raise ValueError("Moonshot quorum differs from the resolved committee")
     if (settings["allocation"] != resolved["allocation"] or settings["view_timeout_ms"] != e["timing"]["view_timeout_ms"]
             or e["faulty_identities"] != ([] if settings["case"] == "healthy" else [0])):
         raise ValueError("Moonshot origin allocation, fault or timing differs from campaign")

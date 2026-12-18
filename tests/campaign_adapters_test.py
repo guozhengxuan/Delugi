@@ -159,8 +159,9 @@ class Adapters(unittest.TestCase):
         self.assertEqual(cmd[cmd.index('--max-wire-bytes')+1],'262144')
         self.assertEqual(json.loads(cmd[cmd.index('--transport-json')+1])['connect_timeout_ms'],417)
         self.assertEqual(cmd[cmd.index('--case')+1],'silent-first-leader')
-        with self.assertRaisesRegex(ValueError,'3f'):
-            adapters.resolve(conf,'commit-moonshot',50,100,local_ports=True)
+        extended=adapters.resolve(conf,'commit-moonshot',50,100,local_ports=True)
+        self.assertEqual(extended['effective']['committee'],{'nodes':50,'f':16,'quorum':34})
+        self.assertIn('experimental',extended['effective']['implementation'])
         with self.assertRaisesRegex(ValueError,'case'):
             adapters.resolve(conf,'commit-moonshot',4,100,'missing-data',local_ports=True)
         conf['proposal_budget']['max_payload_refs']=10
