@@ -51,6 +51,9 @@ python3 scripts/alibaba_bandwidth_quotas.py \
   --region ap-southeast-1=12 --region ap-northeast-2=12
 ```
 
+After a quota increase, the individual EIP record and the quota list can
+disagree. The controller uses the smaller limit and larger usage count
+from the two responses to check free addresses before spending.
 Exit 0 means the checked limits fit, 2 means a quota blocks the plan and 1
 means the account check failed. The checker never requests an increase.
 Check the [account EIP quota](https://help.aliyun.com/zh/eip/eip-quotas/)

@@ -32,6 +32,9 @@ class FakeQuotas:
     def quota(self, product, name):
         return dict(name=name, used=self.used, limit=self.limit if product=='eip' else self.capacity)
 
+    def eip_detail(self, listed):
+        return dict(used=self.used, limit=self.limit)
+
     def regional(self, region):
         return dict(eips_present=0, packages_present=self.packages)
 
@@ -75,6 +78,35 @@ class SharedController(unittest.TestCase):
             self.assertFalse(quotas.check(client,demand)['passed'])
         for bad in [None,True,-1,1.5,'20']:
             with self.assertRaises(ValueError):quotas._count(bad)
+
+    def test_disagreeing_eip_quota_endpoints_before_provisioning(self):
+        demand={r:(n,(n+1)//2,2) for r,n in REGIONS.items()}
+        client=FakeQuotas(60)
+        for limit,used,free in ((20,0,20),(60,11,49),(60,0,60)):
+            with patch.object(client,'eip_detail',return_value=dict(limit=limit,used=used)):
+                result=quotas.check(client,demand)
+            self.assertEqual(result['eip_available_conservative'],free)
+            self.assertEqual(result['passed'],free>=50)
+            self.assertEqual(result['eip']['limit'],60)
+            self.assertEqual(result['eip_detail']['limit'],limit)
+        with patch.object(client,'eip_detail',return_value=dict(limit=60,used=0)):
+            client.limit=20
+            self.assertFalse(quotas.check(client,demand)['passed'])
+
+    def test_eip_detail_must_match_the_listed_account_quota(self):
+        reader=object.__new__(quotas.Reader)
+        reader.models=SimpleNamespace(GetProductQuotaRequest=dict)
+        reader.quotas=Mock()
+        listed=dict(name='eip_quota_instances_num',action='q_test')
+        valid=dict(QuotaName=listed['name'],QuotaActionCode=listed['action'],
+                   ProductCode='eip',TotalQuota=60,TotalUsage=0,Dimensions={})
+        response=reader.quotas.get_product_quota.return_value.to_map
+        response.return_value={'body':{'Quota':valid}}
+        self.assertEqual(reader.eip_detail(listed),dict(limit=60,used=0))
+        for change in (dict(QuotaActionCode='other'),dict(ProductCode='cbwp'),
+                       dict(QuotaName='other'),dict(Dimensions={'regionId':'other'}),dict(TotalUsage=None)):
+            response.return_value={'body':{'Quota':dict(valid,**change)}}
+            with self.assertRaises(ValueError):reader.eip_detail(listed)
 
     def test_errors_are_redacted(self):
         with patch.object(quotas,'credentials',side_effect=RuntimeError('sensitive text')):

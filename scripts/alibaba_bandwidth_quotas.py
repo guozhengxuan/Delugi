@@ -60,6 +60,16 @@ class Reader:
                 break
         raise ValueError(f'quota {name} unavailable')
 
+    def eip_detail(self, listed):
+        # After an approved increase the list and individual record can
+        # temporarily disagree. Check the same account-wide quota by ID.
+        request = self.models.GetProductQuotaRequest(product_code='eip', quota_action_code=listed['action'])
+        row = self.quotas.get_product_quota(request).to_map()['body']['Quota']
+        if (row.get('ProductCode') != 'eip' or row.get('QuotaActionCode') != listed['action']
+                or row.get('QuotaName') != listed['name'] or row.get('Dimensions')):
+            raise ValueError('unexpected EIP quota identity')
+        return dict(limit=_count(row['TotalQuota']), used=_count(row['TotalUsage']))
+
     def regional(self, region):
         from alibabacloud_vpc20160428.client import Client
         from alibabacloud_vpc20160428 import models as vpc
@@ -80,6 +90,7 @@ def check(reader, demand):
         if any(type(i) is not int or i < 0 for i in (addresses, groups, size)) or size not in (1, 2):
             raise ValueError('invalid regional demand')
     eip = reader.quota('eip', 'eip_quota_instances_num')
+    detail = reader.eip_detail(eip)
     cbwp = reader.quota('cbwp', 'cbwp_quota_eip_num')
     regions, blockers = {}, []
     with ThreadPoolExecutor(max_workers=min(4, len(demand))) as pool:
@@ -93,10 +104,13 @@ def check(reader, demand):
             if size > cbwp['limit']:
                 blockers.append(f'{region} requires more EIPs per package than allowed')
     required = sum(x[0] for x in demand.values())
-    available = max(0, eip['limit'] - eip['used'])
+    available = max(0, min(eip['limit'], detail['limit']) - max(eip['used'], detail['used']))
     if required > available:
+        if (eip['limit'], eip['used']) != (detail['limit'], detail['used']):
+            blockers.append('EIP quota readings differ, check ListProductQuotas and GetProductQuota')
         blockers.append(f'account needs {required} additional EIPs, {available} free, short by {required-available}')
     return dict(checked_at=datetime.now(timezone.utc).isoformat(), eip=eip, eips_per_package=cbwp,
+                eip_detail=detail, eip_available_conservative=available,
                 additional_eips=required, regions=regions, blockers=blockers, passed=not blockers)
 
 
