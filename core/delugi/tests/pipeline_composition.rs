@@ -5,6 +5,7 @@ use delugi_core::batch::{BatchStore, Record};
 use delugi_core::composed::{self, Effect, Node};
 use delugi_core::end_to_end::transactions;
 use delugi_core::history::{self, Entries, History};
+use delugi_core::process::ProposalCompression;
 use delugi_core::replica::{Effect as OrderingEffect, OrderingSchedule};
 use delugi_core::scanner::Status;
 use delugi_core::wire::{self, Committee, Digest, Id, Kind, Message, Proposal, Statement};
@@ -21,6 +22,13 @@ enum Packet {
 }
 
 impl Packet {
+    fn canonical(&self, committee: &Committee) -> Vec<u8> {
+        match self {
+            Self::Ordering(m) => committee.encode(m).unwrap(),
+            Self::Availability(m) => committee.encode(m).unwrap(),
+        }
+    }
+
     fn key(&self) -> (&'static str, u64) {
         match self {
             Self::Ordering(message) => delugi_core::simulation::message_kind(message),
@@ -64,6 +72,8 @@ enum Event {
 
 struct Harness {
     committee: Committee,
+    proposal_compression: ProposalCompression,
+    compressed_deliveries: usize,
     availability: AvailabilityConfig,
     nodes: Vec<Node>,
     silent: BTreeSet<Id>,
@@ -130,6 +140,8 @@ impl Harness {
             .collect();
         Self {
             committee,
+            proposal_compression: ProposalCompression::Off,
+            compressed_deliveries: 0,
             availability,
             nodes,
             silent: BTreeSet::new(),
@@ -245,6 +257,29 @@ impl Harness {
         }
     }
 
+    // Use the same ordering-member codec as the process. Virtual delivery time
+    // is fixed and excludes actual compression, serialization and queue costs.
+    fn roundtrip_ordering(&mut self, message: &Message) -> Message {
+        let mode = self.proposal_compression;
+        let (bytes, logical_len) = mode.encode(&self.committee, message).unwrap();
+        if mode == ProposalCompression::Zstd1 {
+            let canonical = self.committee.encode(message).unwrap();
+            assert_eq!(logical_len, canonical.len());
+            if bytes != canonical {
+                assert!(matches!(message, Message::Propose(_)));
+                assert!(bytes.len() < logical_len);
+                self.compressed_deliveries += 1;
+            }
+        } else {
+            assert_eq!(bytes.len(), logical_len);
+        }
+        let decoded = mode
+            .decode(&self.committee, &bytes, self.committee.max_wire_bytes())
+            .unwrap();
+        assert_eq!(&decoded, message);
+        decoded
+    }
+
     fn run_until(&mut self, until: u64) {
         let mut steps = 0;
         while self
@@ -275,9 +310,8 @@ impl Harness {
                     // Serialize and bounded-decode every actual network delivery.
                     let result = match &packet {
                         Packet::Ordering(message) => {
-                            let bytes = self.committee.encode(message).unwrap();
-                            self.nodes[id as usize]
-                                .receive_ordering(at, self.committee.decode(&bytes).unwrap())
+                            let decoded = self.roundtrip_ordering(message);
+                            self.nodes[id as usize].receive_ordering(at, decoded)
                         }
                         Packet::Availability(message) => {
                             let bytes = self.committee.encode(message).unwrap();
@@ -555,25 +589,92 @@ impl Harness {
     }
 }
 
+fn four_round_replay(members: Id, mute: bool, mode: ProposalCompression) -> Harness {
+    let mut run = Harness::with_members(members, 4, OrderingSchedule::Recovery);
+    run.proposal_compression = mode;
+    if mute {
+        // Silence L(1) and f-1 others. L(2)..L(4) remain correct.
+        let quorum = members - (members - 1) / 3;
+        run.silent.insert(0);
+        run.silent.extend(quorum + 1..members);
+    }
+    let active: Vec<_> = (0..members).filter(|i| !run.silent.contains(i)).collect();
+    run.workload(1, 0);
+    run.advance_until(|r| {
+        active.iter().all(|&id| {
+            let node = &r.nodes[id as usize];
+            node.ordering.last_delivered() >= 4 && node.executed.len() == active.len()
+        })
+    });
+    run
+}
+
+fn compare_proposal_modes(members: Id, mute: bool) -> Harness {
+    let mut baseline = four_round_replay(members, mute, ProposalCompression::Off);
+    // Save the ordered schedule and release the bulky per-recipient copies
+    // before constructing a second 50-member committee.
+    let receive_key = |r: &Received| (r.at, r.to, r.packet.key());
+    let schedule: Vec<_> = baseline.received.iter().map(receive_key).collect();
+    baseline.received.clear();
+    let run = four_round_replay(members, mute, ProposalCompression::Zstd1);
+    assert!(run.compressed_deliveries > 0);
+    assert_eq!(run.now, baseline.now);
+    assert_eq!(run.serial, baseline.serial);
+    assert!(run.events.keys().eq(baseline.events.keys()));
+    assert!(run.received.iter().map(receive_key).eq(schedule));
+    assert_eq!(run.observations, baseline.observations);
+    assert_eq!(run.notices, baseline.notices);
+    assert_eq!(run.commits, baseline.commits);
+    assert_eq!(run.sent.len(), baseline.sent.len());
+    for (a, b) in run.sent.iter().zip(&baseline.sent) {
+        assert_eq!(
+            (a.from, a.to, a.at, a.packet.key()),
+            (b.from, b.to, b.at, b.packet.key())
+        );
+        assert_eq!(
+            a.packet.canonical(&run.committee),
+            b.packet.canonical(&baseline.committee)
+        );
+    }
+    for (a, b) in run.nodes.iter().zip(&baseline.nodes) {
+        assert_eq!(a.ordering.current_round(), b.ordering.current_round());
+        assert_eq!(a.ordering.statuses(), b.ordering.statuses());
+        assert_eq!(a.ordering.deliveries(), b.ordering.deliveries());
+        assert_eq!(a.input_ready, b.input_ready);
+        assert_eq!(a.ordered_at, b.ordered_at);
+        assert_eq!(a.executed_at, b.executed_at);
+        assert_eq!(a.executed, b.executed);
+        assert_eq!(a.materialized_batches, b.materialized_batches);
+        assert_eq!(a.state_hash(), b.state_hash());
+    }
+    run
+}
+
+#[test]
+fn proposal_compression_preserves_signed_healthy_and_silent_leader_runs() {
+    for mute in [false, true] {
+        let run = compare_proposal_modes(N, mute);
+        run.assert_typed_causality();
+        let expected = if mute {
+            vec![2, 3, 4]
+        } else {
+            vec![1, 2, 3, 4]
+        };
+        for node in &run.nodes {
+            if !run.silent.contains(&node.id) {
+                assert_eq!(node.executed_rounds, expected);
+            }
+        }
+    }
+}
+
 // Full n=50 signed fan-out is expensive in debug. Run this explicitly for qualification.
 #[test]
 #[ignore = "50-member signed committee qualification"]
 fn fifty_recovery_materializes_through_history_with_and_without_sixteen_silent_members() {
     for mute in [false, true] {
-        let mut run = Harness::with_members(50, 4, OrderingSchedule::Recovery);
-        if mute {
-            // Silence L(1) and 15 more members. L(2)..L(4) remain correct.
-            run.silent.insert(0);
-            run.silent.extend(35..50);
-        }
+        let run = compare_proposal_modes(50, mute);
         let active: Vec<_> = (0..50).filter(|i| !run.silent.contains(i)).collect();
-        run.workload(1, 0);
-        run.advance_until(|r| {
-            active.iter().all(|&id| {
-                let node = &r.nodes[id as usize];
-                node.ordering.last_delivered() >= 4 && node.executed.len() == active.len()
-            })
-        });
         let first = &run.nodes[active[0] as usize];
         let expected: Vec<_> = if mute {
             vec![2, 3, 4]
@@ -874,6 +975,62 @@ fn withholding_leader(schedule: OrderingSchedule) -> (Harness, Proposal, Proposa
         .verify_proposal(&b, |r, x, w| run.availability.q(r, x, w))
         .unwrap();
     (run, a, b)
+}
+
+#[test]
+fn proposal_compression_preserves_signed_header_body_and_observation_checks() {
+    let (mut run, valid, _) = withholding_leader(OrderingSchedule::Recovery);
+    run.proposal_compression = ProposalCompression::Zstd1;
+    let mut forged = valid.clone();
+    forged.header.signature[0] ^= 1;
+    run.schedule(
+        4 * DELTA,
+        Event::Deliver {
+            from: 0,
+            to: 1,
+            packet: Packet::Ordering(Message::Propose(forged)),
+            reject: true,
+        },
+    );
+    let mut mismatched = valid.clone();
+    mismatched.witness[0] ^= 1;
+    run.from_faulty_leader(4 * DELTA, 2, Message::Propose(mismatched));
+
+    // Even a genuine leader signature over the new witness hash cannot
+    // authorize an altered observation in the availability proof.
+    let mut invalid = valid.clone();
+    let mut proof: AvailabilityProof = run.committee.decode(&invalid.witness).unwrap();
+    proof.pool[0].signature[0] ^= 1;
+    invalid.witness = run.committee.encode(&proof).unwrap();
+    invalid.header.body.witness_hash = run.committee.hash(&invalid.witness);
+    invalid.header = wire::sign(&wire::fixture_key(0), 0, invalid.header.body);
+    run.committee.verify_header(&invalid.header).unwrap();
+    run.from_faulty_leader(4 * DELTA, 3, Message::Propose(invalid));
+    run.run_until(4 * DELTA);
+    assert_eq!(run.compressed_deliveries, 3);
+    assert_eq!(run.rejected, 1);
+    for id in 1..N {
+        // Recovery retains independently verified headers only.
+        assert_eq!(
+            run.notices
+                .contains_key(&(id, "rejected_proposal_body".into(), 1)),
+            id != 1
+        );
+        assert!(!run.notices.contains_key(&(id, "full_validation".into(), 1)));
+        assert!(run.sends(id, "VOTE", 1).is_empty());
+    }
+    // Repair and replay the original. Neither the duplicate nor the earlier
+    // corrupt body may cause a second vote.
+    for id in [1, 2] {
+        for _ in 0..2 {
+            run.from_faulty_leader(5 * DELTA, id, Message::Propose(valid.clone()));
+        }
+    }
+    run.run_until(5 * DELTA);
+    for id in [1, 2] {
+        assert_eq!(run.notices[&(id, "full_validation".into(), 1)], 5 * DELTA);
+        assert_eq!(run.only_send_time(id, "VOTE", 1), 5 * DELTA);
+    }
 }
 
 #[test]

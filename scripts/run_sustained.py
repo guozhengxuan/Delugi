@@ -16,7 +16,7 @@ from local_results import new_run_path
 from run_network import add_ordering_arguments, resolve_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
 from run_network import (add_shared_artifact_arguments, archive_shared_delugi_build,
                          verify_shared_delugi_build, storage_options, validate_storage_snapshots, STORAGE_PROFILES,
-                         validate_recovery_snapshots)
+                         validate_recovery_snapshots, proposal_report)
 from network_delay import configure_from_environment, clear_from_environment
 from cohort_metrics import cost_ratios, ENDPOINT
 from cohort_store import collect_sharded, CohortDatabase, sha_file
@@ -328,14 +328,16 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
               fault_replica=None, fault_scope="payload", fault_after=0, fault_duration=0, fault_peers=None,
               measure_costs=False, deployment=None, fault_batches=0, fault_batch_transactions=64, fault_payload_bytes=472,
               cohort_observer="full", storage_profile=STORAGE_PROFILES[0], global_arrivals=False,
-              silent_first_leader=False, transport=None, causal_trace=None, specification=None):
+              silent_first_leader=False, transport=None, causal_trace=None, specification=None,
+              proposal_compression="off"):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     if deployment is not None and storage_profile != STORAGE_PROFILES[0] and not getattr(deployment,'shared_storage',False):
         raise ValueError("shared disk profile acceptance is currently local only")
     if nodes not in (4, 7, 10, 31, 50):
         raise ValueError("supported committee profiles are 4,7,10,31,50; qualify each deployment separately")
-    ordering = ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode)
+    ordering = ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms,
+                                ordering_mode, proposal_compression)
     from evaluation_parameters import transport as validate_transport
     transport = validate_transport(transport or {})
     mode = ordering["ordering_mode"]
@@ -564,6 +566,11 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             raise TimeoutError("transport did not drain after quiescence")
         assert_healthy(snapshots)
         result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
+        result.update(proposal_report(config, snapshots))
+        if "proposal_compression_stats" in result:
+            result["comparison"].update(proposal_compression=proposal_compression,
+                proposal_compression_role="experimental",
+                proposal_compression_stats=result["proposal_compression_stats"]["measurement_window"])
         if config["ordering_mode"] in RECOVERY_MODES:
             result["recovery"] = validate_recovery_snapshots(config, snapshots)
         if pause_replica is not None:
@@ -914,6 +921,7 @@ def main():
                                args.duration, transaction_size, args.batch_ms, args.bound_ms, args.drain,
                                ordering_batch=args.ordering_batch, round_barrier_ms=args.round_barrier_ms,
                                progress_pacing_ms=args.progress_pacing_ms, ordering_mode=args.ordering_mode,
+                               proposal_compression=args.proposal_compression,
                                useful_bytes=useful_bytes, max_batch_transactions=args.max_batch_transactions,
                                arrival_queue_capacity=args.arrival_queue_capacity, deadline_ms=args.deadline_ms,
                                pause_replica=args.pause_replica, pause_after=args.pause_after, pause_duration=args.pause_duration,

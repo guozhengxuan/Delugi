@@ -146,6 +146,7 @@ def arrival_offset_us(plan, origin, sequence):
 
 
 def delugi_ordering_mode(options, committees):
+    spec_provenance.compression_options(options.get('proposal_compression', 'off'))
     mode = options.get('ordering_mode', spec_provenance.PAPER_ORDERING_MODE)
     if mode not in ('canonical', 'cutoff_paced', *spec_provenance.RECOVERY_MODES):
         raise ValueError('unsupported Delugi campaign ordering mode')
@@ -154,6 +155,17 @@ def delugi_ordering_mode(options, committees):
     for n in committees:
         spec_provenance.validate_recovery_committee(n, mode, options.get('resource_profile'), overrides)
     return mode
+
+
+def delugi_compression(resolved):
+    """Prevent a requested wire experiment from being silently dropped or added."""
+    options = resolved['requested']['protocol_options']['delugi']
+    selected = spec_provenance.compression_profile(options.get('proposal_compression', 'off'))
+    effective = resolved['effective']
+    actual = {k: effective[k] for k in ('proposal_compression', 'proposal_compression_role') if k in effective}
+    if selected != actual:
+        raise ValueError('Delugi proposal compression disagrees with requested profile')
+    return selected.get('proposal_compression', 'off')
 
 
 def create_plan(config, *, root=spec_provenance.ROOT):

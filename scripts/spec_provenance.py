@@ -13,12 +13,43 @@ ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_SOURCES = {"protocol/ordering.tex", "protocol/dissemination.tex"}
 PAPER_ORDERING_MODE = "recovery"
 PAPER_HISTORY_LAG = 3
+PROPOSAL_COMPRESSION = ("off", "zstd-1")
+PROPOSAL_COUNTERS = ("logical_bytes", "wire_bytes", "written_bytes", "proposals",
+                     "compressed", "received_compressed", "rejected_compressed")
 N50_MANIFEST = "provenance/spec-2026-12-18-n50.json"
 # The paper itself fixes n=3f+1. Only this separately reviewed addendum
 # authorizes the exception. A matching wire version alone is insufficient.
 N50_REVIEW_SHA256 = "3809a07b3d1930fb7cf0440bd527c8ab815df6102bc9e2c357c89032985fdbff"
 N50_PROFILE = "complete-64mib-n50-v1"
 N50_COMMITTEE = {"nodes": 50, "faults": 16, "quorum": 34, "amplification": 17}
+
+
+def compression_options(mode):
+    """Keep legacy config bytes unchanged when proposal compression is off."""
+    if mode not in PROPOSAL_COMPRESSION:
+        raise ValueError("Delugi proposal_compression must be off or zstd-1")
+    return {} if mode == "off" else {"proposal_compression": mode}
+
+
+def compression_profile(mode):
+    """Label this wire experiment independently of the signed ordering profile."""
+    options = compression_options(mode)
+    if options:
+        options["proposal_compression_role"] = "experimental"
+    return options
+
+
+def valid_proposal_counts(stats, *, drained):
+    """The encoder keeps the original bytes whenever compression would expand them."""
+    if (not isinstance(stats, dict)
+            or any(type(stats.get(k)) is not int or stats[k] < 0 for k in PROPOSAL_COUNTERS)):
+        return False
+    return (stats["compressed"] <= stats["proposals"] <= stats["wire_bytes"] <= stats["logical_bytes"]
+            and bool(stats["proposals"]) == bool(stats["wire_bytes"])
+            and bool(stats["compressed"]) == (stats["wire_bytes"] < stats["logical_bytes"])
+            and stats["compressed"] <= stats["logical_bytes"] - stats["wire_bytes"]
+            and (not drained or (stats["written_bytes"] >= stats["wire_bytes"]
+                                 and bool(stats["written_bytes"]) == bool(stats["wire_bytes"]))))
 
 
 def add_spec_arguments(parser):
@@ -234,4 +265,5 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
                       theorem_scope="5 Delta bounds local completion from post-GST admission. Ordered release and batch output can take longer.")
     if mode in RECOVERY_MODES and len(options.get("addresses", [])) == 50:
         record.update(evaluation_role="reviewed_n50_extension", committee=N50_COMMITTEE.copy())
+    record.update(compression_profile(options.get("proposal_compression", "off")))
     return record

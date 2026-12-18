@@ -43,6 +43,7 @@ members = [
     "shared/mempool",
     "shared/store",
     "shared/network",
+    "shared/proposal-codec",
     "shared/output",
     "shared/runtime",
 ]
@@ -77,3 +78,4 @@ clap = "=4.5.21"
 tracing = "=0.1.40"
 tempfile = "=3.9.0"
 reqwest = "=0.11.18"
+zstd = { version = "=0.13.0", default-features = false }

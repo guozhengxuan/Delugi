@@ -5,14 +5,39 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_unified_native as build
+import shared_core_conformance
 
 
 class UnifiedWorkspaceTest(unittest.TestCase):
+    def test_delugi_codec_is_bound_in_standalone_and_unified_builds(self):
+        # Both runtime modes share the same binary and source receipt.
+        standalone = shared_core_conformance.source_inventory(build.ROOT, include_workspace=False)
+        unified = build.inputs()
+        for name in ("shared/proposal-codec/Cargo.toml", "shared/proposal-codec/src/lib.rs"):
+            expected = build.sha(build.ROOT / name)
+            self.assertEqual(standalone[name], expected)
+            self.assertEqual(unified[name], expected)
+        for lock in (build.ROOT / "Cargo.lock", build.ROOT / build.LOCK):
+            with self.subTest(lock=lock):
+                packages = tomllib.loads(lock.read_text())["package"]
+                selected = {}
+                for name in ("delugi-core", "shared-proposal-codec", "zstd", "zstd-safe",
+                             "zstd-sys", "librocksdb-sys"):
+                    matches = [p for p in packages if p["name"] == name]
+                    self.assertEqual(len(matches), 1, name)
+                    selected[name] = matches[0]
+                self.assertIn("shared-proposal-codec", selected["delugi-core"]["dependencies"])
+                self.assertIn("zstd", selected["shared-proposal-codec"]["dependencies"])
+                self.assertEqual(selected["zstd"]["version"], "0.13.0")
+                self.assertIn("zstd-sys", selected["zstd-safe"]["dependencies"])
+                self.assertIn("zstd-sys", selected["librocksdb-sys"]["dependencies"])
+
     def test_release_wrapping_is_scoped_to_upstream_autobahn_primary_packages(self):
         self.assertEqual(build.DEV_PACKAGE_PROFILES, {
             "autobahn-primary": {"overflow-checks": False},

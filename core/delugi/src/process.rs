@@ -7,6 +7,8 @@ pub use crate::batch::StorageProfile;
 pub use crate::causal::Settings as CausalTraceSettings;
 use crate::causal::{self, Trace as CausalTrace};
 use crate::composed::{self, Effect, Node};
+pub use crate::compression::ProposalCompression;
+use crate::compression::Stats as CompressionStats;
 use crate::end_to_end::transactions;
 use crate::mmr;
 use crate::replica::{Effect as OrderingEffect, OrderingSchedule};
@@ -84,6 +86,9 @@ pub struct Config {
     /// Zero-wait, per-effect-drain ordering packet aggregation, enabled by default.
     #[serde(default = "default_ordering_batch")]
     pub ordering_batch: bool,
+    /// Experimental wire optimization. Omission preserves the historical config.
+    #[serde(default, skip_serializing_if = "ProposalCompression::is_off")]
+    pub proposal_compression: ProposalCompression,
     /// Defaults to immediate PROG. Recovery requires all replicas to select the same mode.
     #[serde(default)]
     pub ordering_mode: Option<OrderingMode>,
@@ -820,6 +825,7 @@ fn recipients(to: Option<Id>, own: Id, count: usize) -> Vec<Id> {
 #[derive(Clone, Debug)]
 struct OrderingToSend {
     bytes: Vec<u8>,
+    logical_len: usize,
     kind: String,
     index: u64,
     x: usize,
@@ -851,7 +857,9 @@ impl Default for OrderingBatcher {
 impl OrderingBatcher {
     fn push(&mut self, peer: Id, message: OrderingToSend) -> Vec<Vec<OrderingToSend>> {
         let mut ready = Vec::new();
-        let size = 4 + message.bytes.len();
+        // Compression must not change packet membership or expand a logical
+        // bundle beyond the committee's original acceptance limit.
+        let size = 4 + message.logical_len;
         if self.pending.get(&peer).is_some_and(|(bytes, messages)| {
             messages.len() == MAX_ORDERING_BUNDLE_MEMBERS || bytes + size > self.limit
         }) {
@@ -880,31 +888,36 @@ impl OrderingBatcher {
 
 struct LogicalReceived {
     frame: Received,
+    logical_limit: usize,
     member_index: u32,
     member_count: u32,
 }
 
 #[cfg(test)]
 fn expand_received(frame: Received) -> Result<VecDeque<LogicalReceived>, String> {
-    expand_received_with_limit(frame, wire::MAX_WIRE_BYTES)
+    expand_received_with_limit(frame, wire::MAX_WIRE_BYTES, ProposalCompression::Off)
 }
 fn expand_received_with_limit(
     frame: Received,
     limit: usize,
+    compression: ProposalCompression,
 ) -> Result<VecDeque<LogicalReceived>, String> {
     if frame.layer != Layer::OrderingBundle {
         return Ok(VecDeque::from([LogicalReceived {
             frame,
+            logical_limit: limit,
             member_index: 0,
             member_count: 1,
         }]));
     }
     let members = decode_ordering_bundle_with_limit(&frame.payload, limit)?;
+    let mut spare = limit - frame.payload.len();
     let member_count = members.len() as u32;
     Ok(members
         .into_iter()
         .enumerate()
         .map(|(index, payload)| LogicalReceived {
+            logical_limit: compression.member_limit(payload, &mut spare),
             frame: Received {
                 from: frame.from,
                 sequence: frame.sequence,
@@ -941,6 +954,7 @@ struct Runtime {
     post_cutoff_messages: u64,
     silent_ignored_frames: u64,
     by_kind: BTreeMap<String, Counter>,
+    compression_stats: CompressionStats,
     by_peer: BTreeMap<Id, Counter>,
     by_index: BTreeMap<u64, Counter>,
     fault_dropped: BTreeMap<String, Counter>,
@@ -1032,7 +1046,10 @@ impl Runtime {
                             }
                             _ => (0, 0),
                         };
-                        let bytes = self.committee.encode(&message)?;
+                        let (bytes, logical_len) = self
+                            .config
+                            .proposal_compression
+                            .encode(&self.committee, &message)?;
                         let index = if matches!(kind, "HISTORY3" | "CLOSED") {
                             round + 3
                         } else {
@@ -1041,6 +1058,7 @@ impl Runtime {
                         if self.config.ordering_batch {
                             let message = OrderingToSend {
                                 bytes,
+                                logical_len,
                                 kind: kind.into(),
                                 index,
                                 x,
@@ -1052,7 +1070,18 @@ impl Runtime {
                                 }
                             }
                         } else {
-                            self.send(to, Layer::Ordering, bytes, kind, index, x, pi, 0)?;
+                            self.send_inner(
+                                to,
+                                Layer::Ordering,
+                                bytes,
+                                logical_len,
+                                kind,
+                                index,
+                                x,
+                                pi,
+                                0,
+                                false,
+                            )?;
                         }
                         if kind == "PROPOSE" && self.config.sustained.is_none() {
                             self.proposals.insert(round, unix_us());
@@ -1300,7 +1329,19 @@ impl Runtime {
         pi: usize,
         payload: usize,
     ) -> Result<(), String> {
-        self.send_inner(to, layer, bytes, kind, index, x, pi, payload, false)
+        let logical_len = bytes.len();
+        self.send_inner(
+            to,
+            layer,
+            bytes,
+            logical_len,
+            kind,
+            index,
+            x,
+            pi,
+            payload,
+            false,
+        )
     }
     // Filtering a bundle can leave a singleton. Never sample that member twice.
     #[allow(clippy::too_many_arguments)]
@@ -1309,6 +1350,7 @@ impl Runtime {
         to: Option<Id>,
         layer: Layer,
         bytes: Vec<u8>,
+        logical_len: usize,
         kind: &str,
         index: u64,
         x: usize,
@@ -1317,7 +1359,7 @@ impl Runtime {
         already_filtered: bool,
     ) -> Result<(), String> {
         for peer in recipients(to, self.id, self.config.addresses.len()) {
-            if !already_filtered && self.omit_message(peer, kind, bytes.len(), x, pi, payload) {
+            if !already_filtered && self.omit_message(peer, kind, logical_len, x, pi, payload) {
                 continue;
             }
             let round = if matches!(kind, "HISTORY3" | "CLOSED") {
@@ -1332,7 +1374,13 @@ impl Runtime {
                 .as_ref()
                 .filter(|t| kind == "BATCH" || (round != 0 && t.sampled(round)))
                 .map(CausalTrace::now_us);
+            let track = !self.config.proposal_compression.is_off() && kind == "PROPOSE";
             let accounting = match kind {
+                "PROPOSE" if track => PayloadAccounting::ProposalWrites {
+                    inner: Box::new(PayloadAccounting::EvidenceControl),
+                    mask: 1,
+                    written: self.compression_stats.written_bytes.clone(),
+                },
                 // Bincode Record ends with its payload vector. Its length word,
                 // signed header and outer enum tag remain evidence/control.
                 "BATCH" => PayloadAccounting::BatchPayloadTail { bytes: payload },
@@ -1342,6 +1390,9 @@ impl Runtime {
             let receipt =
                 self.transport
                     .send_or_defer_accounted(peer, layer, bytes.clone(), accounting)?;
+            if track {
+                self.compression_stats.sent(logical_len, bytes.len());
+            }
             let sequence = receipt.sequence;
             if let Some(start) = enqueue_start {
                 let mut detail = json!({"kind":kind,"peer":peer,"signer":self.id,"sequence":sequence,
@@ -1364,15 +1415,15 @@ impl Runtime {
             self.by_kind
                 .entry(kind.into())
                 .or_default()
-                .add(bytes.len(), x, pi, payload);
+                .add(logical_len, x, pi, payload);
             self.by_peer
                 .entry(peer)
                 .or_default()
-                .add(bytes.len(), x, pi, payload);
+                .add(logical_len, x, pi, payload);
             self.by_index
                 .entry(index)
                 .or_default()
-                .add(bytes.len(), x, pi, payload);
+                .add(logical_len, x, pi, payload);
         }
         Ok(())
     }
@@ -1387,7 +1438,7 @@ impl Runtime {
                 !self.omit_message(
                     peer,
                     &message.kind,
-                    message.bytes.len(),
+                    message.logical_len,
                     message.x,
                     message.pi,
                     0,
@@ -1403,6 +1454,7 @@ impl Runtime {
                 Some(peer),
                 Layer::Ordering,
                 message.bytes,
+                message.logical_len,
                 &message.kind,
                 message.index,
                 message.x,
@@ -1416,19 +1468,33 @@ impl Runtime {
             self.committee.max_wire_bytes(),
         )?;
         let enqueue_start = self.causal.as_ref().map(CausalTrace::now_us);
+        let mut accounting = PayloadAccounting::OrderingBundle {
+            member_lengths: messages.iter().map(|m| m.bytes.len() as u32).collect(),
+        };
+        if !self.config.proposal_compression.is_off() {
+            let mask = messages.iter().enumerate().fold(0u32, |bits, (i, m)| {
+                bits | (u32::from(m.kind == "PROPOSE") << i)
+            });
+            if mask != 0 {
+                accounting = PayloadAccounting::ProposalWrites {
+                    inner: Box::new(accounting),
+                    mask,
+                    written: self.compression_stats.written_bytes.clone(),
+                };
+            }
+        }
         let receipt = self.transport.send_or_defer_accounted(
             peer,
             Layer::OrderingBundle,
             payload,
-            PayloadAccounting::OrderingBundle {
-                member_lengths: messages
-                    .iter()
-                    .map(|message| message.bytes.len() as u32)
-                    .collect(),
-            },
+            accounting,
         )?;
         let sequence = receipt.sequence;
         for (member_index, message) in messages.iter().enumerate() {
+            if message.kind == "PROPOSE" && !self.config.proposal_compression.is_off() {
+                self.compression_stats
+                    .sent(message.logical_len, message.bytes.len());
+            }
             let round = message.round();
             if let Some(trace) = &self.causal {
                 if trace.sampled(round) {
@@ -1438,19 +1504,19 @@ impl Runtime {
                 }
             }
             self.by_kind.entry(message.kind.clone()).or_default().add(
-                message.bytes.len(),
+                message.logical_len,
                 message.x,
                 message.pi,
                 0,
             );
             self.by_peer.entry(peer).or_default().add(
-                message.bytes.len(),
+                message.logical_len,
                 message.x,
                 message.pi,
                 0,
             );
             self.by_index.entry(message.index).or_default().add(
-                message.bytes.len(),
+                message.logical_len,
                 message.x,
                 message.pi,
                 0,
@@ -1520,6 +1586,8 @@ impl Runtime {
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         self.node.ordering.record_recovery_committee(&mut snapshot);
+        self.compression_stats
+            .record(self.config.proposal_compression, &mut snapshot);
         snapshot["observation_trigger"] = json!("round_entry");
         snapshot["batch_output_identity"] = json!("delugi-producer-height-v1");
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
@@ -1561,6 +1629,8 @@ impl Runtime {
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         self.node.ordering.record_recovery_committee(&mut snapshot);
+        self.compression_stats
+            .record(self.config.proposal_compression, &mut snapshot);
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
         snapshot
     }
@@ -2127,6 +2197,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
         post_cutoff_messages: 0,
         silent_ignored_frames: 0,
         by_kind: BTreeMap::new(),
+        compression_stats: CompressionStats::default(),
         by_peer: BTreeMap::new(),
         by_index: BTreeMap::new(),
         fault_dropped: BTreeMap::new(),
@@ -2214,7 +2285,11 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                         && frame.layer == Layer::OrderingBundle
                     {
                         let peer = frame.from;
-                        match expand_received_with_limit(frame, rt.committee.max_wire_bytes()) {
+                        match expand_received_with_limit(
+                            frame,
+                            rt.committee.max_wire_bytes(),
+                            rt.config.proposal_compression,
+                        ) {
                             Ok(members) => {
                                 pending_members = members;
                                 logical_received = pending_members.pop_front();
@@ -2232,6 +2307,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                         // allocating or interpreting a possibly Byzantine envelope.
                         logical_received = Some(LogicalReceived {
                             frame,
+                            logical_limit: rt.committee.max_wire_bytes(),
                             member_index: 0,
                             member_count: 1,
                         });
@@ -2240,6 +2316,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             } // Pre-start packets stay in the bounded transport mailbox.
             if let Some(LogicalReceived {
                 frame: received,
+                logical_limit,
                 member_index,
                 member_count,
             }) = logical_received
@@ -2250,7 +2327,8 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                     let dispatch_start = rt.causal.as_ref().map(CausalTrace::now_us);
                     let mut trace_key = None;
                     let result = match received.layer {
-                        Layer::Ordering => rt.committee.decode(&received.payload)
+                        Layer::Ordering => rt.compression_stats.decode(rt.config.proposal_compression,
+                            &rt.committee, &received.payload, logical_limit)
                             .and_then(|m| {
                                 if let Some(trace) = &rt.causal {
                                     let (kind, round, signer) = causal::ordering_key(&m);
@@ -2525,11 +2603,91 @@ mod tests {
     fn queued(kind: &str, byte: u8, size: usize) -> OrderingToSend {
         OrderingToSend {
             bytes: vec![byte; size],
+            logical_len: size,
             kind: kind.into(),
             index: 4,
             x: 0,
             pi: 0,
         }
+    }
+
+    #[test]
+    fn compression_opt_in_is_strict_and_does_not_change_the_signing_domain() {
+        let mut config = ordering_config();
+        config.ordering_mode = Some(OrderingMode::Recovery);
+        let expected = config.validate(0).unwrap().context;
+        let mut raw = json!(config);
+        assert!(raw.get("proposal_compression").is_none());
+        raw["proposal_compression"] = json!("zstd-1");
+        let enabled: Config = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(enabled.proposal_compression, ProposalCompression::Zstd1);
+        assert_eq!(enabled.validate(0).unwrap().context, expected);
+        for bad in [json!("zstd"), json!(true), json!(null), json!("zstd-9")] {
+            raw["proposal_compression"] = bad;
+            assert!(serde_json::from_value::<Config>(raw.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn compressed_bundle_preserves_input_budget_member_order_and_valid_siblings() {
+        let c = ordering_config().validate(0).unwrap();
+        let mode = ProposalCompression::Zstd1;
+        let p = crate::compression::sample(&c);
+        let (compressed, logical) = mode.encode(&c, &p).unwrap();
+        let progress = wire::Message::Prog(wire::sign(
+            &wire::fixture_key(1),
+            1,
+            wire::Statement {
+                context: c.context.clone(),
+                kind: wire::Kind::Prog,
+                round: 2,
+                digest: None,
+            },
+        ));
+        let other = c.encode(&progress).unwrap();
+        let malformed = [compressed.clone(), vec![0]].concat();
+        let payload =
+            encode_ordering_bundle([compressed.as_slice(), &malformed, &compressed, &other])
+                .unwrap();
+        let limit = payload.len() - compressed.len() + logical;
+        let members = expand_received_with_limit(
+            Received {
+                from: 0,
+                sequence: 8,
+                layer: Layer::OrderingBundle,
+                payload,
+                received_at: Instant::now(),
+            },
+            limit,
+            mode,
+        )
+        .unwrap();
+        // Only the first proposal fits. A malformed sibling and an over-budget
+        // second expansion each fail alone. The raw PROG remains usable.
+        let mut stats = CompressionStats::default();
+        let decoded: Vec<_> = members
+            .iter()
+            .map(|m| stats.decode(mode, &c, &m.frame.payload, m.logical_limit))
+            .collect();
+        assert_eq!(decoded[0], Ok(p));
+        assert_eq!(members[1].logical_limit, 0);
+        assert_eq!(members[2].logical_limit, 0);
+        assert!(decoded[1].is_err() && decoded[2].is_err());
+        assert_eq!(decoded[3], Ok(progress));
+        let mut batcher = OrderingBatcher {
+            limit: logical * 2,
+            ..Default::default()
+        };
+        let item = OrderingToSend {
+            bytes: compressed,
+            logical_len: logical,
+            kind: "PROPOSE".into(),
+            index: 1,
+            x: 0,
+            pi: 0,
+        };
+        assert!(batcher.push(1, item.clone()).is_empty());
+        assert_eq!(batcher.push(1, item)[0].len(), 1);
     }
 
     #[test]

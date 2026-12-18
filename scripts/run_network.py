@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 from spec_provenance import PAPER_ORDERING_MODE, RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import (PROPOSAL_COMPRESSION, PROPOSAL_COUNTERS, compression_options,
+                             compression_profile, valid_proposal_counts)
 from shared_core_conformance import source_inventory
 
 STORAGE_PROFILES = ("memory-visible-v1", "shared-rocksdb-written-v1")
@@ -623,7 +625,68 @@ def written_categories(snapshot):
     return {"available": True, "boundary": "successful replica TCP writes; partial writes, retransmissions and ACKs included", **totals}
 
 
-def aggregate_traffic(snapshots, silent, workload_rounds=4):
+def proposal_counters(snapshot, replica, mode, *, drained=False):
+    """Validate sender counters independently from receive and socket retries."""
+    if not isinstance(snapshot, dict) or snapshot.get("proposal_compression", "off") != mode:
+        raise AssertionError(f"replica {replica}: proposal compression differs from configuration")
+    if mode == "off":
+        if "proposal_compression_stats" in snapshot:
+            raise AssertionError(f"replica {replica}: unexpected proposal compression counters")
+        return {}
+    stats = snapshot.get("proposal_compression_stats")
+    if snapshot.get("replica") != replica or not valid_proposal_counts(stats, drained=drained):
+        raise AssertionError(f"replica {replica}: missing or invalid proposal compression counters")
+    by_kind = snapshot.get("protocol_by_kind", snapshot.get("protocol", {}).get("by_kind"))
+    if not isinstance(by_kind, dict):
+        raise AssertionError(f"replica {replica}: missing canonical protocol counters")
+    proposals = by_kind.get("PROPOSE", {"messages": 0, "encoded_bytes": 0})
+    if (not isinstance(proposals, dict) or proposals.get("messages") != stats["proposals"]
+            or proposals.get("encoded_bytes") != stats["logical_bytes"]):
+        raise AssertionError(f"replica {replica}: proposal wire and canonical counters disagree")
+    if drained:
+        payload_written = sum(layer["payload_bytes_written"]
+                              for peer in snapshot["transport"]["peers"].values()
+                              for layer in peer["layers"].values())
+        if stats["written_bytes"] > payload_written:
+            raise AssertionError(f"replica {replica}: proposal writes disagree with drained transport")
+    return {k: stats[k] for k in PROPOSAL_COUNTERS}
+
+
+def proposal_report(config, snapshots):
+    """Compare the same remote PROPOSE copies before/after encoding and at TCP write."""
+    mode = config.get("proposal_compression", "off")
+    profile = compression_profile(mode)
+    if set(snapshots) != set(range(len(config["addresses"]))):
+        raise AssertionError("proposal reporting requires every replica")
+    final = {i: proposal_counters(s, i, mode, drained=True) for i, s in snapshots.items()}
+    if not profile:
+        return {}
+
+    def total(rows):
+        return {k: sum(row[k] for row in rows.values()) for k in PROPOSAL_COUNTERS}
+
+    report = {"whole_run": total(final), "per_replica": final,
+              "boundary": ("Remote PROPOSE copies including raw fallback. logical_bytes and wire_bytes "
+                           "count canonical and encoded member bytes accepted for send. written_bytes "
+                           "counts successful TCP writes of member bytes including retries and partial "
+                           "writes. All exclude bundle and transport headers, authentication envelopes and ACKs.")}
+    if config.get("sustained") is not None:
+        windows = {}
+        for i, snapshot in snapshots.items():
+            start = proposal_counters(snapshot.get("measurement_start"), i, mode)
+            end = proposal_counters(snapshot.get("measurement_end"), i, mode)
+            if any(not start[k] <= end[k] <= final[i][k] for k in PROPOSAL_COUNTERS):
+                raise AssertionError(f"replica {i}: proposal compression counters decreased")
+            # A queued copy may be written in the next window. Compare
+            # accepted and written bytes only over the complete drained run.
+            windows[i] = {k: end[k] - start[k] for k in PROPOSAL_COUNTERS}
+            if not valid_proposal_counts(windows[i], drained=False):
+                raise AssertionError(f"replica {i}: invalid proposal compression window")
+        report["measurement_window"] = total(windows)
+    return {**profile, "proposal_compression_stats": report}
+
+
+def aggregate_traffic(snapshots, silent, workload_rounds=4, *, proposal_compression="off"):
     by_replica = {}
     for node_id, snapshot in snapshots.items():
         transport = snapshot["transport"]
@@ -670,7 +733,13 @@ def aggregate_traffic(snapshots, silent, workload_rounds=4):
             raise AssertionError("logical message counts disagree with bounded transport bundles")
         # The bundle layout is a u32 count followed by one u32 length per member.
         row["bundle_enqueued_envelope_bytes"] = 4 * (row["ordering_bundle_frames"] + row["ordering_bundle_members"])
-        if row["protocol_enqueued_bytes"] + row["bundle_enqueued_envelope_bytes"] != row["transport_enqueued_payload_bytes"]:
+        encoded = row["protocol_enqueued_bytes"]
+        stats = proposal_counters(snapshot, node_id, proposal_compression, drained=True)
+        if stats:
+            saved = stats["logical_bytes"] - stats["wire_bytes"]
+            row["proposal_enqueued_bytes_saved"] = saved
+            encoded -= saved
+        if encoded + row["bundle_enqueued_envelope_bytes"] != row["transport_enqueued_payload_bytes"]:
             raise AssertionError("logical protocol index counters disagree with transport enqueue counters")
         row["auth_and_framing_written_bytes"] = row["data_frame_written_bytes"] - row["protocol_payload_written_bytes"]
         row["socket_written_bytes"] = row["data_frame_written_bytes"] + row["ack_written_bytes"]
@@ -692,7 +761,7 @@ def aggregate_traffic(snapshots, silent, workload_rounds=4):
 
 
 def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None,
-                     ordering_mode=None):
+                     ordering_mode=None, proposal_compression="off"):
     """Use the paper schedule unless an explicit mode or pacing control is selected."""
     if bound_ms <= 0:
         raise ValueError("bound_ms must be positive")
@@ -703,7 +772,8 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
             raise ValueError("ordering release deadline must be positive and at most bound_ms")
     mode = ordering_mode or ("barrier" if round_barrier_ms is not None else
                              "progress" if progress_pacing_ms is not None else PAPER_ORDERING_MODE)
-    options = {"ordering_batch": bool(ordering_batch), "ordering_mode": mode}
+    options = {"ordering_batch": bool(ordering_batch), "ordering_mode": mode,
+               **compression_options(proposal_compression)}
     if mode == "progress" and round_barrier_ms is None:
         options["progress_pacing_ms"] = progress_pacing_ms if progress_pacing_ms is not None else bound_ms
     elif mode == "barrier" and progress_pacing_ms is None:
@@ -749,6 +819,8 @@ def resolve_ordering_arguments(args):
 
 
 def add_ordering_arguments(parser):
+    parser.add_argument("--proposal-compression", choices=PROPOSAL_COMPRESSION, default="off",
+                        help="Experimental lossless encoding of signed Delugi proposals (default: off)")
     parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier", "cutoff_paced", *RECOVERY_MODES),
                         help="recovery by default (fixed history lag 3, strict and mixed exclusion). "
                              "canonical and cutoff_paced use legacy timers. "
@@ -766,7 +838,9 @@ def add_ordering_arguments(parser):
 
 def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
               ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None, ordering_mode=None,
-              storage_profile=STORAGE_PROFILES[0]):
+              storage_profile=STORAGE_PROFILES[0], proposal_compression="off"):
+    ordering = ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms,
+                                ordering_mode, proposal_compression)
     directory.mkdir(parents=True, exist_ok=False)
     result = {"label": directory.name, "scenario": scenario, "status": "incomplete", "pass": False}
     children = []
@@ -786,7 +860,7 @@ def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
                   "public_keys": key_data["public_keys"], "key_files": key_data["key_files"],
                   "bound_ms": bound_ms, "chunk_capacity": 4, "workload_rounds": 4,
                   "silent": scenario.get("silent"), "max_runtime_ms": int((timeout + 5) * 1000),
-                  **ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode)}
+                  **ordering}
         config.update(storage_options(directory, storage_profile))
         config_path = directory / "config.json"
         config_path.write_text(json.dumps(config, indent=2) + "\n")
@@ -854,6 +928,7 @@ def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
         if drift_us > 10_000:
             raise AssertionError(f"realtime clock diverged from monotonic clock by {drift_us} us")
         result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
+        result.update(proposal_report(config, snapshots))
         if config["ordering_mode"] in RECOVERY_MODES:
             result["recovery"] = validate_recovery_snapshots(config, snapshots)
         result.update({"pass": True, "status": "passed", "correctness": correctness,
@@ -862,7 +937,8 @@ def run_trial(binary, directory, scenario, bound_ms, timeout, transaction_bytes,
                        "ordering_start_commands": [{"replica": item["replica"], "start_unix_us": item["start_unix_us"],
                                                     "duration_us": item["duration_us"]} for item in starts],
                        "measurement_cutoffs": [{"id": item["replica"], "reply": item["reply"]} for item in cutoff_records],
-                       "traffic": aggregate_traffic(snapshots, scenario.get("silent")),
+                       "traffic": aggregate_traffic(snapshots, scenario.get("silent"),
+                                                    proposal_compression=proposal_compression),
                        "replicas": [{"id": i, "pid": children[i].process.pid,
                                      "transport": snapshots[i]["transport"], "protocol": snapshots[i]["protocol"],
                                      "holding_heights": snapshots[i]["holding_heights"],
@@ -914,7 +990,7 @@ def main():
                 "machine": machine_metadata(),
                 "gate": "real_process_correctness_integration_not_capacity",
                 "scheduling": scheduling_provenance({**ordering_options(args.bound_ms, args.ordering_batch,
-                    args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode)}),
+                    args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode, args.proposal_compression)}),
                 "method": {"workload": "4 finite batch waves preloaded before ordering starts, 2 distinct transactions per honest producer per wave; no warmup; not saturation throughput",
                            "preload_gate": "Prepare enables dissemination without ordering; harness waits until all correct replicas hold each wave, then starts ordering after wave four. Each replica observes on round entry. Preload gates are fixture coordination, not protocol rules",
                            "traffic": "Separate logical protocol bytes, authenticated envelope/framing bytes, actual successful TCP stream reads/writes, and client control bytes; excludes TCP/IP/link overhead and kernel retransmissions",
@@ -980,7 +1056,7 @@ def main():
                 label = f"{scenario['label']}-repeat-{repeat}"
                 trial = run_trial(binary, run / label, scenario, args.bound_ms, args.timeout, args.transaction_bytes,
                                   args.ordering_batch, args.round_barrier_ms, args.progress_pacing_ms, args.ordering_mode,
-                                  storage_profile=args.storage_profile)
+                                  storage_profile=args.storage_profile, proposal_compression=args.proposal_compression)
                 manifest["trials"].append(trial)
                 print(json.dumps({"trial": label, "status": trial["status"], "error": trial.get("error")}), flush=True)
                 if not trial["pass"]:

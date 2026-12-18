@@ -61,8 +61,10 @@ class DelugiDeployment(RemoteDeployment):
 
 
 def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled'):
+    from compact_campaign import delugi_compression
     from run_network import verify_shared_delugi_build, archive_shared_delugi_build
     from spec_provenance import archive_current_spec as archive_spec, verify_spec_unchanged
+    compression=delugi_compression(resolved)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     binary=Path(verifier['binary']);receipt=Path(verifier['build_receipt'])
     verify_shared_delugi_build(binary,receipt,delugi.STORAGE_PROFILES[1])
@@ -91,6 +93,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         drain_seconds=e['duration']['drain_s'],nodes=resolved['nodes'],resource_profile=e['resource_profile'],
         global_arrivals=True,silent_first_leader=case=='silent-first-leader',
         causal_trace=e.get('causal_trace'),ordering_mode=e['ordering_mode'],specification=selected,
+        proposal_compression=compression,
         storage_profile=delugi.STORAGE_PROFILES[1],
         deployment=DelugiDeployment(hosts),transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)

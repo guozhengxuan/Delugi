@@ -6,6 +6,7 @@ use shared_crypto::Keypair;
 use shared_network::{Authentication, SettingsProvider};
 pub use shared_network::{LayerCounters, SendReceipt, TransportSettings, WrittenCategories};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 pub type PeerCounters = shared_network::PeerCounters<Layer>;
@@ -39,11 +40,31 @@ pub enum PayloadAccounting {
     OrderingBundle {
         member_lengths: Vec<u32>,
     },
+    /// Bit i selects the i-th PROPOSE member (including any raw fallback).
+    /// This is a subset of evidence/control, never an extra byte category.
+    ProposalWrites {
+        inner: Box<PayloadAccounting>,
+        mask: u32,
+        written: Arc<AtomicU64>,
+    },
 }
 
 impl PayloadAccounting {
     fn validate(&self, layer: Layer, payload: &[u8]) -> Result<(), String> {
         match self {
+            Self::ProposalWrites { inner, mask, .. } => {
+                match (&**inner, layer) {
+                    (Self::EvidenceControl, Layer::Ordering) if *mask == 1 => (),
+                    (Self::OrderingBundle { member_lengths }, Layer::OrderingBundle)
+                        if *mask != 0
+                            && (*mask as u64) < (1u64 << member_lengths.len().min(32)) =>
+                    {
+                        ()
+                    }
+                    _ => return Err("invalid proposal write counters".into()),
+                }
+                inner.validate(layer, payload)
+            }
             Self::BatchPayloadTail { bytes }
                 if layer != Layer::Dissemination || *bytes > payload.len() =>
             {
@@ -102,6 +123,29 @@ impl PayloadAccounting {
             ..WrittenCategories::default()
         };
         match self {
+            Self::ProposalWrites {
+                inner,
+                mask,
+                written,
+            } => {
+                let mut bytes = 0;
+                if let Self::OrderingBundle { member_lengths } = &**inner {
+                    let mut offset = payload_offset + 4;
+                    for (i, length) in member_lengths.iter().enumerate() {
+                        offset += 4;
+                        if mask & (1 << i) != 0 {
+                            bytes += overlap(offset, offset + *length as usize);
+                        }
+                        offset += *length as usize;
+                    }
+                } else {
+                    bytes = protocol;
+                }
+                if bytes != 0 {
+                    written.fetch_add(bytes, Ordering::Relaxed);
+                }
+                return inner.written(payload_offset, payload_len, start, count);
+            }
             Self::EvidenceControl => result.evidence_control_bytes = protocol,
             Self::BatchPayloadTail { bytes } => {
                 result.payload_bytes = overlap(
@@ -654,6 +698,65 @@ mod tests {
     }
 
     #[test]
+    fn compressed_proposal_authentication_and_partial_replay_accounting() {
+        use crate::process::ProposalCompression::Zstd1;
+        let c = committee();
+        let p = crate::compression::sample(&c);
+        let (wire, logical) = Zstd1.encode(&c, &p).unwrap();
+        let packet = bundle_payload(&[&[8; 3], &wire, &[9; 5]]);
+        let frame = make_frame(
+            &c,
+            &wire::fixture_key(0),
+            0,
+            1,
+            7,
+            Layer::OrderingBundle,
+            packet.clone(),
+        )
+        .unwrap();
+        let (_, decoded) = verify_frame(&c, 1, &frame.bytes[4..]).unwrap();
+        assert_eq!(decoded, packet);
+        let offset = frame.payload_offset;
+        let begin = offset + 4 + 4 + 3 + 4;
+        assert_eq!(
+            Zstd1
+                .decode(&c, &frame.bytes[begin..begin + wire.len()], logical)
+                .unwrap(),
+            p
+        );
+        let mut changed = frame.bytes.clone();
+        changed[begin + 5] ^= 1;
+        assert!(verify_frame(&c, 1, &changed[4..]).is_err());
+        assert!(verify_frame(&c, 2, &frame.bytes[4..]).is_err());
+        let counter = Arc::new(AtomicU64::new(0));
+        let accounting = PayloadAccounting::ProposalWrites {
+            inner: Box::new(PayloadAccounting::OrderingBundle {
+                member_lengths: vec![3, wire.len() as u32, 5],
+            }),
+            mask: 2,
+            written: counter.clone(),
+        };
+        accounting.validate(Layer::OrderingBundle, &packet).unwrap();
+        let len = frame.bytes.len();
+        // First attempt stops halfway through the proposal. Replay in short
+        // writes crossing length words and both adjacent members.
+        let prefix = begin + wire.len() / 2;
+        let mut categories = accounting.written(offset, packet.len(), 0, prefix);
+        assert_eq!(counter.load(Ordering::Relaxed), (wire.len() / 2) as u64);
+        for start in (0..len).step_by(7) {
+            categories.add(accounting.written(offset, packet.len(), start, 7.min(len - start)));
+        }
+        let total = (wire.len() + wire.len() / 2) as u64;
+        assert_eq!(counter.load(Ordering::Relaxed), total);
+        assert_eq!(categories.evidence_control_bytes, total + 3 + 3 + 5);
+        assert_eq!(categories.total_written_bytes, (prefix + len) as u64);
+        assert_eq!(
+            categories.transport_overhead_bytes + categories.evidence_control_bytes,
+            categories.total_written_bytes
+        );
+    }
+
+    #[test]
     fn original_batch_payload_tail_matches_canonical_serialization() {
         let c = committee();
         let mut store = crate::batch::BatchStore::new(c.clone(), 4).unwrap();
@@ -1113,6 +1216,12 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind localhost TCP sockets"]
     fn real_tcp_writer_retries_exact_frame_after_lost_ack() {
+        retry_after_lost_ack(false);
+        retry_after_lost_ack(true);
+    }
+
+    fn retry_after_lost_ack(compressed: bool) {
+        use crate::process::ProposalCompression::Zstd1;
         let c = committee();
         let addresses = free_addresses();
         let listener = TcpListener::bind(addresses[1]).unwrap();
@@ -1122,7 +1231,15 @@ mod tests {
             let (mut first, _) = listener.accept().unwrap();
             configure(&first, Duration::from_millis(250)).unwrap();
             let one = read_frame(&mut first, MAX_FRAME_BYTES, &stop, false, &mut |_| {}).unwrap();
-            let (auth, _) = verify_frame(&expected_c, 1, &one).unwrap();
+            let (auth, received) = verify_frame(&expected_c, 1, &one).unwrap();
+            if compressed {
+                assert_eq!(
+                    Zstd1
+                        .decode(&expected_c, &received, expected_c.max_wire_bytes())
+                        .unwrap(),
+                    crate::compression::sample(&expected_c)
+                );
+            }
             drop(first); // Enqueued, but ACK deliberately lost.
             let (mut second, _) = listener.accept().unwrap();
             configure(&second, Duration::from_millis(250)).unwrap();
@@ -1143,6 +1260,25 @@ mod tests {
             second.write_all(&(ack.len() as u32).to_le_bytes()).unwrap();
             second.write_all(&ack).unwrap();
         });
+        let written = Arc::new(AtomicU64::new(0));
+        let (layer, bytes, accounting) = if compressed {
+            (
+                Layer::Ordering,
+                Zstd1.encode(&c, &crate::compression::sample(&c)).unwrap().0,
+                PayloadAccounting::ProposalWrites {
+                    inner: Box::new(PayloadAccounting::EvidenceControl),
+                    mask: 1,
+                    written: written.clone(),
+                },
+            )
+        } else {
+            (
+                Layer::Dissemination,
+                vec![44; 16],
+                PayloadAccounting::BatchPayloadTail { bytes: 7 },
+            )
+        };
+        let size = bytes.len() as u64;
         let mut sender = Transport::bind(
             0,
             c,
@@ -1152,27 +1288,21 @@ mod tests {
         )
         .unwrap();
         sender
-            .send_or_defer_accounted(
-                1,
-                Layer::Dissemination,
-                vec![44; 16],
-                PayloadAccounting::BatchPayloadTail { bytes: 7 },
-            )
+            .send_or_defer_accounted(1, layer, bytes, accounting)
             .unwrap();
         wait_for(|| sender.snapshot().peers[&1].outstanding_frames == 0);
         let counters = &sender.snapshot().peers[&1];
         assert_eq!(counters.retries, 1);
         assert_eq!(counters.ack_failures, 1);
-        assert_eq!(
-            counters.layers[&Layer::Dissemination].full_frames_written,
-            2
-        );
-        assert_eq!(
-            counters.layers[&Layer::Dissemination].payload_bytes_written,
-            32
-        );
-        assert_eq!(counters.written_categories.payload_bytes, 14);
-        assert_eq!(counters.written_categories.evidence_control_bytes, 18);
+        assert_eq!(counters.layers[&layer].full_frames_written, 2);
+        assert_eq!(counters.layers[&layer].payload_bytes_written, 2 * size);
+        if compressed {
+            assert_eq!(written.load(Ordering::Relaxed), 2 * size);
+            assert_eq!(counters.written_categories.evidence_control_bytes, 2 * size);
+        } else {
+            assert_eq!(counters.written_categories.payload_bytes, 14);
+            assert_eq!(counters.written_categories.evidence_control_bytes, 18);
+        }
         assert_category_conservation(counters);
         sender.shutdown();
         server.join().unwrap();

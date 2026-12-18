@@ -72,7 +72,11 @@ def local_result(protocol, trial_directory):
                 'qc_signer_identities_available', 'use_fast_path'):
         if key in trial:
             result[key] = trial[key]
-    if protocol == 'simpleit-mempool':
+    if protocol == 'delugi':
+        for key in ('proposal_compression', 'proposal_compression_role', 'proposal_compression_stats'):
+            if key in trial:
+                result[key] = trial[key]
+    elif protocol == 'simpleit-mempool':
         run = trial.get('run', {})
         for key in ('signature_mode','threshold_lanes_only','threshold_public_sha256','ordering_rbc','use_fast_path'):
             if key in run:
@@ -123,9 +127,33 @@ def check_authentication(result, enabled, *, recorded_mode=None):
 
 
 def check_controls(result, row, options, *, recorded_mode=None):
-    """Check the requested signing scope and fast-path policy on live runs and replay."""
+    """Check signing, fast-path and proposal encoding controls on live runs and replay."""
     p = row['protocol']
-    if p in ('autobahn','autobahn-blips'):
+    if p == 'delugi':
+        from spec_provenance import PROPOSAL_COUNTERS, compression_profile, valid_proposal_counts
+        expected = compression_profile(options.get('proposal_compression', 'off'))
+        if (result.get('proposal_compression', 'off') != expected.get('proposal_compression', 'off')
+                or result.get('proposal_compression_role') != expected.get('proposal_compression_role')):
+            raise ValueError('Delugi proposal compression differs from resolved controls')
+        if not expected:
+            if 'proposal_compression_stats' in result:
+                raise ValueError('unexpected Delugi proposal compression evidence')
+            return
+        report = result.get('proposal_compression_stats')
+        if not isinstance(report, dict):
+            raise ValueError('missing Delugi proposal compression evidence')
+        members = report.get('per_replica', {})
+        whole = report.get('whole_run')
+        window = report.get('measurement_window')
+        if (not isinstance(members, dict) or len(members) != row['nodes']
+                or set(map(str, members)) != {str(i) for i in range(row['nodes'])}
+                or not all(valid_proposal_counts(r, drained=True) for r in members.values())
+                or not valid_proposal_counts(whole, drained=True)
+                or not valid_proposal_counts(window, drained=False)
+                or any(window[k] > whole[k] or sum(r[k] for r in members.values()) != whole[k]
+                       for k in PROPOSAL_COUNTERS)):
+            raise ValueError('inconsistent Delugi proposal compression evidence')
+    elif p in ('autobahn','autobahn-blips'):
         from baselines import autobahn_threshold as auth
         enabled = options.get('threshold_signatures',False)
         check_authentication(result, enabled, recorded_mode=recorded_mode)
@@ -316,6 +344,13 @@ def metrics(result, row):
     for key in ('threshold_lanes_only','use_fast_path','ordering_rbc'):
         if key in result:
             data[key]=result[key]
+    if row['protocol'] == 'delugi' and 'proposal_compression_stats' in result:
+        data.update(proposal_compression=result['proposal_compression'],
+                    proposal_compression_role=result['proposal_compression_role'])
+        for boundary in ('measurement_window', 'whole_run'):
+            counters = result['proposal_compression_stats'][boundary]
+            for name in ('logical_bytes', 'wire_bytes', 'written_bytes'):
+                data[f'proposal_{boundary}_{name}'] = counters[name]
     if 'signature_mode' in result:
         data['signature_mode'] = result['signature_mode']
         data['native_qc_binds_lane_tip_map'] = result.get('native_qc_binds_lane_tip_map')
@@ -404,12 +439,18 @@ def grouped(rows):
             raise ValueError('cannot pool trials with different signature modes')
         if any('signature_mode' in r for r in measured):
             item['signature_mode'] = next(iter(modes))
-        for field in ('threshold_lanes_only','use_fast_path','ordering_rbc'):
+        for field in ('threshold_lanes_only','use_fast_path','ordering_rbc',
+                      'proposal_compression','proposal_compression_role'):
             if any(field in r for r in measured):
                 policies = {r.get(field) for r in measured}
                 if len(policies) != 1:
                     raise ValueError(f'cannot pool trials with different {field} controls')
                 item[field] = next(iter(policies))
+        if 'proposal_compression' in item:
+            for boundary in ('measurement_window', 'whole_run'):
+                for name in ('logical_bytes', 'wire_bytes', 'written_bytes'):
+                    metric = f'proposal_{boundary}_{name}'
+                    _range(item, metric, [r.get(metric) for r in measured])
         item.update(phase=attempts[0]['phase'], trials=len(attempts), measured_trials=len(measured),
                     failed_trials=sum(r['status'] in ('failed', 'interrupted') for r in attempts),
                     unrun_trials=sum(r['status'] == 'not_run' for r in attempts),

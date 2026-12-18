@@ -9,10 +9,11 @@ pub mod wire;
 
 pub mod availability;
 pub mod batch;
-mod record_store;
 pub mod composed;
+mod compression;
 pub mod end_to_end;
 pub mod ledger;
+mod record_store;
 pub use shared_metrics as meter;
 pub mod mmr;
 pub mod process;

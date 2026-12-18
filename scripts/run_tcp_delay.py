@@ -484,13 +484,18 @@ def archived_build(binary, manifest_path, output):
             "archived_build_manifest": {"path": str(manifest_path), "sha256": run_network.sha(manifest_path.read_bytes())}}
 
 
-def verify_archived_ordering_config(output, ordering_mode=run_network.PAPER_ORDERING_MODE):
+def verify_archived_ordering_config(output, ordering_mode=run_network.PAPER_ORDERING_MODE,
+                                    proposal_compression="off"):
     """Never silently reinterpret the new defaults when replaying an old binary."""
     from spec_provenance import RECOVERY_MODES, wire_profile_for_mode
     expected = wire_profile_for_mode(ordering_mode)
     for prefix in ("core/delugi/src", "src"):
         wire = output / "binary-source" / prefix / "wire.rs"
         if wire.is_file():
+            if proposal_compression != "off":
+                process = wire.with_name("process.rs")
+                if not process.is_file() or "pub proposal_compression:" not in process.read_text():
+                    raise RuntimeError("archived binary lacks proposal compression support")
             source = wire.read_text()
             if ordering_mode in RECOVERY_MODES:
                 if 'pub fn bind_recovery(' in source and f'"{expected}"' in source:
@@ -507,8 +512,10 @@ def current_source_paths(build_stamp):
 
 def trial_options(args):
     """Keep the finite and sustained fixtures on the same explicit schedule."""
-    return {name: getattr(args, name) for name in (
+    options = {name: getattr(args, name) for name in (
         "ordering_batch", "round_barrier_ms", "progress_pacing_ms", "ordering_mode")}
+    options.update(run_network.compression_options(getattr(args, "proposal_compression", "off")))
+    return options
 
 
 def run_finite(binary, directory, silent, args):
@@ -569,7 +576,7 @@ def main():
                 "delay_model": delay_model,
                 "scheduling": run_network.scheduling_provenance({**run_network.ordering_options(
                     args.bound_ms, args.ordering_batch, args.round_barrier_ms,
-                    args.progress_pacing_ms, args.ordering_mode)}),
+                    args.progress_pacing_ms, args.ordering_mode, args.proposal_compression)}),
                 "machine": run_network.machine_metadata(), "source_files": [], "trials": []}
     try:
         manifest["specification"] = run_network.archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository,
@@ -579,7 +586,7 @@ def main():
         binary = args.binary.resolve()
         if args.archived_build_manifest:
             manifest.update(archived_build(binary, args.archived_build_manifest.resolve(), output))
-            verify_archived_ordering_config(output, args.ordering_mode)
+            verify_archived_ordering_config(output, args.ordering_mode, args.proposal_compression)
             sources = []
         else:
             compiler = subprocess.run(["rustc", "--version", "--verbose"], cwd=ROOT, capture_output=True,

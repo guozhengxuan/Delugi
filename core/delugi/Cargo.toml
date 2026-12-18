@@ -22,6 +22,7 @@ shared-store = { path = "../../shared/store" }
 shared-store-rocksdb = { path = "../../shared/store-rocksdb", optional = true }
 core-api = { path = "../api" }
 shared-network = { path = "../../shared/network" }
+shared-proposal-codec = { path = "../../shared/proposal-codec" }
 delugi-shared-output = { path = "../../shared/output" }
 
 shared-runtime = { path = "../../shared/runtime" }

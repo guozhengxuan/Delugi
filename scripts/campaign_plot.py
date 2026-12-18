@@ -28,6 +28,12 @@ def _profile(protocol):
 
 def _signature_label(protocol, rows):
     observed = [r for r in rows if r['protocol']==protocol and r['status'] in results.SUCCESS]
+    if protocol == 'delugi':
+        modes = {r.get('proposal_compression', 'off') for r in observed}
+        if len(modes) > 1:
+            raise ValueError('cannot draw one Delugi curve across different proposal encodings')
+        mode = next(iter(modes), 'off')
+        return '' if mode == 'off' else f' ({mode}, experimental)'
     if protocol == 'simpleit-mempool':
         modes = {(r.get('signature_mode','native'),r.get('threshold_lanes_only',False)) for r in observed}
         if len(modes)>1:

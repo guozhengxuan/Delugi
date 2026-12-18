@@ -35,7 +35,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,80000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires 4, 10 or 50 members and a healthy or silent-first-leader case')
@@ -107,7 +107,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else min(128,(256*1024-8)//(useful+60)))
         if not 1<=count<=65536 or count*(useful+60)+8>256*1024:raise ValueError('Delugi batch target exceeds the native256KiB batch envelope')
         effective['batching']={'max_transactions':count,'useful_bytes_target':count*useful,'max_wait_ms':batch['max_wait_ms'] or 10}
-        from spec_provenance import PAPER_HISTORY_LAG, RECOVERY_MODES, recovery_timing
+        from spec_provenance import PAPER_HISTORY_LAG, RECOVERY_MODES, recovery_timing, compression_profile
+        effective.update(compression_profile(options.get('proposal_compression','off')))
         mode=contract.delugi_ordering_mode(options,[nodes])
         effective['ordering_mode']=mode
         if mode in RECOVERY_MODES:
@@ -248,6 +249,9 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--resource-profile',e['resource_profile'],'--arrival-queue-capacity',str(e['arrival_queue_capacity']),
             '--paper-repository',str(ROOT/resolved['requested']['specification']['paper_repository'])]
         args+=['--ordering-mode',e['ordering_mode']]
+        compression=contract.delugi_compression(resolved)
+        if compression!='off':
+            args+=['--proposal-compression',compression]
         if e.get('causal_trace') is not None:
             args+=['--causal-trace','--trace-stride',str(e['causal_trace']['detail_stride']),
                    '--trace-max-events',str(e['causal_trace']['max_events'])]

@@ -81,6 +81,36 @@ once. It preserves page order, checks all 50 signed archives and compares
 overlapping correct prefixes. A successful offline plan or simulated run
 does not qualify a Linux release or WAN experiment.
 
+### Experimental Delugi proposal compression
+
+The default is `off`. To opt in, set
+`node.protocol_options.delugi.proposal_compression` to `"zstd-1"` in a copy
+of the sweep parameters. The finite, sustained and delayed TCP runners accept
+`--proposal-compression zstd-1`. Use the same setting on every replica.
+An off-mode receiver rejects compressed frames. Record a separate curve for
+each setting. The controller labels the enabled profile experimental and
+checks the selection against the replica counters.
+
+Delugi serializes the signed PROPOSE once, then applies Zstandard level 1
+before fan-out. All other messages keep their ordinary encoding. The sender
+keeps the original proposal if encoding saves no bytes or falls outside
+the compression limits. A compressed member must contain one size-declared
+frame with at most 4 MiB of output, a 512 KiB window, 128× expansion and
+64 blocks. The original committee and bundle limits still apply to logical
+bytes. The receiver authenticates the enclosing frame before decoding,
+checks the recovered proposal is canonical, then applies the usual signature
+and protocol checks. This setting leaves recovery timers and quorums unchanged.
+
+In `proposal_compression_stats`, compare `logical_bytes` and `wire_bytes`
+for the same accepted remote proposal copies, including raw fallbacks.
+`written_bytes` counts the proposal portions of successful TCP writes,
+including partial writes and retransmissions. These counters exclude bundle
+headers, transport authentication, framing and ACKs. They are a subset of
+the traffic, so use transport totals for the overall bandwidth cost. Check
+`whole_run` after drain. In a sustained run, `measurement_window` may
+include writes for proposals queued before that window or exclude later
+writes for proposals queued within it.
+
 ### Commit Moonshot at 50
 
 The [paper](https://arxiv.org/pdf/2401.01791v2#page=3) specializes its proofs

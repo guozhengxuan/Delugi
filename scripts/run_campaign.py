@@ -301,7 +301,7 @@ def adapter_command(case, config, directory, inventory_path=None):
         if config.get("paper_repository"):
             command += ["--paper-repository", str(Path(config["paper_repository"]).resolve())]
         command += ["--ordering-mode", tuning.get("ordering_mode", PAPER_ORDERING_MODE)]
-        for option in ("max_batch_transactions", "arrival_queue_capacity", "resource_profile"):
+        for option in ("max_batch_transactions", "arrival_queue_capacity", "resource_profile", "proposal_compression"):
             if option in tuning:
                 command += ["--" + option.replace("_", "-"), str(tuning[option])]
         fault = config.get("fault", {"replica": 0, "after_seconds": 1, "duration_seconds": 2})
@@ -454,6 +454,9 @@ def validate_result(case, config, data, *, calibration=None, after_calibration=N
     """Same native comparison, artifact and timing gates as the small driver."""
     try:
         tuning = case.get("tuning", config.get("native_tuning", {}).get(case["protocol"], {}))
+        if case["protocol"] == "delugi":
+            from sweep_results import check_controls
+            check_controls(data.get("trial", data), case, tuning)
         if case["protocol"] == "autobahn":
             # Historical runs predate this field and always enabled the fast path.
             actual = data.get("settings", {}).get("use_fast_path", True)
