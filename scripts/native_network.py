@@ -2,8 +2,14 @@
 from __future__ import annotations
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor, wait
 import timing_calibration
 from remote_deployment import RemoteDeployment
+
+
+# Each worker owns one SSH echo on one host. A role finishes its full ring
+# before the next starts, keeping the 180 s echo lifetime local to that ring.
+WAN_ECHO_WORKERS = 50
 
 
 def observed_wan(settings):
@@ -44,9 +50,14 @@ class NativeNetwork(RemoteDeployment):
         if observed_wan(self.inventory.get('netem')):
             echoes = []
             try:
-                echoes = self.start_echoes('observed-wan')
-                measured = self.calibrate_ring()
-                self.calibration_records(measured)  # Complete raw peer/role observations.
+                if hasattr(self, 'endpoints'):
+                    measured = self._observe_wan_roles()
+                else:
+                    # The streaming deployment shares this method and has
+                    # one advertised endpoint with its own echo lifecycle.
+                    echoes = self.start_echoes('observed-wan')
+                    measured = self.calibrate_ring()
+                self.calibration_records(measured)
                 self.network_evidence.update(backend='observed-provider-wan-v1',
                     settings=self.inventory['netem'], observed_rtt=measured,
                     synthetic_network_changes=False, bandwidth_calibrated=False,
@@ -123,6 +134,77 @@ class NativeNetwork(RemoteDeployment):
         for host in self.hosts.values():
             peer=self.protocol_endpoints(host)[role]
             host["advertised"]=f'{peer["ip"]}:{peer["port"]}'
+
+    def _wan_role_count(self):
+        roles = len(self.protocol_endpoints(self.hosts[0]))
+        if (not 1 <= roles <= 3 or not 4 <= len(self.hosts) <= 50 or
+                any(len(self.protocol_endpoints(host)) != roles for host in self.hosts.values())):
+            raise ValueError('invalid native WAN committee or role population')
+        return roles
+
+    def _observe_wan_roles(self):
+        roles = self._wan_role_count()
+        measured = []
+        try:
+            for role in range(roles):
+                self.role_addresses(role)
+                measured.extend(self._observe_wan_ring(role))
+        finally:
+            self.role_addresses(0)
+        return measured
+
+    def _observe_wan_ring(self, role):
+        # Reuse the nonce, pinned SSH arguments, readiness handshake and
+        # PID-start guarded cleanup from the existing single-host worker.
+        echoes = [None] * len(self.hosts)
+
+        def start(host):
+            worker = copy.copy(self)
+            replica = host['replica']
+            worker.hosts = {replica: host}
+            echoes[replica] = RemoteDeployment.start_echoes(worker, f'observed-wan-role{role}')[0]
+
+        def stop(echo):
+            try:
+                self.stop_echoes([echo])
+            except Exception as error:
+                return str(error)
+
+        with ThreadPoolExecutor(max_workers=min(len(self.hosts), WAN_ECHO_WORKERS)) as pool:
+            starts = []
+            try:
+                for host in self.hosts.values():
+                    starts.append(pool.submit(start, host))
+                for future in starts:
+                    future.result()
+                return [dict(row, protocol_role_index=role) for row in super().calibrate_ring()]
+            finally:
+                # Wait even for starts finishing after an earlier failure.
+                # Drain every stop before reporting any cleanup errors.
+                wait(starts)
+                errors = [error for error in pool.map(stop, filter(None, echoes)) if error]
+                if errors:
+                    raise RuntimeError('; '.join(errors))
+
+    def calibration_records(self, rows):
+        if not observed_wan(self.inventory.get('netem')):
+            return super().calibration_records(rows)
+        roles, count = self._wan_role_count(), len(self.hosts)
+        if not isinstance(rows, list) or len(rows) != count * roles:
+            raise ValueError('native WAN calibration lacks complete role rings')
+        # The shared validator limits one submission to 93 rows. At n=50
+        # three roles have 150 edges. Validate each complete role separately.
+        grouped = [[] for _ in range(roles)]
+        for row in rows:
+            role = row.get('protocol_role_index') if isinstance(row, dict) else None
+            if type(role) is not int or not 0 <= role < roles:
+                raise ValueError('invalid native WAN role index')
+            grouped[role].append(row)
+        result = {}
+        for role, group in enumerate(grouped):
+            expected = {(i, (i + 1) % count, role) for i in range(count)}
+            result.update(timing_calibration.edge_records(group, expected, require_roles=True))
+        return result
 
     def start_echoes(self,phase):
         echoes=[]

@@ -17,6 +17,77 @@ import deployment_prepare as prep
 
 
 class NativePlacement(unittest.TestCase):
+    def test_native_control_commands_have_deadlines_and_preserve_explicit_limits(self):
+        connection = remote.Connection({"python_executable": sys.executable})
+        with patch.object(prep.Connection, "command", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as command:
+            for action, seconds in (("preflight", 180), ("generate", 180), ("install", 180),
+                                    ("seal_configuration", 180), ("status", 180), ("collect", 900), ("cleanup", 30)):
+                connection.rpc_native(Path("/tmp/example"), {"action": action})
+                self.assertEqual(command.call_args.kwargs["timeout"], seconds)
+            connection.command(["supervisor"], timeout=440)
+            self.assertEqual(command.call_args.kwargs["timeout"], 440)
+
+    def wan_plan(self, protocol):
+        hosts = [{"replica": i, "advertised": f"10.231.0.{i+1}:8000",
+                  "network_interface": "wg0", "python_executable": sys.executable} for i in range(50)]
+        publication = {"protocol": protocol, "nonce": "b"*32, "pin": {},
+                       "build_recipe": {"kind": remote.unified.KIND, "profile": protocol},
+                       "archive_sha256": "a"*64, "source_bundle_sha256": "c"*64}
+        values = {"population_profile": "compact-n10-n50-v1", "rate": 32000, "warmup": 0,
+                  "duration": 20, "drain": 15, "useful_bytes": 256, "bound_ms": 1000,
+                  "threshold_signatures": True, "use_fast_path": False,
+                  "network": {"mode": "observed-wan-v1", "rate_mbps": 100, "delay_ms": 0}}
+        if protocol == "simpleit-mempool":
+            values.update(threshold_lanes_only=True, round_timeout_multiplier=8)
+        with patch.object(remote.unified, "bound_hosts", return_value=hosts):
+            return remote.plan(publication, values)
+
+    def test_fifty_host_wan_preserves_all_roles_without_traffic_filters(self):
+        for protocol in ("simpleit-mempool", "autobahn", "autobahn-blips"):
+            with self.subTest(protocol=protocol), patch.object(remote.linux_egress, "validate_request") as shape:
+                plan = self.wan_plan(protocol)
+                self.assertEqual(plan["settings"]["counts"], [12800]*50)
+                self.assertEqual(len(plan["endpoints"]), 50)
+                for i, row in enumerate(plan["endpoints"]):
+                    self.assertEqual(row["peer"], [{"ip": f"10.231.0.{i+1}", "port": 9000 + 6*i + p}
+                                                   for p in (0, 1, 5)])
+                remote.validate_network(plan)
+                shape.assert_not_called()
+            plan["network"]["mode"] = "controlled"
+            with self.assertRaisesRegex(remote.linux_netem.NetemError, "128 IPv4"):
+                remote.validate_network(plan)
+
+    def test_observed_wan_rejects_changed_addresses_roles_and_controls(self):
+        plan = self.wan_plan("autobahn")
+        for path, value in [
+            (("nonce",), "bad"), (("hosts", 49, "network_interface"), "lo"),
+            (("settings", "counts"), [12800]*49), (("hosts", 49, "advertised"), "10.231.0.50:22"),
+            (("hosts", 1, "replica"), True), (("hosts", 49, "advertised"), "10.231.0.50:65536"),
+            (("endpoints", 0, "peer"), plan["endpoints"][0]["peer"][:2]),
+            (("endpoints", 1, "replica"), True), (("endpoints", 49, "peer", 2, "ip"), "10.231.0.1"),
+            (("endpoints", 0, "peer", 2, "port"), 9005.0), (("endpoints", 0, "peer", 0, "port"), 22),
+            (("network", "delay_ms"), 1), (("network", "delay_ms"), False),
+            (("network", "loss_percent"), 0.1), (("network", "loss_percent"), False),
+            (("network", "mode"), "wan"), (("network", "rate_mbps"), True),
+            (("network", "rate_mbps"), 1001), (("network", "other"), 0),
+        ]:
+            with self.subTest(path=path, value=value):
+                changed = copy.deepcopy(plan)
+                item = changed
+                for key in path[:-1]:
+                    item = item[key]
+                item[path[-1]] = value
+                with self.assertRaises(ValueError):
+                    remote.validate_network(changed)
+        for ip in ("127.0.0.1", "0.0.0.0", "224.0.0.1", "10.231.0.1", "not-an-address"):
+            with self.subTest(ip=ip):
+                changed = copy.deepcopy(plan)
+                changed["hosts"][49]["advertised"] = ip + ":8000"
+                for peer in changed["endpoints"][49]["peer"]:
+                    peer["ip"] = ip
+                with self.assertRaises(ValueError):
+                    remote.validate_network(changed)
+
     def test_compact_profile_has_exact_total_population_at_fifty(self):
         for protocol in ('mysticeti','autobahn'):
             for n in (4,10,50):
@@ -242,8 +313,16 @@ class NativePlacement(unittest.TestCase):
             remote.execute(selected,self.root/"changed",connection_factory=factory)
         factory.assert_not_called()
 
-    def fake_lifecycle(self,cleanup=None,supervisor_failure=False,protocol="mysticeti",arm_failure=False,receipt_failure=False,receipt_mismatch=False):
+    def fake_lifecycle(self,cleanup=None,supervisor_failure=False,protocol="mysticeti",arm_failure=False,receipt_failure=False,receipt_mismatch=False,wan=False,fail_install=False):
         selected=self.selected(protocol);case=self;calls=[];archives={};states={};armed=set();arm_barrier=threading.Event()
+        if wan:
+            selected["network"]={"mode":"observed-wan-v1","delay_ms":0,"rate_mbps":100}
+            for h in selected["hosts"]:
+                h["network_interface"]="eth0"
+            # Exercise concurrent dispatch, without connecting or shaping links.
+            preflight=threading.Barrier(4,timeout=5)
+            install=threading.Barrier(3,timeout=5)
+            cleanup_stage=threading.Barrier(4,timeout=5)
         class FakeConnection:
             def __init__(self,host):self.host=host;self.i=host["replica"]
             def upload(self,source,destination):calls.append((self.i,"upload",destination))
@@ -263,6 +342,12 @@ class NativePlacement(unittest.TestCase):
                 return subprocess.CompletedProcess(argv,0,"","")
             def rpc_native(self,root,request):
                 action=request["action"];calls.append((self.i,action,None))
+                if wan and action=="preflight":preflight.wait()
+                if wan and action=="install":
+                    install.wait()
+                    if fail_install and self.i==1:raise ValueError("member installation failed")
+                    calls.append((self.i,"installed",None))
+                if wan and action=="cleanup":cleanup_stage.wait()
                 if action=="preflight":return {"python_version":[3,11,0],"python_sha256":"3"*64}
                 if action=="generate":
                     outputs={}
@@ -303,12 +388,33 @@ class NativePlacement(unittest.TestCase):
             # Preserve the committee total while changing per-origin credit.
             receipt["origins"][0]["all_correct_completed"]=0
             receipt["origins"][1]["all_correct_completed"]=2
-        with patch.object(remote,"pin_for",return_value=selected["pin"]),\
+        with (patch.object(remote, "NativeNetwork") if wan else nullcontext()) as network,\
+             patch.object(remote,"pin_for",return_value=selected["pin"]),\
              patch.object(remote.native,"collected_shoal_receipt",return_value={}),\
              patch.object(remote.native.shoal_receipts,"compare",return_value={},side_effect=ValueError("native prefixes disagree") if receipt_failure else None),\
              patch.object(remote.native.shoal_receipts,"summarize",return_value=receipt):
+            if wan:
+                network.return_value.configure_network.return_value = {}
+                network.return_value.network_evidence = {}
             result=remote.execute(selected,self.root/"result",connection_factory=FakeConnection)
         return result,calls,selected
+
+    def test_wan_concurrent_setup_joins_every_install_before_sealing(self):
+        result,calls,_=self.fake_lifecycle(wan=True)
+        self.assertEqual(result["status"],"completed",result)
+        stages=[r[1] for r in calls]
+        self.assertEqual(stages[:stages.index("seal_configuration")].count("installed"),3)
+        self.assertEqual(stages.count("cleanup"),4)
+
+    def test_wan_failed_install_joins_and_cleans_without_launch(self):
+        result,calls,_=self.fake_lifecycle(wan=True,fail_install=True)
+        self.assertEqual(result["status"],"failed")
+        self.assertIn("member installation failed",result["error"])
+        stages=[r[1] for r in calls]
+        self.assertNotIn("seal_configuration",stages)
+        self.assertFalse(any(action=="command" and "--request" in argv for _,action,argv in calls))
+        self.assertEqual(stages[:stages.index("cleanup")].count("installed"),2)
+        self.assertEqual(stages.count("cleanup"),4)
 
     def test_end_to_end_local_mock_plan_configuration_launch_collection_cleanup(self):
         result,calls,selected=self.fake_lifecycle()

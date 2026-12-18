@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -115,11 +116,58 @@ def plan(publication, values):
 def copy_json(value):return json.loads(json.dumps(value))
 
 
+def _validate_observed_placement(selected):
+    """Check every native role without constructing a Linux traffic-filter request.
+
+    The WAN path probes one ring per role. A three-role validator at n=50
+    has 147 remote endpoints, but installs no per-peer filters.
+    """
+    nonce = selected.get("nonce")
+    if not isinstance(nonce, str) or not linux_netem.NONCE.fullmatch(nonce):
+        raise ValueError("invalid native WAN nonce")
+    hosts = selected.get("hosts")
+    if not isinstance(hosts, list) or not 4 <= len(hosts) <= 50:
+        raise ValueError("invalid native WAN committee")
+    counts = selected.get("settings", {}).get("counts")
+    if counts is not None and (not isinstance(counts, list) or len(counts) != len(hosts)):
+        raise ValueError("native WAN committee differs from the planned workload")
+    ips = []
+    for i, host in enumerate(hosts):
+        if not isinstance(host, dict) or type(host.get("replica")) is not int or host["replica"] != i:
+            raise ValueError("native WAN hosts must be ordered by replica")
+        interface = host.get("network_interface")
+        if not isinstance(interface, str) or not linux_netem.INTERFACE.fullmatch(interface) or interface == "lo":
+            raise ValueError("invalid native WAN interface")
+        advertised = host.get("advertised")
+        if not isinstance(advertised, str):
+            raise ValueError("missing native WAN advertised address")
+        ip, _, port = advertised.rpartition(":")
+        address = ipaddress.IPv4Address(ip)
+        if (address.is_loopback or address.is_multicast or address.is_unspecified or address.is_reserved
+                or not re.fullmatch(r"[0-9]{1,5}", port) or not 1024 <= int(port) <= 65535):
+            raise ValueError("invalid native WAN advertised address")
+        ips.append(ip)
+    endpoints = selected.get("endpoints")
+    if len(set(ips)) != len(ips) or endpoints != native.endpoints(selected["protocol"], ips):
+        raise ValueError("native WAN endpoints must match all advertised hosts and protocol roles")
+    # Python compares booleans and integral floats equal to integers.
+    for row in endpoints:
+        if (type(row["replica"]) is not int
+                or any(type(peer["port"]) is not int for peer in row["peer"])
+                or (row["control_port"] is not None and type(row["control_port"]) is not int)):
+            raise ValueError("integer native WAN replica and port required")
+
+
 def validate_network(selected):
     network=selected.get("network")
     if network is None:return
-    if set(network)-{"delay_ms","loss_percent","rate_mbps","mode"}:raise ValueError("unknown native network setting")
-    observed_wan(network)
+    if not isinstance(network, dict) or set(network)-{"delay_ms","loss_percent","rate_mbps","mode"}:
+        raise ValueError("unknown native network setting")
+    if observed_wan(network) and selected.get("protocol") in PROTOCOLS:
+        if any(type(network.get(key, 0)) not in (int, float) for key in ("delay_ms", "loss_percent")):
+            raise ValueError("observed WAN delay and loss must be numeric zeros")
+        _validate_observed_placement(selected)
+        return
     if 'rate_mbps' in network and network.get('loss_percent',0)!=0:raise ValueError('aggregate egress profile does not silently combine ingress loss')
     for host in selected["hosts"]:
         i=host["replica"]
@@ -544,9 +592,16 @@ def run_host(request):
 
 
 class Connection(prep.Connection):
+    def command(self, arguments, **kwargs):
+        # SSH keepalives do not bound an unresponsive command on a live
+        # host. Preserve the separate supervisor and bulk export deadlines.
+        kwargs.setdefault("timeout", 180)
+        return super().command(arguments, **kwargs)
+
     def rpc_native(self,root,request):
         limits = {"timeout": min(10, request["settings"]["startup_seconds"])} if request["action"] in ("readiness", "arm") else {}
         if request["action"] == "cleanup":limits = {"timeout": 30}
+        if request["action"] == "collect":limits = {"timeout": 900}
         return json.loads(self.command([interpreter(self.host),str(root/"controller/scripts/remote_native.py"),"_rpc"],input=json.dumps(request),text=True,capture_output=True,**limits).stdout)
 
 
@@ -590,6 +645,14 @@ def arm_prepared_shoal(connections, requests, root, futures, evidence):
                 raise ValueError("native arm response identity differs")
             evidence["arms"][i] = intent
     evidence["controller_finished_monotonic_ns"] = time.monotonic_ns()
+
+
+def host_stage(items, operation, workers):
+    """Finish all submitted work before advancing a stage or cleaning up."""
+    if workers == 1:
+        return list(map(operation, items))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(operation, items))
 
 
 def execute(selected, output, connection_factory=Connection):
@@ -645,21 +708,29 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
     elif selected["protocol"]=="simpleit-mempool":
         from baselines import simpleit_remote
         result.update(simpleit_remote.profile(cfg))
+    # These barriers affect setup and cleanup only. Keep the launch and
+    # observer clocks independent of the number of setup workers.
+    workers = min(16, len(selected["hosts"])) if observed_wan(selected.get("network") or {}) else 1
     try:
-        for host in selected["hosts"]:
-            connection=connection_factory(host);connections[host["replica"]]=connection;request=req(host);requests[host["replica"]]=request
+        def bootstrap_host(host):
+            i = host["replica"]
+            request = req(host)
+            connection = connection_factory(host)
+            # Register only hosts actually attempted. The stage joins all
+            # workers before any other stage iterates these dictionaries.
+            requests[i], connections[i] = request, connection
             connection.command([interpreter(host),"-c",bootstrap,str(root),selected["nonce"],plan_hash],capture_output=True)
             connection.upload(prep.__file__,str(root/"deployment_prepare.py"));connection.upload(output/"runtime.tar",str(root/"runtime.tar"))
             # The bounded extractor is the just-uploaded exact preparation helper.
             # Keep the original scripts/ hierarchy so relative imports are exact.
             code="import sys;sys.path.insert(0,sys.argv[1]);import deployment_prepare as p;from pathlib import Path;d=Path(sys.argv[1])/'controller';d.mkdir();p.unpack_verified(Path(sys.argv[1])/'runtime.tar',d,sys.argv[2])"
             connection.command([interpreter(host),"-c",code,str(root),runtime_hash],capture_output=True)
-            result["hosts"][host["replica"]]=connection.rpc_native(root,request|{"action":"preflight"})
+            return i, connection.rpc_native(root, request | {"action":"preflight"})
+
+        result["hosts"].update(host_stage(selected["hosts"], bootstrap_host, workers))
         generated=connections[0].rpc_native(root,requests[0]|{"action":"generate"})
         result["configuration_archives"]=generated
-        for host in selected["hosts"]:
-            i=host["replica"]
-            if i==0:continue
+        def install_member(i):
             # Private per-replica keys pass through a mode-0600 temporary file,
             # never the campaign results or evidence archive.
             with tempfile.NamedTemporaryFile() as stream:
@@ -668,6 +739,8 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 if prep.sha(stream.name)!=generated[str(i)]["sha256"]:raise ValueError("native configuration download changed")
                 connections[i].upload(stream.name,str(root/"configuration.tar"))
             connections[i].rpc_native(root,requests[i]|{"action":"install","replica":i,"sha256":generated[str(i)]["sha256"]})
+        # All private downloads share the ceremony host's SSH connection.
+        host_stage(sorted(i for i in connections if i != 0), install_member, min(workers, 4))
         result['ceremony_sealed']=connections[0].rpc_native(root,requests[0]|{'action':'seal_configuration','sha256':generated['0']['sha256']})
         if result['ceremony_sealed'].get('sealed') is not True:raise ValueError('ceremony secrets were not sealed')
         if selected.get("network"):
@@ -676,7 +749,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         runtime_limit=sum(cfg[k] for k in ("warmup","duration","drain","startup_seconds"))+30
         if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):runtime_limit+=cfg["startup_seconds"]
         if in_tree or selected['protocol'].startswith('simpleit'):runtime_limit+=300
-        for host in selected["hosts"]:
+        def upload_supervisor(host):
             i=host["replica"];request=requests[i]
             prep.json_file(output/f"host-{i}.json",request);connections[i].upload(output/f"host-{i}.json",str(root/"run.json"))
             # Resource wrapper owns one supervisor and every native/application
@@ -688,6 +761,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 "max_runtime_seconds":runtime_limit,
                 "arguments":[str(root/"controller/scripts/remote_native.py"),"_host",str(root/"run.json")]}
             prep.json_file(output/f"supervisor-{i}.json",supervisor);connections[i].upload(output/f"supervisor-{i}.json",str(root/"supervisor.json"))
+        host_stage(selected["hosts"], upload_supervisor, workers)
         def launch(i):
             host=selected["hosts"][i]
             with (output/f"supervisor-{i}.log").open("wb") as stream:
@@ -788,14 +862,20 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
     except BaseException as error:result.update(status="failed",error=f"{type(error).__name__}: {error}")
     finally:
         result["cleanup"]={}
-        for i,connection in connections.items():
+        def cleanup_host(i):
             try:
-                cleanup=connection.rpc_native(root,requests[i]|{"action":"cleanup"});result["cleanup"][i]=cleanup
-                if cleanup.get("state")!="finished" or cleanup.get("exit_code")!=0:
-                    result["status"]="failed";result["cleanup_acceptance_error"]="owned native termination was not confirmed successful at every host"
+                reply=connections[i].rpc_native(root,requests[i]|{"action":"cleanup"})
+                if not isinstance(reply, dict):
+                    raise ValueError("missing native cleanup receipt")
+                return i, reply
             except Exception as error:
-                result["cleanup"][i]={"error":type(error).__name__,"remote_timeout_guard":"finite supervisor remains authoritative"}
+                return i, {"error":type(error).__name__,"remote_timeout_guard":"finite supervisor remains authoritative"}
+        for i, cleanup in host_stage(connections, cleanup_host, workers):
+            result["cleanup"][i] = cleanup
+            if "error" in cleanup:
                 result["status"]="failed";result["cleanup_acceptance_error"]="owned native cleanup failed; timeout guard is not confirmation"
+            elif cleanup.get("state")!="finished" or cleanup.get("exit_code")!=0:
+                result["status"]="failed";result["cleanup_acceptance_error"]="owned native termination was not confirmed successful at every host"
         if network is not None:
             try:network.clear_network()
             except Exception as error:
