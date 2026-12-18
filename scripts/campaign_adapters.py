@@ -107,10 +107,11 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         count=(batch['useful_bytes_target']//useful if batch['useful_bytes_target'] is not None else min(128,(256*1024-8)//(useful+60)))
         if not 1<=count<=65536 or count*(useful+60)+8>256*1024:raise ValueError('Delugi batch target exceeds the native256KiB batch envelope')
         effective['batching']={'max_transactions':count,'useful_bytes_target':count*useful,'max_wait_ms':batch['max_wait_ms'] or 10}
-        from spec_provenance import RECOVERY_MODES, recovery_timing
+        from spec_provenance import PAPER_HISTORY_LAG, RECOVERY_MODES, recovery_timing
         mode=contract.delugi_ordering_mode(options,[nodes])
-        if 'ordering_mode' in options:effective['ordering_mode']=mode
+        effective['ordering_mode']=mode
         if mode in RECOVERY_MODES:
+            effective.update(history_lag=PAPER_HISTORY_LAG,exclusion=RECOVERY_MODES[mode])
             effective['timing'].update(recovery_timing(delta))
         else:
             effective['timing'].update(round_timer_ms=7*delta,catchup_ms=3*delta)
@@ -122,6 +123,13 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         if effective['arrival_queue_capacity']*(useful+60)>64*1024**2:raise ValueError('Delugi arrival queue exceeds the native64MiB envelope')
         if nodes>31 and effective['resource_profile']!='complete-64mib-n50-v1':raise ValueError('n=50 requires the complete64MiB resource profile')
         if nodes>7 and effective['resource_profile']=='legacy-1mib-v1':raise ValueError('legacy frame profile cannot hold the complete mandatory proof at this committee')
+        if nodes == 50 and mode in RECOVERY_MODES:
+            import hashlib
+            from spec_provenance import N50_COMMITTEE, require_n50_review, validate_recovery_committee
+            manifest = ROOT / config['specification']['manifest']
+            require_n50_review(mode, hashlib.sha256(manifest.read_bytes()).hexdigest())
+            validate_recovery_committee(nodes, mode, effective['resource_profile'], selected_transport)
+            effective.update(committee=N50_COMMITTEE.copy(), evaluation_role='reviewed_n50_extension')
         effective['storage']='shared-rocksdb-written-v1; WAL enabled, sync=false; fresh database'
     elif protocol=='raptr':
         effective['storage']='native Quorum Store and consensus storage through shared RocksDB; fresh databases'
@@ -239,8 +247,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--storage-profile','shared-rocksdb-written-v1',
             '--resource-profile',e['resource_profile'],'--arrival-queue-capacity',str(e['arrival_queue_capacity']),
             '--paper-repository',str(ROOT/resolved['requested']['specification']['paper_repository'])]
-        if e.get('ordering_mode'):
-            args+=['--ordering-mode',e['ordering_mode']]
+        args+=['--ordering-mode',e['ordering_mode']]
         if e.get('causal_trace') is not None:
             args+=['--causal-trace','--trace-stride',str(e['causal_trace']['detail_stride']),
                    '--trace-max-events',str(e['causal_trace']['max_events'])]

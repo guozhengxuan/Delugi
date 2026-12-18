@@ -42,6 +42,45 @@ replica and every repeat. The sample raises Raptr's journal ceiling from
 4 GiB to 12 GiB per replica. These are limits, not disk reservations. High
 loads can still exhaust a host or an export limit. Start with a short pilot.
 
+### Delugi recovery at 50
+
+Use the [50-validator parameters](parameters.delugi-n50.example.json) and
+[reviewed extension](../provenance/spec-2026-12-18-n50.json). The extension
+keeps the 23 source hashes of the December 17 manuscript. Report it separately
+from the manuscript's n = 3f + 1 case. To validate the example offline, run
+
+```sh
+python3 -B scripts/run_sweep.py --params benchmark/parameters.delugi-n50.example.json
+cargo +stable test --release --offline --locked -p delugi-core --test pipeline_composition fifty_recovery -- --ignored
+```
+
+The example uses one healthy 20 s window, a 15 s drain, 256 useful bytes and
+100 tx/s **in total** as an editable example. The fault hook is off. The
+committee still tolerates 16 faults. Use observed WAN with zero injected delay
+and a provider cap of 100 Mbit/s per validator. Its ring probes measure RTT
+only. Even a 271,786-byte proposal copied to 49 peers takes at least 1.065 s
+if every copy shares a single 100 Mbit/s cap. The provisional Δ of 2,000 ms
+needs calibration with full messages, queueing, validation and actual regional
+placement. It does not certify that all correct messages arrive within Δ.
+
+Full `recovery` requires `complete-64mib-n50-v1` and HISTORY3. Use 34 distinct
+votes for certification and 34 matching CERs for direct commit. Each quorum
+has at least 18 honest members. Two intersect in at least 18 identities,
+including at least two honest ones. Two sets of 33 can intersect only in the
+16 Byzantine identities. Amplification and availability witnesses require 17.
+Strict exclusion needs 34 NO-VOTE promises. Mixed exclusion needs signed
+equivocation and 32 non-supporters after removing the leader. Neither skips
+missing committed metadata. The ordinary scan can need 48 later positions.
+That distance and the local completion timer bound different events.
+
+The 4 GiB outstanding-byte limit is a ceiling split over 49 peer queues.
+It allows one maximum frame per peer. Confirm available memory and file
+descriptors on the target hosts. After quiescence the controller fetches
+receipts from up to 50 replicas and detailed ledgers from up to eight at
+once. It preserves page order, checks all 50 signed archives and compares
+overlapping correct prefixes. A successful offline plan or simulated run
+does not qualify a Linux release or WAN experiment.
+
 ### Commit Moonshot at 50
 
 The [paper](https://arxiv.org/pdf/2401.01791v2#page=3) specializes its proofs

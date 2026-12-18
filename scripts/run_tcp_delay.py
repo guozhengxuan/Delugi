@@ -484,7 +484,7 @@ def archived_build(binary, manifest_path, output):
             "archived_build_manifest": {"path": str(manifest_path), "sha256": run_network.sha(manifest_path.read_bytes())}}
 
 
-def verify_archived_ordering_config(output, ordering_mode=None):
+def verify_archived_ordering_config(output, ordering_mode=run_network.PAPER_ORDERING_MODE):
     """Never silently reinterpret the new defaults when replaying an old binary."""
     from spec_provenance import RECOVERY_MODES, wire_profile_for_mode
     expected = wire_profile_for_mode(ordering_mode)
@@ -551,6 +551,7 @@ def main():
     parser.add_argument("--trace-max-events", type=int, default=200000)
     parser.add_argument("--scenario", choices=("all", "finite", "sustained"), default="all")
     args = parser.parse_args()
+    run_network.resolve_ordering_arguments(args)
     delay_model = read_delay_model(args.delay_model) if args.delay_model else None
     delay_matrix = delay_model["matrix_ms"] if delay_model else None
     output = args.output.resolve()

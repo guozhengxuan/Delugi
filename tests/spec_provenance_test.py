@@ -167,6 +167,34 @@ class SpecificationSelection(unittest.TestCase):
             self.assertEqual(schedule["timer_multipliers"]["mute"], 2)
             self.assertIn("local completion", schedule["theorem_scope"])
 
+    def test_revised_manuscript_pins_fixed_lag_and_the_complete_recovery_profile(self):
+        selected = json.loads((ROOT / "provenance/spec-2026-12-17.json").read_text())
+        previous = json.loads((ROOT / "provenance/spec-2026-12-12.json").read_text())
+        pinned = {f["path"]: f["sha256"] for f in selected["files"]}
+        self.assertTrue({"paper/main.tex", "paper/appendices/history-lag.tex"} <= set(pinned))
+        changed = {f["path"] for f in previous["files"] if f["sha256"] != pinned[f["path"]]}
+        self.assertEqual(changed, {"paper/sections/overview.tex", "paper/sections/ordering.tex",
+                                   "paper/figures/pipeline.tex", "paper/appendices/full-proofs.tex"})
+        self.assertIn("3f", selected["claims"]["ordered_recovery_distance"])
+        self.assertEqual(selected["wire_profile"], previous["wire_profile"])
+        self.assertEqual(provenance.PAPER_ORDERING_MODE, "recovery")
+        self.spec.update(wire_profile=selected["wire_profile"], scheduling=selected["scheduling"])
+        self.save()
+        for mode in ("canonical", "recovery_timers", "recovery_strict"):
+            with self.assertRaisesRegex(ValueError, "ordering mode"):
+                provenance.archive_current_spec(self.manifest, self.root / mode, ordering_mode=mode)
+            self.assertFalse((self.root / mode).exists())
+        record = provenance.archive_current_spec(self.manifest, self.root / "full", ordering_mode="recovery")
+        self.assertEqual(record["ordering"], {"wire_profile": provenance.RECOVERY_WIRE_PROFILE,
+                         "history_lag": 3, "ordering_mode": "recovery", "exclusion": "strict_and_mixed"})
+        for field, value in (("history_lag", 4), ("ordering_mode", "recovery_strict"),
+                             ("profiles", {"recovery": "strict"})):
+            self.spec["scheduling"] = {**selected["scheduling"], field: value}
+            self.save()
+            with self.assertRaisesRegex(ValueError, "history lag 3"):
+                provenance.archive_current_spec(self.manifest, self.root / "invalid", ordering_mode="recovery")
+            self.assertFalse((self.root / "invalid").exists())
+
     def test_four_ablation_cells_are_distinct_and_share_transport(self):
         modes = [provenance.scheduling_provenance({"ordering_mode": mode, "ordering_batch": bundled})
                  for mode in ("canonical", "progress") for bundled in (False, True)]

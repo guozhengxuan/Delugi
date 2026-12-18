@@ -22,7 +22,7 @@ from local_results import new_run_path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cohort_metrics import ENDPOINT
-from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged
+from spec_provenance import PAPER_ORDERING_MODE, RECOVERY_MODES, add_spec_arguments, archive_spec, verify_spec_unchanged
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNERS = {
@@ -259,6 +259,8 @@ def main():
     parser.add_argument("--useful-bytes", type=int, default=472)
     parser.add_argument("--ingress-batch-ms", type=int, default=100)
     parser.add_argument("--protocols", choices=list(RUNNERS), nargs="+", default=["delugi", "mysticeti"])
+    parser.add_argument("--ordering-mode", choices=("canonical", "cutoff_paced", *RECOVERY_MODES),
+                        default=PAPER_ORDERING_MODE, help="Delugi schedule, checked against the selected specification")
     parser.add_argument("--legacy-diagnostics", action="store_true", help="retain historical adapter endpoints; results are not formal matched comparisons")
     parser.add_argument("--drain", type=float, default=30)
     parser.add_argument("--deadline-ms", type=float, default=1000)
@@ -305,7 +307,9 @@ def main():
     }
     write_json(manifest_path, manifest)
     try:
-        manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository)
+        mode = args.ordering_mode if "delugi" in args.protocols else None
+        manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository,
+                                                 ordering_mode=mode)
         if args.network_delay_ms is not None and args.network_delay_ms > 0:
             from network_delay import calibration
             os.environ["DELUGI_NETWORK_DELAY_MS"] = str(args.network_delay_ms)
@@ -331,7 +335,8 @@ def main():
             if args.legacy_diagnostics:
                 command.extend(["--transaction-size", str(args.transaction_size)])
             if protocol == "delugi":
-                command.extend(["--skip-build", "--spec-snapshot", str(args.spec_snapshot.resolve())])
+                command.extend(["--skip-build", "--spec-snapshot", str(args.spec_snapshot.resolve()),
+                                "--ordering-mode", mode])
                 if args.paper_repository:
                     command.extend(["--paper-repository", str(args.paper_repository.resolve())])
             if not args.legacy_diagnostics:

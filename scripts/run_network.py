@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Also support the standalone importlib-based regression tests.
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
-from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import PAPER_ORDERING_MODE, RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
 
 STORAGE_PROFILES = ("memory-visible-v1", "shared-rocksdb-written-v1")
@@ -693,7 +693,7 @@ def aggregate_traffic(snapshots, silent, workload_rounds=4):
 
 def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None,
                      ordering_mode=None):
-    """Resolve immediate canonical PROG or an explicitly selected comparison."""
+    """Use the paper schedule unless an explicit mode or pacing control is selected."""
     if bound_ms <= 0:
         raise ValueError("bound_ms must be positive")
     if round_barrier_ms is not None and progress_pacing_ms is not None:
@@ -702,7 +702,7 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
         if deadline is not None and not 0 < deadline <= bound_ms:
             raise ValueError("ordering release deadline must be positive and at most bound_ms")
     mode = ordering_mode or ("barrier" if round_barrier_ms is not None else
-                             "progress" if progress_pacing_ms is not None else "canonical")
+                             "progress" if progress_pacing_ms is not None else PAPER_ORDERING_MODE)
     options = {"ordering_batch": bool(ordering_batch), "ordering_mode": mode}
     if mode == "progress" and round_barrier_ms is None:
         options["progress_pacing_ms"] = progress_pacing_ms if progress_pacing_ms is not None else bound_ms
@@ -715,12 +715,20 @@ def ordering_options(bound_ms, ordering_batch=True, round_barrier_ms=None, progr
 
 def validate_recovery_snapshots(config, snapshots):
     """Check each process reports the requested schedule and one common signing domain."""
+    from spec_provenance import N50_COMMITTEE, N50_PROFILE, PAPER_ORDERING_MODE
+    fifty = len(config["addresses"]) == 50
     if set(snapshots) != set(range(len(config["addresses"]))):
         raise AssertionError("recovery profile requires a snapshot from every member")
     digests = set()
     for member, snapshot in snapshots.items():
         if snapshot.get("ordering_mode") != config["ordering_mode"]:
             raise AssertionError(f"replica {member}: recovery ordering mode differs from configuration")
+        if fifty and (config["ordering_mode"] != PAPER_ORDERING_MODE
+                      or config.get("resource_profile") != N50_PROFILE
+                      or snapshot.get("replica") != member
+                      or snapshot.get("resource_profile") != N50_PROFILE
+                      or snapshot.get("recovery_committee") != N50_COMMITTEE):
+            raise AssertionError(f"replica {member}: n=50 recovery committee or profile mismatch")
         digest = snapshot.get("configuration_digest")
         if (not isinstance(digest, list) or len(digest) != 32
                 or any(type(value) is not int or not 0 <= value <= 255 for value in digest)):
@@ -729,13 +737,21 @@ def validate_recovery_snapshots(config, snapshots):
     if len(digests) != 1:
         raise AssertionError("replicas disagree on the recovery configuration digest")
     return {"configuration_digest": digests.pop(), "ordering_mode": config["ordering_mode"],
+            **({"committee": N50_COMMITTEE.copy(), "resource_profile": N50_PROFILE} if fifty else {}),
             "bound_ms": config["bound_ms"], "chunk_capacity": config["chunk_capacity"],
             "construction_by_member": {i: s["construction"] for i, s in snapshots.items()}}
 
 
+def resolve_ordering_arguments(args):
+    """Resolve once before checking provenance, including implicit pacing controls."""
+    args.ordering_mode = ordering_options(args.bound_ms, args.ordering_batch, args.round_barrier_ms,
+                                          args.progress_pacing_ms, args.ordering_mode)["ordering_mode"]
+
+
 def add_ordering_arguments(parser):
     parser.add_argument("--ordering-mode", choices=("progress", "canonical", "barrier", "cutoff_paced", *RECOVERY_MODES),
-                        help="canonical by default. cutoff_paced keeps legacy timers. recovery enables the December 12 rules. "
+                        help="recovery by default (fixed history lag 3, strict and mixed exclusion). "
+                             "canonical and cutoff_paced use legacy timers. "
                              "recovery_timers and recovery_strict isolate the release proofs.")
     batching = parser.add_mutually_exclusive_group()
     batching.add_argument("--ordering-batch", action="store_true", default=True,
@@ -883,6 +899,7 @@ def main():
     add_spec_arguments(parser)
     parser.add_argument("--output", type=Path, help="directory for this run (default: private local state)")
     args = parser.parse_args()
+    resolve_ordering_arguments(args)
     if not args.shared_build_receipt and args.binary.resolve() != (ROOT / "target/release/delugi-replica").resolve():
         parser.error("custom network binary requires an explicit shared build receipt")
     if args.storage_profile != STORAGE_PROFILES[0] and not args.shared_build_receipt:

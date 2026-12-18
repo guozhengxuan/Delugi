@@ -46,7 +46,7 @@
       "reconnect_delay_ms": 100
     },
     "protocol_options": {
-      "delugi": {},
+      "delugi": {"ordering_mode": "recovery"},
       "raptr": {},
       "simpleit-mempool": {
         "startup_seconds": 10
@@ -64,7 +64,7 @@
     }
   },
   "specification": {
-    "manifest": "provenance/spec-2026-12-08.json",
+    "manifest": "provenance/spec-2026-12-17.json",
     "paper_repository": "../delugi-paper"
   }
 }

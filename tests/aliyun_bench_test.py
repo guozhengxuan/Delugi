@@ -149,6 +149,12 @@ class PilotTests(unittest.TestCase):
         r=bench.configurations(plan,'raptr','silent-first-leader',nonce,{})
         self.assertEqual(d['silent'],0); self.assertEqual(r['finite_workload']['counts'],[16,0,16,16])
         self.assertEqual(d['bound_ms'],r['delta_ms'])
+        self.assertEqual(d['ordering_mode'],'recovery')
+        self.assertEqual(plan['delugi_specification']['history_lag'],3)
+        self.assertEqual(plan['delugi_specification']['exclusion'],'strict_and_mixed')
+        plan['delugi_specification']['ordering_mode']='recovery_strict'
+        with self.assertRaisesRegex(ValueError,'changed'):
+            bench.validate_plan(plan)
         self.assertEqual(r['deployment_profile'],'private-ipv4-n4-v1')
         self.assertTrue(all(a.startswith('127.0.0.1:') for a in d['control_addresses']))
         self.assertEqual(d['storage_profile'],'shared-rocksdb-written-v1')

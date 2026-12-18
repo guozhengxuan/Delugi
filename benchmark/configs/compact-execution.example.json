@@ -16,9 +16,9 @@
         "host_key_policy": "pretrusted"
       }
     },
-    "50": {
-      "lease_plan": "/REPLACE/private/lease-50.json",
-      "lease_state": "/REPLACE/private/lease-50-state.json",
+    "4": {
+      "lease_plan": "/REPLACE/private/lease-4.json",
+      "lease_state": "/REPLACE/private/lease-4-state.json",
       "ssh": {
         "user": "root",
         "identity_file": "/REPLACE/private/ssh-key",

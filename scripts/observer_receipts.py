@@ -5,6 +5,7 @@ pagination, hashes, finite set algebra and every correct overlapping prefix;
 no timestamp or latency is reconstructed from compact membership.
 """
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -30,7 +31,7 @@ def configured_counts(config):
     return {origin: duration_ms * load["rate_per_replica"] // 1000 for origin in origins}
 
 
-def collect(controller, snapshots, destination, correct, counts, mode):
+def collect(controller, snapshots, destination, correct, counts, mode, *, workers=1):
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=False)
     index = {"schema": 3, "format": FORMAT, "replicas": {},
@@ -38,9 +39,23 @@ def collect(controller, snapshots, destination, correct, counts, mode):
                  "population_storage": "finite bitmaps; protocol/application logs remain retained"}}
     if mode not in ("full", "compact") or not set(counts) <= set(snapshots) or any(type(v) is not int or v < 0 for v in counts.values()):
         raise ValueError("invalid trusted finite receipt configuration")
+    if not 1 <= workers <= 50:
+        raise ValueError("receipt collection requires 1..50 workers")
+    # Finish the aggregate header checks before fetching any bitmap. Only
+    # different replicas may run concurrently, never pages of one stream.
+    def header(replica):
+        return _data(controller.request(replica, "receipt"))["receipt"]
+
+    headers = {}
     header_bytes = 0
-    for replica in sorted(snapshots):
-        signed = _data(controller.request(replica, "receipt"))["receipt"]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for replica, signed in zip(sorted(snapshots), pool.map(header, sorted(snapshots))):
+            header_bytes += len(json.dumps(signed, separators=(",", ":")).encode())
+            if header_bytes > 768 * 1024: raise AssertionError("receipt headers exceed index budget")
+            headers[replica] = signed
+
+    def collect_replica(replica):
+        signed = headers[replica]
         body = signed["body"]
         if signed["signer"] != replica or body["replica"] != replica or body["output_count"] != snapshots[replica]["executed_count"] or body["batch_count"] != snapshots[replica]["materialized_batch_count"]:
             raise AssertionError("frozen receipt differs from materialization snapshot")
@@ -53,8 +68,6 @@ def collect(controller, snapshots, destination, correct, counts, mode):
                 raise AssertionError("receipt manifest population differs from configuration")
         elif body.get("manifest") is not None:
             raise AssertionError("disabled origin has receipt manifest")
-        header_bytes += len(json.dumps(signed, separators=(",", ":")).encode())
-        if header_bytes > 768 * 1024: raise AssertionError("receipt headers exceed index budget")
         # Validate the entire declared stream set before the first bitmap RPC.
         keys = [(d.get("name"), d.get("origin")) for d in body["streams"]]
         if len(set(keys)) != len(keys) or set(keys) != expected_streams or any(d.get("count") != counts.get(d.get("origin")) for d in body["streams"]):
@@ -93,7 +106,10 @@ def collect(controller, snapshots, destination, correct, counts, mode):
             if list(digest.digest()) != descriptor["sha256"] or ones != descriptor["ones"] or (descriptor["count"] % 8 and last >> (descriptor["count"] % 8)):
                 raise AssertionError("receipt hash, membership count or padding mismatch")
             entry["streams"].append({"name": name, "origin": origin, "path": relative})
-        index["replicas"][str(replica)] = entry
+        return str(replica), entry
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        index["replicas"] = dict(pool.map(collect_replica, sorted(snapshots)))
     path = destination / "index.json"
     raw = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
     if len(raw) > 1024 * 1024: raise AssertionError("receipt index exceeds bound")

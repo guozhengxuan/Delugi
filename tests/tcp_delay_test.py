@@ -121,11 +121,11 @@ class Harness(unittest.TestCase):
                 runner.verify_archived_ordering_config(output)
             from spec_provenance import CURRENT_WIRE_PROFILE, RECOVERY_WIRE_PROFILE
             source.with_name("wire.rs").write_text(f'const PROFILE: &str = "{CURRENT_WIRE_PROFILE}";')
-            runner.verify_archived_ordering_config(output)
+            runner.verify_archived_ordering_config(output, "canonical")
             with self.assertRaisesRegex(RuntimeError, "different wire profile"):
-                runner.verify_archived_ordering_config(output, "recovery")
+                runner.verify_archived_ordering_config(output)
             source.with_name("wire.rs").write_text(f'pub fn bind_recovery() {{ hash("{RECOVERY_WIRE_PROFILE}") }}')
-            runner.verify_archived_ordering_config(output, "recovery")
+            runner.verify_archived_ordering_config(output)
             with self.assertRaisesRegex(RuntimeError, "different wire profile"):
                 runner.verify_archived_ordering_config(output, "canonical")
 

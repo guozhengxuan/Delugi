@@ -146,11 +146,13 @@ def arrival_offset_us(plan, origin, sequence):
 
 
 def delugi_ordering_mode(options, committees):
-    mode = options.get('ordering_mode', 'canonical')
+    mode = options.get('ordering_mode', spec_provenance.PAPER_ORDERING_MODE)
     if mode not in ('canonical', 'cutoff_paced', *spec_provenance.RECOVERY_MODES):
         raise ValueError('unsupported Delugi campaign ordering mode')
-    if mode in spec_provenance.RECOVERY_MODES and any((n - 1) % 3 for n in committees):
-        raise ValueError('Delugi recovery requires n = 3f + 1')
+    from evaluation_parameters import transport
+    overrides = transport(options.get('transport', {}))
+    for n in committees:
+        spec_provenance.validate_recovery_committee(n, mode, options.get('resource_profile'), overrides)
     return mode
 
 
@@ -162,9 +164,15 @@ def create_plan(config, *, root=spec_provenance.ROOT):
         root / spec['manifest'], root / spec['paper_repository'])
     if 'delugi' in config['protocols']:
         mode = delugi_ordering_mode(config['protocol_options']['delugi'], config['committees'])
-        if ('wire_profile' in manifest or mode in spec_provenance.RECOVERY_MODES) and (
-                manifest.get('wire_profile') != spec_provenance.wire_profile_for_mode(mode)):
-            raise ValueError('selected specification does not match Delugi ordering mode')
+        config['protocol_options']['delugi']['ordering_mode'] = mode
+        if 'wire_profile' in manifest or mode in spec_provenance.RECOVERY_MODES:
+            for n in config['committees']:
+                spec_provenance.validate_ordering_spec(
+                    manifest, mode, nodes=n, manifest_sha256=hashlib.sha256(raw).hexdigest())
+                options = config['protocol_options']['delugi']
+                spec_provenance.validate_recovery_committee(
+                    n, mode, options.get('resource_profile'),
+                    {**config.get('shared_transport', {}), **options.get('transport', {})})
     trials = []
     rng = random.Random(config['seed'])
     # Interleave protocols at each common load; all use a fresh store and one

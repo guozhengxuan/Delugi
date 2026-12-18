@@ -27,7 +27,8 @@ class CompactCampaignTests(unittest.TestCase):
             path.write_text(name)
             files.append({'path': 'protocol/' + path.name, 'bytes': len(name),
                           'sha256': hashlib.sha256(name.encode()).hexdigest()})
-        (self.root / 'spec.json').write_text(json.dumps({'schema': 2, 'review_status': 'reviewed', 'files': files}))
+        (self.root / 'spec.json').write_text(json.dumps({'schema': 2, 'review_status': 'reviewed', 'files': files,
+            'wire_profile': campaign.spec_provenance.RECOVERY_WIRE_PROFILE}))
 
     def test_compact_matrix_has_one_run_and_shared_loads(self):
         plan = campaign.create_plan(self.config, root=self.root)
@@ -36,7 +37,7 @@ class CompactCampaignTests(unittest.TestCase):
         healthy = [t for t in plan['trials'] if t['case'] == 'healthy']
         self.assertEqual(len(healthy), 72)
         for protocol in campaign.PROTOCOLS:
-            for n in (10, 50):
+            for n in (4, 10):
                 rows = [t for t in healthy if t['protocol'] == protocol and t['nodes'] == n]
                 self.assertEqual([t['total_honest_input_tps'] for t in rows], self.config['total_honest_input_tps'])
         self.assertTrue(all(t['repeat'] == 0 for t in plan['trials']))
@@ -48,11 +49,14 @@ class CompactCampaignTests(unittest.TestCase):
     def test_recovery_plan_enforces_the_selected_profile_and_committee(self):
         path = self.root / 'spec.json'
         spec = json.loads(path.read_text())
-        spec['wire_profile'] = campaign.spec_provenance.RECOVERY_WIRE_PROFILE
-        path.write_text(json.dumps(spec))
+        explicit = campaign.create_plan(self.config, root=self.root)
+        self.assertEqual(self.config['protocol_options']['delugi'].pop('ordering_mode'), 'recovery')
+        self.assertEqual(campaign.create_plan(self.config, root=self.root), explicit)
+        self.config['protocol_options']['delugi']['ordering_mode'] = 'canonical'
         with self.assertRaisesRegex(ValueError, 'ordering mode'):
             campaign.create_plan(self.config, root=self.root)
         self.config['protocol_options']['delugi']['ordering_mode'] = 'recovery'
+        self.config['committees'] = [10, 50]
         with self.assertRaisesRegex(ValueError, '3f'):
             campaign.create_plan(self.config, root=self.root)
         self.config['committees'] = [4, 10]
@@ -72,6 +76,17 @@ class CompactCampaignTests(unittest.TestCase):
         (self.root / 'paper/protocol/ordering.tex').write_text('a concurrent source edit')
         with self.assertRaisesRegex(RuntimeError, 'Specification changed'):
             campaign.create_plan(self.config, root=self.root)
+
+    def test_revised_paper_cannot_run_a_wire_compatible_ablation(self):
+        path = self.root / 'spec.json'
+        spec = json.loads(path.read_text())
+        spec['scheduling'] = json.loads((ROOT / 'provenance/spec-2026-12-17.json').read_text())['scheduling']
+        path.write_text(json.dumps(spec))
+        self.assertEqual(campaign.create_plan(self.config, root=self.root)['status'], 'planned')
+        for mode in ('recovery_timers', 'recovery_strict'):
+            self.config['protocol_options']['delugi']['ordering_mode'] = mode
+            with self.assertRaisesRegex(ValueError, 'strict_and_mixed'):
+                campaign.create_plan(self.config, root=self.root)
 
     def test_expansion_and_silent_unknown_controls_are_rejected(self):
         mutations = [

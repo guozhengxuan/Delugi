@@ -264,6 +264,22 @@ class StreamingControllerAndTraffic(unittest.TestCase):
 
 
 class ShardedCollection(unittest.TestCase):
+    def test_fifty_replica_parallel_pages_match_serial_archive(self):
+        controller = Mock()
+        snapshots = {i: {"load": {"start_elapsed_us": 0}, "executed_count": 0, "elapsed_us": 20_000_000}
+                     for i in range(50)}
+        def request(replica, kind, offset, limit):
+            return {"reply": {"data": {"replica": replica, "total": 0, "entries": [],
+                "next_offset": None, "manifest": None, "elapsed_us": 20_000_000}}}
+        controller.request.side_effect = request
+        with tempfile.TemporaryDirectory() as directory:
+            serial = collect_sharded(controller, snapshots, Path(directory) / "serial", 0, 20)
+            parallel = collect_sharded(controller, snapshots, Path(directory) / "parallel", 0, 20, workers=8)
+            self.assertEqual(parallel.index_sha256, serial.index_sha256)
+            self.assertEqual(list(parallel.ledgers), list(range(50)))
+            self.assertEqual(controller.archive_record.call_count, 300)
+            self.assertEqual(list(parallel.rows(49, "outputs")), [])
+
     def collect(self,directory,canonical=False):
         data=fixture();controller=Mock();records=[]
         def request(replica,kind,offset,limit):

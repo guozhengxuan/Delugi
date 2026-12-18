@@ -10,7 +10,7 @@ import observer_receipts as receipts
 
 
 class Controller:
-    def __init__(self, count=10):
+    def __init__(self, count=10, nodes=4):
         self.count = count
         self.bits = {}
         self.bodies = {}
@@ -18,11 +18,11 @@ class Controller:
         self.bitmap_calls = 0
         size = (count+7)//8
         def bitmap(value): return (value if count else 0).to_bytes(size, "little")
-        for replica in range(4):
+        for replica in range(nodes):
             streams = []
             # seq0 completed normally, seq1 was preplayed before admission;
             # both later admitted, but only seq0 can ever earn useful credit.
-            for origin in range(4): self.bits[replica,"materialized",origin] = bitmap(3)
+            for origin in range(nodes): self.bits[replica,"materialized",origin] = bitmap(3)
             for name, value in (("admitted",3),("rejected",4),("ready",3),("completed",1),("seen_output",3)):
                 self.bits[replica,name,replica] = bitmap(value)
             for (r,name,origin), raw in self.bits.items():
@@ -32,7 +32,7 @@ class Controller:
             self.bodies[replica] = dict(replica=replica, mode="compact", scheduled=3 if count else 0,
                 manifest={"body":{"count":count,"useful_bytes":8}}, output_count=8 if count else 0, output_fingerprint=[8 if count else 0]*32,
                 batch_count=2 if count else 0, batch_fingerprint=[2 if count else 0]*32, m_out_bytes=100 if count else 0, streams=streams)
-        self.snapshots={i:dict(executed_count=8 if count else 0,materialized_batch_count=2 if count else 0) for i in range(4)}
+        self.snapshots={i:dict(executed_count=8 if count else 0,materialized_batch_count=2 if count else 0) for i in range(nodes)}
     def request(self, replica, kind, **kw):
         if kind == "receipt":
             data={"receipt":{"signer":replica,"body":copy.deepcopy(self.bodies[replica])}}
@@ -55,6 +55,20 @@ class Controller:
 
 
 class Receipts(unittest.TestCase):
+    def test_parallel_fifty_member_receipts_match_serial_and_check_last_stream(self):
+        with tempfile.TemporaryDirectory() as root:
+            c = Controller(count=40, nodes=50)
+            def collect(label, workers):
+                return receipts.collect(c, c.snapshots, Path(root) / label, list(range(50)),
+                                        dict.fromkeys(range(50), c.count), "compact", workers=workers)
+            serial, _ = collect("serial", 1)
+            parallel, index = collect("parallel", 50)
+            self.assertEqual(serial["sha256"], parallel["sha256"])
+            self.assertEqual(sum(len(v["streams"]) for v in index["replicas"].values()), 2750)
+            c.bits[49, "materialized", 49] = bytes(5)
+            with self.assertRaisesRegex(AssertionError, "hash"):
+                collect("changed", 50)
+
     def test_preplay_rejection_unarrived_and_unfinished_population_retained(self):
         with tempfile.TemporaryDirectory() as root:
             c=Controller(); archive,index=receipts.collect(c,c.snapshots,Path(root)/"receipt",list(range(4)),dict.fromkeys(range(4),c.count),"compact")

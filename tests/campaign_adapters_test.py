@@ -11,8 +11,17 @@ import campaign_adapters as adapters
 class Adapters(unittest.TestCase):
     def test_recovery_timers_are_recorded_and_passed_to_the_local_runner(self):
         config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
-        old=adapters.resolve(config,'delugi',10,100)
+        legacy=json.loads((ROOT/'benchmark/configs/compact-campaign.legacy.json').read_text())
+        old=adapters.resolve(legacy,'delugi',50,100)
         self.assertEqual(old['effective']['timing']['round_timer_ms'],700)
+        self.assertEqual(old['effective']['ordering_mode'],'canonical')
+        self.assertEqual(config['specification']['manifest'],'provenance/spec-2026-12-17.json')
+        self.assertEqual(config['protocol_options']['delugi'].pop('ordering_mode'),'recovery')
+        default=adapters.resolve(config,'delugi',10,100)
+        self.assertEqual(default['effective']['ordering_mode'],'recovery')
+        self.assertEqual(default['effective']['history_lag'],3)
+        self.assertEqual(default['effective']['exclusion'],'strict_and_mixed')
+        config['committees']=[10,50]
         config['specification']['manifest']='provenance/spec-2026-12-12.json'
         for mode in ('recovery_timers','recovery_strict','recovery'):
             config['protocol_options']['delugi']['ordering_mode']=mode
@@ -190,11 +199,14 @@ class Adapters(unittest.TestCase):
         silence = adapters.resolve(self.config,'mysticeti-c',4,100,'silent-first-leader',local_ports=True)
         with self.assertRaises(ValueError):
             adapters.local_command(silence, opts, '/tmp/out')
-    def setUp(self):self.config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+    def setUp(self):
+        self.config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        self.config['committees']=[10,50]  # Include the legacy comparator resource envelope.
     def test_all_native_profiles_have_identical_honest_population_and_windows(self):
-        for n in (10,50):
+        for n in (4,10,50):
             for p in adapters.contract.PROTOCOLS:
-                r=adapters.resolve(self.config,p,n,1001)
+                c=self.config if n!=50 else json.loads((ROOT/'benchmark/configs/compact-campaign.legacy.json').read_text())
+                r=adapters.resolve(c,p,n,1001)
                 self.assertEqual(sum(r['allocation']['counts']),60060)
                 self.assertEqual(r['effective']['duration'],{'warmup_s':0,'measure_s':60,'drain_s':15})
                 self.assertEqual(r['effective']['network'],{'added_one_way_delay_ms':10,'validator_egress_mbps':100})

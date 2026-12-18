@@ -17,7 +17,7 @@ import time
 
 from run_comparison import (ROOT, validate_comparison, validate_timing, configured_bound,
                             artifact_identity, finite, write_json, sha256)
-from spec_provenance import archive_spec, verify_spec_unchanged
+from spec_provenance import PAPER_ORDERING_MODE, archive_spec, verify_spec_unchanged
 import campaign_frontier as frontier
 import campaign_resources as resources
 import timing_calibration
@@ -300,7 +300,8 @@ def adapter_command(case, config, directory, inventory_path=None):
         command += ["--skip-build", "--nodes", str(case["nodes"]), "--spec-snapshot", str(Path(config["spec_snapshot"]).resolve())]
         if config.get("paper_repository"):
             command += ["--paper-repository", str(Path(config["paper_repository"]).resolve())]
-        for option in ("max_batch_transactions", "arrival_queue_capacity", "ordering_mode", "resource_profile"):
+        command += ["--ordering-mode", tuning.get("ordering_mode", PAPER_ORDERING_MODE)]
+        for option in ("max_batch_transactions", "arrival_queue_capacity", "resource_profile"):
             if option in tuning:
                 command += ["--" + option.replace("_", "-"), str(tuning[option])]
         fault = config.get("fault", {"replica": 0, "after_seconds": 1, "duration_seconds": 2})
@@ -586,6 +587,10 @@ def main():
     parser.add_argument("--plan-only", action="store_true")
     args = parser.parse_args()
     config = validate_config(json.loads(args.config.read_text()))
+    mode = None
+    if "delugi" in config["protocols"]:
+        tuning = config.setdefault("native_tuning", {}).setdefault("delugi", {})
+        mode = tuning.setdefault("ordering_mode", PAPER_ORDERING_MODE)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"schema": 1, "purpose": config["purpose"], "status": "planned", "config": config,
@@ -598,7 +603,8 @@ def main():
     manifest["resource_validator_sha256"] = sha256(resources.__file__)
     if config.get("remote_inventories"):
         manifest["native_remote_adapter_sha256"] = sha256(ROOT / "scripts/native_campaign.py")
-    manifest["specification"] = archive_spec(Path(config["spec_snapshot"]), output / "snapshot", config.get("paper_repository"))
+    manifest["specification"] = archive_spec(Path(config["spec_snapshot"]), output / "snapshot",
+                                             config.get("paper_repository"), ordering_mode=mode)
     original_shaper_environment = {key: os.environ.get(key) for key in ("DELUGI_NETWORK_DELAY_MS", "DELUGI_SHAPER_CONTROL")}
     for index, case in enumerate(trial_plan(config)):
         label = f"{index:04d}-{case['family']}-{case['protocol']}-n{case['nodes']}-{case['rate']}"

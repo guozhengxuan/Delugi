@@ -34,7 +34,8 @@ class Execution(unittest.TestCase):
             (paper / relative).write_bytes(content)
             files.append({'path': relative, 'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
         spec = self.root / 'spec.json'
-        spec.write_text(json.dumps({'schema': 2, 'review_status': 'reviewed', 'files': files}))
+        spec.write_text(json.dumps({'schema': 2, 'review_status': 'reviewed', 'files': files,
+            'wire_profile': campaign.contract.spec_provenance.RECOVERY_WIRE_PROFILE}))
         c['specification'] = {'manifest': str(spec), 'paper_repository': str(paper)}
         c.update(protocols=['delugi','raptr'],committees=[10],total_honest_input_tps=[1000,4000],protocol_options={'delugi':{},'raptr':{}})
         self.plan=campaign.contract.create_plan(c);self.events=[];self.fail=False;self.zero=False;self.crash=False;self.remaining=3600
@@ -116,6 +117,7 @@ class Execution(unittest.TestCase):
         self.assertEqual(campaign.native_settings(cell)['fast_path_timeout_ms'],19)
     def test_native_settings_bind_all_roles_and_named_faults(self):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        c['committees']=[10,50]
         for p in campaign.NATIVE:
             for n in (10,50):
                 for case in ('healthy','missing-data','silent-first-leader'):

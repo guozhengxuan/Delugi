@@ -71,7 +71,14 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     # This is the selected archived specification, not the current paper draft.
     e=resolved['effective'];hosts=copy.deepcopy(inventory)
     selected=archive_spec(prep.ROOT/spec['manifest'],output/'specification',prep.ROOT/spec['paper_repository'],
-                          ordering_mode=e.get('ordering_mode'))
+                          ordering_mode=e['ordering_mode'],nodes=resolved['nodes'])
+    if 'committee' in selected.get('ordering', {}):
+        expected = selected['ordering']
+        members = [h['replica'] for h in hosts['hosts']]
+        if (sorted(members) != list(range(resolved['nodes']))
+                or any(e.get(k) != expected[k] for k in ('committee','resource_profile','history_lag',
+                                                        'exclusion','evaluation_role'))):
+            raise ValueError('Delugi committee differs from the reviewed extension or inventory')
     hosts['netem']=network_settings(e, network_mode)
     for h in hosts['hosts']:
         h['binary']={'path':h['artifact']['directory']+'/node','sha256':h['artifact']['binary_sha256']}
@@ -83,7 +90,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         max_batch_transactions=e['batching']['max_transactions'],bound_ms=e['timing']['Delta_ms'],
         drain_seconds=e['duration']['drain_s'],nodes=resolved['nodes'],resource_profile=e['resource_profile'],
         global_arrivals=True,silent_first_leader=case=='silent-first-leader',
-        causal_trace=e.get('causal_trace'),ordering_mode=e.get('ordering_mode'),
+        causal_trace=e.get('causal_trace'),ordering_mode=e['ordering_mode'],specification=selected,
         storage_profile=delugi.STORAGE_PROFILES[1],
         deployment=DelugiDeployment(hosts),transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)

@@ -7,6 +7,8 @@ linear in workload/state history and is not made constant-memory by this tool.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import hashlib
 import json
 import math
@@ -144,12 +146,15 @@ class ShardedArchive:
             raise ValueError("stream index digest or population differs")
 
 
-def collect_sharded(controller, snapshots, directory, warmup_seconds, measurement_seconds, frozen_at=None):
-    """Archive one page at a time, replacing retained control bodies with refs."""
+def collect_sharded(controller, snapshots, directory, warmup_seconds, measurement_seconds, frozen_at=None, *, workers=1):
+    """Archive one page per worker at a time, retaining replica order in the index."""
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=False)
-    replicas = {}
-    for replica, snapshot in sorted(snapshots.items()):
+    if not 1 <= workers <= 8:
+        raise ValueError("ledger collection requires 1..8 workers")
+
+    def collect_replica(replica):
+        snapshot = snapshots[replica]
         destination = root / f"replica-{replica}"
         destination.mkdir()
         start = snapshot["load"]["start_elapsed_us"]
@@ -212,7 +217,10 @@ def collect_sharded(controller, snapshots, directory, warmup_seconds, measuremen
                         break
             metadata["streams"][stream] = {"path": str(index_path.relative_to(root)),
                 "sha256": index_hash.hexdigest(), "bytes": index_bytes, "pages": pages, "entries": total}
-        replicas[str(replica)] = metadata
+        return str(replica), metadata
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        replicas = dict(pool.map(collect_replica, sorted(snapshots)))
     manifest = {"schema": 2, "format": FORMAT, "replicas": replicas,
         "resource_contract": {"max_page_bytes": MAX_PAGE_BYTES, "max_page_entries": MAX_PAGE_ENTRIES,
             "max_index_line_bytes": MAX_INDEX_LINE_BYTES, "max_row_bytes": MAX_ROW_BYTES, "aggregate_byte_limit": None,

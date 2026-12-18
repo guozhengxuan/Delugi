@@ -13,7 +13,7 @@ import sys
 import time
 from local_results import new_run_path
 
-from run_network import add_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
+from run_network import add_ordering_arguments, resolve_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
 from run_network import (add_shared_artifact_arguments, archive_shared_delugi_build,
                          verify_shared_delugi_build, storage_options, validate_storage_snapshots, STORAGE_PROFILES,
                          validate_recovery_snapshots)
@@ -21,6 +21,7 @@ from network_delay import configure_from_environment, clear_from_environment
 from cohort_metrics import cost_ratios, ENDPOINT
 from cohort_store import collect_sharded, CohortDatabase, sha_file
 import observer_receipts
+from spec_provenance import N50_PROFILE, n50_ordering, require_n50_review, validate_recovery_committee
 from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 
 
@@ -327,15 +328,23 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
               fault_replica=None, fault_scope="payload", fault_after=0, fault_duration=0, fault_peers=None,
               measure_costs=False, deployment=None, fault_batches=0, fault_batch_transactions=64, fault_payload_bytes=472,
               cohort_observer="full", storage_profile=STORAGE_PROFILES[0], global_arrivals=False,
-              silent_first_leader=False, transport=None, causal_trace=None):
+              silent_first_leader=False, transport=None, causal_trace=None, specification=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     if deployment is not None and storage_profile != STORAGE_PROFILES[0] and not getattr(deployment,'shared_storage',False):
         raise ValueError("shared disk profile acceptance is currently local only")
     if nodes not in (4, 7, 10, 31, 50):
         raise ValueError("supported committee profiles are 4,7,10,31,50; qualify each deployment separately")
-    if ordering_mode in RECOVERY_MODES and (nodes - 1) % 3:
-        raise ValueError("recovery requires n = 3f + 1")
+    ordering = ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode)
+    from evaluation_parameters import transport as validate_transport
+    transport = validate_transport(transport or {})
+    mode = ordering["ordering_mode"]
+    validate_recovery_committee(nodes, mode, resource_profile, transport)
+    if nodes == 50 and mode in RECOVERY_MODES:
+        require_n50_review(mode, (specification or {}).get("manifest_sha256"))
+        if specification.get("ordering") != n50_ordering():
+            raise ValueError("missing reviewed n=50 committee binding")
+        resource_profile = N50_PROFILE
     if pause_replica is not None and fault_replica is not None:
         raise ValueError("choose a process pause or a semantic omission, not both")
     if silent_first_leader and (pause_replica is not None or fault_replica is not None):
@@ -375,10 +384,9 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                             "arrival_queue_capacity": arrival_queue_capacity,
                             "batch_ms": batch_ms, "warmup_ms": round(warmup_seconds * 1000),
                             "measurement_ms": round(measurement_seconds * 1000)},
-              **ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms, ordering_mode),
+              **ordering,
               "causal_trace":causal_trace}
-    from evaluation_parameters import transport as validate_transport
-    config["transport"] = validate_transport(transport or {})
+    config["transport"] = transport
     config["measure_costs"] = measure_costs
     if global_arrivals:
         config["sustained"]["global_arrivals"] = True
@@ -435,7 +443,12 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         for i in range(nodes):
             children.append(Child(binary, config_path, i, directory) if deployment is None else deployment.child(i, directory))
         controller = Controller(controller_config, directory, children, streaming=True)
-        deadline = time.monotonic() + 10
+        # The remote SSH handshake precedes node startup. This is a controller
+        # readiness budget only, independent of every consensus timer.
+        ready_seconds = 10
+        if deployment is not None and nodes == 50:
+            ready_seconds += max(h.get("ssh_connect_timeout_s", 15) for h in deployment.hosts.values())
+        deadline = time.monotonic() + ready_seconds
         while time.monotonic() < deadline:
             controller.check()
             if all(any(event.get("event") == "ready" for event in child.events) for child in children):
@@ -591,8 +604,23 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["final_backlog"] = [s["load"]["pending"] for s in snapshots.values()]
         result["observer_window_metrics"] = dict(result["comparison"])
         # Both observer modes authenticate the same bounded finite receipts.
+        parallel_archive = deployment is not None and nodes == 50
+        if causal_trace is not None:
+            from latency_decomposition import collect
+            result['causal_trace'] = collect(controller, range(nodes), directory/'causal-traces')
         if cohort_accounting or cohort_observer == "compact":
-            receipt_archive, receipt_index = observer_receipts.collect(controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config), cohort_observer)
+            receipt_archive, receipt_index = observer_receipts.collect(
+                controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
+                cohort_observer, workers=50 if parallel_archive else 1)
+        if cohort_accounting and cohort_observer == "full":
+            archive = collect_sharded(controller, snapshots, directory / "cohorts", warmup_seconds,
+                                      measurement_seconds, frozen_at=frozen_at, workers=8 if parallel_archive else 1)
+        # All signed data and frozen prefix replies are local now. Offline
+        # verification and SQLite reduction must not consume the process TTL.
+        controller.many(list(range(nodes)), "stop")
+        for child in children:
+            child.process.wait(timeout=5)
+        if cohort_accounting or cohort_observer == "compact":
             receipt_verification = subprocess.run([str(binary), "--config", str(config_path), "--verify-workload-archive", receipt_archive["path"]],
                 cwd=ROOT, capture_output=True, text=True)
             (directory / "receipt-verification.stdout").write_text(receipt_verification.stdout)
@@ -617,8 +645,6 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["cohort_observer"] = cohort_observer
         result["observer_cost_boundary"] = "detailed observer above common finite bitmaps and exact receipts; post-freeze receipt signing, queries and verification excluded from measured protocol interval"
         if cohort_accounting and cohort_observer == "full":
-            archive = collect_sharded(controller, snapshots, directory / "cohorts", warmup_seconds,
-                                      measurement_seconds, frozen_at=frozen_at)
             result["cohort_ledger"] = {"path": str(archive.path), "sha256": archive.index_sha256,
                                       "schema": 2, "resource_contract": archive.index["resource_contract"]}
             verification = subprocess.run([str(binary), "--config", str(config_path), "--verify-workload-archive", str(archive.path)],
@@ -681,9 +707,6 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             if any(any(value for value in snapshot.get("detailed_observer_storage", {}).values()) for snapshot in snapshots.values()):
                 raise AssertionError("compact mode retained detailed observer storage")
         result["fault_accounting"] = {i: s.get("fault_omitted", {}) for i, s in snapshots.items()}
-        if causal_trace is not None:
-            from latency_decomposition import collect
-            result['causal_trace'] = collect(controller, range(nodes), directory/'causal-traces')
         if fault_replica is not None:
             omitted = sum(row["messages"] for rows in result["fault_accounting"].values() for row in rows.values())
             result["fault"]["omitted_messages"] = omitted
@@ -698,9 +721,6 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                                    "operation_costs": s.get("operation_costs", {}),
                                    "retained_state": s.get("retained_state", {})} for i, s in snapshots.items()}
         result["hottest_replica_total_written_bytes"] = max(t["written_bytes"] for t in final_traffic)
-        controller.many(list(range(nodes)), "stop")
-        for child in children:
-            child.process.wait(timeout=5)
         result["generation_target_met"] = result["comparison"]["generation_target_met"]
         result["completion_target_met"] = result["comparison"]["completion_target_met"]
         result["comparison"]["drain_complete"] = result["drain_complete"]
@@ -806,8 +826,11 @@ def main():
     parser.add_argument("--build-only", action="store_true", help="compile, stamp and archive without launching a trial")
     add_shared_artifact_arguments(parser)
     args = parser.parse_args()
-    if args.ordering_mode in RECOVERY_MODES and (args.nodes - 1) % 3:
-        parser.error("recovery requires n = 3f + 1")
+    resolve_ordering_arguments(args)
+    try:
+        validate_recovery_committee(args.nodes, args.ordering_mode, args.resource_profile)
+    except ValueError as error:
+        parser.error(str(error))
     if args.shared_build_receipt and (not args.skip_build or args.build_only or args.inventory):
         parser.error("shared build receipt requires --skip-build, a local trial and no --build-only")
     if args.storage_profile != STORAGE_PROFILES[0] and not args.shared_build_receipt:
@@ -840,7 +863,7 @@ def main():
     shared_validation = None
     try:
         manifest["specification"] = archive_spec(args.spec_snapshot, output / "snapshot", args.paper_repository,
-                                                 ordering_mode=args.ordering_mode)
+                                                 ordering_mode=args.ordering_mode, nodes=args.nodes)
         sources = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "scripts/run_sustained.py", "scripts/evaluation_parameters.py", "scripts/run_network.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/spec_provenance.py", "scripts/remote_deployment.py", "scripts/remote_worker.py", "scripts/linux_netem.py", "tests/sustained_runner_test.py", "tests/cohort_metrics_test.py", "tests/cohort_store_test.py", "tests/shared_delugi_artifact_test.py")]
         from shared_core_conformance import source_inventory
         sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]
@@ -894,7 +917,7 @@ def main():
                                useful_bytes=useful_bytes, max_batch_transactions=args.max_batch_transactions,
                                arrival_queue_capacity=args.arrival_queue_capacity, deadline_ms=args.deadline_ms,
                                pause_replica=args.pause_replica, pause_after=args.pause_after, pause_duration=args.pause_duration,
-                               nodes=args.nodes, resource_profile=args.resource_profile,
+                               nodes=args.nodes, resource_profile=args.resource_profile, specification=manifest["specification"],
                                fault_replica=args.fault_replica, fault_scope=args.fault_scope,
                                fault_after=args.fault_after, fault_duration=args.fault_duration, fault_peers=args.fault_peers,
                                measure_costs=args.measure_costs, deployment=deployment, cohort_observer=args.cohort_observer,

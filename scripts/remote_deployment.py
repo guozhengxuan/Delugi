@@ -26,6 +26,14 @@ from run_network import Child, ROOT, sha, unused_addresses
 import timing_calibration
 
 
+def _run_on_hosts(operation, items, limit):
+    """Join every started operation before the caller inspects or cleans up state."""
+    if len(items) <= 1:
+        return list(map(operation, items))
+    with ThreadPoolExecutor(max_workers=min(len(items), limit)) as workers:
+        return list(workers.map(operation, items))
+
+
 def validate_inventory(data, nodes=None):
     if data.get("schema") != 1 or not data.get("hosts"):
         raise ValueError("explicit schema1 host inventory required")
@@ -213,7 +221,13 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
         remote_controls = ["127.0.0.1:" + str(self.hosts[i]["control_port"]) for i in range(count)]
         config["control_addresses"] = remote_controls
         local_controls = unused_addresses(count)
-        for replica, host in self.hosts.items():
+        expected_sources = None
+        if any(host.get("artifact") is None for host in self.hosts.values()):
+            sources = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *sorted((ROOT / "src").rglob("*.rs"))]
+            expected_sources = {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in sources}
+
+        def prepare_host(replica):
+            host = self.hosts[replica]
             self.execute(host, ["mkdir", "-m", "700", self.remote_directory])
             self.upload(host, ROOT / "scripts/remote_worker.py", self.remote_directory + "/remote_worker.py")
             if self.inventory.get("netem"):
@@ -224,8 +238,6 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
             if self.machine_metadata[replica]["binary_sha256"] != host["binary"]["sha256"]:
                 raise ValueError("remote inventory binary hash does not match host")
             stamp = self.machine_metadata[replica].get("build_stamp")
-            sources = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *sorted((ROOT / "src").rglob("*.rs"))]
-            expected_sources = {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in sources}
             if host.get('artifact') is not None:
                 artifact=host['artifact']
                 publication=json.loads(self.execute(host,[self.remote_python(host),
@@ -254,8 +266,16 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
             command = ssh_arguments(host) + ["-o", "ExitOnForwardFailure=yes", "-N", "-L",
                 local_controls[replica] + ":" + remote_controls[replica], host["ssh"]]
             stderr = (directory / f"tunnel-{replica}.stderr").open("w")
-            tunnel = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)
+            try:
+                tunnel = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)
+            except BaseException:
+                stderr.close()
+                raise
             self.tunnels.append((tunnel, stderr))
+
+        # Hosts are dedicated, local files are named per replica and the
+        # controller starts no child before this entire barrier completes.
+        _run_on_hosts(prepare_host, range(count), 16)
         controller_config = copy.deepcopy(config)
         controller_config["control_addresses"] = local_controls
         return controller_config
@@ -308,29 +328,37 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
             self.stop_echoes(echoes)
 
     def start_echoes(self, phase):
-        echoes = []
-        try:
-            for host in self.hosts.values():
-                state = self.remote_directory + "/echo-" + phase + "-" + uuid.uuid4().hex + ".json"
-                request = {"action": "echo", "nonce": self.nonce, "state": state,
-                           "bind_ip": "0.0.0.0", "port": int(host["advertised"].rsplit(":", 1)[1]),
-                           "lifetime_seconds": 180}
-                command = ssh_arguments(host) + [host["ssh"], shlex.join([self.remote_python(host), "-u", self.remote_directory + "/remote_worker.py"])]
-                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                echoes.append((host, process, state))
+        # Every host must be ready inside a single 180 s echo lifetime. Keep
+        # partial starts visible to the cleanup path, including late successes.
+        echoes = [None] * len(self.hosts)
+        def start(item):
+            index, host = item
+            state = self.remote_directory + "/echo-" + phase + "-" + uuid.uuid4().hex + ".json"
+            request = {"action": "echo", "nonce": self.nonce, "state": state,
+                       "bind_ip": "0.0.0.0", "port": int(host["advertised"].rsplit(":", 1)[1]),
+                       "lifetime_seconds": 180}
+            command = ssh_arguments(host) + [host["ssh"], shlex.join([self.remote_python(host), "-u", self.remote_directory + "/remote_worker.py"])]
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            echoes[index] = (host, process, state)
+            try:
                 process.stdin.write(json.dumps(request))
+            finally:
                 process.stdin.close()
-                ready, _, _ = select.select([process.stdout], [], [], 20)
-                if not ready or json.loads(process.stdout.readline()).get("ready") is not True:
-                    raise RuntimeError("owned calibration echo did not become ready within 20 seconds")
+            ready, _, _ = select.select([process.stdout], [], [], 20)
+            if not ready or json.loads(process.stdout.readline()).get("ready") is not True:
+                raise RuntimeError("owned calibration echo did not become ready within 20 seconds")
+        try:
+            _run_on_hosts(start, list(enumerate(self.hosts.values())), 50)
             return echoes
         except BaseException:
-            self.stop_echoes(echoes)
+            self.stop_echoes([echo for echo in echoes if echo is not None])
             raise
 
     def stop_echoes(self, echoes):
         errors = []
-        for host, process, state in echoes:
+
+        def stop(echo):
+            host, process, state = echo
             try:
                 if process.poll() is None:
                     self.rpc(host, {"action": "signal", "nonce": self.nonce,
@@ -338,7 +366,7 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
                     process.wait(timeout=10)
             except Exception as error:
                 errors.append(f"{host['ssh']}: {error}")
-            finally:
+            try:
                 if process.poll() is None:
                     process.terminate()
                     try:
@@ -346,8 +374,15 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
-                process.stdout.close()
-                process.stderr.close()
+            except Exception as error:
+                errors.append(f"{host['ssh']} local echo: {error}")
+            for stream in (process.stdout, process.stderr):
+                try:
+                    stream.close()
+                except Exception as error:
+                    errors.append(f"{host['ssh']} echo pipe: {error}")
+
+        _run_on_hosts(stop, echoes, 50)
         if errors:
             self.network_evidence.setdefault("echo_cleanup_errors", []).extend(errors)
             raise RuntimeError("; ".join(errors))

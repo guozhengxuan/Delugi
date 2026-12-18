@@ -66,11 +66,11 @@ def fixture(silent=None):
 
 
 class OutputValidation(unittest.TestCase):
-    def test_bundled_canonical_is_default_and_comparison_modes_are_explicit(self):
+    def test_bundled_recovery_is_default_and_comparison_modes_are_explicit(self):
         self.assertEqual(runner.ordering_options(100),
-                         {"ordering_batch": True, "ordering_mode": "canonical"})
+                         {"ordering_batch": True, "ordering_mode": "recovery"})
         self.assertEqual(runner.ordering_options(250),
-                         {"ordering_batch": True, "ordering_mode": "canonical"})
+                         {"ordering_batch": True, "ordering_mode": "recovery"})
         self.assertEqual(runner.ordering_options(100, True, 100),
                          {"ordering_batch": True, "ordering_mode": "barrier", "round_barrier_ms": 100})
         self.assertEqual(runner.ordering_options(100, False, 50),
@@ -98,10 +98,16 @@ class OutputValidation(unittest.TestCase):
     def test_shared_cli_selects_default_and_can_disable_bundling_for_comparisons(self):
         import argparse
         parser = argparse.ArgumentParser()
+        parser.set_defaults(bound_ms=100)
         runner.add_ordering_arguments(parser)
         defaults = parser.parse_args([])
         self.assertTrue(defaults.ordering_batch)
-        self.assertIsNone(defaults.ordering_mode)
+        runner.resolve_ordering_arguments(defaults)
+        self.assertEqual(defaults.ordering_mode, "recovery")
+        for flag, mode in (("--progress-pacing-ms", "progress"), ("--round-barrier-ms", "barrier")):
+            control = parser.parse_args([flag, "50"])
+            runner.resolve_ordering_arguments(control)
+            self.assertEqual(control.ordering_mode, mode)
         reference = parser.parse_args(["--ordering-mode", "canonical", "--no-ordering-batch"])
         self.assertEqual(reference.ordering_mode, "canonical")
         self.assertFalse(reference.ordering_batch)

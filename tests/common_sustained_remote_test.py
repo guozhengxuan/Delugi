@@ -13,6 +13,25 @@ import campaign_adapters
 
 
 class CommonLifecycle(unittest.TestCase):
+    def test_delugi_local_and_remote_use_the_same_resolved_profile(self):
+        config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
+        resolved=campaign_adapters.resolve(config,'delugi',4,100,'silent-first-leader')
+        verifier={'binary':'/fixture/node','build_receipt':'/fixture/receipt'}
+        local=campaign_adapters.local_command(resolved,verifier,'/tmp/diagnostic')
+        self.assertEqual(local[local.index('--ordering-mode')+1],'recovery')
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('run_network.verify_shared_delugi_build'), \
+             patch('run_network.archive_shared_delugi_build',return_value={}), \
+             patch('spec_provenance.archive_current_spec',return_value={}) as archive, \
+             patch('spec_provenance.verify_spec_unchanged'), \
+             patch.object(remote,'DelugiDeployment'), \
+             patch.object(remote.delugi,'run_trial',return_value={}) as trial:
+            remote.run_delugi(resolved,{'hosts':[]},verifier,Path(tmp)/'run')
+        self.assertEqual(archive.call_args.kwargs['ordering_mode'],'recovery')
+        self.assertEqual(archive.call_args.args[0].name,'spec-2026-12-17.json')
+        self.assertEqual(trial.call_args.kwargs['ordering_mode'],'recovery')
+        self.assertTrue(trial.call_args.kwargs['silent_first_leader'])
+
     def run_fixture(self,case='healthy',fail_verify=False):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         selected=campaign_adapters.resolve(c,'raptr',4,1001,case)

@@ -9,7 +9,8 @@ import platform
 import subprocess
 import sys
 
-from spec_provenance import add_spec_arguments, archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import (PAPER_ORDERING_MODE, RECOVERY_MODES, add_spec_arguments,
+                             archive_current_spec, scheduling_provenance, verify_spec_unchanged)
 from shared_core_conformance import source_inventory
 
 from local_results import new_run_path
@@ -24,8 +25,17 @@ def sha(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_spec_arguments(parser)
+    parser.add_argument("--ordering-mode", choices=("canonical", "cutoff_paced", *RECOVERY_MODES),
+                        default=PAPER_ORDERING_MODE)
+    parser.add_argument("--check-scope", choices=("workspace", "delugi-core"), default="workspace",
+                        help="workspace tests by default, or offline Delugi core tests, ordering scenarios and formatting")
     parser.add_argument("--output", type=Path, help="directory for this run (default: private local state)")
     args = parser.parse_args()
+    mode = args.ordering_mode
+    scheduling = scheduling_provenance({"ordering_mode": mode, "ordering_batch": False},
+                                        transport="deterministic_event_queue")
+    scheduling.update(observation_trigger=None,
+                      observation_policy="Ordering-only fixture supplies ready inputs without OBS traffic.")
     run = (args.output or new_run_path("ordering")).resolve()
     run.mkdir(parents=True, exist_ok=False)
     manifest = {
@@ -42,8 +52,8 @@ def main():
         "accounting": "Every nonself packet, including silent recipients, injected duplicates, and control traffic beyond workload; serialization bytes exclude transport overhead",
         "warmup": "None; finite semantic traces, not performance trials",
         "gate": "correctness_conformance_only",
-        "scheduling": scheduling_provenance({"ordering_mode": "canonical", "ordering_batch": False},
-                                             transport="deterministic_event_queue"),
+        "check_scope": args.check_scope,
+        "scheduling": scheduling,
     }
 
     def command(args, label):
@@ -70,11 +80,23 @@ def main():
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             manifest["source_files"].append({"path": str(relative), "sha256": sha(data)})
-        manifest["specification"] = archive_spec(args.spec_snapshot, run / "snapshot", args.paper_repository)
+        manifest["specification"] = archive_current_spec(
+            args.spec_snapshot, run / "snapshot", args.paper_repository, ordering_mode=mode)
         manifest["paper_head"] = manifest["specification"]["paper_head"]
         manifest["rustc"] = command(["rustc", "--version", "--verbose"], "rustc").strip()
         manifest["cargo"] = command(["cargo", "--version"], "cargo").strip()
-        command(["cargo", "test", "--workspace", "--offline", "--locked"], "tests")
+        if args.check_scope == "workspace":
+            command(["cargo", "test", "--workspace", "--offline", "--locked"], "tests")
+        else:
+            ordering_sources = ["core/delugi/src/" + name + ".rs" for name in
+                                ("replica", "scanner", "simulation", "wire", "process")]
+            ordering_sources.extend(["core/delugi/tests/pipeline_composition.rs",
+                                     "src/bin/end_to_end_trace.rs", "src/bin/ordering_trace.rs",
+                                     "tests/ordering_scenarios.rs"])
+            command(["rustfmt", "--edition", "2021", "--check", *ordering_sources], "format")
+            command(["cargo", "test", "-p", "delugi-core", "--offline", "--locked"], "tests")
+            command(["cargo", "test", "--test", "ordering_scenarios", "--offline", "--locked"],
+                    "ordering_scenarios")
         command(["cargo", "build", "--offline", "--locked", "--bin", "ordering-trace"], "build")
         binary = ROOT / "target" / "debug" / "ordering-trace"
         manifest["binary_sha256"] = sha(binary.read_bytes())
@@ -92,7 +114,7 @@ def main():
             previous = None
             for repeat in range(2):
                 label = f"{scenario['label']}-repeat-{repeat}"
-                args = [str(binary), "--bound", "100"]
+                args = [str(binary), "--bound", "100", "--ordering-mode", mode]
                 for flag in ("nodes", "delta", "rounds", "until", "silent"):
                     if flag in scenario:
                         args += ["--" + flag, str(scenario[flag])]
@@ -102,6 +124,12 @@ def main():
                 output = json.loads(raw)
                 if output["pass"] is not True:
                     raise RuntimeError(f"Scenario failed: {label}")
+                replicas = output["replica_snapshots"]
+                expected = set(range(scenario["nodes"])) - {scenario.get("silent")}
+                if (len(replicas) != len(expected) or {node["replica"] for node in replicas} != expected
+                        or any(node["state"]["id"] != node["replica"]
+                               or node["state"]["ordering_schedule"] != mode for node in replicas)):
+                    raise RuntimeError(f"Unexpected ordering schedule or replica set: {label}")
                 raw_hash = sha(raw.encode())
                 if previous is not None and previous != raw_hash:
                     raise RuntimeError(f"Nondeterministic signed trace: {label}")

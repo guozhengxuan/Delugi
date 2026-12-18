@@ -27,7 +27,8 @@ class FabricBenchmark(unittest.TestCase):
             path=paper/'protocol'/(name+'.tex');path.write_text(name)
             files.append({'path':'protocol/'+name+'.tex','bytes':len(name),'sha256':hashlib.sha256(name.encode()).hexdigest()})
         manifest=self.root/'spec.json'
-        manifest.write_text(json.dumps({'schema':2,'review_status':'reviewed','files':files}))
+        manifest.write_text(json.dumps({'schema':2,'review_status':'reviewed','files':files,
+            'wire_profile':config.campaign.spec_provenance.RECOVERY_WIRE_PROFILE}))
         self.params=config.example_parameters()
         self.params['specification']={'manifest':str(manifest),'paper_repository':str(paper)}
         self.settings={'schema':1,'loom_settings':str(self.root/'loom.json'),'state_directory':str(self.root/'state'),
@@ -54,6 +55,9 @@ class FabricBenchmark(unittest.TestCase):
             self.assertEqual(row['allocation']['total_requests'],6000)
             if row['protocol'] in ('delugi','raptr'):
                 self.assertEqual(row['effective']['transport']['connect_timeout_ms'],5000)
+            if row['protocol']=='delugi':
+                self.assertEqual(row['effective']['ordering_mode'],'recovery')
+                self.assertEqual(row['effective']['history_lag'],3)
 
     def test_parameter_changes_change_every_protocol_and_the_plan_identity(self):
         before=self.bench().plan['plan_sha256']

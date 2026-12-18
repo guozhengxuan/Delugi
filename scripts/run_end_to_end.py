@@ -9,7 +9,7 @@ import platform
 import subprocess
 import sys
 
-from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
+from spec_provenance import PAPER_ORDERING_MODE, RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 from shared_core_conformance import source_inventory
 
 from local_results import new_run_path
@@ -24,7 +24,7 @@ def sha(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_spec_arguments(parser)
-    parser.add_argument("--ordering-mode", choices=("canonical", "cutoff_paced", *RECOVERY_MODES), default="canonical")
+    parser.add_argument("--ordering-mode", choices=("canonical", "cutoff_paced", *RECOVERY_MODES), default=PAPER_ORDERING_MODE)
     parser.add_argument("--check-scope", choices=("workspace", "delugi-core"), default="workspace",
                         help="workspace checks by default, or offline Delugi core tests and ordering source formatting")
     parser.add_argument("--output", type=Path, help="directory for this run (default: private local state)")
@@ -121,8 +121,12 @@ def main():
                 output = json.loads(raw)
                 if output["pass"] is not True:
                     raise RuntimeError(f"Scenario failed: {label}")
-                if not output["replicas"] or any(node["ordering"]["ordering_schedule"] != mode for node in output["replicas"]):
-                    raise RuntimeError(f"Unexpected ordering schedule: {label}")
+                replicas = output["replicas"]
+                expected = set(range(scenario["nodes"])) - {scenario.get("silent")}
+                if (len(replicas) != len(expected) or {node["replica"] for node in replicas} != expected
+                        or any(node["ordering"]["id"] != node["replica"]
+                               or node["ordering"]["ordering_schedule"] != mode for node in replicas)):
+                    raise RuntimeError(f"Unexpected ordering schedule or replica set: {label}")
                 raw_hash = sha(raw.encode())
                 if previous is not None and previous != raw_hash:
                     raise RuntimeError(f"Nondeterministic signed trace: {label}")

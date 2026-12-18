@@ -193,9 +193,10 @@ class WindowAccounting(unittest.TestCase):
 
     def test_recovery_rejects_fifty_nodes_before_starting_the_binary(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(runner.subprocess, "run") as command:
-            with self.assertRaisesRegex(ValueError, '3f'):
-                runner.run_trial(Path("/unused/binary"), Path(directory) / "trial", 100, 0, 1,
-                                 nodes=50, ordering_mode="recovery")
+            for mode in (None, "recovery"):
+                with self.assertRaisesRegex(ValueError, '3f'):
+                    runner.run_trial(Path("/unused/binary"), Path(directory) / str(mode), 100, 0, 1,
+                                     nodes=50, ordering_mode=mode)
             command.assert_not_called()
 
     def test_existing_trial_evidence_cannot_be_overwritten(self):
@@ -272,7 +273,8 @@ class NetworkShapingLifecycle(unittest.TestCase):
         controller.check.side_effect = lambda: events.append("ready-or-health-check")
         data = {i: snapshot(1, 100, 100, 0, {}, 100, 100) for i in range(4)}
         for node, window in windows().items():
-            data[node].update(window)
+            data[node].update(window, ordering_mode="recovery", configuration_digest=[7] * 32,
+                              construction={"genesis_fallbacks": 0})
         controller.snapshots.return_value = data
         def many(nodes, command, **kwargs):
             events.append(command)
@@ -331,6 +333,8 @@ class NetworkShapingLifecycle(unittest.TestCase):
         self.assertEqual(result["network_shaping_cleanup"], {"cleared": True})
         self.assertEqual(result["protocol_bound_ms"], 100)
         self.assertEqual(result["comparison"]["protocol_bound_ms"], 100)
+        self.assertEqual(result["recovery"]["ordering_mode"], "recovery")
+        self.assertEqual(result["recovery"]["configuration_digest"], "07" * 32)
 
     def test_unshaped_run_never_calls_clear(self):
         result, events, _ = self.fake_trial(shaping=False)

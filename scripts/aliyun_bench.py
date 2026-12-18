@@ -34,10 +34,11 @@ import deployment_prepare as placement
 import run_network as delugi
 import run_raptr_shared_local as raptr
 import runtime_evidence
+import spec_provenance
 from remote_deployment import ssh_arguments
 
 ROOT = Path(__file__).resolve().parents[1]
-KIND = 'delugi-raptr-aliyun-pilot-v1'
+KIND = 'delugi-raptr-aliyun-pilot-v2'
 CASES = ('healthy', 'silent-first-leader')
 
 
@@ -128,6 +129,12 @@ def create_plan(inventory, *, protocols=('delugi', 'raptr'), cases=CASES, repeat
               'scope': 'finite distributed functional/lifecycle pilot; workload shapes differ; no throughput ranking',
               'ssh_inputs': {str(i): {name: sha(Path(h[name]).expanduser()) for name in ('identity_file', 'known_hosts_file')}
                              for i, h in enumerate(inventory['hosts'])}}
+    if 'delugi' in protocols:
+        pin = 'provenance/spec-2026-12-17.json'
+        raw = (ROOT / pin).read_bytes()
+        result['delugi_specification'] = {
+            'manifest': pin, 'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+            **spec_provenance.validate_ordering_spec(json.loads(raw), spec_provenance.PAPER_ORDERING_MODE)}
     result['plan_sha256'] = hash_json(result)
     return result
 
@@ -206,7 +213,7 @@ def configurations(plan, protocol, case, nonce, keys):
                   'bound_ms': plan['bound_ms'], 'chunk_capacity': 4, 'workload_rounds': 4,
                   'silent': 0 if case == 'silent-first-leader' else None,
                   'max_runtime_ms': plan['timeout_seconds']*1000,
-                  **delugi.ordering_options(plan['bound_ms']),
+                  **delugi.ordering_options(plan['bound_ms'], ordering_mode=plan['delugi_specification']['ordering_mode']),
                   'storage_profile': plan['storage_profile'], 'storage_directory': str(root/'records')}
     else:
         counts = [16]*4
@@ -259,9 +266,11 @@ def finite_delugi(plan, config, hosts, rpc, directory, deadline):
     else: raise TimeoutError('Delugi transport drain did not complete')
     save(directory/'snapshots.json', rows); save(directory/'submitted.json', submitted)
     storage = delugi.validate_storage_snapshots(rows, plan['storage_profile'])
+    recovery = delugi.validate_recovery_snapshots(config, rows)
     traffic = delugi.aggregate_traffic(rows, silent)
     many('stop')
     return {'correct': correct, 'snapshots': rows, 'submitted': submitted, 'storage': storage, 'traffic': traffic,
+            'recovery': recovery,
             'latency': {'available': False, 'reason': 'preloaded finite fixture; cross-host wall-clock subtraction is not used'}}
 
 

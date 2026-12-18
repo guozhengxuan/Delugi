@@ -110,11 +110,12 @@ class Settings:
         return plan,resolved
 
 
-def example_parameters():
+def example_parameters(nodes=4):
     old=read(ROOT/'benchmark/configs/compact-campaign.native-services.json')
     options={p:({} if p in ('delugi','raptr') else {'startup_seconds':10}) for p in campaign.PROTOCOLS}
+    options['delugi']=old['protocol_options']['delugi']
     options['autobahn']['fast_path_timeout_ms']=None
-    return {'bench':{'protocols':list(campaign.PROTOCOLS),'nodes':[4],'rate':[100],
+    params={'bench':{'protocols':list(campaign.PROTOCOLS),'nodes':[nodes],'rate':[100],
         'tx_size':1,'duration':60,'drain':15,'runs':1,'faults':1,
         'cases':['healthy','silent-first-leader'],'fault_rate':100,'seed':1},
         'node':{'Delta_ms':1000,'delay_ms':0,'egress_mbps':20,
@@ -122,6 +123,16 @@ def example_parameters():
             'proposal_budget':{'useful_bytes':None,'max_payload_refs':None},
             'transport':dict(WAN_TRANSPORT),'protocol_options':options},
         'specification':old['specification']}
+    if nodes == 50:
+        from spec_provenance import N50_MANIFEST, N50_PROFILE
+        params['specification']['manifest']=N50_MANIFEST
+        options['delugi'].update(ordering_mode='recovery',resource_profile=N50_PROFILE)
+        params['bench'].update(tx_size=256,duration=20,drain=15,runs=1,
+                               faults=0,cases=['healthy'],fault_rate=None)
+        # Provisional WAN bound. Retain the native multiples and calibrate
+        # against the deployed workload before interpreting timing claims.
+        params['node'].update(Delta_ms=2000,egress_mbps=100)
+    return params
 
 
 def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=None):
@@ -143,7 +154,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     n=sum(p['maximum_instances'] for p in leases) if leases else len(read(inventory)['hosts'])
     if n not in (4,10,50):raise ValueError('supported testbed sizes are 4,10,50')
     cross=len({p['region'] for p in leases})>1
-    params=example_parameters();params['bench']['nodes']=[n]
+    params=example_parameters(n)
     if state_directory is None:
         state_home=Path(os.environ.get('XDG_STATE_HOME',''))
         if not state_home.is_absolute():

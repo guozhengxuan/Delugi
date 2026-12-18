@@ -10,8 +10,8 @@
     "mysticeti-c"
   ],
   "committees": [
-    10,
-    50
+    4,
+    10
   ],
   "useful_transaction_bytes": 512,
   "total_honest_input_tps": [
@@ -51,11 +51,11 @@
     "silent-first-leader"
   ],
   "specification": {
-    "manifest": "provenance/spec-2026-12-08.json",
+    "manifest": "provenance/spec-2026-12-17.json",
     "paper_repository": "../delugi-paper"
   },
   "protocol_options": {
-    "delugi": {},
+    "delugi": {"ordering_mode": "recovery"},
     "raptr": {},
     "simpleit-mempool": {},
     "simpleit-dispersed": {},

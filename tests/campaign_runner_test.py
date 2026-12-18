@@ -101,6 +101,7 @@ class ReviewedCampaign(unittest.TestCase):
             case = next(c for c in cases if c["fault"] == fault)
             command = campaign.adapter_command(case, config(), Path("/tmp/trial"))
             self.assertEqual(command[command.index("--fault-scope") + 1], scope)
+            self.assertEqual(command[command.index("--ordering-mode") + 1], "recovery")
             self.assertIn("--spec-snapshot", command)
 
     def test_rational_arrivals_preserve_common_load_under_faults(self):

@@ -11,11 +11,19 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_SOURCES = {"protocol/ordering.tex", "protocol/dissemination.tex"}
+PAPER_ORDERING_MODE = "recovery"
+PAPER_HISTORY_LAG = 3
+N50_MANIFEST = "provenance/spec-2026-12-18-n50.json"
+# The paper itself fixes n=3f+1. Only this separately reviewed addendum
+# authorizes the exception. A matching wire version alone is insufficient.
+N50_REVIEW_SHA256 = "3809a07b3d1930fb7cf0440bd527c8ab815df6102bc9e2c357c89032985fdbff"
+N50_PROFILE = "complete-64mib-n50-v1"
+N50_COMMITTEE = {"nodes": 50, "faults": 16, "quorum": 34, "amplification": 17}
 
 
 def add_spec_arguments(parser):
     parser.add_argument("--spec-snapshot", type=Path, required=True,
-                        help="explicit reviewed spec manifest (December 12 for recovery modes, December 8 for legacy modes)")
+                        help="reviewed pin (December 17 for paper, December 18 n50 for the 50-member extension, December 8 for legacy)")
     parser.add_argument("--paper-repository", type=Path,
                         help="source tree override, including an archived snapshot/paper directory")
 
@@ -65,7 +73,7 @@ def validate_spec(snapshot_path, paper_repository=None):
     return snapshot_path, raw, spec, repository, verified
 
 
-def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_profile=None):
+def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_profile=None, ordering_mode=None, nodes=None):
     """Verify before writing, then return JSON-ready identity and archived source hashes.
 
     archive_root is normally RUN/snapshot. Call verify_spec_unchanged on the returned
@@ -75,6 +83,9 @@ def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_pro
     path, raw, spec, repository, verified = validate_spec(snapshot_path, paper_repository)
     if wire_profile is not None and spec.get("wire_profile") != wire_profile:
         raise ValueError(f"Selected specification does not describe this binary ({wire_profile})")
+    digest = hashlib.sha256(raw).hexdigest()
+    schedule = (validate_ordering_spec(spec, ordering_mode, nodes=nodes, manifest_sha256=digest)
+                if ordering_mode is not None else None)
     archive_root = Path(archive_root)
     manifest_relative = Path("provenance") / path.name
     destination = archive_root / manifest_relative
@@ -84,14 +95,16 @@ def archive_spec(snapshot_path, archive_root, paper_repository=None, *, wire_pro
         destination = archive_root / "paper" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
-    return {"selected_manifest": str(path), "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    return {"selected_manifest": str(path), "manifest_sha256": digest,
             "archived_manifest": manifest_relative.as_posix(),
             "client_date": spec.get("client_date"), "paper_head": spec.get("paper_head"),
             "paper_repository": str(repository),
             "review_status": spec.get("review_status", "historical_snapshot"),
+            **({"review": spec["review"]} if digest == N50_REVIEW_SHA256 else {}),
             "files": [{"path": relative, "bytes": len(data), "sha256": digest}
                       for relative, data, digest in verified],
             "claims": spec.get("claims", {}), "wire_profile": spec.get("wire_profile"),
+            **({"ordering": schedule} if schedule else {}),
             "selection": "explicit; hashes verified before trial; no automatic latest or hash refresh"}
 
 
@@ -115,10 +128,66 @@ def recovery_timing(delta):
     return {name + "_ms": factor * delta for name, factor in RECOVERY_MULTIPLIERS.items()}
 
 
-def archive_current_spec(snapshot_path, archive_root, paper_repository=None, *, ordering_mode=None):
-    """Bind a new Delugi trial to the wire protocol implemented by the current runner."""
+def validate_recovery_committee(nodes, mode, resource_profile=None, transport=None):
+    """Reject unsupported shapes and transport overrides before starting any processes."""
+    if mode not in RECOVERY_MODES or (nodes >= 4 and (nodes - 1) % 3 == 0):
+        return
+    if nodes != 50 or mode != PAPER_ORDERING_MODE:
+        raise ValueError("recovery requires n = 3f + 1 or the full n=50 recovery extension")
+    if resource_profile not in (None, N50_PROFILE):
+        raise ValueError("n=50 recovery requires the complete-64mib-n50-v1 resource profile")
+    # Mirror shared_network::bind_at, including the length prefix and auth budget.
+    body = 64 * 1024**2
+    frame = body + 512 + 8
+    minima = {"max_outstanding_bytes": 49 * frame, "max_inflight_bytes": frame,
+              "max_read_buffer_bytes": frame - 4, "max_inbox_bytes": body,
+              "max_reader_connections": 49}
+    for key, minimum in minima.items():
+        if (transport or {}).get(key, minimum) < minimum:
+            raise ValueError(f"n=50 recovery requires transport.{key} >= {minimum}")
+
+
+def require_n50_review(mode, manifest_sha256):
+    if mode != PAPER_ORDERING_MODE or manifest_sha256 != N50_REVIEW_SHA256:
+        raise ValueError(f"beyond n = 3f + 1, use full recovery and the reviewed {N50_MANIFEST}")
+
+
+def n50_ordering():
+    return {"ordering_mode": PAPER_ORDERING_MODE, "wire_profile": RECOVERY_WIRE_PROFILE,
+            "history_lag": PAPER_HISTORY_LAG, "exclusion": RECOVERY_MODES[PAPER_ORDERING_MODE],
+            "committee": N50_COMMITTEE.copy(), "resource_profile": N50_PROFILE,
+            "evaluation_role": "reviewed_n50_extension"}
+
+
+def validate_ordering_spec(spec, mode, *, nodes=None, manifest_sha256=None):
+    """Check the evaluation profile before any files are archived or trials scheduled."""
+    wire = wire_profile_for_mode(mode)
+    if spec.get("wire_profile") != wire:
+        raise ValueError(f"Selected specification does not describe this binary ({wire}) for ordering mode {mode}")
+    # December 12 permits explicit ablations. The revised manuscript pins the
+    # full profile even though the three recovery variants share a wire version.
+    schedule = spec.get("scheduling", {})
+    revised = ("ordering_mode" in schedule or "history_lag" in schedule
+               or any(f["path"] == "paper/appendices/history-lag.tex" for f in spec["files"]))
+    if revised and (mode != PAPER_ORDERING_MODE or schedule.get("ordering_mode") != mode
+                    or schedule.get("history_lag") != PAPER_HISTORY_LAG
+                    or schedule.get("profiles", {}).get(mode) != RECOVERY_MODES[mode]):
+        raise ValueError("paper evaluation requires ordering mode recovery, history lag 3 and strict_and_mixed exclusion")
+    record = {"ordering_mode": mode, "wire_profile": wire}
+    if mode in RECOVERY_MODES:
+        record.update(history_lag=PAPER_HISTORY_LAG, exclusion=RECOVERY_MODES[mode])
+        if nodes is not None:
+            validate_recovery_committee(nodes, mode)
+        if nodes == 50:
+            require_n50_review(mode, manifest_sha256)
+            return n50_ordering()
+    return record
+
+
+def archive_current_spec(snapshot_path, archive_root, paper_repository=None, *, ordering_mode=None, nodes=None):
+    """Live runners pass their resolved mode. Preserve omitted-mode legacy replay."""
     return archive_spec(snapshot_path, archive_root, paper_repository,
-                        wire_profile=wire_profile_for_mode(ordering_mode))
+                        ordering_mode="canonical" if ordering_mode is None else ordering_mode, nodes=nodes)
 
 
 def verify_spec_unchanged(record):
@@ -155,10 +224,14 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
                 "implementation variant; conformance tests do not establish the canonical timing theorem"}
     if mode in RECOVERY_MODES:
         record.update(wire_profile=RECOVERY_WIRE_PROFILE,
+                      history_lag=PAPER_HISTORY_LAG,
+                      evaluation_role="paper" if mode == PAPER_ORDERING_MODE else "ablation",
                       observation_policy="Fix the first n-f valid observations including self. Choose the greatest immediately constructible earlier certified base or genesis.",
                       exclusion=RECOVERY_MODES[mode], mute_enabled=True, timer_multipliers=RECOVERY_MULTIPLIERS.copy(),
                       admission_clock="first entry through r+2",
                       mute_clock="entry through r+2 and n-f closures at r-3 (waived through r=3), pinned PROG wave",
                       header_full_deadline="max(first header + 2 Delta, first entry through r+1 + 3 Delta)",
                       theorem_scope="5 Delta bounds local completion from post-GST admission. Ordered release and batch output can take longer.")
+    if mode in RECOVERY_MODES and len(options.get("addresses", [])) == 50:
+        record.update(evaluation_role="reviewed_n50_extension", committee=N50_COMMITTEE.copy())
     return record
