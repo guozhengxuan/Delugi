@@ -2,7 +2,8 @@
 //! A primary may accept several views before it receives a valid, potentially
 //! delayed commit. Match the full slot/view/lane statement of that commit.
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Digest = [u8; 32];
 type Times = (Option<u64>, u64);
@@ -33,6 +34,44 @@ impl Trace {
 }
 
 static TRACE: LazyLock<Mutex<Trace>> = LazyLock::new(Default::default);
+
+// The network crate cannot depend on crypto. Let the primary register
+// its snapshot callback on the existing 10 ms atomic IO publication path.
+struct Roles {
+    epoch_ns: u64,
+    deadline_us: u64,
+    snapshot: fn() -> String,
+}
+static ROLES: OnceLock<Roles> = OnceLock::new();
+
+pub fn observe_roles(arm: fn(Instant, Instant), snapshot: fn() -> String) {
+    if !crate::observer::enabled() {
+        return;
+    }
+    let parameter = |key| std::env::var(key).ok()?.parse::<u64>().ok();
+    let (Some(epoch_ns), Some(duration_us), Some(drain_us)) = (
+        parameter("BENCHMARK_EPOCH_NS"),
+        parameter("BENCHMARK_DURATION_US"),
+        parameter("BENCHMARK_DRAIN_US"),
+    ) else {
+        return;
+    };
+    let deadline_us = parameter("BENCHMARK_WARMUP_US").unwrap_or_default() + duration_us + drain_us;
+    let now = Instant::now();
+    let clock = crate::observer::monotonic_ns();
+    let at = |ns: u64| now + Duration::from_nanos(ns.saturating_sub(clock));
+    arm(at(epoch_ns), at(epoch_ns + deadline_us * 1_000));
+    assert!(ROLES.set(Roles { epoch_ns, deadline_us, snapshot }).is_ok());
+}
+
+pub(crate) fn roles_json() -> String {
+    ROLES.get().map_or_else(String::new, |r| {
+        format!(
+            r#","role_epoch_ns":{},"role_deadline_us":{},"role_timing":{}"#,
+            r.epoch_ns, r.deadline_us, (r.snapshot)()
+        )
+    })
+}
 
 pub fn sealed(digest: Digest, at: u64) {
     TRACE.lock().unwrap().batches.entry(digest).or_insert(at);

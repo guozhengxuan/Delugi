@@ -81,12 +81,13 @@
       "upstream_sha256": "6c7cd01b6acddf8e404bf12814071a511abc0a529b5a16aea8232c237b8c6786",
       "local": "src/quorum_store/proof_coordinator.rs",
       "substitutions": [],
-      "local_sha256": "16a09367eed9ba6eadb4737da7b9439df294addc5c41c7fbd5f282c5e106eb6c",
+      "local_sha256": "78e81ee1f40942db2e249398d69c46124e01e3a8a0dcab060146eabb40d24c01",
       "byte_identical": false,
       "reviewed_adaptations": [
         "Wrap identical native aggregate_and_verify in enclosing shared crypto accounting; native cache/quorum policy unchanged.",
         "Import exact pinned Tokio time primitives through shared-runtime-async; proof poll period and timeout policy unchanged.",
-        "Optional bounded monotonic AvailabilityQuorum observation after own-batch proof aggregation and verification; no quorum predicate or broadcast policy change."
+        "Optional bounded monotonic AvailabilityQuorum observation after own-batch proof aggregation and verification; no quorum predicate or broadcast policy change.",
+        "When tracing, time own-batch aggregate_and_verify after the voting-power check. Count successful and failed attempts separately. Preserve the native aggregate verification and invalid-share fallback."
       ]
     },
     {
@@ -325,7 +326,7 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "4f7614c66dc2ec9dc361461a5b5374e93ad09d334d08b15259878446e11f8694",
+    "sha256": "fff426c17d5f083317976b44510daf3decd1e9aeb8b3713fa87d8c61c9590dc1",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
@@ -335,7 +336,7 @@
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
     "src/quorum_store/quorum_store_db.rs": "7e81fe2f8930a8d8b42ef7a2df0576160fd51e4302d5f7693f9d8a8abc564e34",
     "src/quorum_store/tests/policy_test.rs": "1d53d75158b12bc40d36a5d2e6715522db073435b68892a60a06bc0e612d449f",
-    "src/latency.rs": "74438658599f6004a174c93693cf0769d15be590a66e434981228f6780777144"
+    "src/latency.rs": "bcf1cc37e18ada6b144fe21a71b7f2d9aecad4ee85dc0f6d877d9758e1b11591"
   },
   "additional_tests": [
     {

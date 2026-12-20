@@ -127,6 +127,8 @@ def leader_rows(replica, rounds, current=False):
 
 
 def analyze(cohorts, traces, *, allow_unbound_legacy=False):
+    from role_summary import aggregate, delugi_spans
+    roles = []
     archive = ShardedArchive(cohorts)
     sums = [0]*len(STAGES)
     scheduled = completed = covered = 0
@@ -137,9 +139,9 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
         requests = list(archive.rows(replica, 'requests'))
         # Fully consume shard iterators: their terminal hash checks must execute.
         outputs = list(archive.rows(replica, 'outputs'))
-        if not requests:
-            continue
         file = Path(traces)/f'replica-{replica}.json'
+        if not requests and not file.is_file():
+            continue
         raw = file.read_bytes()
         trace = json.loads(raw)
         if trace.get('schema') not in (dt.LEGACY, dt.CURRENT) or trace.get('replica') != replica:
@@ -154,6 +156,10 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
         source_files.append({'path': str(file.resolve()), 'sha256': hashlib.sha256(raw).hexdigest(),
                              'events': len(trace['events']), 'dropped': trace['dropped'],
                              'run_bound': context is not None})
+        if context is not None:
+            roles.append(dict(replica=replica, **delugi_spans(trace, ledger['window_start_us'])))
+        if not requests:
+            continue
         rounds, sealed, materialized = {}, {}, {}
         for event in sorted(trace['events'], key=lambda e: e['at_us']):
             rounds.setdefault(event['round'], []).append(event)
@@ -200,7 +206,9 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
             sums = [a+b for a, b in zip(sums, stages)]
             schedule_sum += request['admitted_us']-request['scheduled_us']
         by_replica[str(replica)] = dict(counts)
+    role_timing = aggregate('delugi', roles) if len(roles) == len(archive.ledgers) else None
     return {'schema': 'delugi-latency-decomposition-v1', 'scheduled': scheduled,
+            **({'role_timing': role_timing} if role_timing and role_timing['operations'] else {}),
             'completed': completed, 'covered': covered, 'excluded': dict(excluded),
             'by_replica': by_replica, 'stages': [{'stage': name, 'mean_ms': total/covered/1000 if covered else None}
                                                for name, total in zip(STAGES, sums)],

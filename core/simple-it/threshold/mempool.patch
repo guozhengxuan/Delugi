@@ -138,7 +138,7 @@
      timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
      timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
      cut_proposals: HashMap<Digest, CutProposal>,
-@@ -434,13 +434,14 @@
+@@ -437,13 +437,14 @@
      async fn process_cut_vote(&mut self, vote: CutVote) -> DagResult<()> {
          vote.verify(&self.committee)?;
  
@@ -156,15 +156,47 @@
              if let Some(certificate) = aggregator.append(&vote, &self.committee)? {
                  let addresses = self
                      .committee
-@@ -526,6 +527,7 @@
+@@ -469,6 +470,7 @@
+     async fn process_cut_proposal(&mut self, proposal: CutProposal) -> DagResult<()> {
+         let mut queue = VecDeque::from([proposal]);
+         while let Some(proposal) = queue.pop_front() {
++            let start = std::time::Instant::now();
+             proposal.verify(&self.committee)?;
+             self.batch_votes.check_cut(&proposal.tips)?;
+             let round = proposal.round;
+@@ -499,6 +501,10 @@
+             // Parent and leader checks passed. Include any wait for local
+             // batch-vote support in the consensus stage, even for our own cut.
+             if crate::evaluation::enabled() {
++                // One successful validation per linked cut. The parent
++                // wait and any later vote-support wait are excluded.
++                let role = if proposal.proposer == self.name { "proposal_verify_self" } else { "proposal_verify" };
++                bls::threshold::observe_role(role, start);
+                 self.accepted_cut_us.insert(cut_id, crate::evaluation::now());
+             }
+             let cut_id = self.record_cut_proposal(proposal);
+@@ -526,14 +532,20 @@
+         {
+             return Ok(());
          }
++        let start = std::time::Instant::now();
+         let proposal = &self.cut_proposals[&cut_id];
+         if !self.safe_cut_parent(round, &proposal.parent_cut)
+             || !self.batch_votes.ready_or_defer(self.cut_round, round, &cut_id, &proposal.tips)
+         {
+             return Ok(());
+         }
++        // Time only the successful recheck at the remote voter's support gate.
++        if proposal.proposer != self.name {
++            bls::threshold::observe_role("proposal_verify_support", start);
++        }
          if self.voted_cut_rounds.insert(round) {
              let vote = CutVote {
 +                proof: crate::auth::Share::new(false, round, &cut_id),
                  round,
                  cut_id: cut_id.clone(),
                  author: self.name,
-@@ -583,6 +585,8 @@
+@@ -591,6 +603,8 @@
  
      #[async_recursion]
      async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
@@ -186,15 +218,35 @@
      payload_fault: Option<PayloadFault>,
  }
  #[derive(Clone, Deserialize, Serialize)]
-@@ -245,6 +249,7 @@
+@@ -244,7 +248,10 @@
+     let epoch = arm["epoch_us"].as_u64().unwrap();
      assert!(epoch > now(), "arm epoch must be in the future");
      network::eval_tls::arm_traffic(epoch, epoch + cfg.duration_ms * 1000);
++    let start = std::time::Instant::now() + Duration::from_micros(epoch.saturating_sub(now()));
++    bls::threshold::arm_roles(start, start + Duration::from_millis(cfg.duration_ms + cfg.drain_ms));
      wait(epoch);
 +    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref(), cfg.threshold_lanes_only);
      let counts: Vec<_> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
      let output = BufWriter::new(new_file(&cfg.directory.join("output.jsonl")));
      let state = Arc::new(Mutex::new(State {
-@@ -702,7 +707,13 @@
+@@ -308,6 +315,7 @@
+         let mut s = state.lock().unwrap();
+         s.frozen = true;
+         let freeze = now();
++        let role_timing = bls::threshold::role_timing::snapshot();
+         s.decisions.finish();
+         s.output.flush().unwrap();
+         s.output.get_ref().sync_all().unwrap();
+@@ -339,7 +347,7 @@
+         requests.get_ref().sync_all().unwrap();
+         let [offered, admitted, rejected, cancelled, completed, _] = populations;
+         let body = json!({"schema":1,"run_id":cfg.run_id,"id":cfg.id,"epoch_us":epoch,"deadline_us":s.deadline,
+-            "freeze_us":freeze,"configuration_sha256":hex::encode(Sha256::digest(&raw)),
++            "freeze_us":freeze,"role_timing":role_timing,"configuration_sha256":hex::encode(Sha256::digest(&raw)),
+             "populations":{"planned":s.rows.len(),"offered":offered,"admitted":admitted,"rejected":rejected,
+                 "cancelled":cancelled,"completed":completed,"unfinished":admitted-completed,"unoffered":s.rows.len() as u64-offered},
+             "output_rows":s.output_rows,"traffic":network::eval_tls::traffic(),
+@@ -702,7 +710,13 @@
          assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
          assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
          assert_eq!(evidence["variant"], "simpleit-mempool");

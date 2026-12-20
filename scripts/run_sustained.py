@@ -891,7 +891,8 @@ def main():
         sources = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "scripts/run_sustained.py", "scripts/evaluation_parameters.py", "scripts/run_network.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/spec_provenance.py", "scripts/remote_deployment.py", "scripts/remote_worker.py", "scripts/linux_netem.py", "tests/sustained_runner_test.py", "tests/cohort_metrics_test.py", "tests/cohort_store_test.py", "tests/shared_delugi_artifact_test.py")]
         from shared_core_conformance import source_inventory
         sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]
-        sources += [ROOT / "scripts/stage_summary.py", ROOT / "scripts/delugi_origin.py"]
+        sources += [ROOT / "scripts/stage_summary.py", ROOT / "scripts/delugi_origin.py",
+                    ROOT / "scripts/role_summary.py"]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})
         for source in sources:
             relative, data = source.relative_to(ROOT), source.read_bytes()

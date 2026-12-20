@@ -1,6 +1,7 @@
 """Origin-local timing joins for the deployed Simple-IT and Autobahn observers."""
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import remote_native
-from baselines.simpleit_remote import MempoolStages
+from baselines.simpleit_remote import MempoolStages, verify_role_binding
 
 autobahn = remote_native.native.autobahn_cohort
 spec = importlib.util.spec_from_file_location("verify_output", ROOT / "core/autobahn/src/verify_output.py")
@@ -32,6 +33,20 @@ def output(i, round_, at):
 
 
 class SimpleIT(unittest.TestCase):
+    def test_role_timing_is_from_this_verified_replica_only(self):
+        trace = MempoolStages(0, "nonce", [])
+        hist = {"proposal_verify": [1, 7, 7, 7, 7, 1]}
+        self.assertEqual(trace.report(dict(id=0, role_timing=hist))["role_timing"], hist)
+        self.assertNotIn("role_timing", trace.report(dict(id=0)))
+        with self.assertRaisesRegex(ValueError, "another replica"):
+            trace.report(dict(id=1, role_timing=hist))
+        body = dict(id=0, role_timing=hist)
+        verify_role_binding(body, trace.report(body))
+        verify_role_binding(dict(id=0), trace.report())
+        for bad in (trace.report(), dict(replica=0, role_timing={}), dict(replica=1, role_timing=hist)):
+            with self.assertRaisesRegex(ValueError, "signed final ledger"):
+                verify_role_binding(body, bad)
+
     def test_ancestor_and_descendant_share_decision_only(self):
         trace = MempoolStages(0, "nonce", [
             dict(event="decide", crossed=False),
@@ -62,6 +77,25 @@ class SimpleIT(unittest.TestCase):
 
 
 class Autobahn(unittest.TestCase):
+    def test_primary_snapshot_requires_same_epoch_deadline_and_recent_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "io.json"
+            def snapshot(observed, duration=2_000_000, epoch=777):
+                path.write_text(json.dumps(dict(observed_us=observed, role_epoch_ns=epoch,
+                    role_deadline_us=duration, role_timing={"availability_generate": [1, 7, 7, 7, 7, 1]})))
+                return autobahn.primary_roles(path, 777, 2_000_000)
+            self.assertEqual(autobahn.primary_roles(path, 777, 2_000_000), {})
+            path.write_text('{"observed_us":500000}')
+            self.assertEqual(autobahn.primary_roles(path, 777, 2_000_000), {})
+            sample = snapshot(1_990_000)
+            self.assertEqual(sample["role_timing_window_us"], dict(observed=1_990_000, deadline=2_000_000))
+            self.assertEqual(sample["role_timing"]["availability_generate"][0], 1)
+            self.assertEqual(snapshot(2_002_000)["role_timing_window_us"]["observed"], 2_000_000)
+            self.assertEqual(snapshot(1_899_999), dict(role_timing_unavailable="stale_snapshot"))
+            for args in [(1_990_000, 1_999_999), (1_990_000, 2_000_000, 779), (True,)]:
+                with self.assertRaises(ValueError):
+                    snapshot(*args)
+
     def test_origin_seal_and_first_committed_header(self):
         ledger = dict(cohort_observer="full", window_start_us=100, window_end_us=200,
                       requests=[request(0, 110, 350, 330), request(1, 116, 390, 311),

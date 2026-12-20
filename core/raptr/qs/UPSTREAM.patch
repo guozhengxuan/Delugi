@@ -427,9 +427,24 @@
              Err(_) => Err(SignedBatchInfoError::UnableToAggregate),
          }
      }
-@@ -254,6 +252,11 @@
+@@ -252,8 +250,25 @@
+             if !value.completed && value.check_voting_power(validator_verifier, true) {
+                 let proof = {
                      let _timer = counters::SIGNED_BATCH_INFO_VERIFY_DURATION.start_timer();
-                     value.aggregate_and_verify(validator_verifier)?
+-                    value.aggregate_and_verify(validator_verifier)?
++                    // The pinned aggregate_and_verify includes invalid-share
++                    // fallback. Exclude quorum waiting and subsequent broadcasts.
++                    let started = crate::latency::role_start();
++                    let proof = value.aggregate_and_verify(validator_verifier);
++                    if let Some(started) = started {
++                        let label = if proof.is_ok() {
++                            "availability_generate"
++                        } else {
++                            "availability_generate_rejected"
++                        };
++                        crate::latency::role_finish(started, label);
++                    }
++                    proof?
                  };
 +                // Record the actual verified quorum, not a send/receipt guess.
 +                // Optimistic proposal handling may precede this observation.

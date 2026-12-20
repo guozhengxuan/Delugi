@@ -247,20 +247,23 @@ def signed_measurements(directory, replica, arm, receipt, settings):
          "traffic_windows": measured["traffic_windows"]},
         {"measurement_duration_ms": settings["allocation"]["duration_us"] // 1000},
     )
-    return measured["admitted_us"], traffic
+    return measured["admitted_us"], traffic, measured.get("role_timing")
 
 
-def stage_report(replica, stage_run_id, samples):
+def stage_report(replica, stage_run_id, samples, role_timing):
     """Moonshot inlines origin transactions in proposals, with no separate batch stage."""
     summary = OriginStages(PROFILE, replica, stage_run_id, LEADER)
     for admitted, done, proposal, commit in samples:
         summary.add(admitted, done, [proposal, commit])
-    return summary.report()
+    report = summary.report()
+    if role_timing is not None:
+        report["role_timing"] = role_timing
+    return report
 
 
 def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256):
     """After native replay, stream this validator's signed output and retain only its own workload."""
-    admissions, _ = signed_measurements(directory, replica, arm, receipt, settings)
+    admissions, _, role_timing = signed_measurements(directory, replica, arm, receipt, settings)
     ingress = directory / "ingress" / f"{replica}.jsonl"
     ledger = directory / f"observer-{replica}" / "output.jsonl"
     if digest(ingress) != ingress_sha256 or digest(ledger) != receipt["output_sha256"]:
@@ -291,7 +294,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     return stage_report(replica, stage_run_id, (
         (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
         for seq in range(count)
-    ))
+    ), role_timing)
 
 
 def cohort_summary(db, path, settings, arms):
@@ -344,7 +347,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
         raise ValueError("missing observer arms or signed Moonshot measurements")
     if sorted(source["origin"] for source in ingress) != list(range(settings["nodes"])):
         raise ValueError("incomplete ingress origin population")
-    traffic = {}
+    traffic, role_timings = {}, {}
     sqlite_path = Path(sqlite_path or (directory / "qualified-output.sqlite"))
     with sqlite_path.open("xb"):
         pass
@@ -372,7 +375,8 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             if measured and i in arms:
                 if arms[i]["run_id"] != run_id:
                     raise ValueError("observer arm belongs to another run")
-                admissions, traffic[str(i)] = signed_measurements(directory, i, arms[i], verified[str(i)], settings)
+                admissions, traffic[str(i)], role_timings[i] = signed_measurements(
+                    directory, i, arms[i], verified[str(i)], settings)
                 if len(admissions) > count:
                     raise ValueError("admissions exceed the scheduled population")
             previous = 0
@@ -484,7 +488,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                 stage_report(i, stage_run_id or run_id, db.execute(
                     "SELECT admitted_us,done,proposal_us,commit_us FROM expected WHERE origin=? ORDER BY sequence",
                     (i,),
-                )) for i in active
+                ), role_timings[i]) for i in active
             ]
         return result
 

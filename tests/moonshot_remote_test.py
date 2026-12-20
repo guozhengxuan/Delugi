@@ -16,6 +16,7 @@ import campaign_adapters
 import campaign_traffic
 import moonshot_remote as remote
 from moonshot_remote import local, native, prep
+import role_summary
 import stage_summary
 
 
@@ -97,6 +98,8 @@ def fake_output(root, cfg, i, fault):
     evidence = write(obs / "evidence.json", {"test_fixture": True})
     body = {"observer": i, "active": True, "run_id": cfg["run_id"], "finalized_us": arm["freeze_us"] + 100,
             "measurements": {"admitted_us": admitted, "traffic_windows": traffic(arm)}}
+    if fault != "legacy":
+        body["measurements"]["role_timing"] = {"proposal_verify": role_summary.encode([1000 + i] * (i + 1))}
     final = write(obs / "final.json", {"body": body})
     return {"output_sha256": prep.sha(obs / "output.jsonl"), "evidence_sha256": evidence,
             "final_sha256": final, "admitted": len(admitted), "blocks": len(rows),
@@ -266,6 +269,8 @@ class MoonshotRemoteTest(unittest.TestCase):
                     value = remote.rpc(request)
                     if request["action"] == "verify" and fault == "altered-stage" and self.i == 2:
                         value["origin_stages"]["total_us"] += 1
+                    if request["action"] == "verify" and fault == "altered-role" and self.i == 2:
+                        value["origin_stages"]["role_timing"]["proposal_verify"] = role_summary.encode([42])
                     if request["action"] == "arm":
                         owner.assertTrue(all((roots[i] / f"observer-{i}/ready.json").exists() for i in active))
                         armed.add(self.i)
@@ -330,6 +335,13 @@ class MoonshotRemoteTest(unittest.TestCase):
                                          result["correct_replicas"], expected=cohort)
             self.assertEqual(stages["covered"], 6)
             self.assertEqual(stages["total_us"], 3_575_000)
+            timing = stages["role_timing"]
+            self.assertEqual(set(timing["operations"]), {"proposal_verify"})
+            peer = timing["operations"]["proposal_verify"]
+            self.assertEqual(peer["observers"], n)
+            self.assertEqual(peer["count"], 10 if n == 4 else 9)
+            for key, ops in timing["per_replica"].items():
+                self.assertEqual(ops["proposal_verify"]["total_ns"], (1000 + int(key)) * (int(key) + 1))
             self.assertEqual([s["sum_us"] for s in stages["stages"]], [2_485_000, 830_000, 260_000])
             self.assertEqual(stages["excluded"], {"unadmitted": 1, "unfinished": 1})
             self.assertEqual(len(result["agreement"]["verified_observers"]), n)
@@ -362,6 +374,7 @@ class MoonshotRemoteTest(unittest.TestCase):
             self.assertEqual(stages["excluded"][reason], count)
             if fault == "legacy":
                 self.assertIsNone(stages["mean_ms"])
+                self.assertNotIn("role_timing", stages)
 
     def test_isolated_worker_runtime_reproduces_replica_summary(self):
         result, out = self.fixture()
@@ -386,6 +399,7 @@ print(json.dumps(local.replica_stages(
     def test_failed_replay_tampering_fork_and_cutoff_each_fail_closed(self):
         for fault, message in (("bad-signature", "invalid native signature"), ("tamper", "observer files changed"),
                                ("altered-stage", "latency summaries disagree"),
+                               ("altered-role", "latency summaries disagree"),
                                ("fork", "disagrees on ordered block"), ("late-admit", "admission outside")):
             with self.subTest(fault=fault):
                 result, _ = self.fixture(fault=fault)

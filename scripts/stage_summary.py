@@ -103,7 +103,10 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
                 raise ValueError('stage counts differ from verified origin')
     def mean(x):
         return x / counts['covered'] / 1000 if counts['covered'] else None
+    from role_summary import aggregate
+    roles = aggregate(protocol, reports)
     return dict(**counts, excluded=dict(excluded), total_us=sum(sums.values()),
+                **({'role_timing': roles} if roles is not None else {}),
                 mean_ms=mean(sum(sums.values())), replicas=len(reports),
                 stages=[dict(stage=k, sum_us=sums[k], mean_ms=mean(sums[k])) for k in names])
 

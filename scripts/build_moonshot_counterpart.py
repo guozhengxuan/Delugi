@@ -15,7 +15,8 @@ def build(output, cargo_home=None, jobs=2):
         env["CARGO_HOME"] = str(Path(cargo_home).resolve(strict=True))
     cargo = ["cargo", "+stable"]
     bins = ("moonshot-node", "moonshot-replay")
-    inputs = cargo_package_inputs(package, bins, embedded=[package / "PROVENANCE.json"], env=env)
+    embedded = [package / "PROVENANCE.json", ROOT / "shared/metrics/src/role_timing.rs"]
+    inputs = cargo_package_inputs(package, bins, embedded=embedded, env=env)
     for script in (Path(__file__).resolve(), ROOT / "scripts/counterpart_artifacts.py"):
         inputs[script.relative_to(ROOT).as_posix()] = script
     with tempfile.TemporaryDirectory(prefix="delugi-commit-moonshot-build-") as scratch:

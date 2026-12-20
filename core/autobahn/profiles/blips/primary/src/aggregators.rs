@@ -51,6 +51,7 @@ impl VotesAggregator {
         if self.dissemination_weight >= committee.validity_threshold() {
             //self.dissemination_weight = 0;
             if self.diss_cert.is_none() {
+                let start = std::time::Instant::now();
                 let mut dissemination_cert: Certificate = Certificate {
                     author: vote.origin,
                     header_digest: vote.id,
@@ -59,6 +60,7 @@ impl VotesAggregator {
                 };
 
                 dissemination_cert.seal_availability()?;
+                crypto::threshold::observe_role("availability_generate", start);
                 self.diss_cert = Some(dissemination_cert);
             }
             self.complete = true;

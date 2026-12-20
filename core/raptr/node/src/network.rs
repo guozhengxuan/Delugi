@@ -488,7 +488,26 @@ pub fn dispatch(
                             Ok(message) => message,
                             Err(_) => continue,
                         };
-                    if verifier.verify(from, &message).await.is_err() {
+                    // Same native boundary as upstream raikou_verify, after
+                    // decoding and before the verified inbox. A FetchResp also
+                    // carries a block, but it is not an incoming Propose.
+                    let proposal_start = if matches!(&message, ConsensusMessage::Propose(_)) {
+                        raptr_qs::latency::role_start()
+                    } else {
+                        None
+                    };
+                    let verified = verifier.verify(from, &message).await;
+                    if let Some(start) = proposal_start {
+                        let label = if verified.is_err() {
+                            "proposal_verify_rejected"
+                        } else if from == sender.own_id {
+                            "proposal_verify_self"
+                        } else {
+                            "proposal_verify"
+                        };
+                        raptr_qs::latency::role_finish(start, label);
+                    }
+                    if verified.is_err() {
                         continue;
                     }
                     profile::dispatch(consensus_kind(&message), false, leased.frame.received_at, started);

@@ -225,6 +225,7 @@ def launches(protocol, root, replica, binaries, cfg, python, epoch_ns):
         return [("validator",[binaries["mysticeti"],"run","--authority",str(i),"--committee-path",str(fixture/"genesis/committee.yaml"),"--public-config-path",str(fixture/"genesis/public-config.yaml"),"--private-config-path",str(fixture/"genesis"/f"private-config-{i}.yaml"),"--client-parameters-path",str(fixture/f"client-{i}.yaml")],env)]
     if protocol.startswith("autobahn"):
         env.update(BENCHMARK_EPOCH_NS=str(epoch_ns),BENCHMARK_WARMUP_US=str(int(cfg["warmup"]*1e6)),BENCHMARK_DURATION_US=str(int(cfg["duration"]*1e6)))
+        env["BENCHMARK_DRAIN_US"]=str(int(cfg["drain"]*1e6))
         base=[binaries["node"],"-vv","run","--keys",str(fixture/f"key-{i}.json"),"--committee",str(fixture/"committee.json"),"--parameters",str(fixture/"parameters.json")]
         rows = []
         for role, tail in (("primary",["primary"]),("worker-0",["worker","--id","0"])):

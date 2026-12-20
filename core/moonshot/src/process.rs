@@ -260,6 +260,9 @@ pub struct Measurements {
     // Exactly the accepted prefix of the signed configuration's ingress file.
     pub admitted_us: Vec<u64>,
     pub traffic_windows: BTreeMap<String, TrafficSample>,
+    // Keep the exact signed representation of older receipts when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_timing: Option<BTreeMap<String, Vec<u64>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -795,7 +798,11 @@ pub fn run_replica_with_endpoint(
         proof_counts,
         timeout_certificates: tc_summaries,
         finalized_us: monotonic_us(),
-        measurements: Some(Measurements { admitted_us, traffic_windows }),
+        measurements: Some(Measurements {
+            admitted_us,
+            traffic_windows,
+            role_timing: is_active.then(|| engine.role_timing()),
+        }),
     };
     let canonical = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let body_digest = sha256(&canonical);

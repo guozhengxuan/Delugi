@@ -167,7 +167,7 @@ def main():
     runner_files=[Path(__file__),Path(threshold.__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),
                   Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",
                   artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py",
-                  artifact.ROOT/"scripts/stage_summary.py"]
+                  artifact.ROOT/"scripts/stage_summary.py",artifact.ROOT/"scripts/role_summary.py"]
     if args.local_replay:
         import autobahn_replay, run_tcp_delay
         runner_files.extend([Path(autobahn_replay.__file__),Path(run_tcp_delay.__file__),source/'benchmark/benchmark/config.py',
@@ -268,6 +268,7 @@ def main():
         # Native worker client and peer addresses differ; map the latter for selective publication.
         worker_peers={i:committee.json["authorities"][key.name]["workers"][0]["worker_to_worker"] for i,key in enumerate(keys)}
         env=threshold.clean_environment();env.update(TOKIO_WORKER_THREADS=str(args.tokio_workers),RUST_LOG="info",BENCHMARK_EPOCH_NS=str(epoch),BENCHMARK_WARMUP_US=str(int(args.warmup*1e6)),BENCHMARK_DURATION_US=str(int(args.duration*1e6)))
+        env["BENCHMARK_DRAIN_US"]=str(int(args.drain*1e6))
         def launch(command,name,environment):
             stream=(output/(name+".log")).open("wb");streams.append(stream)
             manifest["commands"].append({"argv":command,"log":name+".log"})

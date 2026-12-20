@@ -189,7 +189,7 @@ def verify_and_reduce(binary,run,directory):
             key=hashlib.sha256(json.dumps([row['round'],row['header'],row['native_header_bincode_hex']],separators=(',',':')).encode()).hexdigest()
             db.execute('INSERT INTO output VALUES (?,?,?)',(i,row['ordinal'],key))
         if stages is not None:
-            reports.append(stages.report())
+            reports.append(stages.report(bodies[i]))
     mismatch=db.execute('SELECT ordinal FROM output GROUP BY ordinal HAVING count(DISTINCT identity)>1 LIMIT 1').fetchone()
     db.commit();db.close()
     if mismatch:raise ValueError(f'raw application prefixes diverge at ordinal {mismatch[0]}')

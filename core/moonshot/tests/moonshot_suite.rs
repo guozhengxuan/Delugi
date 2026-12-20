@@ -388,6 +388,36 @@ fn dsn_figure_3_and_4_four_local_state_rule_probes_hold() {
 }
 
 #[test]
+fn proposal_timing_is_per_engine_and_counts_actual_checks_including_retries() {
+    let (committee, keys) = test_committee(4);
+    let mut leader = MoonshotEngine::new(0, committee.clone(), keys[0].clone(), 64);
+    let mut voter = MoonshotEngine::new(3, committee, keys[3].clone(), 64);
+    leader.trace_origin_stages(monotonic_us);
+    voter.trace_origin_stages(monotonic_us);
+    let parent = proposed_block(leader.start_view_1());
+    assert_eq!(leader.role_timing()["proposal_verify_self"][0], 1);
+    assert!(voter.role_timing().is_empty());
+
+    let child = Block::new(2, 2, parent.id, 1, vec![]);
+    let proposal = Proposal::new_optimistic(2, child, &keys[1]);
+    let mut invalid = proposal.clone();
+    if let Proposal::Optimistic { signature, .. } = &mut invalid {
+        signature.0[0] ^= 1;
+    }
+    assert!(voter.on_message(1, WireMessage::Proposal(invalid)).is_err());
+    assert_eq!(voter.role_timing()["proposal_verify_rejected"][0], 1);
+    assert!(!voter.role_timing().contains_key("proposal_verify"));
+    voter.on_message(1, WireMessage::Proposal(proposal)).unwrap();
+    assert_eq!(voter.role_timing()["proposal_verify"][0], 1);
+    voter.on_message(0, WireMessage::BlockData(parent)).unwrap();
+    let times = voter.role_timing();
+    assert_eq!(times["proposal_verify"][0], 2);
+    assert_eq!(times["proposal_verify_rejected"][0], 1);
+    assert_eq!(times.len(), 2);
+    assert_eq!(leader.role_timing().len(), 1);
+}
+
+#[test]
 fn missing_parent_block_triggers_fetch_repair_and_commits_in_order() {
     let (committee, kps) = test_committee(4);
     let genesis = Block::genesis();
@@ -515,7 +545,11 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
         let expected_reqs = (active_nodes.len() * 5) as u64;
         for &aid in &active_nodes {
             let r = &receipts[aid as usize];
-            let admitted = &r.body.measurements.as_ref().unwrap().admitted_us;
+            let measurements = r.body.measurements.as_ref().unwrap();
+            let times = measurements.role_timing.as_ref().unwrap();
+            assert!(times["proposal_verify"][0] > 0);
+            assert!(!times.contains_key("proposal_verify_rejected"));
+            let admitted = &measurements.admitted_us;
             assert_eq!(admitted.len(), 5);
             for (seq, at) in admitted.iter().enumerate() {
                 assert!(*at >= arm.epoch_us + seq as u64 * 20_000 && *at < arm.measurement_end_us);
@@ -555,6 +589,7 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
         if case_name == "silent-l1" {
             assert_eq!(receipts[0].body.blocks, 0);
             assert_eq!(receipts[0].body.unique_requests, 0);
+            assert!(receipts[0].body.measurements.as_ref().unwrap().role_timing.is_none());
         }
 
         let archive = ArchiveVerifyIndex {
@@ -586,6 +621,15 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
             &[&MoonshotFactory, &MoonshotAliasFactory],
         )
         .expect("common_node CLI verify_archive succeeds");
+
+        // The signed receipt authenticates role timings, including the distribution.
+        let path = cfg.nodes[1].observer_dir.join("final.json");
+        let mut tampered = receipts[1].clone();
+        let measurements = tampered.body.measurements.as_mut().unwrap();
+        let times = measurements.role_timing.as_mut().unwrap();
+        times.get_mut("proposal_verify").unwrap()[1] += 1;
+        fs::write(path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+        assert!(verify_workload_archive(&cfg_bytes, &archive_path).is_err());
     }
 }
 

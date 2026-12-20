@@ -79,6 +79,27 @@ def canonical_slot(headers, previous):
     return ordered
 
 
+def primary_roles(path, epoch_ns, deadline):
+    """The primary's periodic IO snapshot can precede the final SIGSTOP."""
+    if not path.is_file():
+        return {}
+    snapshot = json.loads(path.read_bytes())
+    if "role_timing" not in snapshot:
+        return {}  # Historical native binary.
+    if snapshot["role_epoch_ns"] != epoch_ns or snapshot["role_deadline_us"] != deadline:
+        raise ValueError("Autobahn primary timing is from a different observation window")
+    at = snapshot["observed_us"]
+    if type(at) is not int or at < 0:
+        raise ValueError("invalid Autobahn primary timing cutoff")
+    # The primary stops accepting observations at the deadline even if a
+    # final IO update happens later. Report the actual sampled coverage.
+    cutoff = min(at, deadline)
+    if deadline - cutoff > min(100_000, deadline // 10):
+        return {"role_timing_unavailable": "stale_snapshot"}
+    return {"role_timing": snapshot["role_timing"],
+            "role_timing_window_us": {"observed": cutoff, "deadline": deadline}}
+
+
 def origin_stages(ledger, protocol, origin, run_id):
     """Join first executed batches to exact, locally observed consensus cuts."""
     from stage_summary import OriginStages
@@ -284,6 +305,8 @@ def collect(args):
             if row.get(field) is not None and row[field]>deadline:row[field]=None
     if detailed and getattr(args, "stage_run_id", None):
         ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
+        ledger["origin_stages"].update(primary_roles(
+            args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline))
     args.output.write_text(json.dumps(ledger,indent=2)+"\n")
     return ledger
 

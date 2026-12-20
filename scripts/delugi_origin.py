@@ -7,6 +7,7 @@ from cohort_metrics import identity
 from cohort_store import MAX_PAGE_ENTRIES
 import latency_decomposition as detail
 from stage_summary import OriginStages
+from role_summary import delugi_spans
 
 
 def reduce_origin(replica, instance, start, end, trace, requests, outputs):
@@ -53,7 +54,7 @@ def reduce_origin(replica, instance, start, end, trace, requests, outputs):
             stages.add(admitted, done, [], reason=str(exc))
         else:
             stages.add_intervals(admitted, done, intervals)
-    return stages.report()
+    return dict(stages.report(), **delugi_spans(trace, start))
 
 
 def guest(controller, replica, instance, start, end):

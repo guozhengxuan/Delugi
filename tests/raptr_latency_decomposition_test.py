@@ -155,6 +155,45 @@ class RaptrDecomposition(unittest.TestCase):
             self.assertEqual(result['serial_quorum_cohort']['excluded_from_primary_covered'],
                              {'availability_after_execution_proposal': 1})
 
+    def test_role_timings_are_receipt_bound_and_independent_of_transaction_counts(self):
+        from role_summary import encode
+        from stage_summary import merge
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            historical = self.analyze_fixture(path, node, auth)
+            self.assertNotIn('role_timing', historical)
+            self.assertNotIn('role_timing', historical['origin_stages'][0])
+            trace_path = node/'latency-trace.json'
+            trace = json.loads(trace_path.read_text())
+            trace['role_timing'] = {
+                'availability_generate': encode([1000, 2000]),
+                'availability_generate_rejected': encode([6000]),
+                'proposal_verify': encode([1000, 2000, 3000, 4000]),
+                'proposal_verify_self': encode([5000]),
+                'proposal_verify_rejected': encode([7000]),
+            }
+            trace_path.write_text(json.dumps(trace))
+            with self.assertRaisesRegex(ValueError, 'receipt-bound source changed'):
+                self.analyze_fixture(path, node, auth)
+            self.refresh(node, auth)
+            result = self.analyze_fixture(path, node, auth)
+            self.assertEqual(result['origin_stages'][0]['role_timing'], trace['role_timing'])
+            compact = merge(result['origin_stages'], 'raptr', result['run_id'], [0], expected=result)
+            self.assertEqual(compact['role_timing'], result['role_timing'])
+            roles = result['role_timing']['operations']
+            self.assertEqual(roles['availability_generate']['count'], 2)
+            self.assertAlmostEqual(roles['availability_generate']['mean_ms'], .0015)
+            self.assertEqual(roles['proposal_verify']['count'], 4)
+            self.assertAlmostEqual(roles['proposal_verify']['mean_ms'], .0025)
+            for field in ('covered', 'stages', 'availability_quorum', 'serial_quorum_cohort'):
+                self.assertEqual(result[field], historical[field])
+
+            trace['role_timing']['proposal_verify'][0] += 1
+            trace_path.write_text(json.dumps(trace))
+            self.refresh(node, auth)
+            with self.assertRaisesRegex(ValueError, 'role timing histogram'):
+                self.analyze_fixture(path, node, auth)
+
     def test_serial_quorum_split_has_its_own_identical_request_cohort(self):
         self.events[1]['at_us'] = 104
         with tempfile.TemporaryDirectory() as root:

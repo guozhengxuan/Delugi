@@ -57,10 +57,25 @@ class MempoolStages:
                 raise ValueError("Simple-IT origin materialization differs from output")
             self.stages.add(admitted, output, [batch, proposal, commit])
 
-    def report(self):
+    def report(self, body=None):
         if self.pending:
             raise ValueError("Simple-IT origin materialization has no output credit")
-        return self.stages.report()
+        report = self.stages.report()
+        if body is not None and 'role_timing' in body:
+            if body['id'] != self.replica:
+                raise ValueError("Simple-IT role timing belongs to another replica")
+            report['role_timing'] = body['role_timing']
+        return report
+
+
+def verify_role_binding(body, report):
+    """A transferred histogram must be the one in the signed final ledger."""
+    if 'role_timing' not in body and 'role_timing' not in report:
+        return  # Older observers do not export timing histograms.
+    if (not isinstance(body.get('role_timing'), dict)
+            or body['role_timing'] != report.get('role_timing')
+            or body['id'] != report['replica']):
+        raise ValueError('Simple-IT role timing differs from the signed final ledger')
 
 
 def mempool_controls(options):
@@ -256,7 +271,7 @@ def run_host(request,root,preflight):
                     if last_round<4:raise ValueError('native round-4 progress absent')
                     proof['last_round']=last_round
                     if stages is not None:
-                        result['origin_stages'] = stages.report()
+                        result['origin_stages'] = stages.report(body)
                     archive=store.archive(root/'cohorts')
                 finally:store.close()
                 result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],
@@ -318,6 +333,8 @@ def verify_collected(output,cfg,expected,*,ceremony=None,hosts=None):
                 if counters[str(i)]!=result['threshold_metrics']:
                     raise ValueError('Simple-IT threshold counters changed in transit')
             observer=root/'fixture'/f'observer-{i}';bodies[i]=json.loads((observer/'final.json').read_text())['body']
+            if i in cfg['correct']:
+                verify_role_binding(bodies[i], result.get('origin_stages', {}))
             for row in journal(observer/'output.jsonl'):
                 db.execute('INSERT INTO output VALUES (?,?,?)',(i,row['ordinal'],json.dumps([row['round'],row['header'],row['native_header_bincode_hex']],separators=(',',':'))))
         if db.execute('SELECT ordinal FROM output GROUP BY ordinal HAVING count(DISTINCT identity)>1 LIMIT 1').fetchone():

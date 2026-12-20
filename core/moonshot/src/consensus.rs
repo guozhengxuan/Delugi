@@ -290,6 +290,7 @@ pub struct MoonshotEngine {
     // Optional process clock. Timing never influences state transitions.
     trace_clock: Option<fn() -> u64>,
     first_signed_us: HashMap<Digest, u64>,
+    verification_times: crate::role_timing::Timings,
 }
 
 impl MoonshotEngine {
@@ -359,11 +360,17 @@ impl MoonshotEngine {
             pending_commit_anchors: VecDeque::new(),
             trace_clock: None,
             first_signed_us: HashMap::new(),
+            verification_times: Default::default(),
         }
     }
 
     pub fn trace_origin_stages(&mut self, clock_us: fn() -> u64) {
         self.trace_clock = Some(clock_us);
+    }
+
+    /// Completed proposal verification calls since enabling the benchmark clock.
+    pub fn role_timing(&self) -> BTreeMap<String, Vec<u64>> {
+        self.verification_times.snapshot()
     }
 
     fn record_signed_proposal(&mut self, proposal: &Proposal) {
@@ -613,7 +620,22 @@ impl MoonshotEngine {
                 self.try_drain_pending_commits(&mut out);
             }
             WireMessage::Proposal(prop) => {
-                prop.verify(&self.committee, &self.genesis.id)?;
+                // Measure only the actual validator check. A proposal retried after
+                // fetching an ancestor gets another check, with no fetch wait.
+                let start = self.trace_clock.map(|_| std::time::Instant::now());
+                let verified = prop.verify(&self.committee, &self.genesis.id);
+                if let Some(start) = start {
+                    let elapsed = start.elapsed();
+                    let label = if from == self.id {
+                        "proposal_verify_self"
+                    } else if verified.is_ok() {
+                        "proposal_verify"
+                    } else {
+                        "proposal_verify_rejected"
+                    };
+                    self.verification_times.record(label, elapsed);
+                }
+                verified?;
                 let blk = prop.block().clone();
                 let parent_id = blk.parent_id;
                 self.store_block(blk);

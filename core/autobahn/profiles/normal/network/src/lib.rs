@@ -30,15 +30,18 @@ pub mod observer {
     static WINDOW_WRITTEN: AtomicU64=AtomicU64::new(0);
     static WINDOW_READ: AtomicU64=AtomicU64::new(0);
     fn parameter(name:&str)->u64 { std::env::var(name).ok().and_then(|v|v.parse().ok()).unwrap_or(0) }
-    pub fn now_us()->u64 {
+    pub(crate) fn monotonic_ns()->u64 {
         let mut ts=libc::timespec{tv_sec:0,tv_nsec:0};
         assert_eq!(unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut ts)},0);
-        (ts.tv_sec as u64*1_000_000_000+ts.tv_nsec as u64).saturating_sub(parameter("BENCHMARK_EPOCH_NS"))/1000
+        ts.tv_sec as u64*1_000_000_000+ts.tv_nsec as u64
+    }
+    pub fn now_us()->u64 {
+        monotonic_ns().saturating_sub(parameter("BENCHMARK_EPOCH_NS"))/1000
     }
     fn directory()->Option<&'static PathBuf> {
         let dir=DIRECTORY.get_or_init(||std::env::var_os("BENCHMARK_OBSERVER_DIR").map(|p|{let p=PathBuf::from(p);fs::create_dir_all(&p).expect("observer directory");p})).as_ref();
         if let Some(dir)=dir { METRICS.call_once(|| {let dir=dir.clone();std::thread::Builder::new().name("observer-io".into()).spawn(move||loop{
-            let row=format!(r#"{{"observed_us":{},"written_bytes":{},"read_bytes":{},"window_written_bytes":{},"window_read_bytes":{}}}"#,now_us(),WRITTEN.load(Ordering::Relaxed),READ.load(Ordering::Relaxed),WINDOW_WRITTEN.load(Ordering::Relaxed),WINDOW_READ.load(Ordering::Relaxed));
+            let row=format!(r#"{{"observed_us":{},"written_bytes":{},"read_bytes":{},"window_written_bytes":{},"window_read_bytes":{}{}}}"#,now_us(),WRITTEN.load(Ordering::Relaxed),READ.load(Ordering::Relaxed),WINDOW_WRITTEN.load(Ordering::Relaxed),WINDOW_READ.load(Ordering::Relaxed),crate::stages::roles_json());
             fs::write(dir.join("io.tmp"),row).expect("observer IO write");fs::rename(dir.join("io.tmp"),dir.join("io.json")).expect("observer IO publish");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }).expect("observer IO thread");}); }

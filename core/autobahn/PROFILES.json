@@ -123,12 +123,12 @@
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "82a8d9b8aa7b4c104935af0943a8c862fcaf738cffc71378248f2c5e67a3b4e2",
-        "primary/src/aggregators.rs": "8f98c33a73d887f7bdc99e946ee42e4ba600062ea3c92fbebcd699667afff41f",
-        "primary/src/core.rs": "db0892450f5092340da88c78970625fe5fa9ca7c9495362405d07b0ddcbccc43",
+        "primary/src/aggregators.rs": "18473be6cdaed747e3ddcb6fb2ea0951443c309594dc9342969839e36aa0a620",
+        "primary/src/core.rs": "daa11e0a2fe265ef6e1df26bdbe43a16d7aed366356c68552c4507f19a498bd5",
         "primary/src/messages.rs": "d08b4c509219b4ac8ed38d089858ee6e3dfe02c07376d935e052f20848f755de",
         "primary/src/tests/core_tests.rs": "9ba80454d8c4f2d6e85d5b04fbfd0eb3ca194151f597b833a96fe6e3a311b344",
         "worker/src/batch_maker.rs": "da96ba66ac8af6ff80c56ab4e4558357f2042e7a42c9a660e503ec123164139b",
-        "network/src/lib.rs": "cbf56dea21f00a264f2214176006e4ecba3a7fc433355282d8fb2540fb8cc8ee"
+        "network/src/lib.rs": "a25957439e55e163b76339c0e59cdb36f6e75768adeb9c15d3fb253a51f1afb5"
       }
     },
     "blips": {
@@ -225,12 +225,12 @@
         "crypto/Cargo.toml": "99fd34938fbf649cbfb004aa6a770773a80a00dca373478df919d6b14ae42861",
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "7203a600782b718572dcd2ad4cae86f32368e9d566383f46e408c13995e8a413",
-        "primary/src/aggregators.rs": "8f98c33a73d887f7bdc99e946ee42e4ba600062ea3c92fbebcd699667afff41f",
-        "primary/src/core.rs": "2a02b59ba5b2bc6bf035e4079ec90d8e983c1ab668ef5f712fe48beecf4059f9",
+        "primary/src/aggregators.rs": "18473be6cdaed747e3ddcb6fb2ea0951443c309594dc9342969839e36aa0a620",
+        "primary/src/core.rs": "fa17145fe85104c83617b129ba92e0fe294fdcaaca01d60d3af7bafae005a57d",
         "primary/src/messages.rs": "048b9fb80fd7dcf96bbcac64275692f009b50ffe898ea2e267a4505ae20d2fd2",
         "primary/src/tests/core_tests.rs": "a279d2d8218682aabd75bfda507c699bc0c3474fc631d83030cdb0674cb13e40",
         "worker/src/batch_maker.rs": "3115a23c2f0e17fe91d42d333d0aba8be6c23741113cc1a4c551f67a6baca3c1",
-        "network/src/lib.rs": "cbf56dea21f00a264f2214176006e4ecba3a7fc433355282d8fb2540fb8cc8ee"
+        "network/src/lib.rs": "a25957439e55e163b76339c0e59cdb36f6e75768adeb9c15d3fb253a51f1afb5"
       }
     }
   },
@@ -241,13 +241,13 @@
     "statements": "The availability proof binds lane author, height and header digest. Prepare, confirmation and fast proofs bind slot, view and the canonical cut. Distinct timeout reports stay individually signed.",
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
-      "threshold.rs": "7ecaa8ac5ca998354660192b8ce40661ee52c073604f5c1ccc4756b7bb51f685",
+      "threshold.rs": "de3c617c549744954bf3ced73c492a4486bc00fb03450b3ff20f94973189c4a6",
       "threshold_votes.rs": "8f2c4f7b3663210b3cd4a79546792fe6c75d5fbc59d6c8df539492f31d0766ab",
       "verify_native.rs": "493e37c05101c88585d48645fe81d408465ae2d03fbab07470f3a60983b9c0a1",
       "src/verify_output.py": "d19251af3a20aa72f38c8e167a230c37d3f70dfdbf7eb525b6b0226d4519816b",
       "first_view_timer.rs": "52294c6d616cf6d2bd38378ece1419e5d2a0a07c1f774a35d9033dbfba9360e2",
       "view_change.rs": "cb0d0ad75ffdb61f90c0e93f1ac9d36ddb0cadb7ae367e6c3f49a8dac74a0648",
-      "stages.rs": "0c25e5e5655f774b8621719f64aaec02b7669bb6d929f828fa4da2d7fa456119"
+      "stages.rs": "715c57f698f58556571af23bb495e5d4dd577948734d70238976c66e9da6aedb"
     }
   },
   "view_change": {
@@ -260,6 +260,7 @@
   "latency_observer": {
     "scope": "Both profiles expose local batch seal, the accepted Prepare for the committed slot, view and full threshold statement, and the first validated Commit. Missing Prepare observations are excluded from the stage means. The cohort observer retains original Store-read availability separately.",
     "clock": "CLOCK_MONOTONIC relative to the local application epoch, in microseconds.",
-    "wire_protocol": "Unchanged. Observations never enter votes, certificates or protocol messages."
+    "wire_protocol": "Unchanged. Observations never enter votes, certificates or protocol messages.",
+    "roles": "For both profiles the primary IO thread publishes 10 ms snapshots. Count local generation of a lane certificate from threshold crossing through assembly and sealing. Stand-alone PREPARE checks cover request authentication and view and ticket validation before dependency lookup or voting. Separate self checks and BLS operations. Use only operations completed between the planned epoch and end of drain."
   }
 }

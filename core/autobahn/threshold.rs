@@ -19,7 +19,31 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::Instant,
 };
+
+// Simple-IT Mempool links this same backend. A native primary owns one
+// validator for one run. Dealer, replay and worker processes never arm it.
+#[path = "../../shared/metrics/src/role_timing.rs"]
+pub mod role_timing;
+static ROLE_WINDOW: OnceLock<(Instant, Instant)> = OnceLock::new();
+
+pub fn arm_roles(start: Instant, end: Instant) {
+    ROLE_WINDOW.set((start, end)).expect("one trial per primary");
+}
+
+pub fn observe_role(label: &'static str, start: Instant) {
+    if let Some(&(from, until)) = ROLE_WINDOW.get() {
+        let now = Instant::now();
+        if from <= now && now < until {
+            role_timing::record(label, now.duration_since(start));
+        }
+    }
+}
+
+pub fn roles_json() -> String {
+    serde_json::to_string(&role_timing::snapshot()).expect("serialize local timing histograms")
+}
 
 const KEY_SCHEMA: &str = "autobahn-threshold-keys-v2";
 const DUAL_SCHEMA: &str = "autobahn-threshold-keys-v1";
@@ -336,7 +360,11 @@ impl Context {
             .secret
             .as_ref()
             .expect("public-only threshold context cannot sign");
+        let start = Instant::now();
         let result = key.sign_g2(self.message(phase, statement));
+        if phase == Phase::Availability {
+            observe_role("availability_sign", start);
+        }
         self.success(phase, Operation::Sign);
         result
     }
@@ -357,10 +385,14 @@ impl Context {
         statement: &Digest,
         share: &SignatureShareG2,
     ) -> bool {
+        let start = Instant::now();
         if !self.keys[phase.key()].public_shares[index]
             .verify(share, self.message(phase, statement))
         {
             return false;
+        }
+        if phase == Phase::Availability {
+            observe_role("availability_verify_share", start);
         }
         self.success(phase, Operation::VerifyShare);
         true
@@ -433,12 +465,16 @@ impl Context {
     }
 
     fn check_combined(&self, phase: Phase, statement: &Digest, proof: &SignatureG2) -> bool {
+        let start = Instant::now();
         if !self.keys[phase.key()]
             .set
             .public_key()
             .verify(proof, self.message(phase, statement))
         {
             return false;
+        }
+        if phase == Phase::Availability {
+            observe_role("availability_verify_certificate", start);
         }
         self.success(phase, Operation::VerifyCertificate);
         true
@@ -467,10 +503,14 @@ impl Context {
                     .ok_or("invalid threshold share")
             })
             .collect::<Result<_, _>>()?;
+        let start = Instant::now();
         let result = self.keys[phase.key()]
             .set
             .combine_g2_signatures(shares)
             .map_err(|_| "threshold interpolation failed")?;
+        if phase == Phase::Availability {
+            observe_role("availability_combine", start);
+        }
         if !self.check_combined(phase, statement, &result) {
             return Err("combined threshold signature failed verification".into());
         }

@@ -72,6 +72,58 @@ events, nonsequential timestamps, unfinished requests and unadmitted arrivals
 are recorded separately. Output tx/s only counts the measurement window.
 Use the regular sweep tables for censored median and tail latency.
 
+### Proposer and voter timings
+
+The same `fab decompose` and `fab plot` commands also produce
+`role-timing-*.pdf`, `role-timing-*.png` and `role-timing.csv` for instrumented
+runs. Use the full observer and trace settings above. The main panels measure
+elapsed time per successful local operation. A batch producer or proof
+coordinator can be a different replica from the ordering leader. Incoming
+proposals count at the verification call, even if no vote follows. A retry that
+performs another successful verification counts again. Self-checks and any
+recorded failures have separate series. Missing observations have no mean.
+
+| Protocol | Proposer operation | Voter operation |
+| --- | --- | --- |
+| Delugi | Construct the descriptor and availability witness from the frozen observation pool, including local construction retries | Verify the incoming proposal against local evidence on the ingest path |
+| Raptr | Quorum Store aggregates and verifies a proof of store after the power threshold, including native fallback | Verify a decoded peer Propose, including its authentication and native proof checks |
+| Simple-IT threshold mempool | Combine and verify the first availability proof for the local lane | Validate an incoming linked cut, including the tips, leader and parent checks in signature-free ordering |
+| Autobahn and BLIP | Assemble and seal the origin lane's availability certificate | Authenticate and validate a standalone PREPARE and its ticket before fetching dependencies |
+| Commit Moonshot | N/A because proposals carry the transactions inline | Verify a peer's optimistic or normal proposal, including its associated proofs |
+
+Simple-IT's producer computes the first availability proof and discards it
+locally. Other primaries keep that proof. The producer uses a later n−f proof
+to advance its lane. The figure shows this second operation and the voter's
+successful local support check on a separate row. The CSV also reports a
+distinct selection proof when applicable. For threshold lanes in Simple-IT,
+Autobahn and BLIP, the CSV separates availability signing, share verification,
+interpolation and combined certificate verification. These subcalls can cover
+multiple roles and overlap the enclosing operation. The threshold observer
+counts each call when it finishes. A boundary can fall between interpolation
+and the enclosing certificate's completion, so these counts need not match.
+Use the existing verifier and threshold counters for execution checks.
+Raptr uses its own combined
+aggregation and verification call. Delugi's witness timing includes construction
+work beyond signature processing.
+
+The spans exclude quorum collection, network transit and asynchronous repair
+waits. They measure wall time, including scheduling inside a call. Do not add
+them to the transaction bars. Operations include empty proposals and work
+through the observer freeze, including drain. The Autobahn primary publishes
+every 10 ms. The CSV records the largest observed lag behind the cutoff.
+A gap above the smaller of 100 ms and 10% of the window suppresses the pooled
+role figure for that trial. Delugi can sample rounds. The example records all
+rounds. Sampled counts stay unscaled and are marked with an asterisk.
+
+`decomposition.json` keeps each replica's statistics, sampling settings and
+available snapshot boundaries under `role_timing`. Counts and summed durations
+are exact for recorded calls at the underlying clock resolution. The controller
+divides the pooled duration by the pooled call count. It merges sparse
+histograms with eight bins per doubling to bound the nearest-rank p50, p95
+and p99 from above. The bound is clipped at the observed maximum. Positive
+durations have less than 12.5% binning error before display rounding. No
+per-operation log transfer is needed.
+
 ## Plan before running
 
 Use Python 3.11 or newer in an environment with the benchmark requirements.

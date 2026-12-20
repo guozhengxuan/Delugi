@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .config import ROOT  # Make the repository scripts importable.
+from . import role_plot
 import campaign_plot
 import sweep_results
 from stage_summary import COMMON, LEADER
@@ -127,9 +128,13 @@ def render(parser, directory):
     for row in rows:
         groups[row['nodes'], row['case'], row['repeat']].append(row)
     files = [str(report), str(table)]
+    if any(r.get('role_timing') for r in rows):
+        files.append(role_plot.table(rows, directory/'role-timing.csv'))
     for index, ((nodes, case, repeat), group) in enumerate(groups.items(), 1):
         title = (f"{nodes} replicas   /   {case}   /   run {repeat}   /   "
                  f"{group[0]['useful_transaction_bytes']} useful bytes   /   {group[0]['duration_s']} s load")
         files.extend(_draw(group, title, directory/f'decomposition-{index:02d}'))
+        if any(r.get('role_timing') for r in group):
+            files.extend(role_plot.draw(group, title, directory/f'role-timing-{index:02d}'))
     return dict(files=files, trials=len(rows), plotted=sum(bool(r.get('covered')) for r in rows),
                 complete=sum(r['coverage'] == 'complete' for r in rows), no_cloud_calls=True)

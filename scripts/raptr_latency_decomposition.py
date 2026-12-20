@@ -188,6 +188,7 @@ def authentication_map(authentication, correct_replicas):
 
 def analyze(config_path, replica_directory, correct_replicas, *, authentication):
     """Use the native verifier's per-replica result, then bind all parsed bytes."""
+    from role_summary import aggregate
     from run_raptr_sustained import journal
     from stage_summary import OriginStages
     config_path, replica_directory = Path(config_path), Path(replica_directory)
@@ -312,7 +313,12 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
         if own:
             raise ValueError('credited output outside scheduled cohort')
         per_origin[str(origin)] = dict(counts)
-        summaries.append(summary.report())
+        report = summary.report()
+        if 'role_timing' in trace:
+            # The trace digest is in the authenticated receipt. These count
+            # operations per replica, independently of transaction coverage.
+            report['role_timing'] = trace['role_timing']
+        summaries.append(report)
     # Reject a source change during parsing, as well as changes since native verification.
     if native.sha256(config_path) != config_hash:
         raise ValueError('configuration changed during reduction')
@@ -320,9 +326,11 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
         _bound(Path(source['path']), source)
     mean = lambda value: value/covered/1000 if covered else None
     observed = availability_counts['observed']
+    roles = aggregate('raptr', summaries)
     return {
         'schema': 'raptr-latency-decomposition-v1', 'run_id': config['run_id'],
         'origin_stages': summaries,
+        **({'role_timing': roles} if roles is not None else {}),
         'configuration_sha256': config_hash, 'endpoint_contract': ENDPOINT,
         'scheduled': scheduled, 'admitted': admitted, 'completed': completed, 'covered': covered,
         'excluded': dict(excluded), 'by_replica': per_origin,

@@ -451,6 +451,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     shared_metrics::configure(true);
     if latency_trace.is_some() {
         crate::profile::start();
+        raptr_qs::latency::start_roles();
     }
     let (mut ingress, pool_task) = workload.start(arm.epoch_us, pool_rx, node_tasks.clone())?;
     let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel::<()>();
@@ -501,6 +502,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let snapshot_completed_us = clock()?;
     let materialized = materializer.freeze();
     let frozen_latency = latency_trace.as_ref().map(|recorder| recorder.freeze());
+    let frozen_roles = raptr_qs::latency::freeze_roles();
     let frozen_profile = crate::profile::freeze();
     let transport = sender.shared().snapshot();
     if let Some(error) = &transport.terminal_error {
@@ -556,6 +558,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     if let Some(snapshot) = frozen_latency {
         let mut document = crate::latency::document(snapshot, &config, &configuration_sha256, id);
         document["adapter_profile"] = serde_json::to_value(frozen_profile)?;
+        document["role_timing"] = serde_json::to_value(frozen_roles)?;
         let mut bytes = serde_json::to_vec(&document)?;
         bytes.push(b'\n');
         config::write_new(&directory.join("latency-trace.json"), &bytes, false)?;

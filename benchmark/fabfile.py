@@ -163,9 +163,15 @@ def decompose(ctx, cohorts=None, traces=None, output='latency-decomposition', pr
     else:raise ValueError('choose delugi or raptr')
     root=Path(output);root.mkdir(parents=True,exist_ok=True)
     (root/'decomposition.json').write_text(json.dumps(report,indent=2)+'\n')
+    extra = {}
+    if report.get('role_timing'):
+        from bench import role_plot
+        rows = [dict(protocol=protocol, role_timing=report['role_timing'])]
+        extra['role_files'] = [role_plot.table(rows, root/'role-timing.csv'),
+                               *role_plot.draw(rows, 'Single trial   /   local replay', root/'role-timing')]
     show({'report':str(root/'decomposition.json'),
           'figure':render({protocol.title():report},root/'decomposition.png'),
-          'covered':report['covered'],'scheduled':report['scheduled'],'no_cloud_calls':True})
+          'covered':report['covered'],'scheduled':report['scheduled'],'no_cloud_calls':True, **extra})
 
 
 @task

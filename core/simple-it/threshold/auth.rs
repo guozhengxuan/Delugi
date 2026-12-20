@@ -261,17 +261,28 @@ impl LaneVotes {
         // certificate. For n divisible by three the f+1 verified votes used
         // by BatchVotes::supported precede the native block threshold.
         if count == c.block_threshold() as usize {
+            let start = std::time::Instant::now();
             let proof = combine(&self.0, Phase::Availability, &digest)?;
-            if !local {
+            if local {
+                // Every primary builds lane proofs. Only the origin is the
+                // proposer of this batch. Its own advance needs a later quorum.
+                t::observe_role("availability_generate", start);
+            } else {
                 cert = proof;
             }
         }
         if count == 2 * f + 1 && distinct_selection(c.size()) {
+            let start = std::time::Instant::now();
             combine(&self.1, Phase::Fast, &digest)?;
+            if local {
+                t::observe_role("lane_selection_generate", start);
+            }
         }
         if count == c.quorum_threshold() as usize && (local || !distinct_selection(c.size())) {
+            let start = std::time::Instant::now();
             let proof = combine(&self.1, Phase::Prepare, &digest)?;
             if local {
+                t::observe_role("lane_advance_generate", start);
                 cert = proof;
             }
         }

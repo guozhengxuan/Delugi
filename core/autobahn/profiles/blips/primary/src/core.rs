@@ -1384,9 +1384,16 @@ impl Core {
 
     async fn process_consensus_request(&mut self, consensus_req: ConsensusRequest) -> DagResult<()> {
         let message = &consensus_req.message;
+        // The benchmark disables ride sharing. Time authenticated stand-alone
+        // PREPARE checks, including the ticket, before dependency sync or voting.
+        let start = std::time::Instant::now();
         consensus_req.verify(&self.committee)?;
         if !self.valid_request(message, consensus_req.author) {
             return Ok(());
+        }
+        if matches!(message, ConsensusMessage::Prepare { .. }) {
+            let role = if consensus_req.author == self.name { "proposal_verify_self" } else { "proposal_verify" };
+            crypto::threshold::observe_role(role, start);
         }
         // Only a leader collects these votes. A stale peer message cannot
         // replace the cut indexed by a native (slot, view, phase) routing ID.
@@ -2271,6 +2278,7 @@ impl Core {
 
     // Main loop listening to incoming messages.
     pub async fn run(&mut self) {
+        network::stages::observe_roles(crypto::threshold::arm_roles, crypto::threshold::roles_json);
         // Initialize current proposals with the genesis tips
         self.current_proposal_tips = Header::genesis_proposals(&self.committee);
         self.current_certified_tips = Header::genesis_proposals(&self.committee);
