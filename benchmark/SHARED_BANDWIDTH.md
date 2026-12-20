@@ -120,6 +120,38 @@ until confirmed deletion determine the bill. The ledger cannot enforce a
 provider-side spending limit. Leave time for Linux setup, publication, startup,
 verification, retries and teardown beyond the trial windows.
 
+### Monitored four-host diagnostic
+
+The Python entry point `bench.monitored.supervise(settings, params, authorization)`
+supports a distinct, explicitly authorized **soft** budget for a single four-host
+diagnostic. Ordinary Fabric launches still require the full-rate reservation.
+The diagnostic uses a fresh state directory, one 1,000 Mbps package and one
+EIP in each of four regions, an observed WAN overlay and `keep_alive=false`.
+It checks the direct public IPv4 through two HTTPS services before spending.
+An HTTP proxy can otherwise give the wrong address for the SSH /32 rule.
+The controller requires a direct SSH route and the same source IPv4 for
+both services and the hosts.
+
+The reviewed policy is `monitored_budget={"stop_bytes":30000000000,"stop_seconds":3300}`
+with a one-hour lease, 5,000 fen in total and four equal reservations.
+Bind the authorization digest to the plan, policy and fresh aggregate ledger.
+The parent starts a dedicated worker and checks physical Linux NIC counters
+over four authenticated SSH sessions before opening peer access. Each sample
+includes inbound and outbound traffic since boot. The cost estimate uses
+80 fen per decimal GB plus elapsed host and disk quotes. A lost measurement,
+counter reset, missed heartbeat or either stop threshold triggers cleanup.
+The controller starts regional teardown concurrently, before plotting.
+Check the owned resource IDs after release, including disks, EIPs and
+packages. The provider ECS deadline alone covers only the instances.
+
+The diagnostic never automatically replaces a fleet. A separately authorized
+replacement after a failed setup preserves the original deadline, records
+the prior teardown digest, sets aside 500 fen for the earlier attempt and
+uses a fresh 4,500-fen ledger. Preserve the original ledger for reconciliation.
+The setup reserve is an estimate. Delayed billing, lost telemetry or failed
+cleanup can lead to charges above the target. Never use this mode for a
+guaranteed spending ceiling.
+
 To import reviewed leases and resolve the plan offline, set `WORK` to a fresh
 absolute private directory for each placement. Set `LEASES` to the comma-separated
 absolute paths of the matching regional leases. Retain the regional placement

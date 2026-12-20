@@ -5,6 +5,7 @@ its authenticated host keys, and its publications until explicit destruction or
 its provider-enforced expiry. This module never deletes a shared VPC or keypair.
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -80,6 +81,8 @@ class InstanceManager:
                 if previous['identity']!=self.identity():
                     raise ValueError('live deployment settings changed; destroy the saved testbed before reconfiguring it')
                 self._check_lease_paths()
+                if any('monitored_budget' in read(path) for path in self.selected['lease_plans']):
+                    raise ValueError('monitored testbeds cannot be reacquired outside the owning supervisor')
             else:
                 self.root=self.base/uuid.uuid4().hex;self.root.mkdir(mode=0o700)
                 self.record={'schema':1,'identity':self.identity(),'leases':[], 'closed':False,'status':'preparing','overlay_nonce':uuid.uuid4().hex}
@@ -247,6 +250,21 @@ class InstanceManager:
         if not record['leases']:return float('inf')
         return (datetime.fromisoformat(record['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()
 
+    def _destroy_region(self, path):
+        lease=cloud.Lease(path)
+        deadline=time.monotonic()+self.settings.data['timeouts']['provision_s']
+        while time.monotonic()<deadline:
+            try:
+                result=lease.destroy()
+            except ValueError as error:
+                # _refresh checks the shared ledger under a nonblocking lock.
+                if str(error)!='another campaign budget operation is running':raise
+                time.sleep(0.2)
+                continue
+            if result.get('closed'):return result
+            time.sleep(self.settings.data['timeouts']['poll_s'])
+        raise TimeoutError('owned deletion not confirmed; exact state retained')
+
     def action(self, action, *, expected_root=None):
         if action not in ('start','stop','destroy','info'):raise ValueError('unknown lifecycle action')
         self.base.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -256,21 +274,18 @@ class InstanceManager:
             self._check_lease_paths()
             results=[]
             failures=[]
-            for index,path in enumerate(self.record['leases']):
-                try:
-                    lease=cloud.Lease(path)
-                    if action=='destroy':
-                        deadline=time.monotonic()+self.settings.data['timeouts']['provision_s']
-                        while time.monotonic()<deadline:
-                            result=lease.destroy()
-                            if result.get('closed'):break
-                            time.sleep(self.settings.data['timeouts']['poll_s'])
-                        else:raise TimeoutError('owned deletion not confirmed; exact state retained')
-                    else:result=getattr(lease,action)()
-                    results.append(result)
-                except Exception as exc:
-                    if action!='destroy':raise
-                    failures.append({'index':index,'error_type':type(exc).__name__})
+            if action=='destroy':
+                # Each region has its own SDK clients and lease lock. Initiate
+                # every release promptly even if one provider call is slow.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    tasks=[pool.submit(self._destroy_region,path) for path in self.record['leases']]
+                    for index,task in enumerate(tasks):
+                        try:results.append(task.result())
+                        except Exception as exc:
+                            failures.append({'index':index,'error_type':type(exc).__name__})
+            else:
+                for path in self.record['leases']:
+                    results.append(getattr(cloud.Lease(path),action)())
             if failures:
                 self.record.update(status='cleanup_pending',cleanup_failures=failures)
                 self.save()

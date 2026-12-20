@@ -17,7 +17,7 @@ def update(settings,cidr,nodes=4):
                 lease=cloud.Lease(path);m=lease.models;p=lease.plan
                 if lease.state.get('closed'):raise ValueError('lease is closed')
                 group=lease.state['security_group']
-                groups=lease.call('describe_security_groups',m.DescribeSecurityGroupsRequest(region_id=p['region'],security_group_id=group,page_size=100))
+                groups=lease.call('describe_security_groups',m.DescribeSecurityGroupsRequest(region_id=p['region'],security_group_id=group,page_size=10))
                 cloud.owned_security_group(groups['SecurityGroups']['SecurityGroup'],lease.state['run_id'],group)
                 old=lease.state.get('controller_ssh_cidr',p['controller_cidr'])
                 lease.state['controller_ssh_pending']={'from':old,'to':str(address)};cloud.save(lease.path,lease.state)

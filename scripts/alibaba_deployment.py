@@ -7,6 +7,7 @@ Cleanup verifies live ownership tags and deletes exact saved IDs only.
 """
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import fcntl
 from functools import wraps
@@ -19,6 +20,18 @@ from pathlib import Path
 import uuid
 
 from alibaba_bandwidth_quotas import METER
+
+
+# Only the supervised Fabric worker can open a monitored lease. A saved
+# template or a dead worker's files must never authorize a standalone launch.
+budget_monitor = ContextVar('budget_monitor', default=None)
+
+
+def require_monitor(plan):
+    if 'monitored_budget' in plan:
+        check = budget_monitor.get()
+        if check is None or check(plan) is not True:
+            raise ValueError('a live traffic and time monitor is required')
 
 
 def utcnow():
@@ -92,6 +105,17 @@ def _shared_budget(plan):
                                for k in ('cny_per_gb', 'traffic_budget_cny'))
             or options['cny_per_gb'] < minimum or not 0 < options['traffic_budget_cny'] <= 1_000_000):
         raise ValueError('missing reviewed regional CNY price or traffic reservation')
+    if 'monitored_budget' in plan:
+        # Four reservations of at least 825 fen cover 30 GB at 80 fen/GB
+        # plus 900 fen for sampling lag and teardown. This is NOT a hard cap.
+        policy = plan['monitored_budget']
+        if (policy != {'stop_bytes': 30_000_000_000, 'stop_seconds': 3300}
+                or any(type(v) is not int for v in policy.values())
+                or plan['lifetime_hours'] != 1 or plan['maximum_instances'] != 1
+                or options['eips_per_package'] != 1 or options['cny_per_gb'] > 0.80
+                or options['traffic_budget_cny'] < 8.25):
+            raise ValueError('invalid one-hour monitored traffic policy')
+        return
     # At 1 Gbit/s a node can transfer 450 decimal GB per hour per direction.
     # Each package is billed on the larger direction. Include setup, probe,
     # idle, trials, drain and collection through the entire lease, not just TPS windows.
@@ -146,7 +170,7 @@ def validate_plan(plan):
         if not configurable or type(selected_bandwidth) is not int or selected_bandwidth != 1000:
             raise ValueError('shared bandwidth requires configured-evaluation-v1 at 1000 Mbps')
         _shared_budget(plan)
-    elif ('shared_bandwidth' in plan or plan.get('internet_charge_type') != 'PayByBandwidth'
+    elif ('monitored_budget' in plan or 'shared_bandwidth' in plan or plan.get('internet_charge_type') != 'PayByBandwidth'
           or type(selected_bandwidth) is not int
           or not (1 <= selected_bandwidth <= 100 if configurable else selected_bandwidth == bandwidth)):
         raise ValueError('fixed PayByBandwidth egress must match the selected profile (configured range 1..100 Mbps)')
@@ -275,6 +299,7 @@ class Lease:
 
     @serialized_action
     def launch(self, amount):
+        require_monitor(self.plan)
         if type(amount) is not int or amount <= 0:
             raise ValueError('positive instance count required')
         if self.state.get('closed'):
@@ -306,6 +331,7 @@ class Lease:
             if not report['passed']:
                 raise ValueError(', '.join(report['blockers']))
         self._verify_fresh_price()
+        require_monitor(self.plan)
         budget_ledger = self._reserve_campaign(amount)
         m, p, run = self.models, self.plan, self.state['run_id']
         if 'security_group' not in self.state:
@@ -340,6 +366,7 @@ class Lease:
                         source_cidr_ip=p['controller_cidr'], description='Delugi controller SSH'),
                 ]))
             self.state['rules_installed'] = True
+        require_monitor(self.plan)
         if not pending:
             batches.append(batch)
         save(self.path, self.state)
@@ -394,6 +421,7 @@ class Lease:
 
     @serialized_action
     def attach_network(self):
+        require_monitor(self.plan)
         if not shared(self.plan):
             raise ValueError('a shared bandwidth lease is required')
         import alibaba_shared
@@ -450,6 +478,8 @@ class Lease:
 
     @serialized_action
     def start(self):
+        if 'monitored_budget' in self.plan:
+            raise ValueError('monitored leases cannot be restarted')
         if self.state.get('closed') or not self.state.get('expires_at'):
             raise ValueError('an open launched lease is required')
         if datetime.fromisoformat(self.state['expires_at'].replace('Z', '+00:00')) <= utcnow():
@@ -502,7 +532,7 @@ class Lease:
         group = self.state.get('security_group')
         if group and not self.state.get('group_deleted'):
             response = self.call('describe_security_groups', self.models.DescribeSecurityGroupsRequest(
-                region_id=self.plan['region'], security_group_id=group, page_size=100))
+                region_id=self.plan['region'], security_group_id=group, page_size=10))
             groups = response['SecurityGroups']['SecurityGroup']
             if groups or not self.state.get('group_delete_requested'):
                 owned_security_group(groups, self.state['run_id'], group)
