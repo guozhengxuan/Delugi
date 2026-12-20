@@ -19,6 +19,50 @@ import compact_campaign as contract
 import wan_overlay
 
 
+def overlay_members(hosts, regional_rows, overlay):
+    """Bind each overlay identity to the exact ECS endpoints in its lease."""
+    by_id = {h['instance_id']: h for h in hosts}
+    if (len(by_id) != len(hosts) or len(hosts) != overlay['nodes']
+            or {h['replica'] for h in hosts} != set(range(overlay['nodes']))):
+        raise ValueError('overlay requires one owned instance per replica')
+    members, vpcs, private, public = {}, {}, set(), set()
+    for plan, rows in regional_rows:
+        region, vpc = plan['region'], plan['vpc_id']
+        if not region or not vpc or vpcs.setdefault(region, vpc) != vpc:
+            raise ValueError('one planned VPC per region required for private routing')
+        if len(rows) != plan['maximum_instances']:
+            raise ValueError('incomplete regional overlay membership')
+        for row in rows:
+            ident = row['InstanceId']
+            host = by_id.pop(ident, None)
+            if not host or host['region'] != region or row['Status'] != 'Running':
+                raise ValueError('overlay placement differs from the running regional fleet')
+            attrs = row.get('VpcAttributes') or {}
+            ips = (attrs.get('PrivateIpAddress') or {}).get('IpAddress')
+            if attrs.get('VpcId') != vpc or not isinstance(ips, list) or len(ips) != 1:
+                raise ValueError('one private IPv4 in the planned VPC required')
+            local = wan_overlay.endpoint(ips[0], private=True, subnet=overlay['subnet'])
+            eip = wan_overlay.endpoint(host['ssh'].split('@')[1], private=False, subnet=overlay['subnet'])
+            replica = host['replica']
+            if ((row.get('PublicIpAddress') or {}).get('IpAddress') != [eip]
+                    or host['advertised'].split(':')[0] != wan_overlay.address(replica, overlay)):
+                raise ValueError('overlay or public endpoint differs from inventory')
+            # Distinct VPCs in different regions may repeat private addresses.
+            if (region, local) in private or eip in public:
+                raise ValueError('duplicate regional private address or public endpoint')
+            private.add((region, local))
+            public.add(eip)
+            members[replica] = dict(instance_id=ident, region=region, private_ipv4=local, public_ipv4=eip)
+    if by_id:
+        raise ValueError('missing regional overlay members')
+    return members
+
+
+def overlay_endpoint(region, peer):
+    field = 'private_ipv4' if region == peer['region'] else 'public_ipv4'
+    return field, peer[field]
+
+
 class InstanceManager:
     def __init__(self, settings, nodes):
         self.settings=settings;self.nodes=nodes
@@ -33,6 +77,8 @@ class InstanceManager:
     def identity(self):
         # Probe duration and cutoffs bind the campaign, not the physical fleet.
         placement={k:v for k,v in self.selected.items() if k!='bandwidth_test'}
+        if placement.get('overlay') and placement['lease_plans']:
+            placement['routing'] = 'private-intra-region-v1'
         return contract.digest({'testbed':placement,
             'deployment':{k:v for k,v in self.settings.data.items() if k not in ('testbeds','artifacts','keep_alive')},
             'leases':[read(p) for p in self.selected['lease_plans']]})
@@ -101,10 +147,16 @@ class InstanceManager:
                     raise ValueError('saved fleet is near expiry; destroy it before creating a new lease')
                 inventory=read(self.root/'inventory.json')
                 expected={h['instance_id']:h['ssh'].split('@')[1] for h in inventory['hosts']}
-                live=[x for p in self.record['leases'] for x in cloud.Lease(p).refresh()]
+                leases=[cloud.Lease(p) for p in self.record['leases']]
+                regions=[(lease.plan, lease.refresh()) for lease in leases]
+                live=[x for _,rows in regions for x in rows]
                 actual={x['InstanceId']:x.get('PublicIpAddress',{}).get('IpAddress',[None])[0] for x in live}
                 if actual!=expected or any(x['Status']!='Running' for x in live):
                     raise ValueError('saved fleet changed or stopped; inspect it before reuse')
+                if self.selected['overlay']:
+                    members=overlay_members(inventory['hosts'], regions, self.selected['overlay'])
+                    if contract.digest(members) != self.record.get('overlay_members_sha256'):
+                        raise ValueError('saved overlay placement changed; refusing testbed reuse')
                 if run_binding is not None:
                     cloud.save(run_binding, {'directory':str(self.root)})
                 return inventory
@@ -207,6 +259,9 @@ class InstanceManager:
     def _overlay(self, hosts, leases):
         from common_sustained_remote import all_ok
         overlay=self.selected['overlay'];nonce=self.record['overlay_nonce'];iface=wan_overlay.identity(nonce)[0]
+        def placement():
+            return overlay_members(hosts, [(l.plan, l.state['instances']) for l in leases], overlay)
+        members=placement()
         helper='/tmp/delugi-wan-helper-'+prep.sha(ROOT/'scripts/wan_overlay.py')+'.py'
         def rpc(h,action,**extra):
             request={'action':action,'nonce':nonce,'replica':h['replica'],'settings':overlay,**extra}
@@ -219,16 +274,21 @@ class InstanceManager:
             c.upload(ROOT/'scripts/wan_overlay.py',helper)
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')
-        # Authorize only owned peers at the configured UDP port. Keep a durable
-        # intent before dispatch; identical rules are safe to replay on recovery.
+        # A regional group needs the union of its hosts' inbound /32 sources.
+        # The group drops intra-group traffic too. Never open local EIPs.
         for lease in leases:
             local_ids={x['InstanceId'] for x in lease.state['instances']}
-            peers=sorted(h['ssh'].split('@')[1] for h in hosts if h['instance_id'] not in local_ids)
-            # Include other hosts in this regional SG too: intra-group policy is Drop.
-            if len(local_ids)>1:peers=sorted(h['ssh'].split('@')[1] for h in hosts)
+            peers=sorted(overlay_endpoint(lease.plan['region'], p)[1] for p in members.values()
+                         if len(local_ids)>1 or p['instance_id'] not in local_ids)
             intent={'peers':peers,'port':overlay['port']}
             with cloud.lease_lock(lease.path):
-                lease.state=read(lease.path);lease._refresh()
+                lease.state=read(lease.path)
+                if (lease.state['plan'] != lease.plan or not lease.state.get('inner_policy_drop')
+                        or not lease.state.get('security_group')):
+                    raise ValueError('expected the isolated regional security group')
+                lease._refresh()
+                if placement() != members:
+                    raise ValueError('overlay placement changed during setup')
                 old=lease.state.get('benchmark_overlay')
                 if old and old!=intent:raise ValueError('saved overlay firewall intent changed')
                 lease.state['benchmark_overlay']=intent;cloud.save(lease.path,lease.state)
@@ -239,9 +299,15 @@ class InstanceManager:
                     lease.call('authorize_security_group',m.AuthorizeSecurityGroupRequest(region_id=lease.plan['region'],
                         security_group_id=lease.state['security_group'],permissions=permissions[offset:offset+100]))
         def configure(h):
-            return rpc(h,'configure',peers=[{'replica':p['replica'],'public_ipv4':p['ssh'].split('@')[1],
-                'public_key':public[p['replica']]['public_key']} for p in hosts if p['replica']!=h['replica']])
+            peers=[]
+            for replica, peer in members.items():
+                if replica == h['replica']:
+                    continue
+                field, ip = overlay_endpoint(h['region'], peer)
+                peers.append({'replica':replica,field:ip,'public_key':public[replica]['public_key']})
+            return rpc(h,'configure',peers=peers)
         cloud.save(self.root/'overlay.json',all_ok(hosts,configure,'overlay configuration'))
+        self.record['overlay_members_sha256']=contract.digest(members)
         for h in hosts:h['network_interface']=iface
 
     def remaining(self):

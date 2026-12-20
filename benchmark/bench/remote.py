@@ -56,7 +56,8 @@ class Backend:
 
     def qualify_bandwidth(self, nodes, target):
         """One bounded preflight on the actual inventory before any trials."""
-        opts = self.settings.data['testbeds'][str(nodes)].get('bandwidth_test')
+        testbed = self.settings.data['testbeds'][str(nodes)]
+        opts = testbed.get('bandwidth_test')
         if opts is None:
             return None
         try:
@@ -66,7 +67,8 @@ class Backend:
             hosts = self.inventories[nodes]['hosts']
             if len(hosts) != nodes:
                 raise ValueError('incomplete WAN qualification fleet')
-            report = wan_bandwidth.qualify(hosts, target, options=opts)
+            report = wan_bandwidth.qualify(hosts, target, options=opts,
+                private_intra_region=bool(testbed.get('lease_plans') and testbed.get('overlay')))
             report.update(plan_sha256=self.authorization['plan_sha256'],
                           inventory_sha256=contract.digest(self.inventories[nodes]), nodes=nodes)
             if report['passed'] is not True:

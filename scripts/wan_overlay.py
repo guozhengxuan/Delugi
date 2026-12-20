@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Owned four-host WireGuard overlay for finite WAN functional verification.
+"""Owned WireGuard overlay for finite WAN experiments.
 
 Run over authenticated SSH on dedicated test hosts. Keys stay on their host;
-only three exact peer /32 routes are installed. No NAT or default route changes.
-The public UDP port must separately allow only the other leased hosts.
+only exact peer /32 routes are installed. No NAT or default route changes.
+Managed peers use their VPC address within a region and EIP across regions.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import sys
 
 PORT = 51820
 MTU = 1380
+PRIVATE_NETWORKS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
 
 def identity(nonce):
@@ -40,8 +41,7 @@ def settings(value=None, nodes=4):
         if type(result[key]) is not int or not low<=result[key]<=high:
             raise ValueError('invalid overlay '+key)
     net=ipaddress.ip_network(result['subnet'],strict=True)
-    private=[ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')]
-    if net.version!=4 or not any(net.subnet_of(x) for x in private) or net.num_addresses<nodes+2:
+    if net.version!=4 or not any(net.subnet_of(x) for x in PRIVATE_NETWORKS) or net.num_addresses<nodes+2:
         raise ValueError('overlay requires an RFC1918 subnet with space for all members')
     return result
 
@@ -53,6 +53,19 @@ def address(replica, config=None):
     return str(ipaddress.ip_network(c['subnet'])[replica+1])
 
 
+def endpoint(ip, *, private, subnet):
+    """Validate the chosen underlay, never route the tunnel through itself."""
+    if not isinstance(ip, str):
+        raise ValueError('literal IPv4 endpoint required')
+    addr = ipaddress.IPv4Address(ip)
+    if private:
+        if not any(addr in block for block in PRIVATE_NETWORKS) or addr in ipaddress.ip_network(subnet):
+            raise ValueError('VPC endpoint must be RFC1918 and outside the overlay')
+    elif not addr.is_global or addr.is_multicast:
+        raise ValueError('literal public unicast IPv4 peer required')
+    return str(addr)
+
+
 def peers_for(replica, peers, config=None):
     c=settings(config,(config or {}).get('nodes',4));address(replica,c)
     if (not isinstance(peers, list) or len(peers) != c['nodes']-1 or
@@ -60,16 +73,16 @@ def peers_for(replica, peers, config=None):
         raise ValueError('exactly the other replica identities required')
     result = []
     for p in peers:
-        if set(p) != {'replica', 'public_ipv4', 'public_key'}:
-            raise ValueError('only public endpoint and public key may be exchanged')
-        ip = ipaddress.ip_address(p['public_ipv4'])
-        if ip.version != 4 or not ip.is_global:
-            raise ValueError('literal public IPv4 peer required')
+        field = 'private_ipv4' if 'private_ipv4' in p else 'public_ipv4'
+        if set(p) != {'replica', field, 'public_key'}:
+            raise ValueError('one endpoint and public key required per peer')
+        ip = endpoint(p[field], private=field == 'private_ipv4', subnet=c['subnet'])
         if len(base64.b64decode(p['public_key'], validate=True)) != 32:
             raise ValueError('invalid WireGuard public key')
-        result.append({'replica': p['replica'], 'public_ipv4': str(ip),
+        result.append({'replica': p['replica'], field: ip,
                        'public_key': p['public_key'], 'overlay_ipv4': address(p['replica'],c)})
-    if len({p['public_ipv4'] for p in result}) != c['nodes']-1 or len({p['public_key'] for p in result}) != c['nodes']-1:
+    if (len({p.get('private_ipv4') or p.get('public_ipv4') for p in result}) != c['nodes']-1
+            or len({p['public_key'] for p in result}) != c['nodes']-1):
         raise ValueError('distinct peer endpoints and keys required')
     return sorted(result, key=lambda p: p['replica'])
 
@@ -154,8 +167,9 @@ def guest(request):
     # wg reads the key from a file; no private key appears in process arguments.
     command(['wg', 'set', iface, 'listen-port', str(c['port']), 'private-key', str(root/'private.key')])
     for p in peers:
+        ip = p.get('private_ipv4') or p['public_ipv4']
         command(['wg', 'set', iface, 'peer', p['public_key'], 'allowed-ips', p['overlay_ipv4']+'/32',
-                 'endpoint', p['public_ipv4']+':'+str(c['port']), 'persistent-keepalive', str(c['keepalive_s'])])
+                 'endpoint', ip+':'+str(c['port']), 'persistent-keepalive', str(c['keepalive_s'])])
     command(['ip', 'address', 'replace', address(request['replica'],c)+'/32', 'dev', iface])
     command(['ip', 'link', 'set', 'dev', iface, 'mtu', str(c['mtu']), 'up'])
     for p in peers:

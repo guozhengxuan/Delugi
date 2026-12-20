@@ -20,14 +20,15 @@ def hosts(n=4):
 
 def fixture(request):
     n = len(request["ips"])
-    streams = wan._streams(n) * (n - 1)
     cfg = request["options"]
-    maximum = wan.maximum_payload_bytes(n, request["target_mbps"], cfg) // n // streams
-    size = maximum // (cfg["warmup_s"] + cfg["measure_s"])
+    budget = wan.maximum_payload_bytes(n, request["target_mbps"], cfg) // n
+    sent, received = wan._allowances(n, request["replica"], budget, request.get("regions"))
+    seconds = cfg["warmup_s"] + cfg["measure_s"]
     return dict(replica=request["replica"], nonce=request["nonce"], start_unix_ns=123456789,
                 max_abs_handshake_delta_ns=50_000_000,
-                sent_bytes=[maximum] * streams, received_bytes=[maximum] * streams,
-                received_window_bytes_by_second=[[size] * cfg["measure_s"] for _ in range(streams)])
+                sent_bytes=sent, received_bytes=received,
+                received_window_bytes_by_second=[[size // seconds] * cfg["measure_s"] for size in received],
+                **({"regions": request["regions"]} if "regions" in request else {}))
 
 
 class FakeConnection:
@@ -46,6 +47,73 @@ class FakeConnection:
 
 
 class QualificationTests(unittest.TestCase):
+    def regional_report(self, regions):
+        fleet = [dict(h, region=r) for h, r in zip(hosts(len(regions)), regions)]
+        return wan.qualify(fleet[::-1], 1000, connection_factory=FakeConnection, private_intra_region=True)
+
+    def test_n50_private_paths_keep_one_percent_and_cannot_inflate_public_capacity(self):
+        regions = [f"region-{i // 10}" for i in range(50)]
+        report = self.regional_report(regions)
+        wan.verify_pass(report)
+        self.assertEqual(report["regions"], regions)
+        self.assertEqual(report["measured_streams"], 2450)
+        self.assertEqual(report["maximum_payload_bytes"], 43_750_000_000)
+        self.assertLessEqual(report["received_payload_bytes_including_warmup_and_drain"], 43_750_000_000)
+        self.assertAlmostEqual(report["measured_private_payload_bytes"] / 625_000_000, 0.5, places=4)
+        self.assertAlmostEqual(report["measured_payload_bytes"] / 625_000_000, 49.5, places=4)
+        for i, summary in enumerate(report["hosts"]):
+            self.assertAlmostEqual(summary["out_payload_mbps"], 990, places=3)
+            self.assertAlmostEqual(summary["in_payload_mbps"], 990, places=3)
+            self.assertAlmostEqual(summary["private_in_payload_mbps"], 10, places=3)
+            self.assertAlmostEqual(summary["private_out_payload_mbps"], 10, places=3)
+            sent = report["workers"][i]["sent_bytes"]
+            self.assertEqual(sent.count(8_750_000 // 9), 9)
+            self.assertEqual(sent.count(866_250_000 // 40), 40)
+
+    def test_threshold_checks_cross_region_only_but_requires_all_private_streams(self):
+        regions = ["a", "a", "b", "b"]
+        report = self.regional_report(regions)
+        rows = report["workers"]
+        local = wan._streams(4)
+        for window in rows[0]["received_window_bytes_by_second"][local:]:
+            window[:] = [8_281_250] * 5  # 795 Mbps received across 12 public streams.
+        summary, errors = wan._evaluate(rows, 4, 1000, report["options"], report["nonce"], regions)
+        self.assertEqual(summary[0]["in_payload_mbps"], 795)
+        self.assertGreater(summary[0]["in_payload_mbps"] + summary[0]["private_in_payload_mbps"], 800)
+        self.assertEqual(errors, ["replica 0 in payload below threshold or stalled"])
+        rows[0]["received_window_bytes_by_second"][0] = [0] * 5
+        self.assertIn("missing measured payload 1 to 0",
+                      wan._evaluate(rows, 4, 1000, report["options"], report["nonce"], regions)[1])
+
+    def test_asymmetric_flows_use_the_source_budget_and_check_saved_evidence(self):
+        regions = ["a", "a", "b", "b", "c", "c", "d", "d", "e"]
+        report = self.regional_report(regions)
+        wan.verify_pass(report)
+        self.assertAlmostEqual(report["hosts"][-1]["out_payload_mbps"], 1000, places=3)
+        self.assertEqual(report["hosts"][-1]["private_out_payload_bytes"], 0)
+        limit = 866_250_000 // (7 * wan._streams(len(regions)))
+        self.assertEqual(report["workers"][-1]["received_bytes"][0], limit)
+        self.assertEqual(report["workers"][0]["sent_bytes"][-1], limit)
+        self.assertNotEqual(report["workers"][-1]["sent_bytes"][0], limit)
+        for change in (lambda r: r.pop("regions"),
+                       lambda r: r["regions"].reverse(),
+                       lambda r: r["workers"][0]["regions"].pop(),
+                       lambda r: r.update(measured_private_payload_bytes=0),
+                       lambda r: r["workers"][0]["sent_bytes"].__setitem__(0, limit)):
+            altered = copy.deepcopy(report)
+            change(altered)
+            with self.assertRaises(ValueError):
+                wan.verify_pass(altered)
+
+    def test_single_path_type_and_legacy_preserve_whole_mesh_measurements(self):
+        for regions in (["a"] * 4, ["a", "b", "c", "d"]):
+            report = self.regional_report(regions)
+            wan.verify_pass(report)
+            self.assertNotIn("regions", report)
+            self.assertAlmostEqual(report["hosts"][0]["out_payload_mbps"], 1000, places=3)
+        with self.assertRaisesRegex(ValueError, "region"):
+            wan.qualify(hosts(), 1000, private_intra_region=True, connection_factory=FakeConnection)
+
     def test_n50_bytes_all_directions_and_balance(self):
         report = wan.qualify(hosts(50)[::-1], 1000, connection_factory=FakeConnection)
         wan.verify_pass(report)
@@ -140,6 +208,12 @@ class QualificationTests(unittest.TestCase):
         self.assertNotIn("SSH private arguments", json.dumps(report))
 
     def test_loopback_all_workers(self):
+        self._loopback(None)
+
+    def test_loopback_private_and_public_streams(self):
+        self._loopback(["a", "a", "b", "b"])
+
+    def _loopback(self, regions):
         # A Mac has only one loopback address by default. Simulate four overlay
         # addresses with four ephemeral ports on 127.0.0.1, without SSH, root,
         # external networking or interface changes. The actual TCP handshake,
@@ -177,7 +251,7 @@ class QualificationTests(unittest.TestCase):
             return actual_start_server(connected, **kwargs)
 
         async def trial():
-            requests = [dict(options=cfg, target_mbps=10, ips=ips, nonce=nonce, replica=i,
+            requests = [dict(options=cfg, target_mbps=10, ips=ips, nonce=nonce, replica=i, regions=regions,
                              interface="wg0") for i in range(4)]
             return await asyncio.wait_for(asyncio.gather(*(wan._worker(r) for r in requests)), 10)
 
@@ -186,9 +260,13 @@ class QualificationTests(unittest.TestCase):
         nonce = "aa" * 16
         with patch.object(wan, "_socket", LocalSocket), patch.object(asyncio, "start_server", local_server):
             rows = asyncio.run(trial())
-        summary, errors = wan._evaluate(rows, 4, 10, cfg, nonce)
+        summary, errors = wan._evaluate(rows, 4, 10, cfg, nonce, regions)
         self.assertFalse(errors, errors)
         self.assertEqual(len(summary), 4)
+        if regions:
+            for row in summary:
+                self.assertGreater(row["private_in_payload_bytes"], 0)
+                self.assertLessEqual(row["private_in_payload_bytes"], 25_000)
         self.assertLessEqual(sum(sum(row["sent_bytes"]) for row in rows),
                              wan.maximum_payload_bytes(4, 10, cfg))
         self.assertEqual(len(listeners), 4)

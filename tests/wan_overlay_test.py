@@ -1,13 +1,47 @@
 import base64
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import wan_overlay as wan
 
 
 class WanTests(unittest.TestCase):
+    def test_mixed_peer_endpoints_reach_wireguard_with_exact_overlay_routes(self):
+        rows = [{'replica': i, 'public_ipv4': f'8.8.8.{i}',
+                 'public_key': base64.b64encode(bytes([i])*32).decode()} for i in (1, 2, 3)]
+        rows[0].pop('public_ipv4')
+        rows[0]['private_ipv4'] = '172.16.1.9'
+        for ip in ('8.8.8.1', '127.0.0.1', '10.231.0.1', '169.254.1.1', '172.16.1.9/32', '::1'):
+            with self.subTest(ip=ip), self.assertRaises(ValueError):
+                wan.peers_for(0, [dict(rows[0], private_ipv4=ip), *rows[1:]])
+        with self.assertRaises(ValueError):
+            wan.peers_for(0, [dict(rows[0], public_ipv4='8.8.8.1'), *rows[1:]])
+        with self.assertRaises(ValueError):
+            wan.peers_for(0, [rows[0], dict(rows[1], public_ipv4='224.0.0.1'), rows[2]])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            identity = {'nonce': 'a'*32, 'replica': 0}
+            (root/'owner.json').write_text(json.dumps(identity))
+            # Emulate the root precondition, then validate the actual temp directory owner.
+            with (patch.object(wan, 'identity', return_value=('dgwtest', root)),
+                  patch.object(wan.os, 'geteuid', side_effect=[0, root.stat().st_uid]*2),
+                  patch.object(wan, 'command', return_value='[]') as run):
+                request = dict(identity, action='configure', peers=rows)
+                wan.guest(request)
+                commands = [c.args[0] for c in run.call_args_list if 'endpoint' in c.args[0]]
+                self.assertEqual([c[c.index('endpoint')+1] for c in commands],
+                                 ['172.16.1.9:51820', '8.8.8.2:51820', '8.8.8.3:51820'])
+                self.assertEqual([c[c.index('allowed-ips')+1] for c in commands],
+                                 [f'10.231.0.{i}/32' for i in (2, 3, 4)])
+                rows[0]['private_ipv4'] = '172.16.1.10'
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    wan.guest(request)
+
     def test_peer_routes_are_exact_and_public_keys_only(self):
         rows = [{'replica': i, 'public_ipv4': f'8.8.8.{i}',
                  'public_key': base64.b64encode(bytes([i])*32).decode()} for i in (1, 2, 3)]

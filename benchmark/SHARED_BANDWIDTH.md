@@ -172,18 +172,36 @@ fab plan --settings "$WORK/settings.json" --params "$WORK/parameters.json" --out
    [per-EIP limit API in public preview](https://help.aliyun.com/zh/internet-shared-bandwidth/developer-reference/api-vpc-2016-04-28-modifycommonbandwidthpackageipbandwidth-brandwidths).
    If the 1,000 Mbps limit cannot be read back, setup fails. There is no
    fallback to an uncapped pair or to fixed public bandwidth.
-2. All validators communicate over the WireGuard overlay. The Linux traffic
-   shaper supports the 147 remote endpoints of three-channel protocols at
-   n=50. Data and TCP acknowledgements share the validator's aggregate limit.
+2. Fabric keeps each validator's WireGuard address and public SSH endpoint.
+   For every protocol on a managed overlay, peers in the same region use
+   private VPC addresses for the tunnel. Other regions use EIPs. A validator
+   in the five-region placement has nine private and 40 public peers.
+   Only public paths consume the configured EIP bandwidth. Both use the
+   instance NIC. The observed WAN profile adds no Linux rate limiter.
+
+   Each region must use one VPC. Fabric checks the ECS instance IDs, VPC,
+   running status, public endpoints and private IPv4 addresses before opening
+   the overlay UDP port to the exact peer /32 sources. A private address must
+   be RFC1918, outside the overlay subnet and unique within its region.
+   Separate regions can reuse a private range. Missing or changed addresses
+   stop setup or reuse. The testbed's private `overlay.json` records the
+   selected endpoint for each directed pair. Existing all-public testbeds
+   must be retired before using this configuration. External inventories
+   keep their operator-managed routing.
 3. Before the first trial on each acquired fleet, workers simultaneously send
    on all 2,450 directed TCP paths. The defaults in
    `testbeds["50"].bandwidth_test` use overlay port 19661, `warmup_s=2`,
    `measure_s=5` and `minimum_percent=80`. At most 43.75 GB of application
-   payload is offered across all senders including warmup. Tunnel, TCP and
-   control traffic also consume bandwidth. Each validator must average at
-   least 800 Mbps of delivered application data in each direction with no
-   empty aggregate second. Every stream must deliver data and reconcile
-   its byte counts. This measures aggregate goodput. The 1,000 Mbps peak
+   payload is offered across all senders including warmup. On a mixed mesh,
+   a sender with local peers splits its probe allowance 99% across regions
+   and 1% within the region. This split only applies to the probe. For 50
+   nodes that gives 43.3125 GB public and 0.4375 GB private before framing.
+   Each validator must average at least 800 Mbps of delivered cross-region
+   data in each direction with no empty public second. Each of the 450
+   private and 2,000 public streams must deliver measured data and reconcile
+   its byte counts. The report separates private bytes and rates. On a
+   single-region mesh the check measures only local connectivity. On an
+   all-public mesh it measures all public flows. The 1,000 Mbps peak
    is a configured limit, with no guarantee of sustained throughput.
    With four validators the same one-time check offers at most
    4 × 1 Gbit/s × 7 s ÷ 8 = 3.5 GB across the fleet. A short diagnostic

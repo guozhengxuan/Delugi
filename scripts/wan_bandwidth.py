@@ -8,6 +8,9 @@ advertised speed cannot establish that a peer received the bytes.
 The provider cap includes encapsulation, ACKs, retransmissions and host traffic.
 Here we measure useful TCP bytes in the tunnel.  The payload budget below is
 therefore NOT an upper bound on the billable traffic.
+
+On a mixed private/public mesh, exercise every local stream using 1% of each
+sender's existing budget. Only cross-region deliveries qualify public bandwidth.
 """
 from __future__ import annotations
 
@@ -67,6 +70,34 @@ def timeout_s(options=None):
 def _streams(n):
     # Spread small committees over several flows to accommodate WAN BDP.
     return max(1, (16 + n - 2) // (n - 1))
+
+
+def _mixed_regions(regions, n):
+    if (type(regions) is not list or len(regions) != n
+            or any(not isinstance(r, str) or not r.strip() for r in regions)):
+        raise ValueError("one region per validator required for private routing")
+    return 1 < len(set(regions)) < n
+
+
+def _allowances(n, replica, budget, regions):
+    """Byte caps in mesh stream order, with each direction priced at its source."""
+    streams = _streams(n)
+    if regions is None:
+        count = streams * (n - 1)
+        return [budget // count] * count, [budget // count] * count
+    if not _mixed_regions(regions, n):
+        raise ValueError("split probe requires both private and public paths")
+
+    local = [regions.count(r) - 1 for r in regions]
+
+    def share(src, dst):
+        local_budget = budget // 100 if local[src] else 0
+        if regions[src] == regions[dst]:
+            return local_budget // (streams * local[src])
+        return (budget - local_budget) // (streams * (n - 1 - local[src]))
+
+    peers = [p for p in range(n) if p != replica for _ in range(streams)]
+    return [share(replica, p) for p in peers], [share(p, replica) for p in peers]
 
 
 def _private(address):
@@ -194,18 +225,18 @@ async def _start(ip, leader, routes, outgoing, readers):
     return epoch, asyncio.get_running_loop().time() + delay
 
 
-async def _transfer(start, routes, outgoing, readers, cfg, budget):
+async def _transfer(start, routes, outgoing, readers, cfg, send_limits, receive_limits):
     clock = asyncio.get_running_loop().time
     begin = start + cfg["warmup_s"]
     end = begin + cfg["measure_s"]
     sent = [0] * len(routes)
     received = [0] * len(routes)
     windows = [[0] * cfg["measure_s"] for _ in routes]
-    share = budget // len(routes)
 
     async def send(i, reader, writer):
         # Independent per-stream allowance prevents an uncongested local path
         # consuming the whole budget while a remote stream is blocked.
+        share = send_limits[i]
         await asyncio.sleep(max(0, start - clock()))
         while (now := clock()) < end and sent[i] < share:
             due = min(share, int(share * (now - start + 0.01) / (end - start)))
@@ -224,7 +255,7 @@ async def _transfer(start, routes, outgoing, readers, cfg, budget):
         while chunk := await reader.read(len(_BLOCK)):
             arrival = clock()
             received[i] += len(chunk)
-            if received[i] > share:
+            if received[i] > receive_limits[i]:
                 raise ValueError("excess peer payload")
             if begin <= arrival < end:
                 windows[i][int(arrival - begin)] += len(chunk)
@@ -250,6 +281,8 @@ async def _worker(request):
     nonce = bytes.fromhex(request["nonce"])
     if len(nonce) != 16 or len(set(ips)) != len(ips):
         raise ValueError("invalid probe membership")
+    regions = request.get("regions")
+    limits = _allowances(len(ips), replica, budget, regions)
     writers = []
     try:
         peers = [p for p in ips if p != ip]
@@ -258,8 +291,9 @@ async def _worker(request):
         epoch, start = await asyncio.wait_for(_start(ip, ips[0], routes, outgoing, readers), _LEAD_S)
         duration = cfg["warmup_s"] + cfg["measure_s"]
         sent, received, windows = await asyncio.wait_for(
-            _transfer(start, routes, outgoing, readers, cfg, budget), _LEAD_S + duration + _DRAIN_S)
-        return {"replica": replica, "nonce": request["nonce"], "start_unix_ns": epoch,
+            _transfer(start, routes, outgoing, readers, cfg, *limits), _LEAD_S + duration + _DRAIN_S)
+        return {**({"regions": regions} if regions is not None else {}),
+                "replica": replica, "nonce": request["nonce"], "start_unix_ns": epoch,
                 "max_abs_handshake_delta_ns": skew, "sent_bytes": sent,
                 "received_bytes": received, "received_window_bytes_by_second": windows}
     finally:
@@ -267,25 +301,29 @@ async def _worker(request):
             writer.transport.abort()
 
 
-def _evaluate(results, n, target, cfg, nonce):
+def _evaluate(results, n, target, cfg, nonce, regions=None):
     """Reconcile all directed bytes. Compute both rates from receiver observations."""
     errors, valid, hosts = [], {}, []
     budget = maximum_payload_bytes(n, target, cfg)
     count = (n - 1) * _streams(n)
     seconds = cfg["measure_s"]
-    limit = budget // n // count
+    if len(results) != n:
+        return hosts, ["incomplete bandwidth reports"]
     for i, row in enumerate(results):
         if not isinstance(row, dict) or "error" in row:
             errors.append(f"replica {i} failed to complete bandwidth test")
             continue
         try:
             sent, received, windows = row["sent_bytes"], row["received_bytes"], row["received_window_bytes_by_second"]
+            tx_limits, rx_limits = _allowances(n, i, budget // n, regions)
             if (row["nonce"] != nonce or type(row["replica"]) is not int or row["replica"] != i
+                    or row.get("regions") != regions
                     or type(row["start_unix_ns"]) is not int or row["start_unix_ns"] <= 0
                     or type(row["max_abs_handshake_delta_ns"]) is not int
                     or not 0 <= row["max_abs_handshake_delta_ns"] <= _MAX_CLOCK_MS * 1_000_000
                     or any(type(values) is not list or len(values) != count for values in (sent, received, windows))
-                    or any(type(x) is not int or not 0 <= x <= limit for x in sent + received)
+                    or any(type(x) is not int or not 0 <= x <= limit
+                           for x, limit in zip(sent + received, tx_limits + rx_limits))
                     or any(type(window) is not list or len(window) != seconds
                            or any(type(x) is not int or x < 0 for x in window)
                            or sum(window) > total for window, total in zip(windows, received))):
@@ -299,6 +337,8 @@ def _evaluate(results, n, target, cfg, nonce):
         errors.append("inconsistent start time")
     outbound = [[0] * seconds for _ in results]
     inbound = [[0] * seconds for _ in results]
+    private_out = [[0] * seconds for _ in results]
+    private_in = [[0] * seconds for _ in results]
     streams = _streams(n)
     for src in range(n):
         for dst in range(n):
@@ -313,10 +353,13 @@ def _evaluate(results, n, target, cfg, nonce):
                 errors.append(f"unreconciled payload {src} to {dst}")
             if any(not sum(series) for series in measurements):
                 errors.append(f"missing measured payload {src} to {dst}")
+            private = regions is not None and regions[src] == regions[dst]
+            incoming = private_in if private else inbound
+            outgoing = private_out if private else outbound
             for series in measurements:
                 for second, size in enumerate(series):
-                    inbound[dst][second] += size
-                    outbound[src][second] += size
+                    incoming[dst][second] += size
+                    outgoing[src][second] += size
     for i in range(n):
         summary = {"replica": i, "submitted_bytes_including_warmup": sum(results[i]["sent_bytes"]),
                    "received_bytes_including_drain": sum(results[i]["received_bytes"])}
@@ -327,6 +370,11 @@ def _evaluate(results, n, target, cfg, nonce):
             summary[direction + "_payload_bytes_by_second"] = counts
             if 0 in counts or rate * 100 < target * cfg["minimum_percent"]:
                 errors.append(f"replica {i} {direction} payload below threshold or stalled")
+        if regions is not None:
+            for direction, counts in (("private_out", private_out[i]), ("private_in", private_in[i])):
+                summary[direction + "_payload_mbps"] = sum(counts) / (125000 * seconds)
+                summary[direction + "_payload_bytes"] = sum(counts)
+                summary[direction + "_payload_bytes_by_second"] = counts
         hosts.append(summary)
     return hosts, errors
 
@@ -339,7 +387,8 @@ def verify_pass(report):
             or type(rows) is not list or len(rows) != n
             or not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce)):
         raise ValueError("incomplete bandwidth qualification evidence")
-    hosts, errors = _evaluate(rows, n, target, cfg, nonce)
+    regions = report.get("regions")
+    hosts, errors = _evaluate(rows, n, target, cfg, nonce, regions)
     streams = n * (n - 1) * _streams(n)
     if (errors or report.get("passed") is not True or report.get("errors") != []
             or report.get("hosts") != hosts or report.get("measured_streams") != streams
@@ -347,12 +396,14 @@ def verify_pass(report):
             or report.get("streams_per_directed_pair") != _streams(n)
             or report.get("maximum_payload_bytes") != maximum_payload_bytes(n, target, cfg)
             or report.get("measured_payload_bytes") != sum(h["in_payload_bytes"] for h in hosts)
+            or report.get("measured_private_payload_bytes") !=
+               (sum(h["private_in_payload_bytes"] for h in hosts) if regions is not None else None)
             or report.get("received_payload_bytes_including_warmup_and_drain") !=
                sum(h["received_bytes_including_drain"] for h in hosts)):
         raise ValueError("bandwidth qualification failed independent byte reconciliation")
 
 
-def qualify(hosts, target_mbps, *, options=None, connection_factory=None):
+def qualify(hosts, target_mbps, *, options=None, connection_factory=None, private_intra_region=False):
     """Caller must persist the report and stop the campaign unless passed is true."""
     if connection_factory is None:
         from deployment_prepare import Connection
@@ -361,6 +412,11 @@ def qualify(hosts, target_mbps, *, options=None, connection_factory=None):
     budget = maximum_payload_bytes(len(hosts), target_mbps, cfg)
     hosts = sorted(hosts, key=lambda h: h["replica"])
     addresses = _addresses(hosts, cfg["port"])
+    if type(private_intra_region) is not bool:
+        raise ValueError("private routing must be an explicit boolean")
+    placement = [h.get("region") for h in hosts]
+    split = private_intra_region and _mixed_regions(placement, len(hosts))
+    regions = placement if split else None
     nonce = uuid.uuid4().hex
     source = Path(__file__).read_text()
     started = time.time_ns()
@@ -368,6 +424,8 @@ def qualify(hosts, target_mbps, *, options=None, connection_factory=None):
     def run(host):
         request = {"options": cfg, "target_mbps": target_mbps, "nonce": nonce, "ips": addresses,
                    "interface": host["network_interface"], "replica": host["replica"]}
+        if split:
+            request["regions"] = regions
         try:
             connection = connection_factory(host)
             reply = connection.command([connection.python(), "-I", "-B", "-c", source],
@@ -380,19 +438,26 @@ def qualify(hosts, target_mbps, *, options=None, connection_factory=None):
 
     with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
         rows = list(pool.map(run, hosts))
-    summaries, errors = _evaluate(rows, len(hosts), target_mbps, cfg, nonce)
+    summaries, errors = _evaluate(rows, len(hosts), target_mbps, cfg, nonce, regions)
     measured = received = covered = None
     if summaries:
         measured = sum(s["in_payload_bytes"] for s in summaries)
         received = sum(s["received_bytes_including_drain"] for s in summaries)
         covered = sum(sum(values) > 0 for row in rows for values in row["received_window_bytes_by_second"])
+    scope = "Receiver TCP payload on the overlay. Public cap includes host and tunnel overhead."
+    extra = {}
+    if split:
+        scope = ("Cross-region receiver TCP payload qualifies the public path. Private paths "
+                 "share 1% of each sender's allowance where present and are reported separately.")
+        extra = {"regions": regions, "measured_private_payload_bytes":
+                 sum(s["private_in_payload_bytes"] for s in summaries) if summaries else None}
     return {"kind": KIND, "schema": 1, "nodes": len(hosts), "nonce": nonce, "options": cfg,
             "started_unix_ns": started, "completed_unix_ns": time.time_ns(),
             "target_mbps": target_mbps, "maximum_payload_bytes": budget,
             "measured_payload_bytes": measured, "received_payload_bytes_including_warmup_and_drain": received,
             "required_streams": len(hosts) * (len(hosts) - 1) * _streams(len(hosts)),
             "measured_streams": covered,
-            "scope": "Receiver TCP payload on the overlay. Public cap includes host and tunnel overhead.",
+            "scope": scope, **extra,
             "streams_per_directed_pair": _streams(len(hosts)),
             "stream_order": "Ascending peer replica ID excluding self; streams grouped by peer.",
             "hosts": summaries, "workers": rows, "passed": not errors, "errors": errors}
