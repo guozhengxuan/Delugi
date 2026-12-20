@@ -237,11 +237,15 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     n=sum(p['maximum_instances'] for p in leases) if leases else len(read(inventory)['hosts'])
     committee_key(str(n))
     shared=any(cloud.shared(p) for p in leases)
+    monitored = any('monitored_budget' in p for p in leases)
+    if monitored and any(p.get('monitored_budget') != leases[0].get('monitored_budget') for p in leases):
+        raise ValueError('cannot mix monitored and ordinary regional leases')
     cross=shared or len({p['region'] for p in leases})>1
     params=example_parameters(n)
     if shared:
         if n == 50:
-            params=read(ROOT/'benchmark/parameters.shared-1gbps.example.json')
+            name = 'parameters.stages-n50.example.json' if monitored else 'parameters.shared-1gbps.example.json'
+            params=read(ROOT/'benchmark'/name)
         params['node'].update(egress_mbps=1000,delay_ms=0)
         params['node']['protocol_options']['delugi']['proposal_compression']='off'
     if state_directory is None:
@@ -274,6 +278,13 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         # ECS expiry does not release EIPs or packages. Default to explicit
         # teardown immediately after the entire sweep.
         data['keep_alive']=False
+        if monitored:
+            # Inputs must exist before authorization. The single-use supervisor
+            # exclusively creates its own separate state tree upon launch.
+            data['state_directory'] = str(private/'monitored-run')
+            if n == 50:
+                testbed['bandwidth_test'] = wan_bandwidth.settings(dict(warmup_s=1, measure_s=3))
+                data['timeouts']['minimum_remaining_s'] = 600
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),
-        'state_directory':str(private),'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}
+        'state_directory':data['state_directory'],'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}

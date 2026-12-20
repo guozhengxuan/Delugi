@@ -83,6 +83,27 @@ def remote(ctx, settings='settings.json', params='parameters.json', name=None, p
     if result['status'] in ('failed','interrupted'):raise RuntimeError('benchmark failed; see retained run directory')
 
 
+@task
+def monitored(ctx, authorization, settings='settings.json', params='parameters.json', check_only=False):
+    """Run a single monitored lease, or validate its budget offline with --check-only."""
+    from bench.config import read
+    from bench.monitored import supervise, validate
+    approval = read(authorization)
+    if check_only:
+        bench = Bench(settings, params)
+        plans = validate(bench, approval)
+        if bench.settings.root.exists():
+            raise FileExistsError(bench.settings.root)
+        show(dict(no_cloud_calls=True, budget_only=True, plan_sha256=bench.plan['plan_sha256'],
+                  nodes=sum(p['maximum_instances'] for p in plans), budget_fen=approval['budget_fen'],
+                  policy=approval['monitored_budget'], regions=[p['region'] for p in plans]))
+        return
+    result = supervise(settings, params, approval)
+    show(result)
+    if result.get('status') in ('failed', 'interrupted'):
+        raise RuntimeError('monitored campaign failed, see retained run directory')
+
+
 @task(help=SWEEP.copy())
 def logs(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
          nodes=None, rate=None, tx_size=None, refine_points=None):
@@ -106,14 +127,27 @@ def plot(ctx, settings='settings.json', params='parameters.json', name=None, end
     """Plot every selected healthy/fault case, including censoring and failures."""
     from bench.plot import render
     selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
-    b=Bench(settings,selected);parsed=b.logs(name)
-    show(render(parsed['summary'],b.run_directory(name)/'figures',endpoint=endpoint,scale=scale))
+    from bench.logs import LogParser
+    directory = Bench(settings,selected).run_directory(name)
+    parser = LogParser(directory)
+    result = render(parser.export()['summary'], directory/'figures', endpoint=endpoint, scale=scale)
+    if parser.stages:
+        from bench.decomposition import render as stages
+        result['decomposition'] = stages(parser, directory/'figures')
+    show(result)
 
 
 @task
-def decompose(ctx, cohorts=None, traces=None, output='latency-decomposition', protocol='delugi', config=None, replicas=None, verification=None):
-    """Offline stage reduction and figure from already downloaded protocol logs."""
+def decompose(ctx, cohorts=None, traces=None, output='latency-decomposition', protocol='delugi', config=None, replicas=None, verification=None, campaign=None):
+    """Plot a saved five-protocol campaign, or replay raw Delugi or Raptr logs offline."""
     from pathlib import Path
+    if campaign:
+        if any((cohorts, traces, config, replicas, verification)):
+            raise ValueError('choose a campaign or single-trial evidence')
+        from bench.decomposition import render
+        from bench.logs import LogParser
+        show(render(LogParser(campaign), Path(output)))
+        return
     if protocol=='delugi':
         if not cohorts or not traces:raise ValueError('Delugi requires --cohorts and --traces')
         from latency_decomposition import analyze, render

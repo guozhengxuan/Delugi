@@ -2,7 +2,8 @@
 
 Each poll challenges all hosts over persistent, host-key-checked SSH sessions.
 Counters include traffic before the first poll. RX + TX at 80 fen per decimal
-GB is a conservative planning estimate, not a provider billing record.
+GB is the four-host estimate. The 50-host supervisor prices host deltas
+separately. Neither estimate is a provider billing record.
 """
 from __future__ import annotations
 
@@ -69,14 +70,19 @@ def _totals(samples):
 
 
 class TrafficWatch:
-    """Single-use context. Poll once per second. Any error invalidates the watch."""
+    """Single-use context. Any poll or enrollment error invalidates the watch."""
+
+    @staticmethod
+    def _hosts(hosts):
+        hosts = sorted(hosts, key=lambda h: h['replica'])
+        if (not hosts or len({h['ssh'] for h in hosts}) != len(hosts)
+                or any(type(h['replica']) is not int or h['replica'] != i or not h['region']
+                       for i, h in enumerate(hosts))):
+            raise ValueError('traffic watch needs unique replica hosts and regions')
+        return hosts
 
     def __init__(self, hosts, interface, receipt_path, *, startup_s=15, timeout_s=4, max_gap_s=6):
-        self.hosts = sorted(hosts, key=lambda h: h['replica'])
-        if (not self.hosts or len({h['ssh'] for h in self.hosts}) != len(self.hosts)
-                or any(type(h['replica']) is not int or h['replica'] != i or not h['region']
-                       for i, h in enumerate(self.hosts))):
-            raise ValueError('traffic watch needs unique replica hosts and regions')
+        self.hosts = self._hosts(hosts)
         if interface == 'lo' or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', interface):
             raise ValueError('invalid physical interface')
         self.interface, self.path = interface, Path(receipt_path)
@@ -100,6 +106,20 @@ class TrafficWatch:
 
     def __exit__(self, *exc):
         self.close()
+
+    def extend(self, hosts):
+        """Append a newly authenticated region, retaining all existing sessions."""
+        if not self.active or not self.last:
+            raise RuntimeError('traffic watch has no valid first sample')
+        self.active = False
+        hosts = self._hosts(hosts)
+        n = len(self.hosts)
+        if len(hosts) <= n or hosts[:n] != self.hosts:
+            raise ValueError('traffic watch cannot replace an existing host')
+        for host in hosts[n:]:
+            self.children.append(_start(host, self.interface))
+        self.hosts = hosts
+        self.active = True
 
     def close(self):
         self.active = False
@@ -142,7 +162,8 @@ class TrafficWatch:
                         selector.unregister(key.fd)
         if any(proc.poll() is not None for proc in self.children):
             raise RuntimeError('traffic monitor SSH session ended')
-        return [dict(_sample(lines[i], challenge, self.last and self.last['hosts'][i]),
+        previous = self.last['hosts'] if self.last else []
+        return [dict(_sample(lines[i], challenge, previous[i] if i < len(previous) else None),
                      replica=i, region=host['region']) for i, host in enumerate(self.hosts)]
 
     def poll(self):
@@ -150,7 +171,8 @@ class TrafficWatch:
             raise RuntimeError('traffic watch is inactive')
         self.active = False  # Only a complete, recorded heartbeat permits another poll.
         start = time.monotonic_ns()
-        deadline = start + int((self.timeout_s if self.last else self.startup_s) * 1e9)
+        joining = not self.last or len(self.last['hosts']) < len(self.hosts)
+        deadline = start + int((self.startup_s if joining else self.timeout_s) * 1e9)
         if self.last:
             deadline = min(deadline, self.last['monotonic_ns'] + int(self.max_gap_s * 1e9))
             if start >= deadline:
@@ -162,7 +184,8 @@ class TrafficWatch:
                    for r in sorted({h['region'] for h in samples})}
         row = dict(_totals(samples), hosts=samples, regions=regions, interface=self.interface,
                    sequence=self.last['sequence'] + 1 if self.last else 1,
-                   started_ns=start, monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns())
+                   started_ns=start, monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns(),
+                   joining=joining, traffic_model='physical-rx-plus-tx-80-fen-per-gb')
         self.receipt.write(json.dumps(row, separators=(',', ':')) + '\n')
         self.receipt.flush()
         os.fsync(self.receipt.fileno())

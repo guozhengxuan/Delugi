@@ -46,6 +46,7 @@ class LogParser:
         if self.state['status'].startswith('completed') and set(ids) != expected.keys():
             raise ParseError('completed campaign has missing trials')
         self.rows = []
+        self.stages = {}
         self.network_modes = set()
         for record in self.state['rows']:
             cell = expected[record['trial_id']]
@@ -118,6 +119,9 @@ class LogParser:
                         options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
                         sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)
+                    if result.get('status') in sweep_results.SUCCESS and 'origin_stages' in result:
+                        from stage_summary import trial_summary
+                        self.stages[row['trial_id']] = trial_summary(result, row['protocol'], row['nodes'], effective)
                     cached = enriched if sweep else campaign_execute.metrics(result, row['protocol'])
                 except (KeyError, TypeError, ValueError) as error:
                     raise ParseError(f'invalid retained metrics: {error}') from error

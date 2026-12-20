@@ -6,6 +6,72 @@ Moonshot. Each trial starts fresh replicas at one fixed **aggregate** offered
 rate. Protocol order is shuffled reproducibly at each rate. Trials run
 sequentially. Each committee gets its own load grid.
 
+## Replica-local latency decomposition
+
+[The traced diagnostic](parameters.stages-n50.example.json) resolves ten
+healthy trials. It uses 50 replicas, 250 useful bytes, 600 and 3,600 aggregate
+tx/s, 10 s load, up to 15 s drain, one repeat, no refinement and original
+Delugi proposals. The observed WAN adds no delay. The configured 2,000 ms
+bound is provisional. See the [monitored budget](SHARED_BANDWIDTH.md#monitored-50-host-diagnostic)
+before planning a paid run.
+
+From `benchmark/`, the following commands only plan or analyze local files.
+Set `RUN` to a local or remote sweep directory containing `state.json`,
+`plan.json`, `resolved/` and `trials/`.
+
+```sh
+fab plan --workload-only --params parameters.stages-n50.example.json
+fab decompose --campaign "$RUN" --output "$RUN/figures"
+```
+
+`fab plot` includes the same decomposition when any retained trial has stage
+summaries. `fab decompose` also retains the older raw Delugi and Raptr inputs.
+Keep the complete observer enabled. Delugi needs `node.protocol_options.delugi.causal_trace`
+with `detail_stride=1` and an event limit. Raptr needs
+`node.protocol_options.raptr.latency_trace.max_events`. The example sets both
+limits to 250,000 per replica. Exhausting a trace invalidates that analysis.
+Rebuild and republish the unified binaries and Python runtime together.
+Historical results without summaries appear as unavailable.
+
+Each submitting replica measures admission through its first eligible verified
+output on one monotonic clock. The boundaries below are local to that origin.
+Each column ends the preceding interval.
+
+| Protocol | Batch formation ends | Dissemination and inclusion end | Consensus ends |
+| --- | --- | --- | --- |
+| Delugi | Exact batch sealed | Proposal matching the released digest validated | Matching commit classified |
+| Raptr | Quorum Store batch stored | Executing proposal validated | Matching section committed |
+| Simple-IT Mempool | Local queue pulled into a batch | Applied cut accepted | DECIDE applies the cut or a descendant |
+| Autobahn and BLIP | Worker seals the batch | Matching slot, view and cut accepted | Matching Commit accepted |
+| Commit Moonshot | No separate batch | First signed proposal of the committed block | Proof and ancestry checked at commit |
+
+Moonshot reports one admission-to-proposal interval. All protocols include
+the remaining work through verified materialization as output processing.
+The combined dissemination and inclusion interval avoids remote clock
+subtraction and double counting parallel work such as Raptr availability
+certification. Proposal replacement never takes credit for an abandoned block.
+These boundaries describe the implementation and need not be identical
+message-delay counts across protocols.
+
+Each replica produces integer microsecond sums, endpoint totals and coverage
+counts. The controller checks the run, origin set, verified cohort and stage
+arithmetic. It retains the signed journals, receipts and other evidence needed
+for the existing verification and censor-aware latency analysis. The managed
+Delugi path reads causal events over host loopback after freeze and returns
+only their compact report. Local Delugi retains its raw traces. Raptr and
+Moonshot compare host summaries to independent controller replay. The timing
+diagnostics do not prove a remote clock honest. Sampling process logs never
+samples away mandatory evidence.
+
+`decomposition.json` and `decomposition.csv` retain the trial ID, result hash,
+rates, counts, exclusion reasons and stage sums. PDF and PNG panels separate
+committees, cases and repeats. A bar divides every stage sum by the same
+number of fully observed, completed transactions across all origins. The
+covered population can be smaller than the completed population. Missing
+events, nonsequential timestamps, unfinished requests and unadmitted arrivals
+are recorded separately. Output tx/s only counts the measurement window.
+Use the regular sweep tables for censored median and tail latency.
+
 ## Plan before running
 
 Use Python 3.11 or newer in an environment with the benchmark requirements.

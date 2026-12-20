@@ -130,6 +130,9 @@ class Network:
 
     def _call(self, action, **fields):
         if action.startswith(('Create', 'Allocate', 'Add', 'Associate', 'Modify')):
+            if not action.startswith(('Create', 'Allocate')):
+                from alibaba_deployment import require_monitor
+                require_monitor(self.plan)
             expiry = datetime.fromisoformat(self.state['expires_at'].replace('Z', '+00:00'))
             _check(expiry > _now(), 'lease expired during network setup')
         try:
@@ -196,6 +199,10 @@ class Network:
 
     def _create(self, record, action, **fields):
         if 'id' not in record:
+            # Check before recording an intent. If the supervisor stops
+            # here there must be no ambiguous create token to reconcile.
+            from alibaba_deployment import require_monitor
+            require_monitor(self.plan)
             # Journal before dispatch. Retries never substitute a different token.
             first = 'create_token' not in record
             token = self._token(record, 'create_token')

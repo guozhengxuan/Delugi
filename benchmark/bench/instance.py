@@ -182,7 +182,7 @@ class InstanceManager:
 
     def _acquire(self):
         from alibaba_host_keys import inspect_keys
-        timeout=self.settings.data['timeouts'];ssh=self.settings.data['ssh']
+        timeout=self.settings.data['timeouts']
         leases=[cloud.Lease(p) for p in self.record['leases']]
         if shared_fleet([l.plan for l in leases], self.selected):
             self._shared_preflight(leases)
@@ -205,10 +205,26 @@ class InstanceManager:
                 time.sleep(timeout['poll_s'])
             else:raise TimeoutError('provider-authenticated host keys not ready')
             known_parts.append((auth/'known_hosts').read_text())
-            all_instances.extend((lease,x) for x in sorted(live,key=lambda x:x['InstanceId']))
+            regional=[(lease,x) for x in sorted(live,key=lambda x:x['InstanceId'])]
+            self._authenticated_region(regional, auth/'known_hosts', len(all_instances))
+            all_instances.extend(regional)
         known=self.root/'known_hosts';known.write_text(''.join(known_parts));known.chmod(0o600)
+        hosts=self._hosts(all_instances,known)
+        if self.selected['overlay']:self._overlay(hosts,leases)
+        else:
+            for lease in leases:lease.peers()
+        inventory={'schema':1,'hosts':hosts}
+        prep.validate_hosts(inventory);cloud.save(self.root/'inventory.json',inventory)
+        self.record.update(status='ready',expires_at=min(l.state['expires_at'] for l in leases));self.save()
+        return inventory
+
+    def _authenticated_region(self, instances, known, offset):
+        """A monitored worker may require a valid NIC sample before the next lease."""
+
+    def _hosts(self, all_instances, known, offset=0):
+        ssh=self.settings.data['ssh']
         hosts=[];overlay=self.selected['overlay'];ports=self.settings.data['ports'];resources=self.settings.data['resources']
-        for replica,(lease,item) in enumerate(all_instances):
+        for replica,(lease,item) in enumerate(all_instances,offset):
             inv=prep.hosts_from_loom(self.settings.data['loom_settings'],lease.path,[item['InstanceId']],known,
                 user=ssh['user'],cpus=resources['cpus'],memory_bytes=resources['memory_bytes'],
                 network_interface=ssh['interface'],python_executable=ssh['python'])
@@ -217,13 +233,7 @@ class InstanceManager:
             h.update(replica=replica,advertised=f'{ip}:{ports["consensus"]}',control_port=ports['control'],
                 ssh_connect_timeout_s=ssh['connect_timeout_s'],ssh_keepalive_s=ssh['keepalive_s'],ssh_keepalive_count=ssh['keepalive_count'])
             hosts.append(h)
-        if overlay:self._overlay(hosts,leases)
-        else:
-            for lease in leases:lease.peers()
-        inventory={'schema':1,'hosts':hosts}
-        prep.validate_hosts(inventory);cloud.save(self.root/'inventory.json',inventory)
-        self.record.update(status='ready',expires_at=min(l.state['expires_at'] for l in leases));self.save()
-        return inventory
+        return hosts
 
     def _shared_preflight(self, leases):
         """Test the whole fleet, before launching even the first region."""

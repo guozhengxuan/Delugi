@@ -13,17 +13,14 @@ from bench import traffic_watch as tw
 
 
 class TrafficWatchTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.receipt = self.root / 'traffic.jsonl'
-        self.hosts = [dict(replica=i, region='west' if i < 2 else 'east',
-                           ssh=f'root@192.0.2.{i+1}', network_interface='wg0',
-                           python_executable='/usr/bin/python3', identity_file='/fake/identity',
-                           known_hosts_file='/fake/known_hosts') for i in range(4)]
-        self.dirs = [self.root / str(i) for i in range(4)]
-        for i, d in enumerate(self.dirs):
+    def add_hosts(self, count):
+        for i in range(len(self.hosts), count):
+            self.hosts.append(dict(replica=i, region='west' if i < 2 else 'east',
+                                   ssh=f'root@192.0.2.{i+1}', network_interface='wg0',
+                                   python_executable='/usr/bin/python3', identity_file='/fake/identity',
+                                   known_hosts_file='/fake/known_hosts'))
+            d = self.root / str(i)
+            self.dirs.append(d)
             (d / 'eth0/device').mkdir(parents=True)
             (d / 'eth0/statistics').mkdir()
             (d / 'boot').write_text(f'00000000-0000-0000-0000-{i+1:012d}\n')
@@ -31,6 +28,14 @@ class TrafficWatchTest(unittest.TestCase):
             (d / 'eth0/operstate').write_text('up\n')
             (d / 'eth0/statistics/rx_bytes').write_text('125000000\n')
             (d / 'eth0/statistics/tx_bytes').write_text('125000000\n')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.receipt = self.root / 'traffic.jsonl'
+        self.hosts, self.dirs = [], []
+        self.add_hosts(4)
         self.procs = []
         self.commands = []
         self.scripts = {}
@@ -57,6 +62,33 @@ class TrafficWatchTest(unittest.TestCase):
 
     def watch(self, **options):
         return tw.TrafficWatch(self.hosts, 'eth0', self.receipt, **options)
+
+    def test_fifty_persistent_sessions_join_ten_at_a_time(self):
+        self.add_hosts(50)
+        for i, host in enumerate(self.hosts):
+            host["region"] = f'r{i//10}'
+        with tw.TrafficWatch(self.hosts[:10], 'eth0', self.receipt) as watch:
+            for count in range(10, 51, 10):
+                if count > 10:
+                    watch.extend(self.hosts[:count])
+                row = watch.poll()
+                self.assertEqual(len(row['hosts']), count)
+                self.assertEqual(row['total_bytes'], 250_000_000 * count)
+                self.assertEqual(len(self.commands), count)
+            self.assertFalse(watch.poll()['joining'])
+            # A long-running early region remains subject to all checks.
+            (self.dirs[2] / 'eth0/statistics/tx_bytes').write_text('1')
+            with self.assertRaisesRegex(RuntimeError, 'discontinuity'):
+                watch.poll()
+
+    def test_region_extension_must_preserve_all_pinned_hosts(self):
+        with tw.TrafficWatch(self.hosts[:2], 'eth0', self.receipt) as watch:
+            watch.poll()
+            other = [dict(self.hosts[0], ssh='root@192.0.2.7'), *self.hosts[1:]]
+            with self.assertRaisesRegex(ValueError, 'replace'):
+                watch.extend(other)
+            with self.assertRaisesRegex(RuntimeError, 'inactive'):
+                watch.poll()
 
     def test_persistent_physical_interface_absolute_totals_and_receipts(self):
         with self.watch() as watch:

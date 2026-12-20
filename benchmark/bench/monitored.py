@@ -1,4 +1,4 @@
-"""One-shot, four-region monitored Fabric execution. This is a soft budget.
+"""One-shot monitored Fabric execution. This is a soft budget.
 
 The supervisor owns the traffic sessions. The worker blocks before opening
 peer access until every physical NIC has supplied a valid first sample.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from decimal import Decimal
 import ipaddress
 from math import ceil
 import multiprocessing
@@ -25,6 +26,12 @@ from .traffic_watch import TrafficWatch
 import alibaba_deployment as cloud
 import campaign_budget
 
+SETUP_LIMIT_S = 600
+ACTIVE_GAP_S = 2.5
+# Avoid losing an in-flight create response. During acquisition no peer
+# traffic is enabled, and the worker checks liveness before each allocation.
+PROVISION_CANCEL_GRACE_S = 45
+
 
 def direct_controller():
     """Resolve the direct IPv4 egress, never an HTTP proxy's allowlist address."""
@@ -40,8 +47,25 @@ def direct_controller():
 
 def validate(bench, authorization):
     cfg = bench.settings.data
-    bed = cfg['testbeds']['4']
+    committees = bench.plan['config']['committees']
+    if committees not in ([4], [50]):
+        raise ValueError('a single monitored committee of 4 or 50 is required')
+    nodes = committees[0]
+    bed = cfg['testbeds'][str(nodes)]
     plans = [cloud.validate_plan(read(path)) for path in bed['lease_plans']]
+    if nodes == 50:
+        policy = authorization.get('monitored_budget')
+        if (set(authorization) != {'budget_fen', 'plan_sha256', 'monitored_budget'}
+                or policy != cloud.N50_POLICY or any(type(v) is not int for v in policy.values())
+                or len(plans) != 5 or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
+                or bed['network_mode'] != 'observed-wan-v1'
+                or cfg['resources'] != dict(cpus=[0, 1, 2, 3], memory_bytes=16 * 2**30)):
+            raise ValueError('50-host monitor requires five fresh 10-host regions and a single authorization')
+        ceiling = cloud.N50_CEILING_FEN
+    else:
+        if len(plans) != 4 or len({p['region'] for p in plans}) != 4:
+            raise ValueError('four distinct monitored regions required')
+        ceiling = 5000
     prior = authorization.get('prior_setup_fen', 0)
     if type(prior) is not int or prior not in (0, 500):
         raise ValueError('invalid prior setup reservation')
@@ -49,18 +73,17 @@ def validate(bench, authorization):
         if not authorization.get('replacement_authorization') or not authorization.get('original_start_unix'):
             raise ValueError('replacement requires separate authorization and the original clock')
         campaign_budget.identity(authorization['prior_teardown_sha256'])
-    available = 5000 - prior
-    if (bench.plan['config']['committees'] != [4] or cfg['keep_alive'] is not False
-            or not bed['overlay'] or bed['inventory'] or len(plans) != 4
-            or len({p['region'] for p in plans}) != 4
+    available = ceiling - prior
+    if (cfg['keep_alive'] is not False or not bed['overlay'] or bed['inventory']
             or authorization['plan_sha256'] != bench.plan['plan_sha256']
-            or authorization['budget_fen'] != 5000
+            or type(authorization['budget_fen']) is not int or authorization['budget_fen'] != ceiling
             or any(p.get('monitored_budget') != authorization['monitored_budget']
                    or not p.get('monitored_budget')
+                   or p['maximum_instances'] * len(plans) != nodes
                    or p['campaign_budget'] != plans[0]['campaign_budget']
                    or p['campaign_budget']['authorization_sha256'] != campaign_budget.digest(authorization)
-                   or cloud.reservation_fen(p) != available // 4 for p in plans)):
-        raise ValueError('monitored launch requires a bound four-region one-hour budget')
+                   or cloud.reservation_fen(p) != available // len(plans) for p in plans)):
+        raise ValueError('monitored launch requires a bound one-hour fleet budget')
     book = campaign_budget.Ledger(plans[0]['campaign_budget']['path'])
     with book.locked():
         saved = book._load()
@@ -79,21 +102,89 @@ def _elapsed(start):
 def check(policy, elapsed, row=None):
     if elapsed >= policy['stop_seconds']:
         raise TimeoutError('monitored deadline')
-    if row is not None and row['total_bytes'] >= policy['stop_bytes']:
+    if row is not None and 'stop_fen' in policy:
+        if row['estimated_fen'] >= policy['stop_fen']:
+            raise RuntimeError('monitored combined cost stop')
+    elif row is not None and row['total_bytes'] >= policy['stop_bytes']:
         raise RuntimeError('monitored traffic stop')
 
 
-def _worker(settings, params, authorization, start, pulse, metered, teardown, cancel):
+class FleetCost:
+    """Conservative metering, without assuming balanced links or package pairs.
+
+    Sum of per-host, per-interval maxima bounds the larger direction in each
+    package-hour. Charge both directions on first contact and around a UTC
+    hour boundary. Keep private traffic in the estimate. A NIC reading can't
+    safely distinguish VPC bytes from public bytes. Round only cumulative
+    charges, never each heartbeat.
+    """
+    def __init__(self, plans):
+        self.plans = plans
+        self.regions = [p['region'] for p in plans for _ in range(p['maximum_instances'])]
+        self.charged = {r: 0 for r in self.regions}
+        self.last = None
+
+    def record(self, row, host_count):
+        previous = self.last['hosts'] if self.last else []
+        if (not 0 < host_count <= len(self.regions) or host_count < len(previous)
+                or len(row['hosts']) != host_count
+                or row['sequence'] != (self.last['sequence'] + 1 if self.last else 1)):
+            raise RuntimeError('incomplete fleet telemetry')
+        hour = 3600 * 10**9
+        same_hour = (self.last and
+                     (self.last['unix_ns'] - self.last['monotonic_ns'] + self.last['started_ns']) // hour
+                     == row['unix_ns'] // hour)
+        charged = self.charged.copy()
+        for i, h in enumerate(row['hosts']):
+            if h['region'] != self.regions[i] or h['replica'] != i:
+                raise RuntimeError('traffic sample placement mismatch')
+            old = previous[i] if i < len(previous) else None
+            rx = h['rx_bytes'] - (old['rx_bytes'] if old else 0)
+            tx = h['tx_bytes'] - (old['tx_bytes'] if old else 0)
+            if min(rx, tx) < 0:
+                raise RuntimeError('traffic counter discontinuity')
+            charged[h['region']] += max(rx, tx) if same_hour and old else rx + tx
+        self.charged = charged
+        self.last = row
+
+    def status(self, elapsed):
+        # Budget every host from the controller launch including setup,
+        # even before later regions start. Allow at least two minutes.
+        seconds = max(120, ceil(elapsed))
+        compute = sum(ceil(Decimal(str(p['hourly_quote_cny'])) * p['maximum_instances'] * seconds / 36)
+                      for p in self.plans)
+        traffic = sum(ceil(Decimal(str(p['shared_bandwidth']['cny_per_gb'])) * self.charged[p['region']]
+                           / 10_000_000) for p in self.plans)
+        row = self.last
+        return dict(elapsed_s=round(elapsed, 2), compute_fen=compute, traffic_fen=traffic,
+                    estimated_fen=compute + traffic, prior_setup_fen=0, includes_private=True,
+                    traffic_model='regional-host-direction-max-per-interval',
+                    estimated_bytes_by_region=self.charged.copy(),
+                    total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
+                    sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
+
+
+def _binding(bench, plans):
+    return campaign_budget.digest(dict(settings=bench.settings.data, plans=plans))
+
+
+def _worker(settings, params, authorization, start, pulse, metered, teardown, cancel, expected):
     os.setsid()
     bench = Bench(settings, params)
     plans = validate(bench, authorization)
+    if _binding(bench, plans) != expected:
+        raise ValueError('monitored settings or regional lease changed before launch')
     root = bench.settings.root
     policy = authorization['monitored_budget']
+    nodes = bench.plan['config']['committees'][0]
+    ready = threading.Event()
 
     def live():
+        active = ready.is_set()
+        ttl = ACTIVE_GAP_S if nodes == 50 and active else 24
+        limit = SETUP_LIMIT_S if nodes == 50 and not active else policy['stop_seconds']
         return (multiprocessing.parent_process().is_alive() and not cancel.is_set()
-                and 0 <= time.monotonic() - pulse.value < 24
-                and _elapsed(start) < policy['stop_seconds'])
+                and 0 <= time.monotonic() - pulse.value < ttl and _elapsed(start) < limit)
 
     def permitted(plan):
         # The instance manager adds the exact benchmark peer ports.
@@ -104,10 +195,14 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
     class WatchedManager(InstanceManager):
         def _acquire(self):
             # The deadline is fleet-wide, including earlier setup time.
+            self.sampled = []
             expiry = datetime.fromtimestamp(start[1] + 3600, timezone.utc).strftime('%Y-%m-%dT%H:%M:00Z')
-            for path in self.record['leases']:
+            if len(self.record['leases']) != len(plans):
+                raise ValueError('wrong monitored lease count')
+            for path, plan in zip(self.record['leases'], plans):
                 entry = read(path)
-                if set(entry) != {'plan', 'run_id'}:
+                if (set(entry) != {'plan', 'run_id'} or not permitted(entry['plan'])
+                        or entry['plan']['region'] != plan['region']):
                     raise ValueError('monitored testbeds must be new')
                 cloud.save(path, dict(entry, expires_at=expiry))
             token = cloud.budget_monitor.set(permitted)
@@ -116,13 +211,30 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
             finally:
                 cloud.budget_monitor.reset(token)
 
-        def _overlay(self, hosts, leases):
-            if len(hosts) != 4 or len(leases) != 4:
-                raise ValueError('incomplete monitored fleet')
-            cloud.save(root/'meter-hosts.json', [dict(h, region=l.plan['region'])
-                                                for h, l in zip(hosts, leases)])
+        def _sample(self, hosts):
+            metered.clear()
+            cloud.save(root/'meter-hosts.json', hosts)
             if not metered.wait(22) or not live():
                 raise TimeoutError('no active physical NIC meter')
+
+        def _authenticated_region(self, instances, known, offset):
+            if nodes == 50:
+                self.sampled.extend(self._hosts(instances, known, offset))
+                self._sample(self.sampled)
+
+        def _overlay(self, hosts, leases):
+            if len(hosts) != nodes or len(leases) != len(plans):
+                raise ValueError('incomplete monitored fleet')
+            if nodes == 50:
+                # The final inventory references the combined pinned file.
+                if [dict(h, known_hosts_file=None) for h in hosts] != [
+                        dict(h, known_hosts_file=None) for h in self.sampled]:
+                    raise ValueError('meter and overlay inventories differ')
+            else:
+                self._sample(hosts)
+            ready.set()
+            if not live():
+                raise TimeoutError('expired meter before overlay access')
             super()._overlay(hosts, leases)
 
         def action(self, action, *, expected_root=None):
@@ -131,8 +243,13 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
             return super().action(action, expected_root=expected_root)
 
     def parent_guard():
-        while not teardown.wait(0.5):
+        while not teardown.wait(0.1 if nodes == 50 else 0.5):
             if not live():
+                # Do not interrupt an in-flight creation RPC mid-response.
+                # Cancel makes subsequent permission checks fail immediately.
+                cancel.set()
+                if nodes == 50 and not ready.is_set() and teardown.wait(PROVISION_CANCEL_GRACE_S):
+                    return
                 os.kill(os.getpid(), signal.SIGINT)
                 return
 
@@ -142,9 +259,9 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
     cloud.save(root/'outcome.json', result)
 
 
-def cleanup(settings):
-    manager = InstanceManager(settings, 4)
-    binding = settings.root/'runs/sweep/fleet-identities/4.json'
+def cleanup(settings, nodes=4):
+    manager = InstanceManager(settings, nodes)
+    binding = settings.root/f'runs/sweep/fleet-identities/{nodes}.json'
     if not binding.exists():
         if manager.pointer.exists() and not manager.load()['closed']:
             raise RuntimeError('missing bound fleet identity, inspect exact lease records')
@@ -184,25 +301,45 @@ def supervise(settings, params, authorization, *, on_sample=None):
     pulse = ctx.Value('d', time.monotonic())
     metered, teardown, cancel = ctx.Event(), ctx.Event(), ctx.Event()
     worker = ctx.Process(target=_worker, args=(settings, params, authorization, start,
-                                               pulse, metered, teardown, cancel))
+                                               pulse, metered, teardown, cancel, _binding(bench, plans)))
     policy = authorization['monitored_budget']
-    hourly = sum(p['hourly_quote_cny'] for p in plans)
+    nodes = bench.plan['config']['committees'][0]
+    cost = FleetCost(plans) if nodes == 50 else None
+    hourly = sum(p['hourly_quote_cny'] * p['maximum_instances'] for p in plans)
     watch = None
-    cloud.save(root/'start.json', dict(unix=start[1], attempt_unix=now, hourly_cny=hourly, policy=policy))
+    hosts = []
+    cloud.save(root/'start.json', dict(unix=start[1], attempt_unix=now, hourly_cny=hourly, policy=policy,
+                                       budget_fen=authorization['budget_fen'], nodes=nodes))
     worker.start()
     try:
         with ExitStack() as stack:
             while worker.is_alive() and not teardown.is_set():
-                pulse.value = time.monotonic()
                 elapsed = _elapsed(start)
-                check(policy, elapsed)
-                if watch is None and (root/'meter-hosts.json').exists():
-                    hosts = read(root/'meter-hosts.json')
-                    if [h['region'] for h in hosts] != [p['region'] for p in plans]:
-                        raise ValueError('monitor placement mismatch')
-                    watch = stack.enter_context(TrafficWatch(hosts, bench.settings.data['ssh']['interface'],
-                                                             root/'traffic.jsonl'))
+                check(policy, elapsed, cost.status(elapsed) if cost else None)
+                if cost and len(hosts) < nodes and elapsed >= SETUP_LIMIT_S:
+                    raise TimeoutError('monitored setup deadline')
+                joining = False
+                if len(hosts) < nodes and (root/'meter-hosts.json').exists():
+                    selected = read(root/'meter-hosts.json')
+                    if selected != hosts:
+                        expected = cost.regions if cost else [p['region'] for p in plans]
+                        count = len(hosts) + (10 if cost else 4)
+                        if (selected[:len(hosts)] != hosts or len(selected) != count
+                                or [h['region'] for h in selected] != expected[:count]):
+                            raise ValueError('monitor placement mismatch')
+                        if watch is None:
+                            watch = stack.enter_context(TrafficWatch(
+                                selected, bench.settings.data['ssh']['interface'], root/'traffic.jsonl'))
+                        else:
+                            watch.extend(selected)
+                        hosts = selected
+                        joining = True
                 if watch is not None:
+                    if cost:
+                        # New SSH handshakes run only during setup, while
+                        # all peer traffic and installations are blocked.
+                        watch.max_gap_s = 17 if joining else ACTIVE_GAP_S
+                        watch.timeout_s = 2
                     try:
                         row = watch.poll()
                     except Exception:
@@ -210,25 +347,48 @@ def supervise(settings, params, authorization, *, on_sample=None):
                             break
                         raise
                     elapsed = _elapsed(start)
-                    check(policy, elapsed, row)
-                    status = dict(elapsed_s=round(elapsed, 2), total_bytes=row['total_bytes'],
-                                  prior_setup_fen=authorization.get('prior_setup_fen', 0),
-                                  traffic_fen=row['traffic_fen'], compute_fen=ceil((elapsed-(now-origin))*hourly/36),
-                                  sequence=row['sequence'], unix_ns=row['unix_ns'])
+                    if cost:
+                        cost.record(row, len(hosts))
+                    else:
+                        check(policy, elapsed, row)
+                        status = dict(elapsed_s=round(elapsed, 2), total_bytes=row['total_bytes'],
+                                      prior_setup_fen=authorization.get('prior_setup_fen', 0),
+                                      traffic_fen=row['traffic_fen'], compute_fen=ceil((elapsed-(now-origin))*hourly/36),
+                                      sequence=row['sequence'], unix_ns=row['unix_ns'])
+                if cost:
+                    status = cost.status(elapsed)
+                if watch or cost:
                     cloud.save(root/'spend.json', status)
+                    if cost:
+                        check(policy, elapsed, status)
+                        if joining and elapsed >= SETUP_LIMIT_S:
+                            raise TimeoutError('monitored setup deadline')
                     if on_sample:
                         on_sample(root, status)
+                pulse.value = time.monotonic()
+                if joining:
                     metered.set()
-                teardown.wait(0.8)
+                teardown.wait(0.25 if cost else 0.8)
             # The worker's independent deadline may have initiated teardown
             # between polls. Keep that event in the budget record too.
             check(policy, _elapsed(start))
         worker.join(300)
     except BaseException as exc:
         cancel.set()
-        cloud.save(root/'stop.json', dict(at=time.time(), reason=type(exc).__name__,
-                                         elapsed_s=_elapsed(start)))
-        teardown.wait(3)
+        stop = dict(at=time.time(), reason=type(exc).__name__, elapsed_s=_elapsed(start))
+        if cost:
+            stop['estimate'] = cost.status(stop['elapsed_s'])
+            if stop['estimate']['estimated_fen'] >= policy['stop_fen']:
+                stop['limit'] = 'stop_fen'
+            elif stop['elapsed_s'] >= policy['stop_seconds']:
+                stop['limit'] = 'stop_seconds'
+            elif len(hosts) < nodes and stop['elapsed_s'] >= SETUP_LIMIT_S:
+                stop['limit'] = 'setup'
+        cloud.save(root/'stop.json', stop)
+        grace = 3
+        if cost:
+            grace = 1 if len(hosts) == nodes else PROVISION_CANCEL_GRACE_S
+        teardown.wait(grace)
         if teardown.is_set():
             worker.join(300)
         raise
@@ -243,9 +403,15 @@ def supervise(settings, params, authorization, *, on_sample=None):
             except ProcessLookupError:
                 pass
         worker.join()
-        cleanup(bench.settings)
-        cloud.save(root/'end.json', dict(unix=time.time(), elapsed_s=_elapsed(start),
-                                        worker_exit=worker.exitcode))
+        if cost:
+            cleanup(bench.settings, nodes=nodes)
+        else:
+            cleanup(bench.settings)
+        end = dict(unix=time.time(), elapsed_s=_elapsed(start), worker_exit=worker.exitcode)
+        if cost:
+            end.update(estimate_through_last_sample=cost.status(end['elapsed_s']),
+                       cleanup_traffic_unobserved=True)
+        cloud.save(root/'end.json', end)
     if worker.exitcode or not (root/'outcome.json').exists():
         raise RuntimeError('worker exited without a campaign result')
     return read(root/'outcome.json')

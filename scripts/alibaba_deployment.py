@@ -26,6 +26,14 @@ from alibaba_bandwidth_quotas import METER
 # template or a dead worker's files must never authorize a standalone launch.
 budget_monitor = ContextVar('budget_monitor', default=None)
 
+# One shared, monitored envelope across the five regions. Regional
+# reservations are ledger shares. The worker also meters the combined cost
+# of all 50 hosts. Ordinary launches still require the full traffic reserve.
+N50_POLICY = {'stop_fen': 8500, 'stop_seconds': 2400}
+N50_CEILING_FEN = 10_000
+REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
+                        'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}
+
 
 def require_monitor(plan):
     if 'monitored_budget' in plan:
@@ -99,20 +107,29 @@ def _shared_budget(plan):
         raise ValueError('shared bandwidth needs one or two EIPs per package and explicit traffic pricing')
     # Reserve at least the larger of China-site BGP tier-one and legacy
     # dominant-traffic prices. No assumption about CDT migration or free GB.
-    minimum = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
-               'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}.get(plan.get('region'))
+    minimum = REGIONAL_TRAFFIC_CNY.get(plan.get('region'))
     if (minimum is None or any(type(options[k]) not in (int, float) or not math.isfinite(options[k])
                                for k in ('cny_per_gb', 'traffic_budget_cny'))
             or options['cny_per_gb'] < minimum or not 0 < options['traffic_budget_cny'] <= 1_000_000):
         raise ValueError('missing reviewed regional CNY price or traffic reservation')
     if 'monitored_budget' in plan:
+        policy = plan['monitored_budget']
+        if (not isinstance(policy, dict) or any(type(v) is not int for v in policy.values())
+                or plan['lifetime_hours'] != 1 or options['cny_per_gb'] > 0.80):
+            raise ValueError('invalid one-hour monitored traffic policy')
+        if policy == N50_POLICY:
+            # Five equal 2,000-fen shares. Each rate is a ceiling checked
+            # against the live hourly ECS + disk quote before launch.
+            if (plan['maximum_instances'] != 10 or options['eips_per_package'] != 2
+                    or plan.get('instance_type') != 'ecs.g9i.xlarge' or plan.get('system_disk_gib') != 200
+                    or plan['budget_cny'] != 19 or options['traffic_budget_cny'] != 1
+                    or plan['cost_margin_cny'] < 0.50 or plan['hourly_quote_cny'] > 1.85):
+                raise ValueError('invalid 50-host monitored regional allocation')
+            return
         # Four reservations of at least 825 fen cover 30 GB at 80 fen/GB
         # plus 900 fen for sampling lag and teardown. This is NOT a hard cap.
-        policy = plan['monitored_budget']
         if (policy != {'stop_bytes': 30_000_000_000, 'stop_seconds': 3300}
-                or any(type(v) is not int for v in policy.values())
-                or plan['lifetime_hours'] != 1 or plan['maximum_instances'] != 1
-                or options['eips_per_package'] != 1 or options['cny_per_gb'] > 0.80
+                or plan['maximum_instances'] != 1 or options['eips_per_package'] != 1
                 or options['traffic_budget_cny'] < 8.25):
             raise ValueError('invalid one-hour monitored traffic policy')
         return
