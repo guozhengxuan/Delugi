@@ -613,7 +613,10 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["observer_window_metrics"] = dict(result["comparison"])
         # Both observer modes authenticate the same bounded finite receipts.
         parallel_archive = deployment is not None and nodes == 50
-        if causal_trace is not None:
+        stage_collection = causal_trace is not None and cohort_accounting and cohort_observer == 'full'
+        if stage_collection and hasattr(deployment, 'origin_stages'):
+            result['origin_stages'] = deployment.origin_stages(origins, snapshots, warmup_seconds, measurement_seconds)
+        elif causal_trace is not None:
             from latency_decomposition import collect
             result['causal_trace'] = collect(controller, range(nodes), directory/'causal-traces')
         if cohort_accounting or cohort_observer == "compact":
@@ -672,6 +675,19 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                 result["cohort_output_exclusions"] = database.output_exclusions
             finally:
                 database.close()
+            if stage_collection:
+                from stage_summary import merge
+                from delugi_origin import reduce_origin
+                if 'origin_stages' not in result:
+                    result['origin_stages'] = []
+                    for i in origins:
+                        ledger = archive.ledgers[i]
+                        trace = json.loads((directory/'causal-traces'/f'replica-{i}.json').read_text())
+                        result['origin_stages'].append(reduce_origin(
+                            i, ledger['manifest']['body']['instance'], ledger['window_start_us'],
+                            ledger['window_end_us'], trace, archive.rows(i, 'requests'), archive.rows(i, 'outputs')))
+                result['stage_run_id'] = bytes(config['instance']).hex()
+                merge(result['origin_stages'], 'delugi', result['stage_run_id'], origins, expected=result['cohort'])
             result["cohort_database"] = {"path": str(database.path), "sha256": sha_file(database.path),
                 "bytes": database.path.stat().st_size, "cache_bytes": 16 * 1024 * 1024,
                 "temporary_sorting": "file-backed", "quantiles": "exact nearest-rank SQL; censored cohort retained"}
@@ -875,6 +891,7 @@ def main():
         sources = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "scripts/run_sustained.py", "scripts/evaluation_parameters.py", "scripts/run_network.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/spec_provenance.py", "scripts/remote_deployment.py", "scripts/remote_worker.py", "scripts/linux_netem.py", "tests/sustained_runner_test.py", "tests/cohort_metrics_test.py", "tests/cohort_store_test.py", "tests/shared_delugi_artifact_test.py")]
         from shared_core_conformance import source_inventory
         sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]
+        sources += [ROOT / "scripts/stage_summary.py", ROOT / "scripts/delugi_origin.py"]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})
         for source in sources:
             relative, data = source.relative_to(ROOT), source.read_bytes()

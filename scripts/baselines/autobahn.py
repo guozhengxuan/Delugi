@@ -162,9 +162,12 @@ def main():
     manifest={"schema":2,"baseline":"autobahn","source_commit":pin["commit"],"source_remote":pin["repository"],"status":"running","commands":[],"settings":vars(args)|{"counterpart_receipt":str(args.counterpart_receipt) if bundle else None,"output":str(output),"replicas":args.nodes,"correct_replicas":correct},"started_unix_ns":time.time_ns(),"limitations":["Native RocksDB non-sync writes; output is verified local payload availability, not durable fsync or VM execution.","Application observer verifies native retained batches and adds local read/journal/poll cost; observer overhead included, not yet independently quantified.","Native slot cuts are linearized by (height, author, full digest), implementing the paper-required deterministic within-slot order absent from the original unused HashMap-ordered upcall.","All native primary/worker traffic included; payload/evidence/repair and crypto CPU decomposition remains separate instrumentation work."]}
     manifest.update(use_fast_path=args.use_fast_path,signature_mode=threshold.mode(args.threshold_signatures),threshold_public_sha256=None,
                     native_qc_binds_lane_tip_map=False)
+    if bundle and args.cohort_observer == "full":
+        manifest["stage_run_id"] = secrets.token_hex(16)
     runner_files=[Path(__file__),Path(threshold.__file__),Path(native_faults.__file__),Path(cohort_metrics.__file__),Path(native_receipts.__file__),
                   Path(__file__).with_name("autobahn_cohort.py"),Path(native_cohort_store.__file__),artifact.ROOT/"scripts/cohort_store.py",
-                  artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py"]
+                  artifact.ROOT/"scripts/evaluation_parameters.py",Path(network_delay.__file__),artifact.ROOT/"scripts/timing_calibration.py",
+                  artifact.ROOT/"scripts/stage_summary.py"]
     if args.local_replay:
         import autobahn_replay, run_tcp_delay
         runner_files.extend([Path(autobahn_replay.__file__),Path(run_tcp_delay.__file__),source/'benchmark/benchmark/config.py',
@@ -303,6 +306,8 @@ def main():
             rate=rates[index]
             command=[sys.executable,str(Path(__file__).with_name("autobahn_cohort.py")),"--origin",str(index),"--rate",str(rate),"--useful-bytes",str(args.useful_bytes),"--epoch-ns",str(epoch),"--warmup-us",str(int(args.warmup*1e6)),"--duration-us",str(int(args.duration*1e6)),"--drain-us",str(int(args.drain*1e6)),"--workers","1","--address",addresses[0][1],"--observer-dir",str(output/f"observer-{index}"),"--output",str(output/f"ledger-{index}.json")]
             command += ["--cohort-observer",args.cohort_observer,"--planned-counts",",".join(map(str,planned_counts))]
+            if "stage_run_id" in manifest:
+                command += ["--stage-protocol", profile, "--stage-run-id", manifest["stage_run_id"]]
             if compact:command+=['--global-rate',str(args.rate),'--honest-origins',','.join(map(str,correct))]
             applications.append(launch(command,f"application-{index}",env))
         manifest["process_ids"]=[process.pid for process in processes];paused=False;resumed=False
@@ -417,6 +422,11 @@ def main():
                     manifest["threshold_metrics"]=threshold.summarize(counters,verified,key_hash)
                     manifest["native_qc_binds_lane_tip_map"]=True
                 threshold.check_fast_path(verified,args.use_fast_path,manifest.get("threshold_metrics",{}).get("phases"))
+                if "stage_run_id" in manifest:
+                    from stage_summary import merge
+                    reports = [row["origin_stages"] for row in verified]
+                    merge(reports, profile, manifest["stage_run_id"], correct, expected=manifest["cohort"])
+                    manifest["origin_stages"] = reports
                 manifest["finite_delivery_observation"]={"all_correct_delivered_transactions":all(row["transactions"]>0 for row in verified),
                     "all_correct_verified_slots":all(row["complete_slots"]>0 for row in verified),
                     "transaction_prefix_lengths":[row["transactions"] for row in verified]}

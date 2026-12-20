@@ -25,6 +25,7 @@ import remote_native as native
 import remote_worker
 import runtime_evidence
 import run_moonshot_local as local
+import stage_summary
 import unified_publication
 from native_network import NativeNetwork
 
@@ -162,9 +163,16 @@ def rpc(request):
             raise ValueError("Moonshot process did not finish cleanly")
         index = archive_index(request, prep.sha(root / "arm.json"))
         native.publish_startup(root, ARCHIVE, index)
-        local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
-                            "--verify-workload-archive", ARCHIVE], root, REPLAY, REPLAY_SECONDS)
-        return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout"))}
+        verified = local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
+                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, REPLAY_SECONDS)
+        if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
+                or set(verified["observers"]) != {str(i)}):
+            raise ValueError("unexpected Moonshot replica replay identity")
+        arm = json.loads((root / "arm.json").read_bytes())
+        member = json.loads((root / CONFIG).read_bytes())["nodes"][i]
+        report = local.replica_stages(root, i, request["nonce"], arm, verified["observers"][str(i)],
+                                      request["settings"], member["ingress_sha256"])
+        return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout")), "origin_stages": report}
     raise ValueError("unexpected Moonshot control action")
 
 
@@ -366,7 +374,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         arms = {i: row["arm"] for i, row in result["arms"].items()}
         result["view_one_timeout_observers"] = local.check_native_proof_counts(output, run_id, settings, verified)
         result["reduction"] = local.reduce_verified_ledgers(
-            output, run_id, settings, None, ingress, verified, observer_arms=arms, require_measurements=True)
+            output, run_id, settings, None, ingress, verified, observer_arms=arms, require_measurements=True,
+            stage_run_id=selected["nonce"])
+        reports = [result["authentication"][i].pop("origin_stages") for i in settings["active"]]
+        if result["reduction"].pop("origin_stages") != reports:
+            raise ValueError("Moonshot replica latency summaries disagree with independently replayed outputs")
+        stage_summary.merge(reports, PROFILE, selected["nonce"], settings["active"],
+                            expected=result["reduction"]["cohort"])
+        result.update(origin_stages=reports, stage_run_id=selected["nonce"])
         result["agreement"] = {"verified_observers": sorted(arms), "boundary": "all signed block and request prefixes"}
         result["status"] = "completed"
     except BaseException as error:

@@ -11,6 +11,58 @@ import time
 from baselines import autobahn_threshold as threshold
 
 
+class MempoolStages:
+    """Stream one verified observer. Retain only this origin's completed IDs."""
+    def __init__(self, replica, run_id, decisions):
+        from stage_summary import OriginStages
+        self.replica = replica
+        self.stages = OriginStages("simpleit-mempool", replica, run_id)
+        self.pending = {}
+        self.cuts = {}
+        for event in decisions:
+            if event["event"] != "apply":
+                continue
+            cuts = event["cuts"]
+            accepted = event.get("accepted_us", [None] * len(cuts))
+            if len(accepted) != len(cuts):
+                raise ValueError("Simple-IT timing vector differs from applied cut path")
+            # The signed decision replay enforces a single linearized cut per
+            # round. A descendant's DECIDE may apply several ancestor cuts.
+            for cut, at in zip(cuts, accepted):
+                if cut["round"] in self.cuts:
+                    raise ValueError("Simple-IT cut applied twice")
+                self.cuts[cut["round"]] = (at, event.get("committed_us"))
+
+    def request(self, row):
+        if row["origin"] != self.replica:
+            raise ValueError("foreign request in Simple-IT origin ledger")
+        if row["materialized_us"] is None:
+            self.stages.add(row["admitted_us"], None, [None] * 3)
+        else:
+            key = row["request_id"]
+            if key in self.pending:
+                raise ValueError("duplicate Simple-IT origin request")
+            self.pending[key] = (row["sequence"], row["admitted_us"], row["batch_ready_us"], row["materialized_us"])
+
+    def output(self, row):
+        proposal, commit = self.cuts.get(row["round"], (None, None))
+        for tx in row["transactions"]:
+            if not tx["own_credit"]:
+                continue
+            key = tx["request_id"]
+            if tx["origin"] != self.replica or not tx["first_seen"] or key not in self.pending:
+                raise ValueError("invalid Simple-IT origin output credit")
+            sequence, admitted, batch, output = self.pending.pop(key)
+            if (tx["sequence"], row["materialized_us"]) != (sequence, output):
+                raise ValueError("Simple-IT origin materialization differs from output")
+            self.stages.add(admitted, output, [batch, proposal, commit])
+
+    def report(self):
+        if self.pending:
+            raise ValueError("Simple-IT origin materialization has no output credit")
+        return self.stages.report()
+
+
 def mempool_controls(options):
     """Remote campaigns keep the pinned Opt-RBC ordering signature-free."""
     enabled = options.get('threshold_signatures', False)
@@ -176,14 +228,24 @@ def run_host(request,root,preflight):
                 # The unified ledger verifier returns DECIDE counts. Preserve the
                 # signed population fields used by the remote offered-rate reducer.
                 proof['populations']=body['populations']
+                stages = None
+                if request['protocol'] == 'simpleit-mempool' and i in cfg['correct']:
+                    if body['run_id'] != request['nonce'] * 2:
+                        raise ValueError('Simple-IT timing observer belongs to another run')
+                    decisions = observer/'decisions.jsonl'
+                    stages = MempoolStages(i, request['nonce'], journal(decisions) if decisions.is_file() else ())
                 store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
                 try:
                     store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),
                         'observed_us':deadline,'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
                     for row in journal(observer/'requests.jsonl',max_line=16384):
+                        if stages is not None:
+                            stages.request(row)
                         store.put(i,'requests',{k:row[k] for k in ('origin','sequence','request_id','useful_bytes','scheduled_us','admitted_us','batch_ready_us','materialized_us')}|{'rejected_us':row['rejected_us'] or row['cancelled_us']})
                     ordinal=last_round=0
                     for row in journal(observer/'output.jsonl'):
+                        if stages is not None:
+                            stages.output(row)
                         last_round=row['round']
                         seen=[tx for tx in row['transactions'] if tx['first_seen']]
                         if seen:
@@ -193,6 +255,8 @@ def run_host(request,root,preflight):
                                 'useful_bytes':cfg['useful_bytes'],'output_index':ordinal,'exact_batch_id':row['header'],'materialized_us':row['materialized_us']});ordinal+=1
                     if last_round<4:raise ValueError('native round-4 progress absent')
                     proof['last_round']=last_round
+                    if stages is not None:
+                        result['origin_stages'] = stages.report()
                     archive=store.archive(root/'cohorts')
                 finally:store.close()
                 result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],

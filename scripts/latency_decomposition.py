@@ -21,30 +21,35 @@ STAGES = ("Batch formation", "Await execution proposal", "Agreement",
           "Contiguous prefix wait", "Payload wait", "Application append")
 
 
+def read_trace(controller, replica):
+    document, offset, metadata = None, 0, None
+    while True:
+        page = controller.request(replica, 'causal_trace', offset=offset, limit=1024)['reply']['data']
+        fixed = {k: v for k, v in page.items() if k not in ('events', 'offset', 'next_offset')}
+        if (page['replica'] != replica or page['offset'] != offset or
+                (metadata is not None and fixed != metadata)):
+            raise ValueError('causal trace changed during frozen collection')
+        metadata = fixed
+        if document is None:
+            document = {**fixed, 'events': []}
+        document['events'].extend(page['events'])
+        end = offset+len(page['events'])
+        expected_next = end if end < page['total'] else None
+        if end > page['total'] or page['next_offset'] != expected_next or (expected_next is not None and end == offset):
+            raise ValueError('noncontiguous trace page')
+        if expected_next is None:
+            break
+        offset = expected_next
+    return document
+
+
 def collect(controller, replicas, directory):
     """Same bounded control channel for local and SSH-tunneled replicas."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     files = []
     for replica in replicas:
-        document, offset, metadata = None, 0, None
-        while True:
-            page = controller.request(replica, 'causal_trace', offset=offset, limit=1024)['reply']['data']
-            fixed = {k: v for k, v in page.items() if k not in ('events', 'offset', 'next_offset')}
-            if (page['replica'] != replica or page['offset'] != offset or
-                    (metadata is not None and fixed != metadata)):
-                raise ValueError('causal trace changed during frozen collection')
-            metadata = fixed
-            if document is None:
-                document = {**fixed, 'events': []}
-            document['events'].extend(page['events'])
-            end = offset+len(page['events'])
-            expected_next = end if end < page['total'] else None
-            if end > page['total'] or page['next_offset'] != expected_next or (expected_next is not None and end == offset):
-                raise ValueError('noncontiguous trace page')
-            if expected_next is None:
-                break
-            offset = expected_next
+        document = read_trace(controller, replica)
         path = directory/f'replica-{replica}.json'
         raw = json.dumps(document, separators=(',', ':')).encode()+b'\n'
         path.write_bytes(raw)

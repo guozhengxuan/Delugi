@@ -520,6 +520,26 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
             for (seq, at) in admitted.iter().enumerate() {
                 assert!(*at >= arm.epoch_us + seq as u64 * 20_000 && *at < arm.measurement_end_us);
             }
+            let member = &cfg.nodes[aid as usize];
+            let ingress = fs::read_to_string(&member.ingress_path).unwrap();
+            let mut own: std::collections::HashMap<_, _> = ingress.lines()
+                .zip(admitted)
+                .map(|(row, at)| (serde_json::from_str::<IngressRow>(row).unwrap().request_id, *at))
+                .collect();
+            let output = fs::read_to_string(member.observer_dir.join("output.jsonl")).unwrap();
+            for line in output.lines() {
+                let row: OutputRow = serde_json::from_str(line).unwrap();
+                for rid in row.request_ids {
+                    if let Some(admission) = own.remove(&rid) {
+                        let proposal = row.proposal_us.unwrap();
+                        let commit = row.commit_us.unwrap();
+                        assert!(admission <= proposal && proposal <= commit && commit <= row.observed_us);
+                    } else {
+                        assert_eq!((row.proposal_us, row.commit_us), (None, None));
+                    }
+                }
+            }
+            assert!(own.is_empty());
             assert!(
                 r.body.unique_requests == expected_reqs,
                 "{case_name}: active node {aid} committed {} != {expected_reqs} requests",
@@ -1133,6 +1153,8 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
                 block_id: hex_encode(&blk.id),
                 request_ids: rids,
                 observed_us: 150 + ord as u64,
+                proposal_us: None,
+                commit_us: None,
             };
             out_lines.push(serde_json::to_string(&row).unwrap());
             let raw_blk = bincode::serialize(&blk).unwrap();

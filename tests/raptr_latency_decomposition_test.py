@@ -144,6 +144,10 @@ class RaptrDecomposition(unittest.TestCase):
             self.assertEqual(result['excluded'], {'unfinished_or_not_admitted': 1, 'missing_exact_batch_stored': 1})
             self.assertAlmostEqual(sum(s['mean_ms'] for s in result['stages']), .022)
             self.assertAlmostEqual(sum(s['mean_ms'] for s in result['common_stages']), .022)
+            from stage_summary import merge
+            compact = merge(result['origin_stages'], 'raptr', result['run_id'], [0], expected=result)
+            self.assertEqual([s['sum_us'] for s in compact['stages']], [1, 3, 6, 12])
+            self.assertEqual(compact['excluded'], {'unfinished': 1, 'missing_exact_batch_stored': 1})
             self.assertAlmostEqual(result['mean_schedule_to_append_ms'], .023)
             self.assertEqual(result['journal_construction_after_endpoint']['mean_ms'], .007)
             self.assertEqual(result['availability_quorum']['after_execution_proposal'], 1)

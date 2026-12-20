@@ -472,6 +472,7 @@ def application(protocol, root, replica, cfg, python, epoch_ns):
             "--duration-us",str(int(cfg["duration"]*1e6)),"--drain-us",str(int(cfg["drain"]*1e6)),"--workers","1",
             "--address",f"127.0.0.1:{9004+6*replica}","--observer-dir",str(Path(root)/"observer"),"--output",str(Path(root)/"ledger.json"),
             "--cohort-observer","full","--planned-counts",",".join(map(str,cfg["counts"]))]
+    command += ["--stage-protocol",protocol,"--stage-run-id",Path(root).name.removeprefix("delugi-native-")]
     if cfg.get('population_profile')=='compact-n10-n50-v1':
         command+=['--global-rate',str(cfg['rate']),'--honest-origins',','.join(map(str,cfg['correct']))]
     return command

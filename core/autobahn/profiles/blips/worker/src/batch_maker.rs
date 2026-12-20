@@ -291,6 +291,10 @@ impl BatchMaker {
                     .unwrap(),
             );
 
+            if network::observer::enabled() {
+                network::stages::sealed(digest.0, network::observer::now_us());
+            }
+
             for id in tx_ids {
                 // NOTE: This log entry is used to compute performance.
                 info!(

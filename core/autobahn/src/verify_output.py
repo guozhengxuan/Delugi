@@ -115,9 +115,21 @@ def replay(verifier, root, replica, ledger, *, compact_qc=False, slot_values=Non
         demand(len(outputs) == ordinal, "extra/missing materialized transaction")
     demand(receipt["output_sha256"] == digest.hexdigest() and receipt["output_count"] == ordinal and
            receipt["batch_checkpoints"] == batches, "candidate receipt disagrees with offline native replay")
-    return {"id":replica,"complete_slots":len(decisions),"fast_slots":sum(r["phase"]=="fast" for r in decisions),
+    result = {"id":replica,"complete_slots":len(decisions),"fast_slots":sum(r["phase"]=="fast" for r in decisions),
             "slow_slots":sum(r["phase"]=="slow" for r in decisions),"first_slot":decisions[0],
-            "materialized_headers":count,"transactions":ordinal,"output_sha256":digest.hexdigest()},prefix
+            "materialized_headers":count,"transactions":ordinal,"output_sha256":digest.hexdigest()}
+    if "origin_stages" in ledger:
+        # Only surface the local observer's timing diagnostics after the
+        # application sequence has passed native proof and payload replay.
+        stages = ledger["origin_stages"]
+        demand(outputs is not None and stages["replica"] == replica, "wrong Autobahn timing observer")
+        rows = [r for r in ledger["requests"] if ledger["window_start_us"] <= r["scheduled_us"] < ledger["window_end_us"]]
+        demand(stages["scheduled"] == len(rows)
+               and stages["admitted"] == sum(r["admitted_us"] is not None for r in rows)
+               and stages["completed"] == sum(r["materialized_us"] is not None for r in rows),
+               "Autobahn timing population differs from observer ledger")
+        result["origin_stages"] = stages
+    return result,prefix
 
 
 def main(mode, verifier, input_path, config_json):

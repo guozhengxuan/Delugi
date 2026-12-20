@@ -1531,6 +1531,10 @@ impl Core {
 
                 // Ensure that we don't vote for another prepare in this slot, view
                 self.observe_first_view_ticket(TicketEvent::AcceptedPrepare { slot: *slot, view: *view });
+                if network::observer::enabled() {
+                    let at = network::observer::now_us();
+                    network::stages::prepared(*slot, prepare_message.cut().0, at);
+                }
 
                 if self.use_fast_path {
                       // Already checked that we were in the right view from validity checks, so just insert into our local high_proposals map
@@ -1716,6 +1720,10 @@ impl Core {
                 //update bounding heuristic
                 self.last_committed_slot = max(sl, self.last_committed_slot);
                 self.committed_slots.insert(sl, CommitQC::new(*slot, *view, qc.clone(), proposals.clone()).await);
+                if network::observer::enabled() {
+                    let at = network::observer::now_us();
+                    network::stages::committed(*slot, commit_message.cut().0, at);
+                }
 
 
                 //self.begin_slot_from_commit(&commit_message).await.expect("Failed to start next consensus");

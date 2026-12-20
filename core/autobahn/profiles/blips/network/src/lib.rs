@@ -3,6 +3,8 @@ mod error;
 mod receiver;
 mod reliable_sender;
 mod simple_sender;
+#[path = "../../../../stages.rs"]
+pub mod stages;
 
 #[cfg(test)]
 #[path = "tests/common.rs"]
@@ -46,15 +48,23 @@ pub mod observer {
     pub fn hex(bytes:&[u8])->String {bytes.iter().map(|b|format!("{b:02x}")).collect()}
     fn append(name:&str,row:String){let _guard=EVENT_LOCK.lock().unwrap();if let Some(dir)=directory(){let mut file=OpenOptions::new().create(true).append(true).open(dir.join(name)).expect("observer event file");writeln!(file,"{row}").expect("observer event write");}}
     pub fn available(digest:&[u8],payload:&[u8]) {
-        if let Some(dir)=directory() {let _guard=PAYLOAD_LOCK.lock().unwrap();let digest=hex(digest);let time=now_us();
+        if let Some(dir)=directory() {let _guard=PAYLOAD_LOCK.lock().unwrap();let time=now_us();
+            let seal=crate::stages::json_us(crate::stages::take_seal(digest));
+            let digest=hex(digest);
             if dir.join(format!("batch-{digest}.bin")).exists(){return;}
             fs::write(dir.join(format!("batch-{digest}.tmp")),payload).expect("observer payload write");
             fs::rename(dir.join(format!("batch-{digest}.tmp")),dir.join(format!("batch-{digest}.bin"))).expect("observer payload publish");
-            append("available.jsonl",format!(r#"{{"digest":"{digest}","available_us":{time}}}"#));
+            append("available.jsonl",format!(r#"{{"digest":"{digest}","available_us":{time},"sealed_us":{seal}}}"#));
         }
     }
     pub fn slot_header(slot:u64,id:&[u8],parent:&[u8],author:&[u8],height:u64,batches:Vec<String>){if enabled(){append("slots.jsonl",format!(r#"{{"event":"header","slot":{slot},"height":{height},"author":"{}","header_id":"{}","parent_id":"{}","ordered_us":{},"batches":[{}]}}"#,hex(author),hex(id),hex(parent),now_us(),batches.iter().map(|s|format!("\"{s}\"")).collect::<Vec<_>>().join(",")));}}
-    pub fn complete_slot(slot:u64){if enabled(){append("slots.jsonl",format!(r#"{{"event":"complete","slot":{slot},"ordered_us":{}}}"#,now_us()));}}
+    pub fn complete_slot(slot:u64) {
+        if enabled() {
+            let (proposal, commit) = crate::stages::take_slot(slot);
+            append("slots.jsonl",format!(r#"{{"event":"complete","slot":{slot},"ordered_us":{},"accepted_us":{},"committed_us":{}}}"#,
+                now_us(), crate::stages::json_us(proposal), crate::stages::json_us(commit)));
+        }
+    }
     fn count(n:usize,write:bool){let (total,window)=if write{(&WRITTEN,&WINDOW_WRITTEN)}else{(&READ,&WINDOW_READ)};total.fetch_add(n as u64,Ordering::Relaxed);
         if enabled(){let now=now_us();let start=parameter("BENCHMARK_WARMUP_US");if now>0 && now>=start && now<start+parameter("BENCHMARK_DURATION_US"){window.fetch_add(n as u64,Ordering::Relaxed);}}
     }

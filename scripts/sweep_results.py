@@ -77,6 +77,10 @@ def local_result(protocol, trial_directory):
     result = {'status': status, 'protocol': protocol, 'runner_status': manifest['status'],
               'local_manifest_sha256': hashlib.sha256(raw).hexdigest(),
               'reduction': {'cohort': cohort}}
+    for source in (trial, reduced):
+        if 'origin_stages' in source:
+            result.update(origin_stages=source['origin_stages'], stage_run_id=source['stage_run_id'])
+            break
     for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
                 'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map',
                 'qc_signer_identities_available', 'use_fast_path'):
@@ -234,10 +238,22 @@ def with_output_gaps(result, trial_directory):
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError('refusing a linked cohort database')
     origins = {r['origin']: r for r in cohort['origins']}
+    stages = {r['replica']: r for r in result.get('origin_stages', [])}
     gaps = []
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         for origin, start, end in db.execute('SELECT replica,start,end FROM windows WHERE correct=1 ORDER BY replica'):
+            if stages:
+                # Use scheduled cohort membership, including completions during drain.
+                # This independent endpoint sum cannot be inferred from window goodput.
+                report = stages[origin]
+                count, elapsed = db.execute(
+                    'SELECT count(*), coalesce(sum(done-admitted),0) FROM requests '
+                    'WHERE origin=? AND scheduled>=? AND scheduled<? '
+                    'AND admitted IS NOT NULL AND done IS NOT NULL', (origin, start, end)).fetchone()
+                if (count != report['completed'] or report['total_us'] > elapsed
+                        or (report['covered'] == count and report['total_us'] != elapsed)):
+                    raise ValueError('origin stages differ from verified admission-to-output durations')
             first = previous = inside = None
             count = 0
             for (stamp,) in db.execute(

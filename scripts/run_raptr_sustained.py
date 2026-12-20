@@ -309,6 +309,7 @@ def execute(binary, receipt, output, *, source_root=native.ROOT, uniform_delay_m
             from raptr_latency_decomposition import analyze
             record['latency_decomposition']=analyze(path,Path(config['output_directory']),correct,
                 authentication=record['authentication'])
+            record.update(origin_stages=record['latency_decomposition']['origin_stages'],stage_run_id=config['run_id'])
             native.atomic_json(output/'latency-decomposition.json',record['latency_decomposition'])
         if before!=bound_files(config,correct) or native.sha256(path)!=config_hash:
             raise ValueError('evidence changed across authentication and reduction')

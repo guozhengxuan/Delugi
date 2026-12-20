@@ -612,6 +612,7 @@ def run_host(request):
             threshold.check_validator_logs((root/"logs").glob("*.log"))
             result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
                 request["host"]["native_binaries"]["cli"]["path"])
+            result["origin_stages"]=proofs.autobahn_stages(result["native_output"],index,protocol,request["nonce"])
         archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
             protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
         if observer is not None:result["native_observer"]=observer.evidence()
@@ -897,6 +898,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         result.update(native.reduce_archives([archives[i] for i in sorted(archives)],selected["settings"],output),status="completed")
         if in_tree and not selected["protocol"].startswith("simpleit"):
             proofs.reconcile(output,selected["protocol"],cfg,archives,result)
+        if in_tree and (selected["protocol"] == "simpleit-mempool" or selected["protocol"].startswith("autobahn")):
+            from stage_summary import merge
+            reports = [result['hosts'][i]['result']['origin_stages'] for i in cfg['correct']]
+            merge(reports, selected['protocol'], selected['nonce'], cfg['correct'], expected=result['cohort'])
+            result.update(origin_stages=reports, stage_run_id=selected['nonce'])
         if selected["protocol"]=="shoal":
             result["native_receipt_agreement"]=native.shoal_receipts.compare(shoal_receipts,cfg["correct"])
             observed=native.shoal_receipts.summarize(shoal_receipts,cfg["correct"])

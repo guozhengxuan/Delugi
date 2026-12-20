@@ -30,6 +30,9 @@ fn run_split(late_qc: bool) {
 }
 
 fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
+    thread_local! {
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     const HONEST: [NodeId; 3] = [1, 2, 3];
     let keys: Vec<_> = (0..4)
         .map(|id| ValidatorKeypair::from_seed(id, [id as u8; 32]).unwrap())
@@ -39,6 +42,7 @@ fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
     let mut events = BTreeMap::<u64, Vec<(NodeId, Event)>>::new();
     for id in HONEST {
         let mut node = MoonshotEngine::with_budget(id, committee.clone(), keys[id as usize].clone(), budget);
+        node.trace_origin_stages(|| NOW.with(|t| t.get()));
         // Submit once. With a one-request block, the second request must wait a rotation.
         node.enqueue_transaction(vec![id as u8, 1]);
         node.enqueue_transaction(vec![id as u8, 2]);
@@ -75,9 +79,11 @@ fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
     }
 
     let mut drafts = BTreeMap::new();
+    let mut first_signed = BTreeMap::new();
     let mut logs = BTreeMap::<NodeId, Vec<Block>>::new();
     while let Some((now, batch)) = events.pop_first() {
         assert!(now < 1000, "message loop did not settle");
+        NOW.with(|t| t.set(now));
         for (id, event) in batch {
             let node = nodes.get_mut(&id).unwrap();
             let step = match event {
@@ -85,10 +91,19 @@ fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
                 Event::Expire(view) if node.current_view == view => node.on_view_timeout(view),
                 Event::Expire(_) => continue,
             };
-            logs.entry(id)
-                .or_default()
-                .extend(step.committed.into_iter().map(|c| c.block));
+            for committed in step.committed {
+                if committed.block.proposer == id {
+                    assert_eq!(committed.proposal_us, Some(first_signed[&committed.block.id]));
+                    assert_eq!(committed.commit_us, Some(now));
+                } else {
+                    assert_eq!((committed.proposal_us, committed.commit_us), (None, None));
+                }
+                logs.entry(id).or_default().push(committed.block);
+            }
             for envelope in step.outbound {
+                if let WireMessage::Proposal(prop) = &envelope.message {
+                    first_signed.entry(prop.block().id).or_insert(now);
+                }
                 if let WireMessage::Proposal(Proposal::Optimistic { block, .. }) = &envelope.message
                 {
                     drafts.insert(block.view, block.clone());

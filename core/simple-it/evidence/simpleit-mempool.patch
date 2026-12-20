@@ -140,7 +140,16 @@
      cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
      timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
      timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
-@@ -181,7 +179,6 @@
+@@ -112,6 +110,8 @@
+     pending_cut_children: HashMap<Digest, Vec<CutProposal>>,
+     cut_parents: HashMap<Digest, Digest>,
+     cut_round_by_id: HashMap<Digest, u64>,
++    // Evaluation only. Round alone is ambiguous for conflicting proposals.
++    accepted_cut_us: HashMap<Digest, u64>,
+     leader_cut_by_round: HashMap<u64, Digest>,
+     cut_certificates: HashMap<u64, CutCertificate>,
+     decide_aggregators: HashMap<(u64, Digest), DecideAggregator>,
+@@ -181,7 +181,6 @@
      async_timer_futures: FuturesUnordered<Pin<Box<dyn Future<Output = (Slot, View)> + Send>>>,
      current_time: Instant,
      async_delayed_prepare: Option<ConsensusMessage>,
@@ -148,7 +157,7 @@
      rx_certificate_waiter: Receiver<Certificate>,
  }
 
-@@ -221,9 +218,11 @@
+@@ -221,9 +220,11 @@
          asynchrony_duration: u64,
          rx_certificate_waiter: Receiver<Certificate>,
      ) {
@@ -160,7 +169,7 @@
                  //current_header: Header::genesis(&committee),
                  committee,
                  store,
-@@ -245,13 +244,11 @@
+@@ -245,13 +246,11 @@
                  sent_cert_to_proposer: false,
                  last_voted: HashMap::with_capacity(2 * gc_depth as usize),
                  // current_header: Header::default(),
@@ -174,7 +183,15 @@
                  cut_vote_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
                  timeouts_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
                  timeout_accept_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
-@@ -315,7 +312,6 @@
+@@ -259,6 +258,7 @@
+                 pending_cut_children: HashMap::with_capacity(2 * gc_depth as usize),
+                 cut_parents: HashMap::with_capacity(2 * gc_depth as usize),
+                 cut_round_by_id: HashMap::with_capacity(2 * gc_depth as usize),
++                accepted_cut_us: HashMap::new(),
+                 leader_cut_by_round: HashMap::with_capacity(2 * gc_depth as usize),
+                 cut_certificates: HashMap::with_capacity(2 * gc_depth as usize),
+                 decide_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
+@@ -315,7 +315,6 @@
                  async_timer_futures: FuturesUnordered::new(),
                  current_time: Instant::now(),
                  async_delayed_prepare: None,
@@ -182,7 +199,7 @@
                  rx_certificate_waiter,
              }
              .run()
-@@ -329,8 +325,6 @@
+@@ -329,8 +328,6 @@
          // Indicate that we haven't sent a cert yet for this header
          self.sent_cert_to_proposer = false;
 
@@ -191,7 +208,7 @@
          self.current_proposal_tips.insert(
              header.origin(),
              Proposal {
-@@ -418,32 +412,22 @@
+@@ -418,32 +415,22 @@
                  .or_insert_with(Vec::new)
                  .extend(handlers);
 
@@ -235,7 +252,7 @@
          Ok(())
      }
 
-@@ -483,6 +467,7 @@
+@@ -483,6 +470,7 @@
          let mut queue = VecDeque::from([proposal]);
          while let Some(proposal) = queue.pop_front() {
              proposal.verify(&self.committee)?;
@@ -243,7 +260,19 @@
              let round = proposal.round;
              if self.certified_timed_out.contains(&round) {
                  continue;
-@@ -517,30 +502,49 @@
+@@ -508,6 +496,11 @@
+                 continue;
+             }
+
++            // Parent and leader checks passed. Include any wait for local
++            // batch-vote support in the consensus stage, even for our own cut.
++            if crate::evaluation::enabled() {
++                self.accepted_cut_us.insert(cut_id, crate::evaluation::now());
++            }
+             let cut_id = self.record_cut_proposal(proposal);
+             self.leader_cut_by_round
+                 .entry(round)
+@@ -517,30 +510,49 @@
                  queue.extend(children);
              }
 
@@ -316,7 +345,7 @@
          }
          Ok(())
      }
-@@ -579,17 +583,6 @@
+@@ -579,17 +591,6 @@
 
      #[async_recursion]
      async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
@@ -334,7 +363,7 @@
          // Feed committer with certificates so commit decisions are backed by certified headers.
          let _ = self.tx_committer_cert.send(certificate.clone()).await;
 
-@@ -609,11 +602,7 @@
+@@ -609,11 +610,7 @@
      }
 
      fn current_cut(&self) -> Cut {
@@ -347,7 +376,7 @@
      }
 
      fn make_cut_proposal(&self, round: u64, parent_cut: Digest) -> CutProposal {
-@@ -658,12 +647,16 @@
+@@ -658,12 +655,16 @@
              return Ok(());
          }
          let cut_id = certificate.cut_id.clone();
@@ -364,7 +393,7 @@
 
          if self.sent_decide_rounds.insert(round) {
              let decide = Decide::new(cut_id, round, &self.name, &self.name).await;
-@@ -702,7 +695,11 @@
+@@ -702,7 +703,11 @@
          }
 
          if let Some(aggregator) = self.decide_aggregators.get_mut(&key) {
@@ -377,20 +406,27 @@
                  self.decides_by_round
                      .entry(quorum_decide.round)
                      .or_insert(quorum_decide.clone());
-@@ -742,6 +739,12 @@
+@@ -742,6 +747,19 @@
              bound=cut.round;
              path.push(cut.clone());
              next=cut.parent_cut.clone();
 +        }
-+        if !path.is_empty() {
++        if !path.is_empty() && crate::evaluation::enabled() {
++            // A descendant may decide earlier cuts. Each cut keeps its own
++            // acceptance time and all share this DECIDE-backed application.
++            let committed_us = crate::evaluation::now();
++            let accepted_us: Vec<_> = path.iter().rev()
++                .map(|cut| self.accepted_cut_us.remove(&cut.id()))
++                .collect();
 +            crate::evaluation::decision_event(|| serde_json::json!({
 +                "event":"apply", "round":round, "anchor":cut_id,
++                "committed_us":committed_us, "accepted_us":accepted_us,
 +                "cuts":path.iter().rev().collect::<Vec<_>>()
 +            }));
          }
          for cut in path.into_iter().rev() {
              let proposals=cut.tips.into_iter().collect();
-@@ -970,9 +973,12 @@
+@@ -970,9 +988,12 @@
 
          if let Some(timeout_cert) = timeout_cert {
              timeout_cert.verify(&self.committee)?;
@@ -403,7 +439,7 @@
                      self.try_propose_cut_for_current_round().await?;
                      self.schedule_cut_timer(self.cut_round);
                  }
-@@ -1073,7 +1079,6 @@
+@@ -1073,7 +1094,6 @@
      pub async fn run(&mut self) {
          // Initialize current proposals with the genesis tips
          self.current_proposal_tips = Header::genesis_proposals(&self.committee);
@@ -411,7 +447,7 @@
 
          // Initiate the proposer with a genesis parent
          let genesis_cert = Certificate::genesis_certs(&self.committee)
-@@ -1099,16 +1104,7 @@
+@@ -1099,16 +1119,7 @@
                              }
 
                          },

@@ -471,6 +471,13 @@ def rpc(request):
                                  timeout=300 if saved.get('evaluation_profile') == COMPACT else 30)
         if result.returncode: raise ValueError('native signed-receipt verifier failed')
         value = json.loads(result.stdout)
+        if read(root/'config.json').get('latency_trace') is not None:
+            # Only the authenticated native receipt can authorize a timing pass.
+            sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
+            from raptr_latency_decomposition import analyze
+            i = saved['replica']
+            report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value})
+            value['origin_stages'] = report['origin_stages'][0]
         write(root/'verification.json', value)
         return value
     raise ValueError('unsupported lifecycle action')

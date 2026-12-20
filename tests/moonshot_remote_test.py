@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ import campaign_adapters
 import campaign_traffic
 import moonshot_remote as remote
 from moonshot_remote import local, native, prep
+import stage_summary
 
 
 def campaign(case="healthy", n=4, *, useful=4, options=None):
@@ -84,6 +86,11 @@ def fake_output(root, cfg, i, fault):
              "request_ids": [ids[6]], "observed_us": arm["freeze_us"] + 1}]
     if fault == "fork" and i == 2:
         rows[-1]["block_id"] = "fork"
+    if fault != "legacy":
+        rows[0].update(proposal_us=epoch + 700_000, commit_us=epoch + 850_000)
+        rows[1].update(proposal_us=epoch + 920_000, commit_us=epoch + 1_000_000)
+    if fault == "reversed":
+        rows[1]["commit_us"] = epoch + 910_000
     if fault == "zero":
         rows.clear()
     (obs / "output.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -257,6 +264,8 @@ class MoonshotRemoteTest(unittest.TestCase):
                     request = json.loads(kwargs["input"])
                     owner.assertNotIn("test-secret", kwargs["input"])
                     value = remote.rpc(request)
+                    if request["action"] == "verify" and fault == "altered-stage" and self.i == 2:
+                        value["origin_stages"]["total_us"] += 1
                     if request["action"] == "arm":
                         owner.assertTrue(all((roots[i] / f"observer-{i}/ready.json").exists() for i in active))
                         armed.add(self.i)
@@ -316,6 +325,13 @@ class MoonshotRemoteTest(unittest.TestCase):
             self.assertEqual(cohort["window"]["unique_completion_tps"], 5)
             self.assertEqual(cohort["window"]["pending_at_end"], 2)
             self.assertEqual(cohort["all_correct_collection"]["completed"], 6)
+            self.assertEqual(result["stage_run_id"], result["nonce"])
+            stages = stage_summary.merge(result["origin_stages"], local.PROFILE, result["nonce"],
+                                         result["correct_replicas"], expected=cohort)
+            self.assertEqual(stages["covered"], 6)
+            self.assertEqual(stages["total_us"], 3_575_000)
+            self.assertEqual([s["sum_us"] for s in stages["stages"]], [2_485_000, 830_000, 260_000])
+            self.assertEqual(stages["excluded"], {"unadmitted": 1, "unfinished": 1})
             self.assertEqual(len(result["agreement"]["verified_observers"]), n)
             self.assertTrue((out / "cohorts.sqlite").is_file())
             self.assertEqual(campaign_traffic.normalize(local.PROFILE, result)["traffic_measurement_written_bytes"], n*200)
@@ -334,8 +350,42 @@ class MoonshotRemoteTest(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn("materialized progress", result.get("error", ""))
 
+    def test_missing_or_backward_measurements_do_not_change_verified_coverage(self):
+        for fault, reason, count in [("legacy", "missing_boundary", 6),
+                                     ("reversed", "nonsequential_local_boundaries", 1)]:
+            result, _ = self.fixture(fault=fault)
+            self.assertEqual(result["status"], "completed", result.get("error"))
+            stages = stage_summary.merge(result["origin_stages"], local.PROFILE, result["nonce"],
+                                         result["correct_replicas"], expected=result["reduction"]["cohort"])
+            self.assertEqual(stages["completed"], 6)
+            self.assertEqual(stages["covered"], 6 - count)
+            self.assertEqual(stages["excluded"][reason], count)
+            if fault == "legacy":
+                self.assertIsNone(stages["mean_ms"])
+
+    def test_isolated_worker_runtime_reproduces_replica_summary(self):
+        result, out = self.fixture()
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        runtime = json.loads((out / "plan.json").read_bytes())["runtime"]
+        guest = out / "controller"
+        guest.mkdir()
+        prep.unpack_verified(out / "runtime.tar", guest, runtime["sha256"])
+        command = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path("controller/scripts").resolve()))
+from moonshot_remote import local
+result = json.loads(Path("result.json").read_bytes())
+print(json.dumps(local.replica_stages(
+    Path("."), 0, result["nonce"], result["arms"]["0"]["arm"],
+    result["collection"]["0"]["observer"], result["controls"], result["ingress"][0]["sha256"])))
+"""
+        data = subprocess.check_output([sys.executable, "-I", "-S", "-B", "-c", command], cwd=out, timeout=20)
+        self.assertEqual(json.loads(data), result["origin_stages"][0])
+
     def test_failed_replay_tampering_fork_and_cutoff_each_fail_closed(self):
         for fault, message in (("bad-signature", "invalid native signature"), ("tamper", "observer files changed"),
+                               ("altered-stage", "latency summaries disagree"),
                                ("fork", "disagrees on ordered block"), ("late-admit", "admission outside")):
             with self.subTest(fault=fault):
                 result, _ = self.fixture(fault=fault)

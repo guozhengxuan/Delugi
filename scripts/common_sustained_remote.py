@@ -60,6 +60,20 @@ class DelugiDeployment(RemoteDeployment):
     configure_network=NativeNetwork.configure_network
     clear_network=NativeNetwork.clear_network
 
+    def origin_stages(self, origins, snapshots, warmup, duration):
+        def collect(host):
+            i = host['replica']
+            start = snapshots[i]['load']['start_elapsed_us']
+            script = host['artifact']['directory']+'/source/scripts/delugi_origin.py'
+            command = [self.remote_python(host), '-B', script, self.remote_directory+'/config.json',
+                       str(i), str(start+round(warmup*1e6)), str(start+round((warmup+duration)*1e6))]
+            report = json.loads(self.execute(host, command, timeout=180).stdout)
+            if report['replica'] != i:
+                raise ValueError('Delugi stage report belongs to another host')
+            return report
+        values = all_ok([self.hosts[i] for i in origins], collect, 'local Delugi stage reduction')
+        return [values[i] for i in origins]
+
 
 def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled'):
     from compact_campaign import delugi_compression
@@ -214,6 +228,10 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             from raptr_latency_decomposition import analyze
             result['latency_decomposition']=analyze(output/'config.json',replicas,correct,
                 authentication=result['authentication'])
+            reports = [result['authentication'][i]['origin_stages'] for i in correct]
+            if reports != result['latency_decomposition']['origin_stages']:
+                raise ValueError('Raptr replica stage sums differ from authenticated replay')
+            result.update(origin_stages=reports, stage_run_id=config['run_id'])
         if before!=raptr.bound_files(config,correct,replica_directory=replicas):raise ValueError('evidence changed during reduction')
         result['evidence']=before;result['status']='completed'
     except BaseException as error:result.update(status='failed',error=f'{type(error).__name__}: {error}')

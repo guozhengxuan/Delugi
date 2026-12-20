@@ -171,10 +171,25 @@ def verify_and_reduce(binary,run,directory):
     # Compare the exact application sequence, never a sorted observer view.
     db=sqlite3.connect(directory/'native-prefix.sqlite');db.execute('PRAGMA cache_size=-8192')
     db.execute('CREATE TABLE output(replica INTEGER, ordinal INTEGER, identity TEXT, PRIMARY KEY(replica,ordinal))')
+    reports = []
     for i in correct:
+        stages = None
+        if run['variant'] == 'simpleit-mempool':
+            from baselines.simpleit_remote import MempoolStages
+            root = directory/f'observer-{i}'
+            decisions = root/'decisions.jsonl'
+            if decisions.is_file():
+                fingerprints[str(decisions.relative_to(directory))] = owned.sha256(decisions)
+            stages = MempoolStages(i, run['run_id'], journal(decisions) if decisions.is_file() else ())
+            for request in journal(root/'requests.jsonl', max_line=16384):
+                stages.request(request)
         for row in journal(directory/f'observer-{i}'/'output.jsonl'):
+            if stages is not None:
+                stages.output(row)
             key=hashlib.sha256(json.dumps([row['round'],row['header'],row['native_header_bincode_hex']],separators=(',',':')).encode()).hexdigest()
             db.execute('INSERT INTO output VALUES (?,?,?)',(i,row['ordinal'],key))
+        if stages is not None:
+            reports.append(stages.report())
     mismatch=db.execute('SELECT ordinal FROM output GROUP BY ordinal HAVING count(DISTINCT identity)>1 LIMIT 1').fetchone()
     db.commit();db.close()
     if mismatch:raise ValueError(f'raw application prefixes diverge at ordinal {mismatch[0]}')
@@ -208,6 +223,10 @@ def verify_and_reduce(binary,run,directory):
         'population':{str(i):bodies[i]['populations'] for i in correct},'metrics':metrics,'evidence':fingerprints,
         'comparison_eligible':False,'boundary':'origin monotonic independent scheduled arrival to complete native-header materialization',
         'remaining_gates':['native certificate/fallback adversarial qualification','Linux release/resource/network/observer qualification']}
+    if reports:
+        from stage_summary import merge
+        merge(reports, run['variant'], run['run_id'], correct, expected=metrics)
+        result.update(origin_stages=reports, stage_run_id=run['run_id'])
     if all('traffic' in body for body in bodies.values()):
         result['traffic']={'replicas':{str(i):body['traffic'] for i,body in bodies.items()},
             'measurement_written_bytes':sum(body['traffic']['counters']['window_written_bytes'] for body in bodies.values()),
@@ -423,6 +442,8 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
                 verify_receipt(receipt,variant)
             else:
                 simpleit.verify_build(receipt,variant)
+            if 'origin_stages' in record['reduction']:
+                record.update(origin_stages=record['reduction']['origin_stages'], stage_run_id=run['run_id'])
             record['status']='completed'
     except BaseException as error:record.update(status='failed',error=f'{type(error).__name__}: {error}')
     record['elapsed_seconds']=time.monotonic()-started;atomic_json(directory/'manifest.json',record)

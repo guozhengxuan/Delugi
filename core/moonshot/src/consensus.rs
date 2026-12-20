@@ -28,6 +28,9 @@ pub struct OutboundEnvelope {
 pub struct CommittedBlockEvent {
     pub block: Block,
     pub proof: CommitProof,
+    /// Observer-local diagnostics only. Never included in proposals, votes or proofs.
+    pub proposal_us: Option<u64>,
+    pub commit_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -283,6 +286,10 @@ pub struct MoonshotEngine {
     /// Committed block set (`id`) to guarantee single-delivery idempotence across replays.
     committed_blocks: HashSet<Digest>,
     pending_commit_anchors: VecDeque<(Digest, CommitProof)>,
+
+    // Optional process clock. Timing never influences state transitions.
+    trace_clock: Option<fn() -> u64>,
+    first_signed_us: HashMap<Digest, u64>,
 }
 
 impl MoonshotEngine {
@@ -350,6 +357,20 @@ impl MoonshotEngine {
             requested_blocks: HashSet::new(),
             committed_blocks,
             pending_commit_anchors: VecDeque::new(),
+            trace_clock: None,
+            first_signed_us: HashMap::new(),
+        }
+    }
+
+    pub fn trace_origin_stages(&mut self, clock_us: fn() -> u64) {
+        self.trace_clock = Some(clock_us);
+    }
+
+    fn record_signed_proposal(&mut self, proposal: &Proposal) {
+        if let Some(now) = self.trace_clock {
+            // An optimistic draft and its normal proposal can share a block.
+            // A replacement on a different parent must get its own timestamp.
+            self.first_signed_us.entry(proposal.block().id).or_insert_with(now);
         }
     }
 
@@ -451,6 +472,7 @@ impl MoonshotEngine {
             let g_qc = PrepareQC::genesis(self.genesis.id);
             let blk = self.build_or_reuse_own_block(1, self.genesis.id);
             let prop = Proposal::new_normal(1, blk, g_qc, &self.keypair);
+            self.record_signed_proposal(&prop);
             let self_msg = WireMessage::Proposal(prop.clone());
             out.outbound.push(OutboundEnvelope {
                 target: OutboundTarget::Broadcast,
@@ -832,6 +854,7 @@ impl MoonshotEngine {
             let child = self.build_or_reuse_own_block(next_view, voted_block.id);
             self.own_optimistic_blocks.insert(next_view, child.id);
             let opt_prop = Proposal::new_optimistic(next_view, child.clone(), &self.keypair);
+            self.record_signed_proposal(&opt_prop);
             out.outbound.push(OutboundEnvelope {
                 target: OutboundTarget::Broadcast,
                 message: WireMessage::Proposal(opt_prop.clone()),
@@ -997,6 +1020,7 @@ impl MoonshotEngine {
                 self.sent_norm_or_fb_proposal_views.insert(target_view);
                 let blk = self.build_or_reuse_own_block(target_view, qc.block_id);
                 let prop = Proposal::new_normal(target_view, blk, qc, &self.keypair);
+                self.record_signed_proposal(&prop);
                 out.outbound.push(OutboundEnvelope {
                     target: OutboundTarget::Broadcast,
                     message: WireMessage::Proposal(prop.clone()),
@@ -1194,6 +1218,7 @@ impl MoonshotEngine {
                 let blk = self.build_or_reuse_own_block(target_view, lock_qc.block_id);
                 let fb_prop =
                     Proposal::new_fallback(target_view, blk, lock_qc, tc, &self.keypair);
+                self.record_signed_proposal(&fb_prop);
                 out.outbound.push(OutboundEnvelope {
                     target: OutboundTarget::Broadcast,
                     message: WireMessage::Proposal(fb_prop.clone()),
@@ -1239,6 +1264,12 @@ impl MoonshotEngine {
             .clone();
         for (idx, blk) in chain.iter().enumerate() {
             self.committed_blocks.insert(blk.id);
+            let (proposal_us, commit_us) = if blk.proposer == self.id {
+                let commit = self.trace_clock.map(|now| now());
+                (self.first_signed_us.remove(&blk.id), commit)
+            } else {
+                (None, None)
+            };
             for tx in &blk.transactions {
                 let h = crate::types::sha256(tx);
                 self.committed_tx_hashes.insert(h);
@@ -1283,6 +1314,8 @@ impl MoonshotEngine {
             out.committed.push(CommittedBlockEvent {
                 block: blk.clone(),
                 proof,
+                proposal_us,
+                commit_us,
             });
         }
     }

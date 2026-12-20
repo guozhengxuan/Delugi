@@ -561,6 +561,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
                                 sweep_results.check_controls(result,row,resolved['effective'])
+                                from stage_summary import trial_summary
+                                trial_summary(result, row['protocol'], n, resolved['effective'])
                                 enriched=sweep_results.with_output_gaps(result,directory)
                                 if enriched is not result or not path.exists():
                                     aliyun_bench.save(path,enriched)

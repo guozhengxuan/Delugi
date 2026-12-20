@@ -23,6 +23,7 @@ from evaluation_parameters import transport as validate_transport
 import moonshot_budget
 from run_raptr_shared_local import atomic_json, clock_us, unused_addresses
 from run_raptr_sustained import traffic_windows
+from stage_summary import LEADER, OriginStages
 
 
 PROFILE = "commit-moonshot"
@@ -249,6 +250,50 @@ def signed_measurements(directory, replica, arm, receipt, settings):
     return measured["admitted_us"], traffic
 
 
+def stage_report(replica, stage_run_id, samples):
+    """Moonshot inlines origin transactions in proposals, with no separate batch stage."""
+    summary = OriginStages(PROFILE, replica, stage_run_id, LEADER)
+    for admitted, done, proposal, commit in samples:
+        summary.add(admitted, done, [proposal, commit])
+    return summary.report()
+
+
+def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256):
+    """After native replay, stream this validator's signed output and retain only its own workload."""
+    admissions, _ = signed_measurements(directory, replica, arm, receipt, settings)
+    ingress = directory / "ingress" / f"{replica}.jsonl"
+    ledger = directory / f"observer-{replica}" / "output.jsonl"
+    if digest(ingress) != ingress_sha256 or digest(ledger) != receipt["output_sha256"]:
+        raise ValueError("Moonshot input or verified output changed before replica aggregation")
+    count = settings["allocation"]["counts"][replica]
+    origin = {}
+    with ingress.open("rb") as stream:
+        for sequence, line in enumerate(stream):
+            row = json.loads(line)
+            if ((row["origin"], row["sequence"]) != (replica, sequence)
+                    or row["offset_us"] != arrival_offset_us(settings["allocation"], replica, sequence)):
+                raise ValueError("incorrect Moonshot origin schedule")
+            origin[row["request_id"]] = sequence
+    if len(origin) != count or len(admissions) > count:
+        raise ValueError("unexpected Moonshot replica admission population")
+    # Deduplicate by first verified appearance, even if its timing is incomplete.
+    outputs = {}
+    with ledger.open("rb") as stream:
+        for ordinal, line in enumerate(stream):
+            row = json.loads(line)
+            if row["ordinal"] != ordinal or row["run_id"] != arm["run_id"]:
+                raise ValueError("unexpected Moonshot replica ledger")
+            if row["observed_us"] > arm["freeze_us"]:
+                continue
+            for rid in row["request_ids"]:
+                if rid in origin:
+                    outputs.setdefault(origin[rid], (row["observed_us"], row.get("proposal_us"), row.get("commit_us")))
+    return stage_report(replica, stage_run_id, (
+        (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
+        for seq in range(count)
+    ))
+
+
 def cohort_summary(db, path, settings, arms):
     """Populate the same exact, censor-aware origin cohort used by the other adapters."""
     ledgers = {i: {"window_start_us": a["epoch_us"], "window_end_us": a["measurement_end_us"],
@@ -286,7 +331,7 @@ def cohort_summary(db, path, settings, arms):
 
 
 def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified, *, sqlite_path=None,
-                            observer_arms=None, require_measurements=False):
+                            observer_arms=None, require_measurements=False, stage_run_id=None):
     """Reduce materialization only after native signed replay has bound each output file."""
     active = settings["active"]
     if set(verified) != {str(i) for i in active}:
@@ -308,7 +353,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             PRAGMA cache_size=-16384;
             PRAGMA temp_store=FILE;
             CREATE TABLE expected (id TEXT PRIMARY KEY, origin INTEGER, sequence INTEGER, planned_us INTEGER,
-                                    admitted_us INTEGER, done INTEGER);
+                                    admitted_us INTEGER, done INTEGER, proposal_us INTEGER, commit_us INTEGER);
             CREATE UNIQUE INDEX by_origin ON expected(origin,sequence);
             CREATE TABLE canonical (ordinal INTEGER PRIMARY KEY, digest TEXT);
             CREATE TABLE seen (observer INTEGER, id TEXT, ordinal INTEGER, done INTEGER,
@@ -345,7 +390,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                                 or admitted >= arms[i]["measurement_end_us"]):
                             raise ValueError("admission outside the scheduled measurement interval")
                         previous = admitted
-                    db.execute("INSERT INTO expected VALUES (?,?,?,?,?,NULL)",
+                    db.execute("INSERT INTO expected (id,origin,sequence,planned_us,admitted_us) VALUES (?,?,?,?,?)",
                                (row["request_id"], i, sequence, planned_us, admitted))
                     sequence += 1
             if sequence != count:
@@ -389,7 +434,8 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                             requests += 1
                             by_freeze_requests += int(within_freeze)
                             if within_freeze and planned[0] == replica:
-                                db.execute("UPDATE expected SET done=? WHERE id=?", (last_observation, rid))
+                                db.execute("UPDATE expected SET done=?,proposal_us=?,commit_us=? WHERE id=?",
+                                           (last_observation, row.get("proposal_us"), row.get("commit_us"), rid))
                                 db.execute("INSERT INTO local_latency VALUES (?,?,?)",
                                            (replica, last_observation - planned[1],
                                             int(last_observation < local_arm["measurement_end_us"])))
@@ -434,6 +480,12 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             if (cohort["scheduled"], cohort["completed"], cohort["window"]["completion_count"]) != (planned, count, window):
                 raise ValueError("cohort differs from verified output counts")
             result.update(cohort=cohort, traffic=traffic)
+            result["origin_stages"] = [
+                stage_report(i, stage_run_id or run_id, db.execute(
+                    "SELECT admitted_us,done,proposal_us,commit_us FROM expected WHERE origin=? ORDER BY sequence",
+                    (i,),
+                )) for i in active
+            ]
         return result
 
 
@@ -515,6 +567,8 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
         manifest["reduction"] = reduce_verified_ledgers(
             directory, run_id, settings, arm, ingress, native["observers"], require_measurements=True
         )
+        manifest["origin_stages"] = manifest["reduction"].pop("origin_stages")
+        manifest["stage_run_id"] = run_id
         manifest["archive_sha256"] = digest(archive_path)
         manifest["verified_native_output_sha256"] = digest(directory / "verified-native-archive.stdout")
         manifest["status"] = "verified"
@@ -647,6 +701,8 @@ def finalize(directory):
         os.link(manifest_path, preserved)
     reducer_sha = digest(Path(__file__))
     record.pop("error")
+    if "origin_stages" in reduction:
+        record.update(origin_stages=reduction.pop("origin_stages"), stage_run_id=run_id)
     record.update(status="verified", reduction=reduction, archive_sha256=digest(index_path),
                   verified_native_output_sha256=digest(stdout), view_one_timeout_observers=witnesses,
                   offline_reduction={

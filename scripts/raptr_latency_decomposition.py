@@ -189,6 +189,7 @@ def authentication_map(authentication, correct_replicas):
 def analyze(config_path, replica_directory, correct_replicas, *, authentication):
     """Use the native verifier's per-replica result, then bind all parsed bytes."""
     from run_raptr_sustained import journal
+    from stage_summary import OriginStages
     config_path, replica_directory = Path(config_path), Path(replica_directory)
     config = native.bounded_json(config_path)
     config_hash = native.sha256(config_path)
@@ -208,7 +209,9 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
     serial_covered = serial_schedule_sum = 0
     serial_excluded = Counter()
     per_origin, sources = {}, []
+    summaries = []
     for origin in correct_replicas:
+        summary = OriginStages('raptr', origin, config['run_id'])
         directory = replica_directory/f'node-{origin}'
         receipt_path = native.safe_file(directory, 'final.json')
         verified = authentication.get(str(origin), authentication.get(origin))
@@ -267,6 +270,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
                 if request['request_id'] in own:
                     raise ValueError('credited output missing from request ledger')
                 excluded['unfinished_or_not_admitted'] += 1
+                summary.add(request['admitted_us'], None, [])
                 continue
             if (request['admitted_us'] is None or request.get('rejected_us') is not None
                     or request.get('cancelled_us') is not None):
@@ -282,7 +286,9 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
                 stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed)
             except ValueError as error:
                 excluded[str(error)] += 1
+                summary.add(request['admitted_us'], materialized, [], reason=str(error))
                 continue
+            summary.add_intervals(request['admitted_us'], materialized, stages)
             covered += 1; counts['covered'] += 1
             sums = [a+b for a, b in zip(sums, stages)]
             schedule_sum += request['admitted_us']-request['planned_us']
@@ -306,6 +312,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
         if own:
             raise ValueError('credited output outside scheduled cohort')
         per_origin[str(origin)] = dict(counts)
+        summaries.append(summary.report())
     # Reject a source change during parsing, as well as changes since native verification.
     if native.sha256(config_path) != config_hash:
         raise ValueError('configuration changed during reduction')
@@ -315,6 +322,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
     observed = availability_counts['observed']
     return {
         'schema': 'raptr-latency-decomposition-v1', 'run_id': config['run_id'],
+        'origin_stages': summaries,
         'configuration_sha256': config_hash, 'endpoint_contract': ENDPOINT,
         'scheduled': scheduled, 'admitted': admitted, 'completed': completed, 'covered': covered,
         'excluded': dict(excluded), 'by_replica': per_origin,

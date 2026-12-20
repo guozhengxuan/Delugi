@@ -182,6 +182,10 @@ pub struct OutputRow {
     pub block_id: String,
     pub request_ids: Vec<String>,
     pub observed_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -535,6 +539,9 @@ fn record_committed_events(
     if committed.is_empty() {
         return Ok(());
     }
+    // Preserve the existing output endpoint. The engine has verified the proof,
+    // delivered all block bodies and applied transaction hashes. The following
+    // loop only prepares diagnostic identifiers and serialized evidence.
     let observed_us = monotonic_us();
     for ev in committed {
         proof_counts.record(&ev.proof);
@@ -554,6 +561,8 @@ fn record_committed_events(
             block_id: block_id_hex.clone(),
             request_ids: req_ids,
             observed_us,
+            proposal_us: ev.proposal_us,
+            commit_us: ev.commit_us,
         };
         serde_json::to_writer(&mut *output_writer, &row).map_err(|e| e.to_string())?;
         output_writer.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -630,6 +639,7 @@ pub fn run_replica_with_endpoint(
     let mut proof_counts = ProofClassCounts::default();
     let mut evidence_records = Vec::<CommittedEvidenceRecord>::new();
     let mut engine = MoonshotEngine::with_budget(id, committee.clone(), keypair.clone(), budget);
+    engine.trace_origin_stages(monotonic_us);
 
     if !is_active {
         // Inactive / silent node never proposes, votes, or signs protocol messages.
@@ -1039,6 +1049,9 @@ fn verify_single_observer(
         let bid_hex = hex_encode(&ev.block.id);
         if row.block_id != bid_hex || ev.block_id != bid_hex || row.view != ev.block.view {
             return Err("output.jsonl vs evidence.json block metadata mismatch".into());
+        }
+        if (row.proposal_us.is_some() || row.commit_us.is_some()) && ev.block.proposer != obs_id {
+            return Err("origin timestamps on another validator's block".into());
         }
         let derived_reqs: Vec<String> = ev
             .block

@@ -130,6 +130,18 @@ def verify_autobahn(root, replica, cfg, protocol, cli):
     return {"committee_sha256": prep.sha(committee), "proof": proof, "journal_sha256": journal_sha256}
 
 
+def autobahn_stages(native_output, replica, protocol, run_id):
+    """Bind the local summary from the frozen, verified application ledger."""
+    from stage_summary import merge
+    proof = native_output["proof"]
+    row, = proof["replicas"]
+    if proof["profile"] != protocol or row["id"] != replica:
+        raise ValueError("Autobahn timing source differs from verified origin")
+    summary = row["origin_stages"]
+    merge([summary], protocol, run_id, [replica])
+    return summary
+
+
 def reconcile_threshold(output, archives, proofs, result):
     configs = result["configuration_archives"]
     public = {row["threshold_public_sha256"] for row in configs.values()}

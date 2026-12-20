@@ -6,7 +6,7 @@
       "base_index": "mempool-sources.json",
       "base_index_sha256": "181b08509ad839ec45ddf3e0e96ca245c7cc4506cea9297c825a91cd3fff50a4",
       "patch": "simpleit-mempool.patch",
-      "patch_sha256": "2f8696ba0e3f545d5845db1a9a29025813eb093aa1edcf80c7bdc1b5cbd39185",
+      "patch_sha256": "c9d7266b9bd33d79d05bff22bab6ede236cd98da21ed77d01fede40087c182fd",
       "journal_module_sha256": "2dd1f870f31bb78defb60e32ecdc9e8dc4bfd5127701fe4a6cb2427fd12efb32",
       "tree_files_sha256": {
         "Cargo.lock": "1a5f730b54bd7d16a4f2903d20d67cf31c7fab0257959fa195eb554d21deafe1",
@@ -36,7 +36,7 @@
         "primary/src/aggregators.rs": "18cde08bfe58c1800770967bc637dc5914b6f55c81697c4e8e22a4cfc2676349",
         "primary/src/certificate_waiter.rs": "2bfac9855554e8e366cc597a61f20a67fff8801d61080020dd93ccbbb43c0853",
         "primary/src/committer.rs": "78d586a31f67c0e4ed1593eee79dab7720006e3f91fd37e8e37a506a43064474",
-        "primary/src/core.rs": "ca87a662d81a27e1423b07d86a476bec39f82e534e316d5a3d275358cbfe4d0a",
+        "primary/src/core.rs": "73320a61df3a56cf2b6c3e9544b4a792756fd236ff305d224c14475a5f670e54",
         "primary/src/decision_journal.rs": "2dd1f870f31bb78defb60e32ecdc9e8dc4bfd5127701fe4a6cb2427fd12efb32",
         "primary/src/error.rs": "702b5345a5b9183c16f6fe9646a13b8a758ef5aceffc42269cfb05c328da22f8",
         "primary/src/evaluation.rs": "b96d2523b04ef5e7a7ac7aa51842eeb09b9c670adeabd302e5e9ba3d8cb62601",

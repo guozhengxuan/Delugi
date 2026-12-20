@@ -79,6 +79,45 @@ def canonical_slot(headers, previous):
     return ordered
 
 
+def origin_stages(ledger, protocol, origin, run_id):
+    """Join first executed batches to exact, locally observed consensus cuts."""
+    from stage_summary import OriginStages
+    if ledger["cohort_observer"] != "full":
+        raise ValueError("Autobahn stage analysis requires full origin times")
+    stages = OriginStages(protocol, origin, run_id)
+    # A recovered header can mention a previously executed digest. Never
+    # reassign an output to a later header, even if its timestamps are richer.
+    cuts = {}
+    for header in ledger["native_ordered_headers"]:
+        for digest in header["batches"]:
+            cuts.setdefault(digest, (header.get("accepted_us"), header.get("committed_us")))
+    seals = {row["exact_batch_id"]: row.get("sealed_us") for row in ledger["batches"]}
+    own = {}
+    for tx in ledger["outputs"]:
+        if tx["origin"] == origin:
+            if tx["request_id"] in own:
+                raise ValueError("duplicate Autobahn origin output")
+            own[tx["request_id"]] = tx
+    for row in ledger["requests"]:
+        if row["origin"] != origin:
+            raise ValueError("foreign request in Autobahn origin ledger")
+        tx = own.pop(row["request_id"], None)
+        output = row["materialized_us"]
+        if (tx is None) != (output is None) or (tx and
+                (tx["sequence"], tx["materialized_us"]) != (row["sequence"], output)):
+            raise ValueError("Autobahn origin materialization differs from output")
+        if not ledger["window_start_us"] <= row["scheduled_us"] < ledger["window_end_us"]:
+            continue
+        digest = tx["exact_batch_id"] if tx else None
+        # The worker's local Store read can lag ordering and must never
+        # substitute for the seal at the origin, before batch broadcast.
+        stages.add(row["admitted_us"], output,
+                   [seals.get(digest), *cuts.get(digest, (None, None))])
+    if own:
+        raise ValueError("Autobahn output absent from request schedule")
+    return stages.report()
+
+
 def collect(args):
     now = lambda: max(0,(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-args.epoch_ns)//1000)
     deadline = args.warmup_us+args.duration_us+args.drain_us
@@ -163,6 +202,8 @@ def collect(args):
                     # Upstream's unused application upcall iterates a HashMap;
                     # linearize the exact committed slot set here, not votes.
                     complete=slot_buffer.pop(next_slot,[])
+                    for header in complete:
+                        header.update(accepted_us=event.get("accepted_us"), committed_us=event.get("committed_us"))
                     headers.extend(canonical_slot(complete,previous_headers))
                     next_slot+=1
                 else:raise ValueError("unknown native slot observation")
@@ -207,7 +248,11 @@ def collect(args):
                     break
                 seen.add(digest)
                 payload_bytes=sum(map(len,transactions))
-                if detailed:ledger["batches"].append({"exact_batch_id":digest,"payload_bytes":payload_bytes,"materialized_us":materialized})
+                if detailed:
+                    batch = {"exact_batch_id":digest,"payload_bytes":payload_bytes,"materialized_us":materialized}
+                    if meta.get("sealed_us") is not None:
+                        batch["sealed_us"] = meta["sealed_us"]
+                    ledger["batches"].append(batch)
                 for payload in transactions:
                     origin,sequence,useful,identity=request_identity(payload)
                     ordinal=receipt.output_count
@@ -237,6 +282,8 @@ def collect(args):
     for row in ledger["requests"]:
         for field in ("admitted_us","batch_ready_us","materialized_us"):
             if row.get(field) is not None and row[field]>deadline:row[field]=None
+    if detailed and getattr(args, "stage_run_id", None):
+        ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
     args.output.write_text(json.dumps(ledger,indent=2)+"\n")
     return ledger
 
@@ -250,6 +297,8 @@ def main():
     p.add_argument("--planned-counts",help="Common per-origin finite request counts, comma separated")
     p.add_argument('--global-rate',type=int)
     p.add_argument('--honest-origins')
+    p.add_argument('--stage-protocol', choices=('autobahn', 'autobahn-blips'))
+    p.add_argument('--stage-run-id')
     args=p.parse_args();collect(args)
 
 if __name__=="__main__":main()

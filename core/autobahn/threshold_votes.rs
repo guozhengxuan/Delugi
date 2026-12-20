@@ -154,7 +154,7 @@ impl ConsensusMessage {
         }
     }
 
-    fn cut(&self) -> Digest {
+    pub(crate) fn cut(&self) -> Digest {
         match self {
             Self::Prepare {
                 slot,
