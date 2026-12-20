@@ -93,6 +93,14 @@ class Selectors(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 config.selected_nodes(value)
 
+    def test_bad_log_sample_rejected_before_artifact_or_cloud_access(self):
+        obj = remote.Bench(self.settings, self.selected(protocols='raptr', nodes='7,10'))
+        with patch.object(obj, 'validate') as validate:
+            for count in ('-1', True, 8, '01', 'NaN', 3.0, ''):
+                with self.subTest(count=count), self.assertRaisesRegex(ValueError, 'log-sample-hosts'):
+                    obj.remote(log_sample_hosts=count)
+            validate.assert_not_called()
+
     @unittest.skipUnless(importlib.util.find_spec('fabric'), 'install benchmark/requirements.txt')
     def test_real_fab_parser_workload_and_settings_agree(self):
         args = [sys.executable, '-B', '-m', 'fabric', 'plan', '--params', str(self.params),
@@ -118,6 +126,8 @@ class Selectors(unittest.TestCase):
         selected = self.selected(**args)
         with patch.object(fabfile, 'show'), patch.object(fabfile, 'Bench') as bench:
             bench.return_value.remote.return_value = dict(status='completed')
+            fabfile.remote.body(None, settings=self.settings, params=self.params, log_sample_hosts='1', **args)
+            bench.return_value.remote.assert_called_once_with(None, log_sample_hosts='1')
             for task in (fabfile.remote, fabfile.create, fabfile.install):
                 task.body(None, settings=self.settings, params=self.params, **args)
                 bench.assert_called_with(self.settings, selected)

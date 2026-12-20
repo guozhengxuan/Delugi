@@ -54,6 +54,27 @@ class SweepResults(unittest.TestCase):
         (self.root / 'manifest.json').write_text(json.dumps(manifest))
         return sweep.local_result(protocol, self.root)
 
+    def test_log_sampling_and_transfer_counters_do_not_change_measurements(self):
+        sample = {'requested_hosts': 1, 'selected_replicas': [3]}
+        for protocol in ('raptr', 'autobahn', 'commit-moonshot'):
+            record = {'cohort': cohort(), 'traffic_ledger': {'measurement_written_bytes': 12345}}
+            before = sweep.metrics(record, row(protocol))
+            streams = {str(i): {'archive_bytes': i + 1} for i in range(4)}
+            if protocol == 'autobahn':
+                record['hosts'] = {i: {'evidence': s} for i, s in streams.items()}
+            elif protocol == 'commit-moonshot':
+                record['collection'] = {i: {'stream': s} for i, s in streams.items()}
+            else:
+                record['collection'] = streams
+            if protocol != 'commit-moonshot':
+                record['log_sampling'] = sample
+            after = sweep.metrics(record, row(protocol))
+            self.assertEqual(after.pop('evidence_archive_bytes'), 10)
+            self.assertEqual(after.pop('log_sampling', None), record.get('log_sampling'))
+            self.assertEqual(before, after)
+            streams['0'].clear()
+            self.assertNotIn('evidence_archive_bytes', sweep.metrics(record, row(protocol)))
+
     def test_all_eight_local_result_shapes_preserve_window_and_cohort(self):
         self.assertEqual(set(compact_campaign.ALL_PROTOCOLS), set(campaign_plot.PROFILES))
         ledger = {'measurement_written_bytes': 15_000_000, 'whole_run_written_bytes': 17_000_000}

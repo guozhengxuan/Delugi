@@ -153,6 +153,12 @@ fab plan --settings "$WORK/settings.json" --params "$WORK/parameters.json" --out
    empty aggregate second. Every stream must deliver data and reconcile
    its byte counts. This measures aggregate goodput. The 1,000 Mbps peak
    is a configured limit, with no guarantee of sustained throughput.
+   With four validators the same one-time check offers at most
+   4 × 1 Gbit/s × 7 s ÷ 8 = 3.5 GB across the fleet. A short diagnostic
+   can use `warmup_s=1` and `measure_s=3` in
+   `testbeds["4"].bandwidth_test` for a 2 GB ceiling. The shorter check is
+   more sensitive to TCP startup and transient WAN variation. Keep the
+   threshold and check duration consistent across compared fleets.
 4. A failed check stops trials. The campaign stores the report under
    `network/` and checks its digest on resume and export. An interrupted
    probe triggers cleanup without replaying metered traffic. The controller

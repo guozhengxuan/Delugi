@@ -1,6 +1,6 @@
 """Narwhal-style log summaries over verified, identity-based campaign evidence.
 
-The remote runners download raw node journals/stdout/stderr before returning.
+The remote runners collect complete journals and optionally sample process logs.
 This parser reads those retained results, checks their frozen hashes and uses
 origin-local latency endpoints. It never substitutes missing latency with zero.
 """

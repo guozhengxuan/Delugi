@@ -130,6 +130,9 @@ class FabricBenchmark(unittest.TestCase):
             self.assertEqual(len([e for e in events if isinstance(e,tuple)]),4)
             self.assertEqual(events.count('publish'),1)
             before=list(events);self.assertEqual(b.remote()['status'],'completed');self.assertEqual(events,before)
+            with self.assertRaises(ValueError):
+                b.remote(log_sample_hosts='1')
+            self.assertEqual(events,before)
             self.params['bench'].update(rate=[200],fault_rate=200);self.write()
             r2=self.bench(manager_factory=Manager).remote();self.assertNotEqual(r['output'],r2['output'])
             self.assertEqual(events.count('publish'),1)

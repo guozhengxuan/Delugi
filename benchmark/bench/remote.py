@@ -80,7 +80,8 @@ class Backend:
         n=resolved['nodes'];p=resolved['protocol'];published=self.publish(n,p)
         mode=self.settings.data['testbeds'][str(n)]['network_mode']
         try:
-            result=execution.run_published(resolved,published,output,self.catalog,mode)
+            result=execution.run_published(resolved,published,output,self.catalog,mode,
+                log_sample_hosts=self.authorization.get('log_sample_hosts'))
             if result.get('status')=='failed':self.failed=True
             return result
         except BaseException:
@@ -207,13 +208,18 @@ class Bench:
                 records[str(n)]={p:backend.publish(n,p) for p in self.plan['config']['protocols']}
         return {'status':'installed','committees':list(records),'reuses_publications':True}
 
-    def remote(self,name=None):
+    def remote(self,name=None,*,log_sample_hosts=None):
+        if log_sample_hosts is not None:
+            if isinstance(log_sample_hosts, str) and re.fullmatch(r'0|[1-9][0-9]?', log_sample_hosts):
+                log_sample_hosts = int(log_sample_hosts)
+            if type(log_sample_hosts) is not int or not 0 <= log_sample_hosts <= min(self.plan['config']['committees']):
+                raise ValueError('--log-sample-hosts must be between zero and the smallest committee size')
         self.validate()
         self.settings.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.settings.root/'dispatch'):
-            return self._remote(name)
+            return self._remote(name, log_sample_hosts)
 
-    def _remote(self,name=None):
+    def _remote(self,name=None,log_sample_hosts=None):
         if name is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',name):
             raise ValueError('run name must be a short filename component')
         bindings=self.validate()
@@ -223,6 +229,8 @@ class Bench:
             'settings':copy.deepcopy(self.settings.data),
             'controller_sources':{str(p.relative_to(ROOT)):prep.sha(p) for folder in ('benchmark','scripts')
                                   for p in sorted((ROOT/folder).rglob('*.py'))}}
+        if log_sample_hosts is not None:
+            auth['log_sample_hosts'] = log_sample_hosts
         auth['lease_hashes'] = {p:prep.sha(p) for t in self.settings.data['testbeds'].values()
                                 for p in t['lease_plans']}
         def validate(plan,authorization):

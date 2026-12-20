@@ -16,6 +16,7 @@ import uuid
 import aliyun_bench as cloud
 import common_cloud_worker as worker
 import deployment_prepare as prep
+import runtime_evidence
 import run_raptr_sustained as raptr
 import run_sustained as delugi
 from remote_deployment import RemoteDeployment
@@ -106,15 +107,18 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     return result
 
 
-def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled'):
+def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
+              log_sample_hosts=None):
     if connection_factory is cloud.Connection:
         with cloud.campaign_connections() as factory:
-            return run_raptr(resolved, inventory, output, factory, network_mode=network_mode)
+            return run_raptr(resolved, inventory, output, factory, network_mode=network_mode,
+                             log_sample_hosts=log_sample_hosts)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     hosts=copy.deepcopy(inventory['hosts']);n=resolved['nodes'];e=resolved['effective']
     if len(hosts)!=n or n not in worker.SHARED_COMMITTEES:raise ValueError('exact sustained committee required')
     nonce=uuid.uuid4().hex;root=worker.root_for(nonce)
     case={'missing-data':'missing-payload-recovery'}.get(resolved['case'],resolved['case'])
+    sample = runtime_evidence.log_sample(output.name, n, case, log_sample_hosts)
     config=raptr.make_config(root,nodes=n,rate=e['total_honest_input_tps'],duration_ms=e['duration']['measure_s']*1000,
         drain_ms=e['duration']['drain_s']*1000,useful_bytes=e['useful_transaction_bytes'],
         delta_ms=e['timing']['Delta_ms'],case=case,addresses=[h['advertised'] for h in hosts],
@@ -190,7 +194,14 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             # Reconfirm exact stopped process identity before waking it for cleanup.
             result['pause_at_end']=rpc(hosts[1],'pause')
             result['cleanup'][1]=rpc(hosts[1],'abort')
-        result['collection']=all_ok(selected,lambda h:connections[h['replica']].collect(nonce,output/f'host-{h["replica"]}',compact=True),'evidence export')
+        if sample is not None:
+            result['log_sampling'] = sample
+        def collect_host(h):
+            i = h['replica']
+            omit = sample is not None and i not in sample['selected_replicas']
+            return connections[i].collect(nonce, output/f'host-{i}', compact=True,
+                                          **runtime_evidence.log_options(omit))
+        result['collection']=all_ok(selected,collect_host,'evidence export')
         replicas=output/'replicas';replicas.mkdir()
         for i in correct:
             collected=output/f'host-{i}'/'files'

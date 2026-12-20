@@ -390,6 +390,13 @@ def export(request):
     # Abort may win the prepare race, leaving only a tombstone and a confirmed
     # cleanup receipt. Export that bounded diagnostic without requiring a run.
     saved = read(root / 'request.json') if (root / 'request.json').exists() else {}
+    options = runtime_evidence.log_options(request.get('omit_process_logs', False))
+    if options:
+        if (saved.get('evaluation_profile') != COMPACT or saved.get('protocol') != 'raptr'
+                or summary.get('status') != 'completed' or not (root/'verification.json').is_file()):
+            raise ValueError('process log sampling requires a completed verified Raptr sweep host')
+        names = [name for name in names if name not in
+                 ('node.stdout', 'node.stderr', 'supervisor.stdout', 'supervisor.stderr')]
     allowed = {'ready.json', 'final.json', 'requests.jsonl', 'output.jsonl', 'effective-profile.json', 'workload-manifest.json', 'latency-trace.json'}
     if saved.get('evaluation_profile') == COMPACT: allowed.add('planned.jsonl')
     if (root / 'replicas').exists():
@@ -397,7 +404,7 @@ def export(request):
                   if p.name in allowed and p.is_file()]
     if request.get('compression') not in (None,'gzip'):raise ValueError('unsupported evidence compression')
     stream=gzip.GzipFile(fileobj=sys.stdout.buffer,mode='wb',compresslevel=1,mtime=0) if request.get('compression')=='gzip' else sys.stdout.buffer
-    try:runtime_evidence.pack(root, names, stream, {'nonce': request['nonce'],
+    try:runtime_evidence.pack(root, names, stream, {'nonce': request['nonce'], **options,
                           'format': 'common-sustained-evidence-v1' if saved.get('evaluation_profile') == COMPACT else 'common-pilot-evidence-v1'},
                           max_payload_bytes=envelope(saved)['export_bytes'], max_files=100)
     finally:

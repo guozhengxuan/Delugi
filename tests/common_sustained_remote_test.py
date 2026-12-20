@@ -32,7 +32,7 @@ class CommonLifecycle(unittest.TestCase):
         self.assertEqual(trial.call_args.kwargs['ordering_mode'],'recovery')
         self.assertTrue(trial.call_args.kwargs['silent_first_leader'])
 
-    def run_fixture(self,case='healthy',fail_verify=False,n=4):
+    def run_fixture(self,case='healthy',fail_verify=False,n=4,log_sample_hosts=None):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         c['committees']=[n]
         selected=campaign_adapters.resolve(c,'raptr',n,1001,case)
@@ -63,7 +63,9 @@ class CommonLifecycle(unittest.TestCase):
                     verified[self.i]={'verified':True};return verified[self.i]
                 if r['action']=='abort':return {'cleanup_confirmed':True}
                 return {'started':True}
-            def collect(self,nonce,path,compact=False):
+            def collect(self,nonce,path,compact=False,omit_process_logs=False):
+                parent.assertEqual(set(verified), set(range(n)) - ({1} if case=='silent-first-leader' else set()))
+                events.append((self.i, 'omit' if omit_process_logs else 'full'))
                 parent.assertTrue(compact);files=Path(path)/'files';files.mkdir(parents=True)
                 (files/'config.json').write_text(prepared[self.i]['config_text'])
                 (files/'verification.json').write_text(json.dumps(verified[self.i]))
@@ -76,7 +78,7 @@ class CommonLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'run'
             with patch.object(remote,'NativeNetwork',Network),patch.object(remote.raptr,'bound_files',return_value={}),patch.object(remote.raptr,'normalize',return_value={'verified_test_reduction':True}) as normal:
-                result=remote.run_raptr(selected,{'hosts':hosts},out,Connection)
+                result=remote.run_raptr(selected,{'hosts':hosts},out,Connection,log_sample_hosts=log_sample_hosts)
                 if not fail_verify:
                     cfg=normal.call_args.args[0]
                     parent.assertEqual(cfg['deployment_profile'],remote.worker.raptr_private_profile(n))
@@ -85,6 +87,20 @@ class CommonLifecycle(unittest.TestCase):
                     self.assertEqual(normal.call_args.kwargs['replica_directory'],out/'replicas')
                     self.assertFalse(list(out.rglob('key-*.json')))
             return result,events
+    def test_sampling_only_after_every_verification_and_only_on_healthy_runs(self):
+        for k in (0,1,4):
+            result,events=self.run_fixture(log_sample_hosts=k)
+            self.assertEqual(result['status'],'completed')
+            self.assertEqual(set(result['collection']),set(range(4)))
+            kept=[i for i,a in events if a=='full']
+            self.assertEqual(len(kept),k)
+            self.assertEqual(sorted(kept),result['log_sampling']['selected_replicas'])
+        result,events=self.run_fixture('silent-first-leader',log_sample_hosts=0)
+        self.assertNotIn('log_sampling',result)
+        self.assertEqual({i for i,a in events if a=='full'},{0,2,3})
+        result,events=self.run_fixture(fail_verify=True,log_sample_hosts=0)
+        self.assertEqual(result['status'],'failed')
+        self.assertFalse(any(a=='omit' for i,a in events))
     def test_private_profile_and_worker_size_envelope(self):
         self.assertEqual(remote.worker.envelope({})['nodes'],(4,))
         for n,profile in ((4,'n4'),(7,'3f1'),(10,'n10-n50'),(13,'3f1'),(31,'3f1'),(50,'n10-n50')):

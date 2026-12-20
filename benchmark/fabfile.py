@@ -74,12 +74,12 @@ def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=Fal
         raise RuntimeError('local sweep failed, see retained evidence')
 
 
-@task(help=SWEEP.copy())
+@task(help={**SWEEP, 'log_sample_hosts': 'Keep optional process logs from K hosts per healthy trial. Default all. Zero keeps only required evidence and control logs.'})
 def remote(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
-           nodes=None, rate=None, tx_size=None, refine_points=None):
+           nodes=None, rate=None, tx_size=None, refine_points=None, log_sample_hosts=None):
     """Create/reuse, publish, run, verify and collect the entire selected matrix."""
     selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
-    result=Bench(settings,selected).remote(name);show(result)
+    result=Bench(settings,selected).remote(name, log_sample_hosts=log_sample_hosts);show(result)
     if result['status'] in ('failed','interrupted'):raise RuntimeError('benchmark failed; see retained run directory')
 
 

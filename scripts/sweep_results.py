@@ -295,6 +295,26 @@ def _actual_offered(result, reduced, protocol):
     return (reduced.get('populations') or {}).get('offered')
 
 
+def _archive_bytes(result, protocol):
+    """Count transferred evidence streams separately from replica traffic."""
+    if protocol == 'raptr':
+        field, key = 'collection', None
+    elif protocol == 'commit-moonshot':
+        field, key = 'collection', 'stream'
+    else:
+        field, key = 'hosts', 'evidence'
+    hosts = result.get(field)
+    if not hosts or not isinstance(hosts, dict):
+        return None
+    total = 0
+    for host in hosts.values():
+        record = host.get(key) if key and isinstance(host, dict) else host
+        if not isinstance(record, dict) or 'archive_bytes' not in record:
+            return None
+        total += campaign_traffic.count(record['archive_bytes'])
+    return total
+
+
 def metrics(result, row):
     """Extract campaign metrics from an already verified local or remote result."""
     reduced = result.get('reduction', result)
@@ -341,7 +361,10 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
-    for key in ('threshold_lanes_only','use_fast_path','ordering_rbc'):
+    archived = _archive_bytes(result, row['protocol'])
+    if archived is not None:
+        data['evidence_archive_bytes'] = archived
+    for key in ('threshold_lanes_only','use_fast_path','ordering_rbc','log_sampling'):
         if key in result:
             data[key]=result[key]
     if row['protocol'] == 'delugi' and 'proposal_compression_stats' in result:

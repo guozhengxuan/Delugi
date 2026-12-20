@@ -455,6 +455,37 @@ fab plot --settings "$SETTINGS" --params "$PARAMS" --name healthy-10 --endpoint 
 fab download --settings "$SETTINGS" --params "$PARAMS" --name healthy-10
 ```
 
+### Reducing transfer volume
+
+Add `--log-sample-hosts 1` to `fab remote` to collect optional process logs
+from one replica per healthy trial. Omit the flag for all hosts, or use
+`--log-sample-hosts 0` to skip those logs. The count must fit the smallest
+committee in the sweep. A deterministic hash of trial ID and replica ID
+selects the hosts independently of performance. The run identity includes
+the count. Use a new run name to change it.
+
+Raptr can skip node and supervisor stdout and stderr after verifying every
+active host. Simple-IT, Autobahn, BLIP and Mysticeti-C can skip validator,
+primary, worker and application text logs. Host checks still see the full
+files. Fault trials retain the original collection policy, as do native
+dispatch failures. A later failure during offline reconciliation cannot
+restore omitted logs after teardown. Delugi's live control streams and
+Commit Moonshot's replay archive remain complete.
+
+Every eligible origin still contributes its full workload and signed
+output evidence. `summary.csv` and `summary.json` record `log_sampling`
+on sampled trials. `evidence_archive_bytes` counts evidence stream files
+received by the controller where supported. It excludes SSH framing, live
+streams, setup and consensus traffic. Missing counters mean unavailable.
+Changing `fab logs` or `fab download` after a run cannot affect WAN usage.
+
+Native setup compresses the Python runtime once per trial for transfer to
+all hosts. Each host validates the original tar digest and file manifest
+before running it. This leaves proposal encodings and consensus traffic
+unchanged.
+
+### Fleet lifetime
+
 With `keep_alive: true` the successful run retains the fleet and billing can
 continue. Set it to false to release owned instances after a run. Check
 `fab info --settings "$SETTINGS" --nodes 10` and use

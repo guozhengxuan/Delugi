@@ -212,23 +212,13 @@ p=Path(sys.argv[1])
 p.mkdir(mode=0o700)
 (p/'owner.json').write_text(json.dumps({'nonce':sys.argv[2],'plan_sha256':sys.argv[3]}))
 """
-_UNPACK = """import sys
-from pathlib import Path
-p=Path(sys.argv[1])
-sys.path.insert(0,str(p))
-import deployment_prepare as prep
-(p/'controller').mkdir(mode=0o700)
-prep.unpack_verified(p/'runtime.tar',p/'controller',sys.argv[2])
-"""
 
 
-def install(connection, root, request, runtime, runtime_sha):
+def install(connection, root, request, upload, runtime_sha):
     python = native.interpreter(request["host"])
     connection.command([python, "-c", _CREATE, str(root), request["nonce"], request["plan_sha256"]],
                        capture_output=True, timeout=30)
-    connection.upload(prep.__file__, str(root / "deployment_prepare.py"))
-    connection.upload(runtime, str(root / "runtime.tar"))
-    connection.command([python, "-c", _UNPACK, str(root), runtime_sha], capture_output=True, timeout=90)
+    native.install_runtime(connection, python, root, upload, runtime_sha, timeout=90)
 
 
 def run(resolved, published, output, *, network_mode="controlled", connection_factory=None):
@@ -269,13 +259,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
 
     def prepare(host):
         i = host["replica"]
-        install(connections[i], root, requests[i], runtime, selected["runtime"]["sha256"])
+        install(connections[i], root, requests[i], upload, selected["runtime"]["sha256"])
         return control(host, "prepare")
 
     try:
         ingress = local.write_ingress(output, run_id, settings)
         result["ingress"] = ingress
-        result["prepared"] = all_ok(hosts, prepare, "private Moonshot preparation")
+        with native.runtime_upload(runtime) as upload:
+            result["prepared"] = all_ok(hosts, prepare, "private Moonshot preparation")
         members = [result["prepared"][i]["public_key"] for i in range(len(hosts))]
         if len(set(members)) != len(hosts) or any(len(bytes.fromhex(x)) != 32 for x in members):
             raise ValueError("invalid or duplicate Moonshot public keys")
@@ -357,6 +348,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             with gzip.open(stream_path, "rb") as stream:
                 record = runtime_evidence.unpack(stream, directory, expected_metadata=ownership(requests[i]),
                                                  max_files=len(evidence_names(i)))
+            record["archive_bytes"] = stream_path.stat().st_size
             summary = check_collection(directory, requests[i], result["ready"][i],
                                        result["arms"][i], result["authentication"][i])
             # Keep the self-contained per-host replay directory as well as the

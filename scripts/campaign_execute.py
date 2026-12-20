@@ -344,20 +344,21 @@ def check_progress(plan, state, output):
         raise ValueError('completed sweep is missing trials')
 
 
-def run_published(resolved, published, output, catalog, mode='controlled'):
+def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
     p = resolved['protocol']
+    logs = {} if log_sample_hosts is None else {'log_sample_hosts': log_sample_hosts}
     if p in ('delugi', 'raptr'):
         import common_sustained_remote as common
         if p=='delugi':
             return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode)
-        return common.run_raptr(resolved,published,output,network_mode=mode)
+        return common.run_raptr(resolved,published,output,network_mode=mode,**logs)
     if p=='commit-moonshot':
         import moonshot_remote
         return moonshot_remote.run(resolved,published,output,network_mode=mode)
     values = native_settings(resolved)
     if mode!='controlled':
         values['network']['mode']=mode
-    return remote_native.execute(remote_native.plan(published,values),output)
+    return remote_native.execute(remote_native.plan(published,values),output,**logs)
 
 
 class Backend:

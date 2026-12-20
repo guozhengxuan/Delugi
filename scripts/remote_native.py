@@ -7,6 +7,7 @@ cloud creation, or cross-host timestamp subtraction is exposed by this command.
 from __future__ import annotations
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import gzip
 import ipaddress
 import json
@@ -43,6 +44,48 @@ RUNTIME_FILES=tuple(dict.fromkeys((*prep.CONTROLLER_COMMON,*prep.CONTROLLER_NATI
 # never checkout contents, secrets, caches, raw results or generated keys.
 RUNTIME_FILES=tuple(sorted(set(RUNTIME_FILES)|{p.relative_to(prep.ROOT).as_posix()
     for p in (prep.ROOT/'scripts').rglob('*.py') if '__pycache__' not in p.parts}))
+
+
+@contextmanager
+def runtime_upload(runtime):
+    """Compress once for all hosts. Keep the original tar and its digest for replay."""
+    with tempfile.NamedTemporaryFile(dir=runtime.parent, suffix=".tar.gz") as wire:
+        with runtime.open("rb") as source, gzip.GzipFile(
+            filename="", mode="wb", fileobj=wire, compresslevel=1, mtime=0
+        ) as stream:
+            shutil.copyfileobj(source, stream, 1024 * 1024)
+            size = source.tell()
+        wire.flush()
+        yield Path(wire.name), size
+
+
+_UNPACK_RUNTIME = """import gzip,sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+import deployment_prepare as prep
+wire, raw = root/'runtime.tar.gz', root/'runtime.tar'
+size = int(sys.argv[3])
+with gzip.open(wire, 'rb') as src, raw.open('xb') as dst:
+    while block := src.read(1024 * 1024):
+        if dst.tell() + len(block) > size:
+            raise ValueError('oversized runtime archive')
+        dst.write(block)
+    if dst.tell() != size:
+        raise ValueError('short runtime archive')
+wire.unlink()
+(root/'controller').mkdir(mode=0o700)
+prep.unpack_verified(raw, root/'controller', sys.argv[2])
+"""
+
+
+def install_runtime(connection, python, root, upload, runtime_sha, *, timeout=180):
+    """SSH checks compressed bytes. The worker verifies the original tar before extraction."""
+    wire, size = upload
+    connection.upload(prep.__file__, str(root / "deployment_prepare.py"))
+    connection.upload(wire, str(root / "runtime.tar.gz"))
+    connection.command([python, "-c", _UNPACK_RUNTIME, str(root), runtime_sha, str(size)],
+                       capture_output=True, timeout=timeout)
 
 
 def interpreter(host):
@@ -655,11 +698,11 @@ def host_stage(items, operation, workers):
         return list(pool.map(operation, items))
 
 
-def execute(selected, output, connection_factory=Connection):
+def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None):
     if connection_factory is Connection:
         from aliyun_bench import campaign_connections
         with campaign_connections(Connection) as factory:
-            return execute(selected, output, factory)
+            return execute(selected, output, factory, log_sample_hosts=log_sample_hosts)
     if selected["protocol"] not in PROTOCOLS:raise ValueError("unsupported native protocol")
     prep.validate_hosts({"schema":1,"hosts":selected["hosts"]})
     for host in selected["hosts"]:interpreter(host)
@@ -671,6 +714,7 @@ def execute(selected, output, connection_factory=Connection):
     if selected.get("evidence_envelope")!=runtime_evidence.envelope():raise ValueError("native evidence envelope differs")
     validate_network(selected)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
+    sample = runtime_evidence.log_sample(output.name, len(selected["hosts"]), cfg["case"], log_sample_hosts)
     if selected["runtime_sources"]!={name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES}:raise ValueError("native controller source changed after planning")
     build_recipe=selected["build_recipe"]
     in_tree=build_recipe.get("kind")==unified.KIND
@@ -720,14 +764,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             # workers before any other stage iterates these dictionaries.
             requests[i], connections[i] = request, connection
             connection.command([interpreter(host),"-c",bootstrap,str(root),selected["nonce"],plan_hash],capture_output=True)
-            connection.upload(prep.__file__,str(root/"deployment_prepare.py"));connection.upload(output/"runtime.tar",str(root/"runtime.tar"))
-            # The bounded extractor is the just-uploaded exact preparation helper.
-            # Keep the original scripts/ hierarchy so relative imports are exact.
-            code="import sys;sys.path.insert(0,sys.argv[1]);import deployment_prepare as p;from pathlib import Path;d=Path(sys.argv[1])/'controller';d.mkdir();p.unpack_verified(Path(sys.argv[1])/'runtime.tar',d,sys.argv[2])"
-            connection.command([interpreter(host),"-c",code,str(root),runtime_hash],capture_output=True)
+            install_runtime(connection, interpreter(host), root, upload, runtime_hash)
             return i, connection.rpc_native(root, request | {"action":"preflight"})
 
-        result["hosts"].update(host_stage(selected["hosts"], bootstrap_host, workers))
+        with runtime_upload(output / "runtime.tar") as upload:
+            result["hosts"].update(host_stage(selected["hosts"], bootstrap_host, workers))
         generated=connections[0].rpc_native(root,requests[0]|{"action":"generate"})
         result["configuration_archives"]=generated
         def install_member(i):
@@ -796,17 +837,26 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             if startup_error is not None:raise startup_error
         archives={};shoal_receipts={}
         compressed=cfg.get('population_profile')=='compact-n10-n50-v1'
+        # Some native faults are expressed as omission settings even when
+        # the case field is healthy. Keep all diagnostics for those trials.
+        if sample is not None and not result["dispatch"]["failures"] and can_sample_logs(cfg):
+            result["log_sampling"] = sample
         def collect_one(i):
             connection=connections[i]
             state=connection.rpc_native(root,requests[i]|{"action":"status"});result["hosts"][i]["result"]=state
             artifact=connection.rpc_native(root,requests[i]|{"action":"collect"});path=output/(f'evidence-{i}.stream.gz' if compressed else f'evidence-{i}.stream')
             metadata={"nonce":selected["nonce"],"replica":i,"plan_sha256":plan_hash}
             if artifact!={"format":runtime_evidence.FORMAT,"metadata":metadata}:raise ValueError("native evidence receipt identity differs")
+            omit = ("log_sampling" in result and state["status"] == "completed"
+                    and i not in sample["selected_replicas"])
+            options = runtime_evidence.log_options(omit)
             with path.open("xb") as stream:
                 connection.command([interpreter(selected["hosts"][i]),str(root/"controller/scripts/remote_native.py"),"_export"],
-                    input=json.dumps(requests[i]|({'compression':'gzip'} if compressed else {})).encode(),stdout=stream,stderr=subprocess.PIPE,timeout=900)
+                    input=json.dumps(requests[i]|options|({'compression':'gzip'} if compressed else {})).encode(),stdout=stream,stderr=subprocess.PIPE,timeout=900)
             directory=output/f"host-{i}";directory.mkdir()
-            with (gzip.open(path,'rb') if compressed else path.open('rb')) as stream:result["hosts"][i]["evidence"]=runtime_evidence.unpack(stream,directory,expected_metadata=metadata)
+            with (gzip.open(path,'rb') if compressed else path.open('rb')) as stream:
+                evidence = runtime_evidence.unpack(stream, directory, expected_metadata=metadata | options)
+            result["hosts"][i]["evidence"] = dict(evidence, archive_bytes=path.stat().st_size)
             if state["status"]!="completed":return None
             if state.get('cohort_excluded'):
                 if not (cfg['case']=='silent-first-leader' and i==1 and state.get('silent_leader') and
@@ -886,20 +936,41 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
     return result
 
 
+def can_sample_logs(cfg):
+    return (cfg["population_profile"] == "compact-n10-n50-v1" and cfg["case"] == "healthy"
+            and not cfg["faulty"] and cfg["omit_replica"] is None and cfg["pause_replica"] is None)
+
+
+def export_evidence(request, output):
+    root = checked_root(request)
+    result = bounded_json(root/"result.json")
+    names = list(runtime_evidence.selected_files(root))
+    if request['protocol'].startswith('simpleit'):
+        from baselines import simpleit_remote
+        names = list(dict.fromkeys(names + simpleit_remote.evidence_files(root, request['host']['replica'])))
+    options = runtime_evidence.log_options(request.get("omit_process_logs", False))
+    if options:
+        if result["status"] != "completed" or not can_sample_logs(request["settings"]):
+            raise ValueError("process log sampling requires a completed healthy sweep host")
+        # Enumerate the known stdout/stderr files explicitly. New evidence
+        # types, including anything else under logs/, always travel in full.
+        diagnostics = {"logs/validator.log", "logs/primary.log", "logs/worker-0.log", "logs/application.log"}
+        names = [name for name in names if name not in diagnostics]
+    metadata = {"nonce": request["nonce"], "replica": result["replica"],
+                "plan_sha256": request["plan_sha256"], **options}
+    if request.get("compression") == "gzip":
+        with gzip.GzipFile(fileobj=output, mode="wb", compresslevel=1, mtime=0) as stream:
+            runtime_evidence.pack(root, names, stream, metadata)
+    elif request.get("compression") is None:
+        runtime_evidence.pack(root, names, output, metadata)
+    else:
+        raise ValueError("unsupported evidence compression")
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1]=="_rpc":print(json.dumps(rpc(json.load(sys.stdin))));return 0
     if len(sys.argv)>1 and sys.argv[1]=="_export":
-        request=json.load(sys.stdin);root=checked_root(request);result=bounded_json(root/"result.json")
-        names=list(runtime_evidence.selected_files(root))
-        if request['protocol'].startswith('simpleit'):
-            from baselines import simpleit_remote
-            names=list(dict.fromkeys(names+simpleit_remote.evidence_files(root,request['host']['replica'])))
-        if request.get('compression') not in (None,'gzip'):raise ValueError('unsupported evidence compression')
-        stream=gzip.GzipFile(fileobj=sys.stdout.buffer,mode='wb',compresslevel=1,mtime=0) if request.get('compression')=='gzip' else sys.stdout.buffer
-        try:runtime_evidence.pack(root,names,stream,
-            {"nonce":request["nonce"],"replica":result["replica"],"plan_sha256":request["plan_sha256"]})
-        finally:
-            if stream is not sys.stdout.buffer:stream.close()
+        export_evidence(json.load(sys.stdin), sys.stdout.buffer)
         return 0
     if len(sys.argv)==3 and sys.argv[1]=="_host":return run_host(json.loads(Path(sys.argv[2]).read_text()))
     parser=argparse.ArgumentParser(description=__doc__);commands=parser.add_subparsers(dest="action",required=True)

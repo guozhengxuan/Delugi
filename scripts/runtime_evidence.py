@@ -18,6 +18,28 @@ MAX_FILES = 2_000_000
 MAX_PAYLOAD_BYTES = 128 * 1024**3
 
 
+def log_sample(trial_id, nodes, case, count):
+    """Select whole optional process logs independently of trial outcomes."""
+    if count is None:
+        return None
+    if type(count) is not int or not 0 <= count <= nodes:
+        raise ValueError("invalid diagnostic log sample size")
+    if case != "healthy":
+        return None
+    # The campaign output directory name is the stable trial ID, including
+    # protocol, rate and repeat. A restart must select the same replicas.
+    order = sorted(range(nodes), key=lambda i: hashlib.sha256(f"{trial_id}:{i}".encode()).digest())
+    return {"scope": "optional process logs only", "selected_replicas": sorted(order[:count]),
+            "requested_hosts": count, "method": "sha256-trial-id-replica-v1"}
+
+
+def log_options(omit):
+    """Bind the export choice in both the request and the checked stream header."""
+    if type(omit) is not bool:
+        raise ValueError("process log omission must be boolean")
+    return {"omit_process_logs": True} if omit else {}
+
+
 def envelope():
     return {"chunk_bytes": CHUNK_BYTES, "max_files_per_host": MAX_FILES,
             "max_payload_bytes_per_host": MAX_PAYLOAD_BYTES,

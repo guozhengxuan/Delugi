@@ -181,13 +181,16 @@ class Connection(placement.Connection):
             raise ValueError('installed artifact differs from plan')
         return value
 
-    def collect(self, nonce, directory, *, compact=False):
+    def collect(self, nonce, directory, *, compact=False, omit_process_logs=False):
+        options = runtime_evidence.log_options(omit_process_logs)
+        if options and not compact:
+            raise ValueError('pilot verification requires complete node logs')
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         archive = directory / ('evidence.stream.gz' if compact else 'evidence.stream')
         helper = self.host['artifact']['directory'] + '/source/scripts/common_cloud_worker.py'
         with archive.open('xb') as stream:
-            self.command([self.python(), helper], input=json.dumps({'action': 'export', 'nonce': nonce,
+            self.command([self.python(), helper], input=json.dumps({'action': 'export', 'nonce': nonce, **options,
                 **({'compression':'gzip'} if compact else {})}).encode(),
                          stdout=stream, stderr=subprocess.PIPE, timeout=900 if compact else 180)
         limit=16*1024**3 if compact else 512*1024**2
@@ -195,8 +198,10 @@ class Connection(placement.Connection):
             raise ValueError('collected evidence exceeds pilot bound')
         extracted = directory / 'files'; extracted.mkdir(mode=0o700)
         with (gzip.open(archive,'rb') if compact else archive.open('rb')) as stream:
-            record = runtime_evidence.unpack(stream, extracted, expected_metadata={'nonce': nonce, 'format': 'common-sustained-evidence-v1' if compact else 'common-pilot-evidence-v1'},
+            record = runtime_evidence.unpack(stream, extracted, expected_metadata={'nonce': nonce, **options, 'format': 'common-sustained-evidence-v1' if compact else 'common-pilot-evidence-v1'},
                                                max_files=100, max_payload_bytes=limit)
+        if compact:
+            record['archive_bytes'] = archive.stat().st_size
         save(directory / 'collection.json', record)
         return record
 
