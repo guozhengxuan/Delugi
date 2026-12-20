@@ -20,6 +20,7 @@ import time
 import uuid
 
 import deployment_prepare as prep
+import moonshot_budget
 import remote_native as native
 import remote_worker
 import runtime_evidence
@@ -47,8 +48,9 @@ def plan(resolved, published, network_mode):
     settings = local.controls(
         resolved["nodes"], e["total_honest_input_tps"], e["duration"]["measure_s"] * 1000,
         e["duration"]["drain_s"] * 1000, e["useful_transaction_bytes"], e["timing"]["Delta_ms"],
-        e["proposal_budget"]["max_transactions"], resolved["case"], e["timing"]["view_timeout_multiplier"],
-        e.get("transport"), e["max_wire_bytes"],
+        case=resolved["case"], view_timeout_multiplier=e["timing"]["view_timeout_multiplier"],
+        transport=e.get("transport"), max_wire_bytes=e["max_wire_bytes"],
+        **moonshot_budget.native_limit(e["proposal_budget"]),
     )
     if e.get("committee") != {k: settings[k] for k in ("nodes", "f", "quorum")}:
         raise ValueError("Moonshot quorum differs from the resolved committee")

@@ -23,6 +23,10 @@
       "Section VI (p. 478): Ed25519 signatures, array-of-signatures certificates, inline block payloads over point-to-point TCP"
     ]
   },
+  "benchmark_adaptations": {
+    "proposal_budget": "The benchmark supplies timed requests to leader-local queues. A leader takes a FIFO prefix of eligible transactions up to max_block_bytes (default 1048576), charging each bincode length and payload. Explicit max_block_txs selects the legacy count policy. This is a benchmark setting, independent of the paper's quorum rules.",
+    "optimistic_self_vote": "On QC entry the leader queues its normal proposal, tries Fig. 3 Rule 2a on the matching buffered draft before its normal self-vote, and applies Rule 2b only if still in the view. Vote kinds remain separate."
+  },
   "committee_and_quorum_constraints": {
     "supported_sizes": "The paper specialization n = 3f + 1 for n >= 4, plus the experimental n = 50, f = 16 extension only",
     "quorum": "q = n - f for all prepare certificates, timeout certificates and direct commit votes. This gives 2f + 1 at n = 3f + 1 and 34 at n = 50.",

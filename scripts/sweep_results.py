@@ -41,6 +41,16 @@ def _legacy_moonshot(reduced):
                        'unique_completion_tps': reduced['window_goodput_tps']}}
 
 
+def _moonshot_limits(controls):
+    """Extract only the selected native proposal limit, preserving its unit."""
+    if not isinstance(controls, dict):
+        raise ValueError('missing Moonshot proposal controls')
+    limits = {key: controls[key] for key in ('max_block_bytes', 'max_block_txs') if key in controls}
+    if len(limits) > 1 or any(type(v) is not int or v <= 0 for v in limits.values()):
+        raise ValueError('invalid Moonshot proposal limit')
+    return limits
+
+
 def local_result(protocol, trial_directory):
     """Load a runner's --output directory, preserving the outer verification status."""
     directory = Path(trial_directory)
@@ -76,6 +86,8 @@ def local_result(protocol, trial_directory):
         for key in ('proposal_compression', 'proposal_compression_role', 'proposal_compression_stats'):
             if key in trial:
                 result[key] = trial[key]
+    elif protocol == 'commit-moonshot' and 'controls' in trial:
+        result['controls'] = _moonshot_limits(trial['controls'])
     elif protocol == 'simpleit-mempool':
         run = trial.get('run', {})
         for key in ('signature_mode','threshold_lanes_only','threshold_public_sha256','ordering_rbc','use_fast_path'):
@@ -127,7 +139,7 @@ def check_authentication(result, enabled, *, recorded_mode=None):
 
 
 def check_controls(result, row, options, *, recorded_mode=None):
-    """Check signing, fast-path and proposal encoding controls on live runs and replay."""
+    """Check signing, fast-path and proposal controls on live runs and replay."""
     p = row['protocol']
     if p == 'delugi':
         from spec_provenance import PROPOSAL_COUNTERS, compression_profile, valid_proposal_counts
@@ -153,6 +165,21 @@ def check_controls(result, row, options, *, recorded_mode=None):
                 or any(window[k] > whole[k] or sum(r[k] for r in members.values()) != whole[k]
                        for k in PROPOSAL_COUNTERS)):
             raise ValueError('inconsistent Delugi proposal compression evidence')
+    elif p == 'commit-moonshot':
+        import moonshot_budget
+        if 'proposal_budget' in options:
+            # Live dispatch supplies the effective budget, including a derived count in byte mode.
+            expected = _moonshot_limits(moonshot_budget.native_limit(options['proposal_budget']))
+        else:
+            # Resume and offline analysis supply the raw protocol options.
+            expected = _moonshot_limits(options) or {'max_block_bytes': moonshot_budget.DEFAULT_BLOCK_BYTES}
+            digest = result.get('local_manifest_sha256')
+            if ('max_block_txs' in expected and 'controls' not in result
+                    and isinstance(digest, str) and len(digest) == 64):
+                # Older local count-only summaries retained just the manifest digest.
+                return
+        if _moonshot_limits(result.get('controls')) != expected:
+            raise ValueError('Moonshot proposal limit differs from resolved controls')
     elif p in ('autobahn','autobahn-blips'):
         from baselines import autobahn_threshold as auth
         enabled = options.get('threshold_signatures',False)

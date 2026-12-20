@@ -4,7 +4,7 @@
 
 use core_api::ProtocolFactory;
 use delugi_moonshot::{
-    consensus::{CommitProof, MoonshotEngine, StepOutcome},
+    consensus::{CommitProof, MoonshotEngine, ProposalBudget, StepOutcome},
     process::{
         keygen, monotonic_us, run, run_in_memory_cluster, verify_workload_archive,
         verify_workload_ledger, ArchiveVerifyIndex, ArmFile, CommittedEvidenceRecord,
@@ -98,6 +98,65 @@ fn proposed_block(step: StepOutcome) -> Block {
             _ => None,
         })
         .expect("leader should send a proposal")
+}
+
+#[test]
+fn serialized_limit_uses_real_entry_lengths_and_preserves_fifo() {
+    let (committee, keys) = test_committee(4);
+    let budget = ProposalBudget::SerializedBytes(20);
+    let mut node = MoonshotEngine::with_budget(0, committee, keys[0].clone(), budget);
+    assert!(!node.enqueue_transaction(vec![0; 13])); // 21 bytes, even alone
+    assert!(node.enqueue_transaction(vec![1; 2]));   // costs 10
+    assert!(node.enqueue_transaction(vec![2; 3]));   // costs 11
+    assert!(node.enqueue_transaction(vec![3; 1]));   // costs 9
+    let first = proposed_block(node.start_view_1());
+    // The smaller third item could fit but cannot overtake the second.
+    assert_eq!(first.transactions, [vec![1; 2]]);
+    let fourth = Block::new(4, 2, first.id, 3, vec![]);
+    node.store_block(fourth.clone());
+    let qc = make_qc(VoteKind::Normal, 4, fourth.id, &[1, 2, 3], &keys);
+    let fifth = proposed_block(node.on_message(3, WireMessage::PrepareQC(qc)).unwrap());
+    assert_eq!(fifth.transactions, [vec![2; 3], vec![3; 1]]);
+    let bytes = bincode::serialize(&fifth.transactions).unwrap().len();
+    assert_eq!(bytes - 8, 20); // outer vector count is part of the header
+    assert!(budget.fits(&fifth.transactions));
+    assert!(!ProposalBudget::SerializedBytes(19).fits(&fifth.transactions));
+}
+
+#[test]
+fn full_fallback_certificates_fit_the_reserved_wire_envelope() {
+    for (n, reserve) in [(4, 2316), (50, 200852)] {
+        let (committee, keys) = test_committee(n);
+        let voters: Vec<_> = (0..n as NodeId).collect();
+        let parent = Block::new(1, 1, Block::genesis().id, 0, vec![]);
+        let qc = make_qc(VoteKind::Normal, 1, parent.id, &voters, &keys);
+        let tc = TimeoutCertificate {
+            view: 2,
+            timeouts: keys.iter().map(|k| TimeoutMsg::new_signed(2, qc.clone(), k)).collect(),
+        };
+        let block = Block::new(3, 2, parent.id, 2, vec![vec![7; 77]]);
+        let fallback = Proposal::new_fallback(3, block, qc, tc, &keys[2]);
+        fallback.verify(&committee, &Block::genesis().id).unwrap();
+        let wire = bincode::serialize(&WireMessage::Proposal(fallback)).unwrap();
+        assert_eq!(wire.len(), reserve + 85);
+        let mut cfg: MoonshotConfig = serde_json::from_value(serde_json::json!({
+            "nodes": voters.iter().map(|id| serde_json::json!({
+                "id": id, "address": "127.0.0.1:8000", "public_key": "",
+                "key_path": "", "ingress_path": "", "observer_dir": ""
+            })).collect::<Vec<_>>(),
+            "run_id": "budget", "arm_path": "arm.json", "active": voters, "useful_bytes": 25
+        })).unwrap();
+        assert_eq!(cfg.proposal_budget().unwrap(), ProposalBudget::SerializedBytes(1024 * 1024));
+        cfg.max_block_bytes = Some(84);
+        assert!(cfg.proposal_budget().is_err());
+        cfg.max_block_bytes = Some(cfg.max_wire_bytes - reserve);
+        assert!(cfg.proposal_budget().is_ok());
+        cfg.max_block_bytes = Some(cfg.max_wire_bytes - reserve + 1);
+        assert!(cfg.proposal_budget().is_err());
+        cfg.max_block_bytes = Some(85);
+        cfg.max_block_txs = Some(1);
+        assert!(cfg.proposal_budget().is_err());
+    }
 }
 
 #[test]
@@ -438,7 +497,8 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
             arm_path,
             delta_ms: 40,
             view_timeout_multiplier: 3,
-            max_block_txs: 16,
+            max_block_txs: Some(16),
+            max_block_bytes: None,
             useful_bytes: 32,
             duration_us: 400_000,
             drain_us: 320_000,
@@ -564,7 +624,8 @@ fn fifty_validator_in_memory_workers_and_signed_public_replay() {
         arm_path: tmp.path().join("arm.json"),
         delta_ms: 1000,
         view_timeout_multiplier: 3,
-        max_block_txs: 128,
+        max_block_txs: None,
+        max_block_bytes: Some(1024 * 1024),
         useful_bytes: USEFUL,
         duration_us: 1_000_000,
         drain_us: 6_000_000,
@@ -916,7 +977,8 @@ fn real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1() {
             arm_path,
             delta_ms: 45,
             view_timeout_multiplier: 3,
-            max_block_txs: 16,
+            max_block_txs: None,
+            max_block_bytes: Some(1024 * 1024),
             useful_bytes: 32,
             duration_us: 500_000,
             drain_us: 390_000,
@@ -1029,7 +1091,8 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
         arm_path,
         delta_ms: 50,
         view_timeout_multiplier: 3,
-        max_block_txs: 16,
+        max_block_txs: Some(16),
+        max_block_bytes: None,
         useful_bytes: 32,
         duration_us: 100_000,
         drain_us: 100_000,

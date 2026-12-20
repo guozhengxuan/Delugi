@@ -73,7 +73,7 @@
         "startup_seconds": 30
       },
       "commit-moonshot": {
-        "max_block_txs": 128,
+        "max_block_bytes": 1048576,
         "max_wire_bytes": 4194304,
         "view_timeout_multiplier": 3
       }

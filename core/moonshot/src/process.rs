@@ -5,11 +5,12 @@
 use crate::{
     consensus::{
         CommitProof, CommittedBlockEvent, MoonshotEngine, OutboundEnvelope, OutboundTarget,
-        StepOutcome,
+        ProposalBudget, StepOutcome,
     },
     provenance::MoonshotProvenance,
     transport::{
         InMemoryAuthenticatedEndpoint, MoonshotChannel, MoonshotEndpoint, MoonshotWireAuth,
+        FRAME_OVERHEAD_BYTES, MAX_PAYLOAD_BYTES,
     },
     types::{
         hex_decode, hex_decode_32, hex_encode, sha256, Block, CommitQC, Committee, Digest, NodeId,
@@ -109,8 +110,10 @@ pub struct MoonshotConfig {
     pub delta_ms: u64,
     #[serde(default = "default_view_timeout_multiplier")]
     pub view_timeout_multiplier: u64,
-    #[serde(default = "default_max_block_txs")]
-    pub max_block_txs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_block_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_block_txs: Option<usize>,
     #[serde(default = "default_useful_bytes")]
     pub useful_bytes: usize,
     #[serde(default = "default_duration_us")]
@@ -136,9 +139,6 @@ fn default_delta_ms() -> u64 {
 }
 fn default_view_timeout_multiplier() -> u64 {
     3
-}
-fn default_max_block_txs() -> usize {
-    64
 }
 fn default_useful_bytes() -> usize {
     32
@@ -298,7 +298,38 @@ pub struct ArchiveVerifyIndex {
 }
 
 impl MoonshotConfig {
+    pub fn proposal_budget(&self) -> Result<ProposalBudget, String> {
+        // A scheduled request has a 52-byte identity and a bincode u64 length.
+        self.budget_for_entry(self.useful_bytes.saturating_add(60))
+    }
+
+    fn budget_for_entry(&self, item: usize) -> Result<ProposalBudget, String> {
+        let n = self.nodes.len();
+        // Largest fallback envelope: fixed fields, lock QC and n timeouts,
+        // each with a high QC. Forwarded certificates may have all n votes.
+        let reserve = 252 + 212 * n + 76 * n * n;
+        if !(64 * 1024..=MAX_PAYLOAD_BYTES).contains(&self.max_wire_bytes) {
+            return Err("Moonshot max_wire_bytes outside transport limits".into());
+        }
+        let available = self.max_wire_bytes.saturating_sub(reserve);
+        match (self.max_block_txs, self.max_block_bytes) {
+            (Some(_), Some(_)) => Err("select only one of max_block_bytes and max_block_txs".into()),
+            (Some(count), _) if count == 0 || count > available / item => {
+                Err("max_block_txs must be positive and fit the fallback wire budget".into())
+            }
+            (Some(count), None) => Ok(ProposalBudget::Transactions(count)),
+            (None, bytes) => {
+                let limit = bytes.unwrap_or(1024 * 1024);
+                if limit < item || limit > available {
+                    return Err(format!("max_block_bytes must be in {item}..={available}"));
+                }
+                Ok(ProposalBudget::SerializedBytes(limit))
+            }
+        }
+    }
+
     pub fn build_committee(&self) -> Result<Committee, String> {
+        self.proposal_budget()?;
         let mut pks = Vec::with_capacity(self.nodes.len());
         for (idx, n) in self.nodes.iter().enumerate() {
             if n.id as usize != idx {
@@ -562,6 +593,10 @@ pub fn run_replica_with_endpoint(
     } else {
         Vec::new()
     };
+    // Hand-written ingress can differ from the campaign's declared item size.
+    // Even the legacy count limit must leave room for the largest entries.
+    let largest_payload = ingress_schedule.iter().map(|(_, tx)| tx.len()).max().unwrap_or(0);
+    let budget = config.budget_for_entry(largest_payload + std::mem::size_of::<u64>())?;
 
     write_atomic_json(
         &node_entry.observer_dir.join("ready.json"),
@@ -594,7 +629,7 @@ pub fn run_replica_with_endpoint(
     let mut seen_requests = HashSet::<Digest>::new();
     let mut proof_counts = ProofClassCounts::default();
     let mut evidence_records = Vec::<CommittedEvidenceRecord>::new();
-    let mut engine = MoonshotEngine::new(id, committee.clone(), keypair.clone(), config.max_block_txs);
+    let mut engine = MoonshotEngine::with_budget(id, committee.clone(), keypair.clone(), budget);
 
     if !is_active {
         // Inactive / silent node never proposes, votes, or signs protocol messages.
@@ -781,6 +816,10 @@ pub fn run(config_bytes: &[u8], id: NodeId) -> Result<(), String> {
         settings.reconnect_delay = Duration::from_millis(10);
         settings.connect_timeout = Duration::from_millis(250);
         settings.io_timeout = Duration::from_millis(100);
+        // The transport requires one maximum signed frame per peer. Explicit
+        // overrides still go through its normal bind-time checks.
+        settings.max_outstanding_bytes = settings.max_outstanding_bytes
+            .max((config.max_wire_bytes + FRAME_OVERHEAD_BYTES) * (committee.n - 1));
         settings = config.transport.apply(settings)?;
         let auth = MoonshotWireAuth::new(
             Arc::new(committee.clone()),
@@ -813,8 +852,9 @@ pub fn run_in_memory_cluster(config_bytes: &[u8]) -> Result<Vec<SignedFinalRecei
     for n in &config.nodes {
         keypairs.push(load_keypair(n)?);
     }
-    let mut mesh =
-        InMemoryAuthenticatedEndpoint::build_mesh(committee.clone(), &keypairs, &config.active);
+    let mut mesh = InMemoryAuthenticatedEndpoint::build_mesh(
+        committee.clone(), &keypairs, &config.active, config.max_wire_bytes,
+    );
 
     let mut handles = Vec::with_capacity(committee.n);
     for i in 0..committee.n as NodeId {
@@ -961,6 +1001,7 @@ fn verify_single_observer(
     let mut block_ids_ordered = Vec::with_capacity(output_rows.len());
     let mut unique_req_ordered = Vec::new();
     let mut unique_req_set = HashSet::new();
+    let budget = config.proposal_budget()?;
 
     for (idx, (row, ev)) in output_rows
         .iter()
@@ -971,6 +1012,9 @@ fn verify_single_observer(
             return Err("non-contiguous output ordinal or run_id mismatch".into());
         }
         ev.block.verify_well_formed(committee)?;
+        if !budget.fits(&ev.block.transactions) {
+            return Err(format!("committed block at ordinal {idx} exceeds proposal budget"));
+        }
         let block_bytes = bincode::serialize(&ev.block).map_err(|e| e.to_string())?;
         if hex_decode(&ev.raw_block_bincode_hex)? != block_bytes {
             return Err(format!("raw_block_bincode_hex mismatch at ordinal {idx}"));

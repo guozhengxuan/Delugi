@@ -20,6 +20,7 @@ from cohort_store import CohortDatabase
 from compact_campaign import arrival_offset_us, integer, origin_plan
 from counterpart_artifacts import digest, verify_receipt
 from evaluation_parameters import transport as validate_transport
+import moonshot_budget
 from run_raptr_shared_local import atomic_json, clock_us, unused_addresses
 from run_raptr_sustained import traffic_windows
 
@@ -28,8 +29,9 @@ PROFILE = "commit-moonshot"
 CASES = ("healthy", "silent-first-leader")
 
 
-def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs, case,
-             view_timeout_multiplier=3, transport=None, max_wire_bytes=4 * 1024**2):
+def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs=None, case="healthy",
+             view_timeout_multiplier=3, transport=None, max_wire_bytes=moonshot_budget.DEFAULT_WIRE_BYTES,
+             *, max_block_bytes=None):
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
@@ -39,10 +41,11 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
     integer(drain_ms, 0, 15000, "drain ms")
     integer(useful_bytes, 1, 4096, "useful transaction bytes")
     integer(delta_ms, 1, 60000, "Delta ms")
-    integer(max_block_txs, 1, 1_000_000, "maximum transactions per block")
     integer(view_timeout_multiplier, 1, 60000, "view timeout multiplier")
-    integer(max_wire_bytes, 64 * 1024, 2**32 - 1 - 85, "maximum wire payload bytes")
     transport = validate_transport({} if transport is None else transport)
+    limits = {k: v for k, v in (("max_block_bytes", max_block_bytes), ("max_block_txs", max_block_txs))
+              if v is not None}
+    budget, transport = moonshot_budget.resolve(nodes, useful_bytes, limits, max_wire_bytes, transport)
     active = list(range(nodes)) if case == "healthy" else list(range(1, nodes))
     return {
         "profile": PROFILE,
@@ -55,11 +58,11 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
         "delta_ms": delta_ms,
         "view_timeout_multiplier": view_timeout_multiplier,
         "view_timeout_ms": delta_ms * view_timeout_multiplier,
-        "max_block_txs": max_block_txs,
+        **moonshot_budget.native_limit(budget),
         "transport": transport,
         "max_wire_bytes": max_wire_bytes,
         "useful_bytes": useful_bytes,
-        "workload_payload_bytes": 52 + useful_bytes,
+        "workload_payload_bytes": moonshot_budget.REQUEST_IDENTITY_BYTES + useful_bytes,
         "drain_ms": drain_ms,
         "allocation": origin_plan(rate, duration_ms * 1000, nodes, active),
         "network": {"bind": "127.0.0.1", "added_one_way_ms": 0, "egress_mbps": None},
@@ -170,7 +173,7 @@ def native_configuration(settings, directory, run_id, members, addresses, ingres
         "arm_path": str(directory / "arm.json"),
         "delta_ms": settings["delta_ms"],
         "view_timeout_multiplier": settings["view_timeout_multiplier"],
-        "max_block_txs": settings["max_block_txs"],
+        **{key: settings[key] for key in ("max_block_bytes", "max_block_txs") if key in settings},
         "transport": settings["transport"],
         "max_wire_bytes": settings["max_wire_bytes"],
         "useful_bytes": settings["useful_bytes"],
@@ -573,8 +576,9 @@ def finalize(directory):
         raise ValueError("original public configuration changed")
     settings = controls(
         len(config["nodes"]), config["total_rate"], config["duration_us"] // 1000, config["drain_us"] // 1000,
-        config["useful_bytes"], config["delta_ms"], config["max_block_txs"], record["controls"]["case"],
+        config["useful_bytes"], config["delta_ms"], config.get("max_block_txs"), record["controls"]["case"],
         config["view_timeout_multiplier"], config["transport"], config["max_wire_bytes"],
+        max_block_bytes=config.get("max_block_bytes"),
     )
     if (settings != record["controls"] or config["active"] != settings["active"]
             or arm["epoch_us"] + config["duration_us"] != arm["measurement_end_us"]
@@ -674,15 +678,18 @@ def main():
     parser.add_argument("--drain-ms", required=True, type=int)
     parser.add_argument("--useful-bytes", required=True, type=int)
     parser.add_argument("--delta-ms", required=True, type=int)
-    parser.add_argument("--max-block-txs", required=True, type=int)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--max-block-bytes", type=int,
+                        help="Serialized transaction entries per block, in bytes (default 1 MiB)")
+    limits.add_argument("--max-block-txs", type=int, help="Legacy transaction count per block")
     parser.add_argument("--view-timeout-multiplier", default=3, type=int)
     parser.add_argument("--transport-json", type=json.loads, default={})
-    parser.add_argument("--max-wire-bytes", type=int, default=4 * 1024**2)
+    parser.add_argument("--max-wire-bytes", type=int, default=moonshot_budget.DEFAULT_WIRE_BYTES)
     parser.add_argument("--case", required=True, choices=CASES)
     args = parser.parse_args()
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
-                        args.transport_json, args.max_wire_bytes)
+                        args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes)
     run(args.source_build_receipt, args.output, settings,
         uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps)
 

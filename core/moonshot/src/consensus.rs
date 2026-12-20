@@ -202,6 +202,33 @@ impl StepOutcome {
     }
 }
 
+/// Local proposal construction policy, independent of voting and quorum rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalBudget {
+    Transactions(usize),
+    /// Sum of the bincode-encoded entries, excluding the outer vector length.
+    SerializedBytes(usize),
+}
+
+impl ProposalBudget {
+    fn consume(&mut self, tx: &[u8]) -> bool {
+        let (left, cost) = match self {
+            Self::Transactions(left) => (left, 1),
+            // bincode::serialize uses a fixed u64 length for each Vec<u8>.
+            Self::SerializedBytes(left) => (left, tx.len() + std::mem::size_of::<u64>()),
+        };
+        if cost > *left {
+            return false;
+        }
+        *left -= cost;
+        true
+    }
+
+    pub fn fits(mut self, transactions: &[Vec<u8>]) -> bool {
+        transactions.iter().all(|tx| self.consume(tx))
+    }
+}
+
 pub struct MoonshotEngine {
     pub id: NodeId,
     pub committee: Committee,
@@ -210,7 +237,7 @@ pub struct MoonshotEngine {
     pub current_view: View,
     pub timeout_view: View,
     pub lock_qc: PrepareQC,
-    pub max_block_txs: usize,
+    proposal_budget: ProposalBudget,
 
     pub blocks: HashMap<Digest, Block>,
     children_index: HashMap<Digest, HashSet<Digest>>,
@@ -265,6 +292,17 @@ impl MoonshotEngine {
         keypair: ValidatorKeypair,
         max_block_txs: usize,
     ) -> Self {
+        Self::with_budget(
+            id, committee, keypair, ProposalBudget::Transactions(max_block_txs.max(1)),
+        )
+    }
+
+    pub fn with_budget(
+        id: NodeId,
+        committee: Committee,
+        keypair: ValidatorKeypair,
+        proposal_budget: ProposalBudget,
+    ) -> Self {
         assert_eq!(id, keypair.id);
         let genesis = Block::genesis();
         let genesis_id = genesis.id;
@@ -284,7 +322,7 @@ impl MoonshotEngine {
             current_view: 1,
             timeout_view: 0,
             lock_qc: genesis_qc,
-            max_block_txs: max_block_txs.max(1),
+            proposal_budget,
             blocks,
             children_index: HashMap::new(),
             pending_txs: BTreeMap::new(),
@@ -315,8 +353,8 @@ impl MoonshotEngine {
         }
     }
 
-    pub fn enqueue_transaction(&mut self, tx_bytes: Vec<u8>) {
-        self.enqueue_if(tx_bytes, || Some(()));
+    pub fn enqueue_transaction(&mut self, tx_bytes: Vec<u8>) -> bool {
+        self.enqueue_if(tx_bytes, || Some(())).is_some()
     }
 
     /// The consensus event loop owns both indexes. Sample admission after insertion
@@ -326,6 +364,10 @@ impl MoonshotEngine {
         tx_bytes: Vec<u8>,
         admit: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        // Never admit an item that could permanently block the FIFO head.
+        if !self.proposal_budget.fits(std::slice::from_ref(&tx_bytes)) {
+            return None;
+        }
         let h = crate::types::sha256(&tx_bytes);
         if self.committed_tx_hashes.contains(&h) || self.pending_positions.contains_key(&h) {
             return None;
@@ -452,10 +494,13 @@ impl MoonshotEngine {
                 .collect();
         }
 
+        // Charge only eligible requests. Stop at the first entry that does
+        // not fit, leaving it and every later arrival in admission order.
+        let mut remaining = self.proposal_budget;
         self.pending_txs
             .values()
             .filter(|(h, _)| !in_branch.contains(h))
-            .take(self.max_block_txs)
+            .take_while(|(_, tx)| remaining.consume(tx))
             .map(|(_, tx)| tx.clone())
             .collect()
     }
@@ -942,6 +987,7 @@ impl MoonshotEngine {
             }
             self.current_view = target_view;
             out.reset_view_timer_for = Some(target_view);
+            let buffered = self.buffered_opt_proposals.remove(&target_view);
 
             // Fig. 3 Rule 1a (Normal Propose): If `self == L(v')` and entered `v'` via `C_{v'-1}`,
             // multicast `NormalProposal(v', B_k, C_{v'-1})`.
@@ -955,14 +1001,17 @@ impl MoonshotEngine {
                     target: OutboundTarget::Broadcast,
                     message: WireMessage::Proposal(prop.clone()),
                 });
-                let self_prop = self.handle_verified_proposal(prop);
-                out.merge(self_prop);
-            }
-
-            // Re-check any buffered OptimisticProposal for `target_view`.
-            if let Some(opt_prop) = self.buffered_opt_proposals.remove(&target_view) {
-                let blk = opt_prop.block().clone();
-                self.try_cast_optimistic_vote(target_view, &blk, &mut out);
+                // Fig. 3 Rule 2a requires no prior vote. Try the matching draft
+                // before the normal self-vote, never a draft on a replaced parent.
+                if let Some(draft) = buffered.filter(|p| p.block().id == prop.block().id) {
+                    self.try_cast_optimistic_vote(target_view, draft.block(), &mut out);
+                }
+                // The optimistic vote can complete a quorum and advance recursively.
+                if self.current_view == target_view {
+                    out.merge(self.handle_verified_proposal(prop));
+                }
+            } else if let Some(draft) = buffered {
+                self.try_cast_optimistic_vote(target_view, draft.block(), &mut out);
             }
         }
 

@@ -17,12 +17,13 @@ import moonshot_remote as remote
 from moonshot_remote import local, native, prep
 
 
-def campaign(case="healthy", n=4):
+def campaign(case="healthy", n=4, *, useful=4, options=None):
     config = json.loads((ROOT / "benchmark/configs/compact-campaign.example.json").read_bytes())
-    config.update(protocols=[local.PROFILE], committees=[n], useful_transaction_bytes=4,
+    config.update(protocols=[local.PROFILE], committees=[n], useful_transaction_bytes=useful,
                   batching={"useful_bytes_target":None, "max_wait_ms":None},
                   proposal_budget={"useful_bytes":None, "max_payload_refs":None},
-                  protocol_options={local.PROFILE: {"max_block_txs": 24, "view_timeout_multiplier": 4}},
+                  protocol_options={local.PROFILE: options if options is not None else
+                                    {"max_block_txs": 24, "view_timeout_multiplier": 4}},
                   duration={"warmup_s": 0, "measure_s": 1, "drain_s": 1}, total_honest_input_tps=[8],
                   fault_cases=["silent-first-leader"])
     return campaign_adapters.resolve(config, local.PROFILE, n, 8, case)
@@ -97,6 +98,33 @@ def fake_output(root, cfg, i, fault):
 
 
 class MoonshotRemoteTest(unittest.TestCase):
+    def test_local_and_wan_plans_use_the_same_serialized_budget_for_each_tx_size(self):
+        receipt = {"source_build_receipt": "/bundle/build-receipt.json"}
+        for useful, options, limit in ((25, {}, 1048576), (256, {}, 1048576),
+                                       (512, {"max_block_bytes": 1716}, 1716)):
+            trial = campaign(n=50, useful=useful, options=options)
+            effective = trial["effective"]
+            budget = effective["proposal_budget"]
+            self.assertEqual(budget["max_transactions"], limit // (useful + 60))
+            self.assertEqual(budget["bytes_per_transaction"], useful + 60)
+            self.assertEqual(budget["max_block_bytes"], limit)
+            self.assertEqual(effective["transport"]["max_outstanding_bytes"], 49 * (4194304 + 89))
+            cmd = campaign_adapters.local_command(trial, receipt, "/unused")
+            self.assertEqual(cmd[cmd.index("--max-block-bytes") + 1], str(limit))
+            self.assertNotIn("--max-block-txs", cmd)
+            effective["network"]["added_one_way_delay_ms"] = 0
+            with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(50)):
+                selected = remote.plan(trial, PUBLICATION, "observed-wan-v1")
+            self.assertEqual(selected["settings"]["max_block_bytes"], limit)
+            self.assertNotIn("max_block_txs", selected["settings"])
+
+    def test_bad_moonshot_limits_fail_during_resolution(self):
+        for options in ({"max_block_bytes": None}, {"max_block_bytes": 84},
+                        {"max_block_bytes": 1000, "max_block_txs": 1},
+                        {"max_block_bytes": 65536, "max_wire_bytes": 65536}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                campaign(useful=25, options=options)
+
     def test_remote_committee_sizes_keep_the_paper_quorum(self):
         for n in (7, 13, 31, 34, 49):
             trial = campaign(n=n)

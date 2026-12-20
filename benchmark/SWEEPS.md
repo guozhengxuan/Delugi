@@ -156,6 +156,36 @@ the traffic, so use transport totals for the overall bandwidth cost. Check
 include writes for proposals queued before that window or exclude later
 writes for proposals queued within it.
 
+### Commit Moonshot proposal size
+
+Set `node.protocol_options.commit-moonshot.max_block_bytes` in the Fabric
+parameters file. Local and remote runs default to 1 MiB (1,048,576 bytes).
+The standalone local runner accepts `--max-block-bytes`. Use the same byte
+limit across rates and check the resolved capacity after changing `--tx-size`.
+
+The leader takes the eligible FIFO prefix that fits when it proposes.
+It never waits to fill the block. Each entry costs its actual transaction
+bytes plus the 8-byte bincode length. For the benchmark workload the
+transaction contains the useful bytes and a 52-byte request identity.
+At 25 useful bytes the default fits 12,336 requests, and at 256 it fits
+3,318. The count in the resolved plan describes this workload. The
+native proposer charges the actual lengths.
+
+The separate `max_wire_bytes` limit defaults to 4 MiB for the full protocol
+message. Planning reserves the block header, outer transaction count,
+signatures and space for a fallback proposal with all committee members
+in the certificates. It rejects an oversized budget or one that cannot
+carry a single request. Moonshot raises the implicit aggregate outbound
+limit when needed for one signed maximum frame per peer. An explicit
+transport limit must fit the frames.
+
+To reproduce older trials, replace `max_block_bytes` with
+`"max_block_txs": 128` or use `--max-block-txs 128` in the standalone
+runner. The two settings are mutually exclusive. This reproduces the size
+limit only. Earlier binaries also processed the leader's normal self-vote
+before its buffered optimistic draft. Record the build revision with each
+comparison.
+
 ### Commit Moonshot at 50
 
 The [paper](https://arxiv.org/pdf/2401.01791v2#page=3) specializes its proofs

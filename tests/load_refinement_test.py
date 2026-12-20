@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT/'scripts'))
 import campaign_execute as engine
 import compact_campaign
 import load_refinement as refinement
+import moonshot_budget
 import run_sweep
 
 
@@ -120,8 +121,11 @@ class Refinement(unittest.TestCase):
                 events.append((resolved['protocol'],n,rate))
                 tps = min(rate,110) if n==4 and resolved['protocol']=='autobahn-blips' else rate
                 # All complete by drain. Only the measurement window reveals the bend.
-                return {'status':'completed','cohort':{'scheduled':rate*60,'admitted':rate*60,
+                result = {'status':'completed','cohort':{'scheduled':rate*60,'admitted':rate*60,
                     'completed':rate*60,'window':{'unique_completion_tps':tps,'completion_count':tps*60}}}
+                if resolved['protocol']=='commit-moonshot':
+                    result['controls']=moonshot_budget.native_limit(resolved['effective']['proposal_budget'])
+                return result
         output = self.root/'sweep'
         def execute():
             return engine.execute(plan,{},output,backend_factory=Fixture,validate=lambda p,a:{})

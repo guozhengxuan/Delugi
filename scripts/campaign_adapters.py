@@ -39,7 +39,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol=='commit-moonshot':
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
-        allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
+        allowed={'max_block_txs','max_block_bytes','view_timeout_multiplier','max_wire_bytes','transport'}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
     if protocol=='simpleit-mempool':
@@ -173,15 +173,16 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
             fast_path_ms=autobahn_fast_path_timeout(delta,options.get('fast_path_timeout_ms')),
             car_ms=delta,repair_retry_ms=delta)
     elif protocol=='commit-moonshot':
-        maximum=contract.integer(options.get('max_block_txs'),1,1_000_000,'Moonshot max_block_txs')
+        import moonshot_budget
         f=(nodes-1)//3
         effective.update(implementation='paper-derived Rust', committee={'nodes':nodes,'f':f,'quorum':nodes-f})
         if nodes == 50:
             effective['implementation']='paper-derived Rust with experimental n=50, f=16, q=34 extension'
         effective['storage']='fresh in-memory consensus state; local signed observer files'
-        effective['max_wire_bytes']=contract.integer(options.get('max_wire_bytes',4*1024**2),64*1024,2**32-1-85,'Moonshot maximum wire payload')
+        effective['max_wire_bytes']=options.get('max_wire_bytes',moonshot_budget.DEFAULT_WIRE_BYTES)
         effective['batching']={'policy':'transactions included directly in leader block'}
-        effective['proposal_budget']={'max_transactions':maximum, 'unit':'transactions per proposed block'}
+        effective['proposal_budget'],effective['transport']=moonshot_budget.resolve(
+            nodes,useful,options,effective['max_wire_bytes'],selected_transport)
         multiplier=contract.integer(options.get('view_timeout_multiplier',3),1,60_000,'Moonshot view timer multiplier')
         effective['timing'].update(view_timeout_multiplier=multiplier,view_timeout_ms=multiplier*delta)
     else:
@@ -261,13 +262,15 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--fault-peers','1','--fault-batches','3','--fault-payload-bytes',str(u)]
         return args
     if p=='commit-moonshot':
+        import moonshot_budget
         if set(artifacts)!={'source_build_receipt'}:
             raise ValueError('Commit Moonshot requires a verified in-tree source build')
         if n not in capabilities(p)['committee_sizes']:
             raise ValueError('unsupported committee size for the paper-derived profile')
+        (limit,value),=moonshot_budget.native_limit(e['proposal_budget']).items()
         return base+['--source-build-receipt',artifacts['source_build_receipt'],'--output',out,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
-            '--useful-bytes',str(u),'--delta-ms',str(d),'--max-block-txs',str(e['proposal_budget']['max_transactions']),
+            '--useful-bytes',str(u),'--delta-ms',str(d),'--'+limit.replace('_','-'),str(value),
             '--view-timeout-multiplier',str(e['timing']['view_timeout_multiplier']),
             '--max-wire-bytes',str(e['max_wire_bytes']),'--transport-json',json.dumps(e['transport'],sort_keys=True),'--case',case]
     if p.startswith('simpleit'):

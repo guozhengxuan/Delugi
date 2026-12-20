@@ -1,6 +1,6 @@
 //! Exercise changed-parent proposals through signed messages and virtual time.
 use delugi_moonshot::{
-    consensus::{MoonshotEngine, OutboundTarget},
+    consensus::{MoonshotEngine, OutboundTarget, ProposalBudget},
     types::{
         Block, Committee, NodeId, PrepareVote, Proposal, TimeoutMsg, ValidatorKeypair, View,
         VoteKind, WireMessage,
@@ -24,6 +24,12 @@ fn late_qc_preserves_both_fallback_and_normal_replacement_payloads() {
 }
 
 fn run_split(late_qc: bool) {
+    for budget in [ProposalBudget::Transactions(1), ProposalBudget::SerializedBytes(10)] {
+        run_split_with_budget(late_qc, budget);
+    }
+}
+
+fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
     const HONEST: [NodeId; 3] = [1, 2, 3];
     let keys: Vec<_> = (0..4)
         .map(|id| ValidatorKeypair::from_seed(id, [id as u8; 32]).unwrap())
@@ -32,7 +38,7 @@ fn run_split(late_qc: bool) {
     let mut nodes = BTreeMap::new();
     let mut events = BTreeMap::<u64, Vec<(NodeId, Event)>>::new();
     for id in HONEST {
-        let mut node = MoonshotEngine::new(id, committee.clone(), keys[id as usize].clone(), 1);
+        let mut node = MoonshotEngine::with_budget(id, committee.clone(), keys[id as usize].clone(), budget);
         // Submit once. With a one-request block, the second request must wait a rotation.
         node.enqueue_transaction(vec![id as u8, 1]);
         node.enqueue_transaction(vec![id as u8, 2]);

@@ -43,6 +43,41 @@ class MoonshotControllerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controls(*args, transport={"unsupported": 66})
 
+    def test_byte_limit_survives_native_configuration_without_a_count_ceiling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for options, key, value in [
+                ({}, "max_block_bytes", 1 << 20),
+                ({"max_block_bytes": 85}, "max_block_bytes", 85),
+                ({"max_block_txs": 128}, "max_block_txs", 128),
+            ]:
+                d = Path(temp) / str(value)
+                d.mkdir()
+                settings = controls(4, 4, 1000, 0, 25, 100, **options)
+                ingress = write_ingress(d, "ab" * 32, settings)
+                cfg = native_configuration(settings, d, "ab" * 32, list("abcd"), list("wxyz"), ingress)
+                self.assertEqual(cfg[key], value)
+                self.assertEqual(set(cfg) & {"max_block_bytes", "max_block_txs"}, {key})
+
+    def test_byte_budget_must_fit_one_request_and_allow_the_fallback_proof(self):
+        for n, reserve in ((4, 2316), (50, 200852)):
+            args = (n, 100, 1000, 0, 25, 100)
+            limit = (4 << 20) - reserve
+            settings = controls(*args, max_block_bytes=limit)
+            self.assertEqual(settings["max_block_bytes"], limit)
+            for options in ({"max_block_bytes": 84}, {"max_block_bytes": True},
+                            {"max_block_bytes": limit + 1}, {"max_block_bytes": 85, "max_block_txs": 1},
+                            {"max_block_txs": limit // 85 + 1}):
+                with self.subTest(n=n, options=options), self.assertRaises(ValueError):
+                    controls(*args, **options)
+        for key, minimum in (("max_inflight_bytes", (4 << 20) + 89),
+                             ("max_outstanding_bytes", 49 * ((4 << 20) + 89)),
+                             ("max_read_buffer_bytes", (4 << 20) + 85),
+                             ("max_inbox_bytes", 4 << 20)):
+            with self.subTest(key=key):
+                controls(50, 100, 1000, 0, 25, 100, transport={key: minimum})
+                with self.assertRaisesRegex(ValueError, key):
+                    controls(50, 100, 1000, 0, 25, 100, transport={key: minimum - 1})
+
     def test_exact_interleaved_offered_arrivals(self):
         for case, counts in [("healthy", [19, 19, 18, 18]), ("silent-first-leader", [0, 25, 25, 24])]:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:

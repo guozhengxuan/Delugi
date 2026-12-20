@@ -51,12 +51,14 @@ impl MoonshotChannel {
     }
 }
 
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct MoonshotAccounting;
 
 impl Accounting<MoonshotChannel> for MoonshotAccounting {
     fn validate(&self, _channel: MoonshotChannel, payload: &[u8]) -> Result<(), String> {
-        if payload.is_empty() || payload.len() > 8 * 1024 * 1024 {
+        if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
             return Err("invalid Moonshot wire payload size".into());
         }
         Ok(())
@@ -86,6 +88,7 @@ impl Accounting<MoonshotChannel> for MoonshotAccounting {
 }
 
 const FRAME_HEADER_BYTES: usize = 4 + 4 + 8 + 1 + 4 + 64; // from(4)+to(4)+seq(8)+ch(1)+plen(4)+sig(64) = 85
+pub(crate) const FRAME_OVERHEAD_BYTES: usize = FRAME_HEADER_BYTES + 4;
 const ACK_BODY_BYTES: usize = 4 + 4 + 8 + 32 + 64; // acker(4)+from(4)+seq(8)+hash(32)+sig(64) = 112
 
 #[derive(Clone)]
@@ -344,6 +347,7 @@ impl InMemoryAuthenticatedEndpoint {
         committee: Arc<Committee>,
         keypairs: &[ValidatorKeypair],
         active_nodes: &[NodeId],
+        max_wire_bytes: usize,
     ) -> BTreeMap<NodeId, Self> {
         let mut txs = BTreeMap::new();
         let mut rxs = BTreeMap::new();
@@ -355,7 +359,7 @@ impl InMemoryAuthenticatedEndpoint {
         let mut out = BTreeMap::new();
         for &id in active_nodes {
             let kp = keypairs[id as usize].clone();
-            let auth = MoonshotWireAuth::new(committee.clone(), kp, 4 * 1024 * 1024);
+            let auth = MoonshotWireAuth::new(committee.clone(), kp, max_wire_bytes);
             let mut peers = BTreeMap::new();
             for (&pid, ptx) in &txs {
                 if pid != id {

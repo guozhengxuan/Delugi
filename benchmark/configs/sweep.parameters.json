@@ -81,7 +81,7 @@
         "startup_seconds": 10
       },
       "commit-moonshot": {
-        "max_block_txs": 128,
+        "max_block_bytes": 1048576,
         "view_timeout_multiplier": 3
       },
       "autobahn-blips": {
