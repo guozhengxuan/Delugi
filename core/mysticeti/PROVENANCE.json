@@ -46,7 +46,8 @@
     },
     {
       "file": "crates/mysticeti-core/src/transactions_generator.rs",
-      "reason": "Added configurable batch_interval, max_transactions cap, and optional DLGCOH01 verifiable application payloads while preserving the 100ms native batching cadence."
+      "reason": "Added configurable batch_interval, max_transactions cap, and optional DLGCOH01 verifiable application payloads while preserving the 100ms native batching cadence. The compact generator accepts 4 to 50 members with the original global arrival schedule.",
+      "port_sha256": "cd936fc0f1b330c447760051592303236c6aae4d93ec323c2c64694bce60e081"
     },
     {
       "file": "crates/mysticeti-core/src/validator.rs",

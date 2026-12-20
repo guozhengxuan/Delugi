@@ -39,11 +39,16 @@ Autobahn and Simple-IT reject one another's key schemas.
 
 | Statement | Threshold key | When interpolation and final verification are required |
 |---|---|---|
-| Origin, height and header ID | f+1 | Each lane's voting support |
+| Origin, height and header ID | ⌊n/3⌋+1 | Native block certificate for a remote lane |
 | Same lane statement | n−f | Local lane advancement and selection at n=3f+1 |
 | Same lane statement | 2f+1 | Separate selection threshold when n−f differs |
 | Round and cut ID | n−f | Cut certificate |
 | Round and decided cut ID | n−f | DECIDE quorum |
+
+Cut support still requires f+1 distinct verified batch voters. When n is
+divisible by three the native block certificate requires one more vote.
+For example, at n=6 the support, remote certificate, tip selection and
+local advancement counts are 2, 3, 3 and 5 respectively.
 
 Every input share is checked against its claimed signer. Distinct domain
 tags separate lane, cut and DECIDE statements. Interpolation reuses the

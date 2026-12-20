@@ -14,7 +14,7 @@ NATIVE='compact-n10-n50-v1'
 
 def capabilities(protocol):
     if protocol not in contract.ALL_PROTOCOLS:raise ValueError('unknown principal adapter')
-    return {'protocol':protocol,'committee_sizes':[4,10,50],
+    return {'protocol':protocol,'committee_sizes':list(contract.committee_sizes(protocol)),
         'independent_global_arrivals':True,'measurement_admission_cutoff':True,
         'useful_transaction_bytes':True,'native_timer_mapping':True,
         'batch_byte_target':protocol in ('delugi','simpleit-mempool','simpleit-dispersed','autobahn','autobahn-blips'),
@@ -29,7 +29,7 @@ def capabilities(protocol):
 def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.validate(config,
                       local_only_cases=('pause-first-leader','finite-missing-data') if local_ports else ())
-    if protocol not in config['protocols'] or nodes not in (4,*config['committees']):
+    if protocol not in config['protocols'] or type(nodes) is not int or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
     if case not in ('healthy',*config['fault_cases']):raise ValueError('case is outside the campaign')
     contract.integer(rate,1,80000,'total honest tx/s')
@@ -37,8 +37,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     options=config['protocol_options'][protocol]
     allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
-        if nodes not in cap['committee_sizes'] or case not in ('healthy','silent-first-leader'):
-            raise ValueError('Commit Moonshot requires 4, 10 or 50 members and a healthy or silent-first-leader case')
+        if case not in ('healthy','silent-first-leader'):
+            raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
         allowed={'max_block_txs','view_timeout_multiplier','max_wire_bytes','transport'}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
@@ -213,10 +213,11 @@ def resolve_plan(plan):
 def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rate=None,uniform=False):
     """Fixed real runner commands. Overrides are diagnostic and recorded by caller."""
     import sys,json
-    p=resolved['protocol'];e=resolved['effective'];n=nodes or resolved['nodes']
+    p=resolved['protocol'];e=resolved['effective'];n=resolved['nodes'] if nodes is None else nodes
     contract.integer(seconds,1,60,'diagnostic seconds');contract.integer(drain,0,15,'diagnostic drain')
     r=rate or e['total_honest_input_tps'];u=e['useful_transaction_bytes'];d=e['timing']['Delta_ms']
-    if n not in (4,10,50):raise ValueError('unsupported diagnostic committee')
+    if type(n) is not int or n not in contract.committee_sizes(p):
+        raise ValueError('unsupported diagnostic committee')
     out=str(Path(output).resolve());base=[sys.executable,str(ROOT/capabilities(p)['local_runner'])]
     case=resolved['case']
     if uniform:

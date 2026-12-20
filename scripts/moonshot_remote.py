@@ -39,8 +39,8 @@ REPLAY_SECONDS = 600
 
 def plan(resolved, published, network_mode):
     from common_sustained_remote import network_settings
-    if resolved["protocol"] != PROFILE or resolved["nodes"] not in (4, 10, 50):
-        raise ValueError("Moonshot deployment requires 4, 10 or 50 validators")
+    if resolved["protocol"] != PROFILE:
+        raise ValueError("Moonshot deployment requires the Commit Moonshot profile")
     e = resolved["effective"]
     if e["duration"].get("warmup_s", 0) != 0:
         raise ValueError("Moonshot requires zero warmup")

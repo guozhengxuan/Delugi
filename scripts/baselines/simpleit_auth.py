@@ -15,9 +15,9 @@ import subprocess
 
 def certificates(directory, public_keys, destinations, *, openssl='openssl'):
     root=Path(directory).resolve()
-    if (len(public_keys) not in (4,10,50) or len(set(public_keys))!=len(public_keys)
+    if (not 4 <= len(public_keys) <= 50 or len(set(public_keys))!=len(public_keys)
             or any(not re.fullmatch('[0-9a-f]{64}',k) for k in public_keys)):
-        raise ValueError('distinct32-byte native keys for4/10/50 members required')
+        raise ValueError('distinct 32-byte native keys for 4..50 members required')
     if set(destinations)!=set(range(len(public_keys))):
         raise ValueError('explicit per-member protocol destinations required')
     import ipaddress

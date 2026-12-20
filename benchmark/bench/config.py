@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +22,58 @@ def read(path):
 def path_at(base, value):
     p = Path(value).expanduser()
     return str((p if p.is_absolute() else base/p).resolve())
+
+
+def committee_key(key):
+    """Parse a canonical settings or on-disk testbed key, including for cleanup."""
+    if not isinstance(key, str) or not re.fullmatch(r'[1-9][0-9]?', key):
+        raise ValueError('invalid committee size')
+    return campaign.integer(int(key), campaign.COMMITTEE_RANGE.start,
+                            campaign.COMMITTEE_RANGE.stop - 1, 'committee size')
+
+
+def _items(value, flag):
+    items = [s.strip() for s in str(value).split(',')]
+    if not all(items) or len(set(items)) != len(items):
+        raise ValueError(f'--{flag} requires distinct, nonempty comma-separated values')
+    return items
+
+
+def selected_nodes(nodes):
+    """A missing selector and an invalid selector must never mean the same thing."""
+    if nodes is None:
+        return None
+    return [committee_key(key) for key in _items(nodes, 'nodes')]
+
+
+def _number(value, flag):
+    if not re.fullmatch(r'0|[1-9][0-9]*', str(value)):
+        raise ValueError(f'--{flag} requires an unsigned decimal integer')
+    return int(value)
+
+
+def select_parameters(path, protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
+    """Load a fresh parameter file for this invocation. Apply before plan hashing."""
+    value = read(path)
+    bench = value['bench']
+    if protocols is not None:
+        bench['protocols'] = _items(protocols, 'protocols')
+    if nodes is not None:
+        bench['nodes'] = selected_nodes(nodes)
+    if rate is not None:
+        bench['rate'] = [_number(s, 'rate') for s in _items(rate, 'rate')]
+        # A single explicit point has no interval to refine.
+        if len(bench['rate']) == 1 and refine_points is None:
+            bench.pop('refinement', None)
+    if tx_size is not None:
+        bench['tx_size'] = _number(tx_size, 'tx-size')
+    if refine_points is not None:
+        points = _number(refine_points, 'refine-points')
+        if points:
+            bench.setdefault('refinement', {})['max_points'] = points
+        else:
+            bench.pop('refinement', None)
+    return value
 
 
 def parameters(value):
@@ -83,7 +136,7 @@ class Settings:
         for k,v in self.data['timeouts'].items():campaign.integer(v,1,7200,k)
         if not isinstance(self.data['testbeds'],dict):raise ValueError('testbeds must be a map keyed by committee size')
         for key,t in self.data['testbeds'].items():
-            if key not in ('4','10','50'):raise ValueError('unsupported committee')
+            committee_key(key)
             extra = ('bandwidth_test',) if isinstance(t,dict) and 'bandwidth_test' in t else ()
             campaign.fields(t,('lease_plans','inventory','network_mode','overlay',*extra),'testbed')
             if t['network_mode'] not in ('controlled','observed-wan-v1'):raise ValueError('unknown network mode')
@@ -142,7 +195,10 @@ def example_parameters(nodes=4):
     options={p:({} if p in ('delugi','raptr') else {'startup_seconds':10}) for p in campaign.PROTOCOLS}
     options['delugi']=old['protocol_options']['delugi']
     options['autobahn']['fast_path_timeout_ms']=None
-    params={'bench':{'protocols':list(campaign.PROTOCOLS),'nodes':[nodes],'rate':[100],
+    # Only choose valid defaults when importing a new inventory. Explicit
+    # protocol selections in a saved file or on the CLI must fail if invalid.
+    protocols = [p for p in campaign.PROTOCOLS if nodes in campaign.committee_sizes(p)]
+    params={'bench':{'protocols':protocols,'nodes':[nodes],'rate':[100],
         'tx_size':1,'duration':60,'drain':15,'runs':1,'faults':1,
         'cases':['healthy','silent-first-leader'],'fault_rate':100,'seed':1},
         'node':{'Delta_ms':1000,'delay_ms':0,'egress_mbps':20,
@@ -179,7 +235,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         leases.append(cloud.validate_plan(record.get('plan',record)))
     if bool(leases)==bool(inventory):raise ValueError('import saved regional leases OR an existing authenticated inventory')
     n=sum(p['maximum_instances'] for p in leases) if leases else len(read(inventory)['hosts'])
-    if n not in (4,10,50):raise ValueError('supported testbed sizes are 4,10,50')
+    committee_key(str(n))
     shared=any(cloud.shared(p) for p in leases)
     cross=shared or len({p['region'] for p in leases})>1
     params=example_parameters(n)

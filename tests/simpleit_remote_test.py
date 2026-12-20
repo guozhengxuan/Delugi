@@ -27,9 +27,11 @@ class NativeRemoteLifecycle(unittest.TestCase):
         if (os.environ['SIMPLEIT_REMOTE_VARIANT']!='simpleit-mempool' or
                 json.loads(Path(os.environ['SIMPLEIT_REMOTE_RECEIPT']).read_bytes()).get('format')!=counterpart_artifacts.UNIFIED_FORMAT):
             self.skipTest('requires a unified Mempool build')
-        self.exercise(True)
+        for nodes in (4, 6):
+            with self.subTest(nodes=nodes):
+                self.exercise(True, nodes)
 
-    def exercise(self, threshold):
+    def exercise(self, threshold, nodes=4):
         variant=os.environ['SIMPLEIT_REMOTE_VARIANT']
         receipt=Path(os.environ['SIMPLEIT_REMOTE_RECEIPT'])
         if json.loads(receipt.read_bytes()).get('format')==counterpart_artifacts.UNIFIED_FORMAT:
@@ -42,31 +44,31 @@ class NativeRemoteLifecycle(unittest.TestCase):
             binary,build=simpleit.verify_build(receipt,variant)
         output=os.environ.get('SIMPLEIT_REMOTE_OUTPUT')
         if output:
-            if threshold:output+='-lanes'
+            if threshold:output+='-lanes' if nodes==4 else f'-lanes-n{nodes}'
             base=Path(output).resolve();base.mkdir(parents=True,exist_ok=False)
         else:
             tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);base=Path(tmp.name).resolve()
         # These are the exact remote port assignments. Refuse an occupied port.
         sockets=[]
         try:
-            for port in range(9000,9024):
+            for port in range(9000,9000+6*nodes):
                 s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                 s.bind(('127.0.0.1',port));sockets.append(s)
         finally:
             for s in sockets:s.close()
         cfg=remote.native.settings({'population_profile':'compact-n10-n50-v1','rate':1001,'duration':2,
             'drain':1,'warmup':0,'batch_bytes':65536,'useful_bytes':128,
-            **({'threshold_signatures':True} if threshold else {})},4,variant)
+            **({'threshold_signatures':True} if threshold else {})},nodes,variant)
         ceremony=base/'ceremony';ceremony.mkdir()
         nonce='a'*32
         binaries={'node':{'path':str(binary)}}
         if threshold:binaries['cli']={'path':str(roles['cli'])}
-        generate={'protocol':variant,'nonce':nonce,'settings':cfg,'ips':['127.0.0.1']*4,
+        generate={'protocol':variant,'nonce':nonce,'settings':cfg,'ips':['127.0.0.1']*nodes,
                   'host':{'replica':0,'native_binaries':binaries},'action':'generate'}
         with patch.object(remote,'checked_root',return_value=ceremony),patch.object(remote,'check_artifacts'):
             generated=remote.rpc(generate)
         roots=[];requests=[]
-        for i in range(4):
+        for i in range(nodes):
             root=base/f'host-{i}';root.mkdir();roots.append(root)
             (root/'incoming').mkdir()
             shutil.copyfile(ceremony/f'configuration-{i}.tar',root/'configuration.tar')
@@ -97,7 +99,7 @@ class NativeRemoteLifecycle(unittest.TestCase):
         self.assertEqual(len(list((ceremony/'fixture/private-keys').glob('*.json'))),1)
         if threshold:self.assertEqual(len(list((ceremony/'fixture/private-keys/threshold').glob('*.json'))),1)
         self.assertFalse((ceremony/'fixture/private-tls/controller-ca.key').exists())
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=nodes) as pool:
             futures=[pool.submit(simpleit_remote.run_host,r,root,{'test':'native macOS lifecycle; Linux resource wrapper separately tested'}) for r,root in zip(requests,roots)]
             try:
                 deadline=time.monotonic()+20
@@ -107,7 +109,7 @@ class NativeRemoteLifecycle(unittest.TestCase):
                 for request,root in zip(requests,roots):
                     remote.publish_startup(root,'arm.json',remote.startup_identity(request)|{'state':'arm_requested',
                         'readiness_sha256':remote.prep.sha(root/'readiness.json')})
-                self.assertEqual([f.result(timeout=300) for f in futures],[0]*4)
+                self.assertEqual([f.result(timeout=300) for f in futures],[0]*nodes)
             finally:
                 for request,root in zip(requests,roots):
                     if not (root/'abort.json').exists():remote.publish_startup(root,'abort.json',remote.startup_identity(request)|{'state':'abort_requested'})
@@ -122,15 +124,18 @@ class NativeRemoteLifecycle(unittest.TestCase):
                 remote.runtime_evidence.pack(root,names,stream,metadata)
                 stream.seek(0)
                 remote.runtime_evidence.unpack(stream,destination,expected_metadata=metadata)
-        checked=simpleit_remote.verify_collected(exported,cfg,set(range(4)),ceremony=generated,hosts=hosts)
+        checked=simpleit_remote.verify_collected(exported,cfg,set(range(nodes)),ceremony=generated,hosts=hosts)
         if threshold:
             phases=checked['threshold_metrics']['phases']
             for phase in ('availability','prepare'):
                 self.assertTrue(all(phases[phase].values()))
             self.assertFalse(any(phases['confirm'].values()))
+            if nodes==6:
+                # Three votes certify a remote lane even though two support a cut.
+                self.assertTrue(all(phases['fast'].values()))
         self.assertTrue(checked['exact_native_prefix_agreement'])
         archives=[]
-        for i in range(4):
+        for i in range(nodes):
             root=exported/f'host-{i}'
             names=simpleit_remote.evidence_files(root,i)
             self.assertTrue(any(name.endswith('final.json') for name in names))
@@ -142,6 +147,7 @@ class NativeRemoteLifecycle(unittest.TestCase):
             archives.append(remote.native.native_cohort_store.ShardedArchive(root/'cohorts/index.json'))
         result=remote.native.reduce_archives(archives,cfg,base)
         self.assertEqual(result['cohort']['scheduled'],2002)
+        self.assertGreater(result['cohort']['completed'],0)
         self.assertEqual(sum(h['result']['native_verification']['populations']['offered']
                              for h in hosts.values()),2002)
         (base/'acceptance.json').write_text(json.dumps({'status':'passed','build':build['identity'],

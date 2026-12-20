@@ -91,7 +91,7 @@ class NativePlacement(unittest.TestCase):
 
     def test_compact_profile_has_exact_total_population_at_fifty(self):
         for protocol in ('mysticeti','autobahn'):
-            for n in (4,10,50):
+            for n in (4,6,7,10,20,49,50):
                 cfg=remote.native.settings({'population_profile':'compact-n10-n50-v1',
                     'rate':1001,'warmup':0,'duration':60,'drain':15,'faulty':[0]},n,protocol)
                 self.assertEqual(sum(cfg['counts']),60060)

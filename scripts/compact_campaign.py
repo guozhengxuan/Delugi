@@ -16,6 +16,23 @@ import spec_provenance
 KIND = 'delugi-compact-campaign-v1'
 PROTOCOLS = ('delugi', 'raptr', 'simpleit-mempool', 'simpleit-dispersed', 'autobahn', 'mysticeti-c')
 ALL_PROTOCOLS = (*PROTOCOLS, 'autobahn-blips', 'commit-moonshot')
+COMMITTEE_RANGE = range(4, 51)
+# Process and key-generation limits, independent of whether a workload
+# selects the reviewed recovery specification for fifty validators.
+SHARED_COMMITTEES = (*range(4, 32, 3), 50)
+MOONSHOT_COMMITTEES = (*range(4, 50, 3), 50)
+
+
+def committee_sizes(protocol):
+    if protocol in ('delugi', 'raptr'):
+        return SHARED_COMMITTEES
+    if protocol == 'commit-moonshot':
+        return MOONSHOT_COMMITTEES
+    if protocol in ('autobahn', 'autobahn-blips', 'simpleit-mempool', 'simpleit-dispersed', 'mysticeti-c'):
+        return COMMITTEE_RANGE
+    raise ValueError(f'unknown committee profile {protocol!r}')
+
+
 UPSTREAMS = {
     'delugi': None,
     'raptr': ('https://github.com/aptos-labs/aptos-core.git', 'a4c98047cf8aeae3571168d02fb7e343140d2948'),
@@ -62,12 +79,20 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('choose distinct principal protocol implementations')
     committees = config['committees']
     if (not isinstance(committees, list) or not committees or
-            any(type(n) is not int or n not in (4, 10, 50) for n in committees) or
+            any(type(n) is not int or n not in COMMITTEE_RANGE for n in committees) or
             len(set(committees)) != len(committees)):
-        raise ValueError('committee sizes are 4 (qualification), 10 and/or 50')
+        raise ValueError('committee sizes must be distinct integers in 4..50')
+    for protocol in protocols:
+        if protocol not in ALL_PROTOCOLS:
+            continue  # Caller supplies and validates its own local-only adapters.
+        supported = committee_sizes(protocol)
+        for n in committees:
+            if n not in supported:
+                raise ValueError(f'{protocol} does not support n={n}. Choose a 3f+1 committee '
+                                 f'up to {supported[-2]} or the n=50 profile')
     rates = config['total_honest_input_tps']
-    if not isinstance(rates, list) or not 1 <= len(rates) <= 6:
-        raise ValueError('initial coarse sweep contains at most six rates')
+    if not isinstance(rates, list) or not rates:
+        raise ValueError('choose at least one input rate')
     for rate in rates:
         integer(rate, 1, 80_000, 'total honest tx/s')
     if rates != sorted(set(rates)):

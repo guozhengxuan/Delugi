@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "hosts": [
+    {
+      "replica": 0,
+      "ssh": "builder@192.0.2.1",
+      "identity_file": "/absolute/path/to/builder_identity",
+      "known_hosts_file": "/absolute/path/to/builder_known_hosts",
+      "python_executable": "/usr/bin/python3",
+      "advertised": "10.0.0.1:8000",
+      "control_port": 8001,
+      "budget": {
+        "enforcement": "dedicated_host",
+        "cpus": [0, 1, 2, 3],
+        "memory_bytes": 17179869184
+      }
+    }
+  ]
+}

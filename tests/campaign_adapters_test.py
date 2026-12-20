@@ -9,6 +9,39 @@ sys.path.insert(0,str(ROOT/'scripts'))
 import campaign_adapters as adapters
 
 class Adapters(unittest.TestCase):
+    def test_committee_matrix_matches_native_controls_before_provisioning(self):
+        from campaign_execute import NATIVE, native_settings
+        shared = [*range(4, 32, 3), 50]
+        supported = {'delugi': shared, 'raptr': shared, 'commit-moonshot': [*range(4, 50, 3), 50]}
+        for p in adapters.contract.ALL_PROTOCOLS:
+            config = copy.deepcopy(self.config)
+            config.update(protocols=[p], protocol_options={p: {'max_block_txs': 128} if p == 'commit-moonshot' else {}})
+            config['specification']['manifest'] = 'provenance/spec-2026-12-18-n50.json'
+            sizes = supported.get(p, list(range(4, 51)))
+            self.assertEqual(adapters.capabilities(p)['committee_sizes'], sizes)
+            for n in range(3, 52):
+                with self.subTest(p=p, n=n):
+                    config['committees'] = [n]
+                    if n not in sizes:
+                        with self.assertRaises(ValueError):
+                            adapters.contract.validate(config)
+                        continue
+                    resolved = adapters.resolve(config, p, n, 101)
+                    roles = ({'binary': 'node', 'build_receipt': 'receipt'} if p in ('delugi', 'raptr')
+                             else {'source_build_receipt': 'receipt'})
+                    argv = adapters.local_command(resolved, roles, '/tmp/diagnostic')
+                    self.assertEqual(argv[argv.index('--nodes') + 1], str(n))
+                    if p in (*NATIVE, 'autobahn-blips'):
+                        cfg = native_settings(resolved)
+                        self.assertEqual(cfg['rate'], 101)
+                        self.assertEqual(len(resolved['allocation']['counts']), n)
+        mixed = copy.deepcopy(self.config)
+        mixed.update(committees=[7, 13, 19, 31])
+        adapters.contract.validate(mixed)
+        for invalid in ([7, 7], [7, 20], [34], [7.0], [True]):
+            with self.assertRaises(ValueError):
+                adapters.contract.validate(dict(mixed, committees=invalid))
+
     def test_recovery_timers_are_recorded_and_passed_to_the_local_runner(self):
         config=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         legacy=json.loads((ROOT/'benchmark/configs/compact-campaign.legacy.json').read_text())

@@ -434,7 +434,8 @@ def campaign(plan, output, connection_factory=Connection):
 def publish(inventory, archive, expected_sha, binary_sha, output, connection_factory=Connection, *, compact=False):
     if compact:
         placement.validate_hosts(inventory)
-        if len(inventory['hosts']) not in (4,10,50):raise ValueError('compact publication requires4/10/50 hosts')
+        if len(inventory['hosts']) not in worker.SHARED_COMMITTEES:
+            raise ValueError('common publication requires n=3f+1 up to 31 or the n=50 profile')
     else:validate_hosts(inventory)
     if sha(archive)!=expected_sha: raise ValueError('publication archive changed')
     raptr.hex_hash(binary_sha)

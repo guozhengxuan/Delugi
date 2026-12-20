@@ -237,7 +237,7 @@
     "statements": "The availability proof binds lane author, height and header digest. Prepare, confirmation and fast proofs bind slot, view and the canonical cut. Distinct timeout reports stay individually signed.",
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
-      "threshold.rs": "bd6dad31fed9766c15ae0af224b2cb509c31923e1bbbd6cc1285efc414808000",
+      "threshold.rs": "7ecaa8ac5ca998354660192b8ce40661ee52c073604f5c1ccc4756b7bb51f685",
       "threshold_votes.rs": "b93c7f2d45d6aca3c91a3a20509df756b344f4a1c1ade72a70bbb8d1ac2fa4ea",
       "verify_native.rs": "493e37c05101c88585d48645fe81d408465ae2d03fbab07470f3a60983b9c0a1",
       "src/verify_output.py": "4967eb5afc43390427c6036cbd8a593ab596b6bfbb52cd3a8d8e4f416aedc18e",

@@ -135,14 +135,15 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_exact_committee_and_payload_budget_mapping(self):
         for variant in ('simpleit-mempool','simpleit-dispersed'):
-            for n,f,q in ((4,1,3),(10,3,7),(50,16,34)):
+            for n,f,q in ((4,1,3),(5,1,4),(6,1,5),(7,2,5),(10,3,7),(20,6,14),(49,16,33),(50,16,34)):
                 cfg=runner.parameters(variant,n,512,65536,100)
                 self.assertEqual(cfg['f_num'],f)
                 self.assertEqual(n-cfg['f_num'],q)
                 self.assertEqual(cfg['header_size'],128*(512+52))
                 self.assertEqual(cfg['max_header_delay'],100)
         with self.assertRaises(ValueError):runner.parameters('simpleit',50,512,65536,100)
-        with self.assertRaises(ValueError):runner.parameters('simpleit-mempool',49,512,65536,100)
+        for n in (3,51,4.0,True):
+            with self.assertRaises(ValueError):runner.parameters('simpleit-mempool',n,512,65536,100)
         with self.assertRaises(ValueError):runner.parameters('simpleit-mempool',50,512,511,100)
 
 

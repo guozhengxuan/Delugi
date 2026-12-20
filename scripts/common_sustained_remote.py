@@ -112,7 +112,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             return run_raptr(resolved, inventory, output, factory, network_mode=network_mode)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     hosts=copy.deepcopy(inventory['hosts']);n=resolved['nodes'];e=resolved['effective']
-    if len(hosts)!=n or n not in (4,10,50):raise ValueError('exact sustained committee required')
+    if len(hosts)!=n or n not in worker.SHARED_COMMITTEES:raise ValueError('exact sustained committee required')
     nonce=uuid.uuid4().hex;root=worker.root_for(nonce)
     case={'missing-data':'missing-payload-recovery'}.get(resolved['case'],resolved['case'])
     config=raptr.make_config(root,nodes=n,rate=e['total_honest_input_tps'],duration_ms=e['duration']['measure_s']*1000,
@@ -121,7 +121,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
         transport=e.get('transport'),node_options=e.get('node_options'))
     config.update(run_id=nonce+nonce,key_directory=str(root/'keys'),output_directory=str(root/'replicas'),
         arm_path=str(root/'arm.json'),addresses=[h['advertised'] for h in hosts],
-        deployment_profile='private-ipv4-n4-v1' if n==4 else 'private-ipv4-n10-n50-v1')
+        deployment_profile=worker.raptr_private_profile(n))
     raw=json.dumps(config,sort_keys=True)+'\n';config_hash=cloud.hashlib.sha256(raw.encode()).hexdigest()
     (output/'config.json').write_text(raw)
     correct=[i for i in range(n) if not (case=='silent-first-leader' and i==1)]

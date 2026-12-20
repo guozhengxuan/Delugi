@@ -560,7 +560,7 @@ def argument_parser():
     parser.add_argument("--build-only", action="store_true", help="Build and record provenance without starting validators")
     parser.add_argument("--native-synchronizer-setting", choices=("false", "true"), default="false",
                         help="Raw upstream enable_synchronizer; false runs periodic missing-block fetch")
-    parser.add_argument("--nodes", type=int, default=4, help="Committee size n=3f+1; native port profile currently n<=31")
+    parser.add_argument("--nodes", type=int, default=4, help="Committee size 4..50 for compact workloads, otherwise n=3f+1 through 31")
     parser.add_argument('--population-profile',choices=('compact-n10-n50-v1',))
     parser.add_argument("--faulty-replica", type=int, action="append", default=[], help="Excluded honest-ingress identity; no client workload is assigned to this replica")
     parser.add_argument("--warmup", type=float, default=10, help="Warmup seconds after all metrics endpoints are ready (default:10)")
@@ -606,7 +606,7 @@ def main():
     if args.legacy_window and args.omit_replica is not None:
         parser.error("native omission experiments require the common finite cohort")
     compact=args.population_profile=='compact-n10-n50-v1'
-    if compact and (args.legacy_window or args.nodes not in (4,10,50) or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
+    if compact and (args.legacy_window or not 4 <= args.nodes <= 50 or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
         parser.error('compact native workload envelope exceeded')
     if (not compact and (args.nodes < 4 or args.nodes > 31 or (args.nodes - 1) % 3)) or len(set(args.faulty_replica)) > (args.nodes - 1) // 3 or any(i < 0 or i >= args.nodes for i in args.faulty_replica) or (args.pause_replica is not None and not 0 <= args.pause_replica < args.nodes):
         parser.error("invalid native committee or faulty identity budget")

@@ -1,76 +1,112 @@
 """One saved deployment, one parameter file: fab plan / create / remote / logs."""
 from fabric import task
+from bench.config import select_parameters, selected_nodes
 from bench.remote import Bench, manage
 import json
+
+
+SWEEP = {
+    'protocols': 'Comma-separated protocol IDs, e.g. delugi,raptr,simpleit-mempool.',
+    'nodes': 'Committee size or comma-separated sizes, e.g. 7,10,50.',
+    'rate': 'Increasing comma-separated aggregate tx/s, e.g. 500,2000,8000.',
+    'tx_size': 'Useful bytes per transaction (1 to 4096).',
+    'refine_points': 'Maximum extra shared rates per committee (0 for only the supplied grid).',
+}
+FLEETS = {'nodes': 'Target only these committee sizes, e.g. 7,10. Omit for all saved sizes.'}
 
 
 def show(value):
     print(json.dumps(value,indent=2,sort_keys=True))
 
 
-@task
-def plan(ctx, settings='settings.json', params='parameters.json', output=None):
+@task(help={**SWEEP, 'workload_only': 'Resolve workloads without reading deployment settings or leases.'})
+def plan(ctx, settings='settings.json', params='parameters.json', output=None, protocols=None,
+         nodes=None, rate=None, tx_size=None, refine_points=None, workload_only=False):
     """Validate and resolve all parameters offline; no SDK/SSH/provisioning."""
-    result=Bench(settings,params).describe()
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    if workload_only:
+        from bench.config import campaign, adapters, parameters
+        planned = campaign.create_plan(parameters(selected))
+        result = dict(plan=planned, resolved=adapters.resolve_plan(planned),
+                      no_cloud_calls=True, no_ssh=True, workload_only=True)
+    else:
+        result = Bench(settings, selected).describe()
     if output:
         from pathlib import Path
         path=Path(output)
         with path.open('x') as stream:json.dump(result,stream,indent=2)
+    config = result['plan']['config']
     show({'trials':result['plan']['trial_count'],'plan_sha256':result['plan']['plan_sha256'],
         'maximum_trials':result['plan'].get('maximum_trial_count',result['plan']['trial_count']),
+        'workload_only':workload_only, 'protocols':config['protocols'], 'nodes':config['committees'],
+        'rate':config['total_honest_input_tps'], 'tx_size':config['useful_transaction_bytes'],
+        'refinement':config.get('refinement'),
         'no_cloud_calls':True,'resolved':result['resolved'] if not output else str(path)})
 
 
-@task
-def create(ctx, settings='settings.json', params='parameters.json'):
+@task(help=SWEEP.copy())
+def create(ctx, settings='settings.json', params='parameters.json', protocols=None,
+           nodes=None, rate=None, tx_size=None, refine_points=None):
     """Create or reuse the saved, budgeted testbed and authenticated host inventory."""
-    show(Bench(settings,params).lifecycle('create'))
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    show(Bench(settings, selected).lifecycle('create'))
 
 
-@task
-def install(ctx, settings='settings.json', params='parameters.json'):
+@task(help=SWEEP.copy())
+def install(ctx, settings='settings.json', params='parameters.json', protocols=None,
+            nodes=None, rate=None, tx_size=None, refine_points=None):
     """Verify and publish selected pinned artifacts once to the saved testbed."""
-    show(Bench(settings,params).install())
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    show(Bench(settings, selected).install())
 
 
-@task
-def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=False):
+@task(help=SWEEP.copy())
+def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=False,
+          protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
     """Execute local sweep diagnostics from verified binaries, with no cloud calls."""
     from run_sweep import local as execute, plan_for
-    from bench.config import read
     if not unshaped_loopback:
         raise ValueError('local diagnostics require explicit --unshaped-loopback')
-    result=execute(plan_for(read(params)),manifest,output)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    result=execute(plan_for(selected),manifest,output)
     show(result)
     if result['status'] in ('failed','interrupted'):
         raise RuntimeError('local sweep failed, see retained evidence')
 
 
-@task
-def remote(ctx, settings='settings.json', params='parameters.json', name=None):
+@task(help=SWEEP.copy())
+def remote(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
+           nodes=None, rate=None, tx_size=None, refine_points=None):
     """Create/reuse, publish, run, verify and collect the entire selected matrix."""
-    result=Bench(settings,params).remote(name);show(result)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    result=Bench(settings,selected).remote(name);show(result)
     if result['status'] in ('failed','interrupted'):raise RuntimeError('benchmark failed; see retained run directory')
 
 
-@task
-def logs(ctx, settings='settings.json', params='parameters.json', name=None):
+@task(help=SWEEP.copy())
+def logs(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
+         nodes=None, rate=None, tx_size=None, refine_points=None):
     """Parse hash-checked downloaded logs into CSV/JSON/text (Narwhal style)."""
-    show(Bench(settings,params).logs(name))
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    show(Bench(settings,selected).logs(name))
 
 
-@task
-def download(ctx, settings='settings.json', params='parameters.json', name=None, output=None):
+@task(help=SWEEP.copy())
+def download(ctx, settings='settings.json', params='parameters.json', name=None, output=None,
+             protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
     """Bundle downloaded raw logs and results; never re-execute a trial."""
     from bench.logs import LogParser
-    show(LogParser(Bench(settings,params).run_directory(name)).download(output))
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    show(LogParser(Bench(settings,selected).run_directory(name)).download(output))
 
 
-@task
-def plot(ctx, settings='settings.json', params='parameters.json', name=None, endpoint='admission', scale='auto'):
+@task(help=SWEEP.copy())
+def plot(ctx, settings='settings.json', params='parameters.json', name=None, endpoint='admission', scale='auto',
+         protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
     """Plot every selected healthy/fault case, including censoring and failures."""
     from bench.plot import render
-    b=Bench(settings,params);parsed=b.logs(name)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    b=Bench(settings,selected);parsed=b.logs(name)
     show(render(parsed['summary'],b.run_directory(name)/'figures',endpoint=endpoint,scale=scale))
 
 
@@ -113,11 +149,15 @@ def build_native(ctx, online=False, release=False, jobs=2, work_dir=None, prepar
     subprocess.run(command, check=True)
 
 
-@task
-def build(ctx, settings='settings.json', nodes=4, revision=None):
-    """Build the unified Linux release for all protocols on the saved fleet."""
+@task(help={'builder_inventory': 'Trusted single-host inventory for an independent Linux builder.',
+            'nodes': 'Explicitly acquire a whole saved testbed and build on its first host.',
+            'install_packages': 'Install build prerequisites on the dedicated builder.'})
+def build(ctx, settings='settings.json', nodes=None, revision=None, builder_inventory=None,
+          install_packages=False):
+    """Build on one dedicated Linux host or explicitly select a saved fleet."""
     from bench.build import execute
-    show(execute(settings,'dispatch',nodes,revision))
+    show(execute(settings,'dispatch',nodes,revision,builder_inventory=builder_inventory,
+                 install_packages=install_packages))
 
 
 @task
@@ -141,28 +181,28 @@ def access(ctx, cidr, settings='settings.json', nodes=4):
     show(update(settings,cidr,nodes))
 
 
-@task
-def info(ctx, settings='settings.json', params='parameters.json'):
+@task(help=FLEETS.copy())
+def info(ctx, settings='settings.json', params='parameters.json', nodes=None):
     """Show saved exact instance ownership and lease expiry."""
-    show(manage(settings,'info'))
+    show(manage(settings,'info',selected_nodes(nodes)))
 
 
-@task
-def start(ctx, settings='settings.json', params='parameters.json'):
+@task(help=FLEETS.copy())
+def start(ctx, settings='settings.json', params='parameters.json', nodes=None):
     """Start only the exact instances belonging to this saved testbed."""
-    show(manage(settings,'start'))
+    show(manage(settings,'start',selected_nodes(nodes)))
 
 
-@task
-def stop(ctx, settings='settings.json', params='parameters.json'):
+@task(help=FLEETS.copy())
+def stop(ctx, settings='settings.json', params='parameters.json', nodes=None):
     """Stop only the saved instances; disks/leases remain billable."""
-    show(manage(settings,'stop'))
+    show(manage(settings,'stop',selected_nodes(nodes)))
 
 
-@task
-def destroy(ctx, settings='settings.json', params='parameters.json'):
-    """Release this testbed's owned EIPs, packages, instances and security groups."""
-    show(manage(settings,'destroy'))
+@task(help=FLEETS.copy())
+def destroy(ctx, settings='settings.json', params='parameters.json', nodes=None):
+    """Release owned resources for --nodes or all saved sizes if omitted."""
+    show(manage(settings,'destroy',selected_nodes(nodes)))
 
 
 @task

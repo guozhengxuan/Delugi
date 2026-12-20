@@ -181,7 +181,7 @@ pub fn start(name: PublicKey) {
     assert!(raw.len() <= 1024 * 1024);
     let cfg: Configuration = serde_json::from_slice(&raw).unwrap();
     assert!(
-        cfg.schema == 1 && [4, 10, 50].contains(&cfg.members.len()) && cfg.id < cfg.members.len()
+        cfg.schema == 1 && (4..=50).contains(&cfg.members.len()) && cfg.id < cfg.members.len()
     );
     assert!(cfg
         .members
@@ -614,7 +614,7 @@ pub fn verify(config_path: &str, directory: &str) {
     assert!(raw.len() <= 1024 * 1024);
     let cfg: Configuration = serde_json::from_slice(&raw).unwrap();
     assert!(
-        cfg.schema == 1 && [4, 10, 50].contains(&cfg.members.len()) && cfg.id < cfg.members.len()
+        cfg.schema == 1 && (4..=50).contains(&cfg.members.len()) && cfg.id < cfg.members.len()
     );
     assert!(
         cfg.total_rate <= 80_000

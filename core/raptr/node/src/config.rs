@@ -435,8 +435,14 @@ fn validate_addresses(addresses: &[SocketAddr], profile: Option<&str>) -> Result
                     SocketAddr::V6(_) => false,
                 })
         }
-        Some("private-ipv4-n10-n50-v1") => {
-            matches!(addresses.len(), 10 | 50)
+        Some("private-ipv4-n10-n50-v1" | "private-ipv4-3f1-v1") => {
+            let n = addresses.len();
+            let size_matches = if profile == Some("private-ipv4-3f1-v1") {
+                (4..=31).contains(&n) && (n - 1) % 3 == 0
+            } else {
+                matches!(n, 10 | 50)
+            };
+            size_matches
                 && addresses
                     .iter()
                     .map(|a| a.ip())
@@ -611,6 +617,21 @@ mod deployment_tests {
         assert!(validate_addresses(&peers, Some("unknown")).is_err());
         let local = vec!["127.0.0.1:8000".parse().unwrap()];
         assert!(validate_addresses(&local, None).is_ok());
+    }
+
+    #[test]
+    fn sustained_placement_obeys_native_committee_and_private_ip_limits() {
+        for n in 3..=50 {
+            let peers: Vec<SocketAddr> = (1..=n)
+                .map(|i| format!("10.1.0.{i}:8000").parse().unwrap())
+                .collect();
+            assert_eq!(
+                validate_addresses(&peers, Some("private-ipv4-3f1-v1")).is_ok(),
+                (4..=31).contains(&n) && (n - 1) % 3 == 0
+            );
+        }
+        let repeated = vec!["10.1.0.1:8000".parse().unwrap(); 7];
+        assert!(validate_addresses(&repeated, Some("private-ipv4-3f1-v1")).is_err());
     }
 
     #[test]

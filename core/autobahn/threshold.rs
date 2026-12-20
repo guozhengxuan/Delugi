@@ -122,7 +122,9 @@ const SIMPLEIT_SCHEMA: &str = "simpleit-mempool-threshold-v1";
 fn required(schema: &str, n: usize) -> [usize; 3] {
     if schema == SIMPLEIT_SCHEMA {
         let f = (n - 1) / 3;
-        [f + 1, n - f, 2 * f + 1]
+        // Match Simple-IT's native Committee::block_threshold(). At multiples
+        // of three this certificate requires one more share than cut support.
+        [n / 3 + 1, n - f, 2 * f + 1]
     } else {
         counts(n)
     }
@@ -857,8 +859,15 @@ mod tests {
 
     #[test]
     fn independent_simpleit_keys_reject_undersized_or_cross_domain_votes() {
+        check_simpleit_thresholds(committee(), 2, 3);
+        // n=6, f=1. Two authenticated votes support a cut, but only three
+        // form a remote lane certificate. Local advancement requires five.
+        let six = (1..=6).map(|i| PublicKey([i; 32])).collect();
+        check_simpleit_thresholds(six, 3, 5);
+    }
+
+    fn check_simpleit_thresholds(members: Vec<PublicKey>, availability: usize, quorum: usize) {
         let dir = tempdir().unwrap();
-        let members = committee();
         generate_simpleit(dir.path(), members.clone()).unwrap();
         let public = dir.path().join("threshold-public.json");
         assert!(Context::load(&public, None, members.clone(), None).is_err());
@@ -878,7 +887,11 @@ mod tests {
             })
             .collect();
         let digest = Digest([48; 32]);
-        for (phase, minimum) in [(Availability, 2), (Prepare, 3), (Confirm, 3)] {
+        for (phase, minimum) in [
+            (Availability, availability),
+            (Prepare, quorum),
+            (Confirm, quorum),
+        ] {
             let mut votes: Vec<_> = holders
                 .iter()
                 .take(minimum)

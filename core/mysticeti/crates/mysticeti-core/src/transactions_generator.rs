@@ -529,7 +529,7 @@ pub mod cohort {
         let global = if compact {
             assert!(warmup == 0 && duration > 0 && duration <= 60_000_000 && drain <= 15_000_000);
             let members = setting("BENCHMARK_MEMBER_COUNT", 0);
-            assert!([4, 10, 50].contains(&members) && origin < members);
+            assert!((4..=50).contains(&members) && origin < members);
             let origins: Vec<u64> = std::env::var("BENCHMARK_HONEST_ORIGINS")
                 .unwrap()
                 .split(',')

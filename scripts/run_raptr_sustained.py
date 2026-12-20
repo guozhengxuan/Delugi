@@ -24,7 +24,7 @@ CASES = ('healthy', 'empty', 'silent-first-leader', 'missing-payload-recovery')
 def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_000,
                 useful_bytes=128, case='healthy', delta_ms=100, ingress_capacity=4096, addresses=None, transport=None, node_options=None,
                 batch_policy='native', rotating_omission=None):
-    if nodes not in (4, 10, 50) or case not in CASES:
+    if type(nodes) is not int or nodes not in contract.SHARED_COMMITTEES or case not in CASES:
         raise ValueError('choose a supported committee and qualification case')
     contract.integer(duration_ms, 1, 60_000, 'measurement ms')
     contract.integer(drain_ms, 0, 15_000, 'drain ms')
@@ -347,7 +347,7 @@ def main():
     p.add_argument('--output',type=Path,required=True);p.add_argument('--case',choices=CASES,default='healthy')
     p.add_argument('--batch-policy', choices=('native','without_author_exclusion','proofs_only'), default='native')
     p.add_argument('--rotating-omission', type=json.loads, help='Local fixed-fault-set broadcast omission schedule in JSON')
-    p.add_argument('--nodes',type=int,choices=(4,10,50),default=4)
+    p.add_argument('--nodes',type=int,choices=contract.SHARED_COMMITTEES,default=4)
     p.add_argument('--rate',type=int,default=1000);p.add_argument('--duration-ms',type=int,default=60_000)
     p.add_argument('--drain-ms',type=int,default=15_000);p.add_argument('--useful-bytes',type=int,default=128)
     p.add_argument('--delta-ms',type=int,default=100);p.add_argument('--ingress-capacity',type=int,default=4096)

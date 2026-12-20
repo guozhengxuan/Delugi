@@ -50,7 +50,7 @@ impl Factory {
         let cfg: Configuration = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if cfg.schema != 1
             || cfg.protocol != self.0
-            || ![4, 10, 50].contains(&cfg.replicas.len())
+            || !(4..=50).contains(&cfg.replicas.len())
             || cfg.observers.is_empty()
             || cfg.observers.iter().any(|i| *i >= cfg.replicas.len())
             || !cfg.observers.windows(2).all(|w| w[0] < w[1])
@@ -189,8 +189,8 @@ impl ProtocolFactory for Factory {
     }
 
     fn generate_keys(&self, directory: &Path, nodes: usize) -> Result<String, String> {
-        if ![4, 10, 50].contains(&nodes) {
-            return Err("expected 4, 10 or 50 validators".into());
+        if !(4..=50).contains(&nodes) {
+            return Err("expected 4..=50 validators".into());
         }
         fs::DirBuilder::new()
             .mode(0o700)

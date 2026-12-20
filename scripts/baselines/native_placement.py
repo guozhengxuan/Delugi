@@ -52,8 +52,8 @@ def settings(value, nodes, protocol="autobahn"):
     compact=result['population_profile']=='compact-n10-n50-v1'
     if result['population_profile'] not in (None,'compact-n10-n50-v1'):raise ValueError('unknown native population profile')
     if compact:
-        if nodes not in (4,10,50) or protocol not in ('mysticeti','autobahn','autobahn-blips','simpleit-mempool','simpleit-dispersed'):
-            raise ValueError('compact native placement requires the selected4/10/50 implementation')
+        if type(nodes) is not int or nodes not in compact_campaign.COMMITTEE_RANGE or protocol not in ('mysticeti','autobahn','autobahn-blips','simpleit-mempool','simpleit-dispersed'):
+            raise ValueError('compact native placement requires 4..50 validators and a supported implementation')
         if (result['warmup']!=0 or not 0<result['duration']<=60 or not 0<=result['drain']<=15
                 or result['rate']>80000 or result['useful_bytes']>4096):
             raise ValueError('compact native workload envelope exceeded')

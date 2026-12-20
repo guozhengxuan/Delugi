@@ -25,6 +25,9 @@ class InstanceManager:
         self.base=settings.root/'testbeds'/str(nodes)
         self.pointer=self.base/'current.json'
         self.root=None;self.record=None
+        # A loaded pointer can refer to a fleet owned by an earlier invocation.
+        # Only this marker authorizes rolling back a newly created testbed.
+        self.created_root=None
 
     def identity(self):
         # Probe duration and cutoffs bind the campaign, not the physical fleet.
@@ -33,24 +36,36 @@ class InstanceManager:
             'deployment':{k:v for k,v in self.settings.data.items() if k not in ('testbeds','artifacts','keep_alive')},
             'leases':[read(p) for p in self.selected['lease_plans']]})
 
-    def load(self):
-        if not self.pointer.exists():return None
-        self.root=Path(read(self.pointer)['directory'])
+    def load(self, *, expected_root=None):
+        root = Path(read(self.pointer)['directory']) if self.pointer.exists() else None
+        if expected_root is not None and root != expected_root:
+            raise ValueError('saved testbed was replaced or lost, refusing to act on another lease')
+        if root is None:return None
+        self.root=root
         self.record=read(self.root/'testbed.json')
+        # Managed testbed records belong to the selected committee directory.
+        # A stale pointer copied from a different size must never retarget it.
+        if self.record.get('schema') == 1 and (root.parent != self.base or root.resolve() != root):
+            raise ValueError('saved testbed is outside the selected committee directory')
         return self.record
 
     def save(self):
         cloud.save(self.root/'testbed.json',self.record)
 
+    def _check_lease_paths(self):
+        directory = self.root.resolve()
+        if any(Path(path).resolve().parent != directory for path in self.record['leases']):
+            raise ValueError('lease outside the selected testbed, refusing lifecycle action')
+
     def create(self, *, run_binding=None):
-        self.failed_setup = None
+        self.created_root = None
         try:
             return self._create(run_binding)
         except BaseException:
             # Explicit create and build tasks also use this entry point.
             # Release only our own failed new setup, after dropping its lock.
-            if self.failed_setup is not None:
-                self.action('destroy', expected_root=self.failed_setup)
+            if self.created_root is not None:
+                self.action('destroy', expected_root=self.created_root)
             raise
 
     def _create(self, run_binding=None):
@@ -64,6 +79,7 @@ class InstanceManager:
             if previous and not previous.get('closed'):
                 if previous['identity']!=self.identity():
                     raise ValueError('live deployment settings changed; destroy the saved testbed before reconfiguring it')
+                self._check_lease_paths()
             else:
                 self.root=self.base/uuid.uuid4().hex;self.root.mkdir(mode=0o700)
                 self.record={'schema':1,'identity':self.identity(),'leases':[], 'closed':False,'status':'preparing','overlay_nonce':uuid.uuid4().hex}
@@ -76,7 +92,8 @@ class InstanceManager:
                     cloud.save(dest,{'run_id':uuid.uuid4().hex[:16],'plan':p})
                     self.record['leases'].append(str(dest))
                 self.save();cloud.save(self.pointer,{'directory':str(self.root)})
-            if previous and previous.get('status')=='ready' and self.record['leases']:
+                self.created_root=self.root
+            if self.record.get('status')=='ready' and self.record['leases']:
                 if self.remaining()<self.settings.data['timeouts']['minimum_remaining_s']:
                     raise ValueError('saved fleet is near expiry; destroy it before creating a new lease')
                 inventory=read(self.root/'inventory.json')
@@ -105,7 +122,6 @@ class InstanceManager:
             except BaseException:
                 # Keep exact lease identities even if creation had an unknown
                 # outcome. destroy() recovers them through the original tokens.
-                self.failed_setup=self.root
                 self.record['status']='setup_failed';self.save()
                 raise
 
@@ -226,8 +242,8 @@ class InstanceManager:
         for h in hosts:h['network_interface']=iface
 
     def remaining(self):
-        record=self.load()
-        if record is None:raise ValueError('testbed has not been created')
+        record=self.load(expected_root=self.root)
+        if record is None or record.get('closed'):raise ValueError('testbed is absent or closed')
         if not record['leases']:return float('inf')
         return (datetime.fromisoformat(record['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()
 
@@ -235,10 +251,9 @@ class InstanceManager:
         if action not in ('start','stop','destroy','info'):raise ValueError('unknown lifecycle action')
         self.base.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.base/'lifecycle'):
-            if self.load() is None:return {'status':'absent'}
-            if expected_root is not None and expected_root != self.root:
-                raise ValueError('saved testbed was replaced, refusing cleanup of another lease')
+            if self.load(expected_root=expected_root) is None:return {'status':'absent'}
             if action=='info':return self.record
+            self._check_lease_paths()
             results=[]
             failures=[]
             for index,path in enumerate(self.record['leases']):

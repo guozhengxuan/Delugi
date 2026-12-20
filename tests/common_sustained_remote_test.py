@@ -32,11 +32,12 @@ class CommonLifecycle(unittest.TestCase):
         self.assertEqual(trial.call_args.kwargs['ordering_mode'],'recovery')
         self.assertTrue(trial.call_args.kwargs['silent_first_leader'])
 
-    def run_fixture(self,case='healthy',fail_verify=False):
+    def run_fixture(self,case='healthy',fail_verify=False,n=4):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
-        selected=campaign_adapters.resolve(c,'raptr',4,1001,case)
+        c['committees']=[n]
+        selected=campaign_adapters.resolve(c,'raptr',n,1001,case)
         prepared={};ready=set();events=[];verified={};parent=self
-        hosts=[{'replica':i,'advertised':f'10.0.0.{i+1}:8000','artifact':{'directory':'/publication','binary_sha256':'a'*64},'budget':{}} for i in range(4)]
+        hosts=[{'replica':i,'advertised':f'10.0.0.{i+1}:8000','artifact':{'directory':'/publication','binary_sha256':'a'*64},'budget':{}} for i in range(n)]
         class Connection:
             def __init__(self,h):self.i=h['replica']
             def preflight(self):return {'verified':True}
@@ -44,13 +45,16 @@ class CommonLifecycle(unittest.TestCase):
             def command(self,*a,**k):return SimpleNamespace(returncode=0)
             def rpc(self,r):
                 events.append((self.i,r['action']))
-                if r['action']=='keygen':return {'files_hex':{'committee.json':'7b7d','genesis-ledger.bcs':'00',**{f'key-{i}.json':'01' for i in range(4)}}}
+                if r['action']=='keygen':
+                    parent.assertEqual(r['nodes'],n)
+                    parent.assertIn(n,remote.worker.envelope(r)['nodes'])
+                    return {'files_hex':{'committee.json':'7b7d','genesis-ledger.bcs':'00',**{f'key-{i}.json':'01' for i in range(n)}}}
                 if r['action']=='prepare':
                     parent.assertEqual(set(r['keys_hex']),{f'key-{self.i}.json','committee.json','genesis-ledger.bcs'})
                     prepared[self.i]=copy.deepcopy(r);return {'prepared':True}
                 if r['action']=='ready':ready.add(self.i);return {'id':self.i,'configuration_sha256':prepared[self.i]['configuration_sha256']}
                 if r['action']=='arm':
-                    parent.assertEqual(ready,set(range(4)))
+                    parent.assertEqual(ready,set(range(n)))
                     return {'epoch_us':(self.i+1)*10**12}
                 if r['action']=='pause':return {'paused':True,'observed_state':'T'}
                 if r['action']=='status':return {'resource-summary':{'status':'completed','cleanup_confirmed':True}}
@@ -75,11 +79,22 @@ class CommonLifecycle(unittest.TestCase):
                 result=remote.run_raptr(selected,{'hosts':hosts},out,Connection)
                 if not fail_verify:
                     cfg=normal.call_args.args[0]
+                    parent.assertEqual(cfg['deployment_profile'],remote.worker.raptr_private_profile(n))
                     self.assertEqual(cfg,json.loads((out/'config.json').read_text()))
                     self.assertTrue(cfg['output_directory'].startswith('/tmp/delugi-cloud-'))
                     self.assertEqual(normal.call_args.kwargs['replica_directory'],out/'replicas')
                     self.assertFalse(list(out.rglob('key-*.json')))
             return result,events
+    def test_private_profile_and_worker_size_envelope(self):
+        self.assertEqual(remote.worker.envelope({})['nodes'],(4,))
+        for n,profile in ((4,'n4'),(7,'3f1'),(10,'n10-n50'),(13,'3f1'),(31,'3f1'),(50,'n10-n50')):
+            self.assertEqual(remote.worker.raptr_private_profile(n),f'private-ipv4-{profile}-v1')
+        for n in (4.0,20,34,49):
+            with self.assertRaises(ValueError):
+                remote.worker.raptr_private_profile(n)
+        result,_=self.run_fixture(n=13)
+        self.assertEqual(result['status'],'completed')
+        self.assertEqual(len(result['arm']),13)
     def test_prepare_all_before_host_local_arm_and_collect_without_rewriting_config(self):
         result,events=self.run_fixture();self.assertEqual(result['status'],'completed')
         self.assertEqual(len(result['arm']),4)

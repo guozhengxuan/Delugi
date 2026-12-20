@@ -21,7 +21,7 @@ from baselines import autobahn_threshold as auth, simpleit_remote
 class ThresholdDeployment(unittest.TestCase):
     def setUp(self):
         self.config = parameters(json.loads((ROOT/'benchmark/configs/sweep.parameters.json').read_bytes()))
-        self.config.update(protocols=['simpleit-mempool','autobahn','autobahn-blips'],committees=[4,10,50])
+        self.config.update(protocols=['simpleit-mempool','autobahn','autobahn-blips'],committees=[4,6,7,10,20,50])
         self.options = self.config['protocol_options'] = {
             name:self.config['protocol_options'][name] for name in self.config['protocols']}
 
@@ -72,6 +72,25 @@ class ThresholdDeployment(unittest.TestCase):
             adapters.local_command(adapters.resolve(self.config,p,4,100),{'build_receipt':'r'},'/tmp/unused')
         with self.assertRaisesRegex(ValueError,'unified'):
             campaign_execute.validate_artifacts(dict(protocols=[p],protocol_options=self.options),{p:{'archive':'unused'}})
+
+    def test_distinct_lane_selection_requires_all_three_threshold_operations(self):
+        digest = "a" * 64
+        for n in (6, 7, 20, 50):
+            run = dict(case='healthy', nodes=n, threshold_lanes_only=True, threshold_public_sha256=digest)
+            distinct = n - (n - 1) // 3 != 2 * ((n - 1) // 3) + 1
+            phases = {phase: dict.fromkeys(auth.OPS, int(phase in ('availability', 'prepare')
+                                                         or phase == 'fast' and distinct))
+                      for phase in auth.PHASES}
+            counters = {str(i): dict(schema='autobahn-threshold-v1', signer=f'{i:064x}',
+                                     public_sha256=digest, phases=phases) for i in range(n)}
+            run_simpleit_local.summarize_threshold(counters, run)
+            if distinct:
+                for op in auth.OPS:
+                    with self.subTest(n=n, op=op):
+                        phases['fast'][op] = 0
+                        with self.assertRaisesRegex(ValueError, 'fast ' + op):
+                            run_simpleit_local.summarize_threshold(counters, run)
+                        phases['fast'][op] = 1
 
     def test_lane_replay_checks_coverage_scope_and_operation_counts(self):
         p = 'simpleit-mempool'

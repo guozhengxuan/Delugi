@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from local_results import new_run_path
+from compact_campaign import SHARED_COMMITTEES
 
 from run_network import add_ordering_arguments, resolve_ordering_arguments, Child, Controller, ROOT, machine_metadata, sha, unused_addresses, queued_frames, ordering_options, written_categories, WRITTEN_CATEGORY_KEYS
 from run_network import (add_shared_artifact_arguments, archive_shared_delugi_build,
@@ -334,8 +335,8 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
     directory.mkdir(parents=True, exist_ok=False)
     if deployment is not None and storage_profile != STORAGE_PROFILES[0] and not getattr(deployment,'shared_storage',False):
         raise ValueError("shared disk profile acceptance is currently local only")
-    if nodes not in (4, 7, 10, 31, 50):
-        raise ValueError("supported committee profiles are 4,7,10,31,50; qualify each deployment separately")
+    if type(nodes) is not int or nodes not in SHARED_COMMITTEES:
+        raise ValueError("Delugi requires n=3f+1 through 31 or the n=50 profile")
     ordering = ordering_options(bound_ms, ordering_batch, round_barrier_ms, progress_pacing_ms,
                                 ordering_mode, proposal_compression)
     from evaluation_parameters import transport as validate_transport
@@ -794,7 +795,7 @@ def main():
     transport_group.add_argument("--transport-config", type=Path)
     transport_group.add_argument("--transport-json", type=json.loads)
     parser.add_argument("--rate", type=int, default=1000)
-    parser.add_argument("--nodes", type=int, choices=(4, 7, 10, 31, 50), default=4)
+    parser.add_argument("--nodes", type=int, choices=SHARED_COMMITTEES, default=4)
     parser.add_argument("--inventory", type=Path, help="explicit existing-host SSH inventory; no cloud provisioning")
     parser.add_argument("--resource-profile", choices=("legacy-1mib-v1", "complete-32mib-n31-v1", "complete-64mib-n50-v1"))
     parser.add_argument("--global-arrivals", action="store_true", help="use the shared zero-based total-rate schedule and measurement admission cutoff")

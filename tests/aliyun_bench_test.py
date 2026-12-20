@@ -50,6 +50,30 @@ class PilotTests(unittest.TestCase):
         plan=bench.create_plan(self.inventory); (self.root/'known_hosts').write_text('changed key')
         with self.assertRaisesRegex(ValueError,'changed'): bench.validate_plan(plan)
 
+    def test_common_publication_respects_pilot_and_sustained_committee_sizes(self):
+        archive = self.root / 'fixture.tar.gz'
+        archive.write_bytes(b'fixture')
+        class Fake:
+            def __init__(self, host): self.host = host
+            def upload(self, *args): pass
+            def python(self): return 'python3'
+            def command(self, *args, **kwargs): pass
+            def preflight(self): return {'verified': True}
+        def publish(n, compact):
+            hosts = [dict(self.inventory['hosts'][0], replica=i, ssh=f'root@192.0.2.{i+1}',
+                          advertised=f'10.0.0.{i+1}:8000') for i in range(n)]
+            return bench.publish({'schema':1, 'hosts':hosts}, archive, bench.sha(archive), 'b'*64,
+                                 self.root/f'{n}-{compact}', Fake, compact=compact)
+        for n in (4, 7, 10, 13, 31, 50):
+            with self.subTest(n=n):
+                self.assertEqual(len(publish(n, True)['hosts']), n)
+        self.assertEqual(len(publish(4, False)['hosts']), 4)
+        with self.assertRaisesRegex(ValueError, 'pilot requires'):
+            publish(7, False)
+        for n in (3, 20, 34):
+            with self.assertRaisesRegex(ValueError, 'common publication'):
+                publish(n, True)
+
     def test_initial_pilot_cannot_claim_shaping_or_performance(self):
         plan=bench.create_plan(self.inventory)
         self.assertFalse(plan['comparison_eligible']); self.assertEqual(plan['added_delay_ms'],0)

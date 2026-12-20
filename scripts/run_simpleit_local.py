@@ -40,7 +40,7 @@ def round_timeout_ms(delta_ms, multiplier):
 
 def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,
                use_fast_path=None):
-    if variant not in ROUND_TIMEOUT_FIELDS or nodes not in (4,10,50):
+    if variant not in ROUND_TIMEOUT_FIELDS or type(nodes) is not int or nodes not in compact_campaign.COMMITTEE_RANGE:
         raise ValueError('explicit supported Simple-IT variant and committee required')
     if use_fast_path is not None:
         if variant != 'simpleit-mempool':
@@ -301,7 +301,7 @@ def summarize_threshold(rows, run):
         raise ValueError('Simple-IT threshold counters must cover every running validator')
     summary = threshold.summarize(rows, [], run['threshold_public_sha256'])
     summary['phase_mapping'] = {
-        'availability': 'f+1 lane support',
+        'availability': 'floor(n/3)+1 native lane certificate',
         'prepare': 'n-f lane advancement and cut votes, distinct statements',
         'fast': '2f+1 lane selection only when different from n-f',
         'confirm': 'DECIDE',
@@ -316,7 +316,8 @@ def summarize_threshold(rows, run):
         required.append('availability')
         if lanes_only:
             required.append('prepare')
-        if run['nodes'] == 50:
+        # A separate selection certificate is needed whenever 2f+1 != n-f.
+        if (run['nodes'] - 1) % 3:
             required.append('fast')
     for phase in required:
         for op in threshold.OPS:
@@ -443,7 +444,7 @@ def main():
     receipt_group.add_argument('--build-receipt',type=Path)
     receipt_group.add_argument('--source-build-receipt',type=Path)
     p.add_argument('--output',required=True,type=Path)
-    p.add_argument('--nodes',type=int,choices=(4,10,50),default=4);p.add_argument('--rate',type=int,default=1000)
+    p.add_argument('--nodes',type=int,choices=compact_campaign.COMMITTEE_RANGE,default=4);p.add_argument('--rate',type=int,default=1000)
     p.add_argument('--duration-ms',type=int,default=2000);p.add_argument('--drain-ms',type=int,default=2000)
     p.add_argument('--useful-bytes',type=int,default=128);p.add_argument('--batch-bytes',type=int,default=65536)
     p.add_argument('--delta-ms',type=int,default=100);p.add_argument('--case',choices=('healthy','empty','silent-first-leader','missing-data'),default='healthy')

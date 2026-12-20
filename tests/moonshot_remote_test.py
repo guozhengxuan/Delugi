@@ -39,7 +39,10 @@ PUBLICATION = {"protocol": local.PROFILE, "build_recipe": {}, "pin": {}, "source
 
 
 def write(path, value):
-    prep.json_file(path, value)
+    # Mirror the native writer. Readiness can be polled while this thread runs.
+    temporary = path.with_name(path.name + ".tmp")
+    prep.json_file(temporary, value)
+    temporary.replace(path)
     return prep.sha(path)
 
 
@@ -94,6 +97,17 @@ def fake_output(root, cfg, i, fault):
 
 
 class MoonshotRemoteTest(unittest.TestCase):
+    def test_remote_committee_sizes_keep_the_paper_quorum(self):
+        for n in (7, 13, 31, 34, 49):
+            trial = campaign(n=n)
+            trial["effective"]["network"]["added_one_way_delay_ms"] = 0
+            with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(n)):
+                selected = remote.plan(trial, PUBLICATION, "observed-wan-v1")
+            self.assertEqual(selected["settings"]["quorum"], 2 * ((n - 1) // 3) + 1)
+        for n in (8, 20, 48):
+            with self.assertRaisesRegex(ValueError, "3f"):
+                campaign(n=n)
+
     def test_fifty_requires_all_34_votes_even_with_a_silent_leader(self):
         for case in ("healthy", "silent-first-leader"):
             trial = campaign(case, n=50)

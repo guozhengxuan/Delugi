@@ -31,7 +31,7 @@ pub(crate) fn start(committee: &Committee, me: PublicKey) {
         (None, None, None) => (),
         (Some(pk), Some(sk), Some(_)) => {
             let n = committee.size();
-            assert!([4, 10, 50].contains(&n) && committee.total_stake() as usize == n);
+            assert!((4..=50).contains(&n) && committee.total_stake() as usize == n);
             assert!(committee.authorities.values().all(|a| a.stake == 1));
             assert_eq!(committee.f_num as usize, (n - 1) / 3);
             let members = committee.authorities.keys().map(|k| Member(k.0)).collect();
@@ -194,7 +194,7 @@ fn combine(votes: &Votes, phase: Phase, digest: &Digest) -> DagResult<Certificat
     Ok(Certificate(proof))
 }
 
-// Availability (f+1) and local advancement (n-f) are independent. The
+// Native block certificates and local advancement (n-f) are independent. The
 // 2f+1 selection proof can reuse n-f exactly when n=3f+1.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Lane(Share, Share);
@@ -257,7 +257,10 @@ impl LaneVotes {
         let f = c.f_num as usize;
         let count = self.0.len();
         let mut cert = Certificate::default();
-        if count == f + 1 {
+        // The aggregator consumes this proof exactly when it emits the
+        // certificate. For n divisible by three the f+1 verified votes used
+        // by BatchVotes::supported precede the native block threshold.
+        if count == c.block_threshold() as usize {
             let proof = combine(&self.0, Phase::Availability, &digest)?;
             if !local {
                 cert = proof;

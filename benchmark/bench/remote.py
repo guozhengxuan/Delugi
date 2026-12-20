@@ -1,10 +1,11 @@
 """Reusable publication and campaign orchestration behind the Fabric tasks."""
 from __future__ import annotations
+from contextlib import contextmanager
 import copy
 import math
 import re
 from pathlib import Path
-from .config import Settings, read, ROOT
+from .config import Settings, committee_key, read, ROOT
 from .instance import InstanceManager
 import alibaba_deployment as cloud
 import campaign_execute as execution
@@ -22,16 +23,16 @@ class Backend:
 
     def _run_binding(self, nodes):
         if (self.authorization.get('kind') == 'delugi-fabric-run-v1'
-                and 'bandwidth_test' in self.settings.data['testbeds'][str(nodes)]
                 and self.settings.data['testbeds'][str(nodes)]['lease_plans']):
             return self.root/'fleet-identities'/f'{nodes}.json'
         return None
 
     def acquire(self,nodes):
-        manager=self.manager_factory(self.settings,nodes);self.managers[nodes]=manager
         try:
+            manager=self.manager_factory(self.settings,nodes)
             binding=self._run_binding(nodes)
             inventory=manager.create(run_binding=binding) if binding else manager.create()
+            self.managers[nodes]=manager
             self.inventories[nodes]=inventory
             return inventory
         except BaseException:
@@ -86,6 +87,10 @@ class Backend:
             self.failed=True;raise
 
     def release(self,nodes):
+        # execute() calls release even when acquire refused a previous fleet.
+        # A failed new setup is already handled by InstanceManager.create.
+        if self.failed and nodes not in self.managers:
+            return {'status':'unbound'}
         manager=self.managers.get(nodes) or self.manager_factory(self.settings,nodes)
         # An ambiguous prior active trial reaches here without acquire. It must
         # clean the exact previous fleet, never provision a replacement first.
@@ -100,15 +105,47 @@ class Backend:
         binding=self._run_binding(nodes)
         if binding is not None:
             if not binding.exists():
-                # Rejected before this attempt acquired the current fleet.
+                if nodes in self.managers:
+                    raise ValueError('lost fleet binding, reconcile before cleanup')
+                # Interrupted before this attempt acquired the current fleet.
                 return {'status':'unbound'}
-            return manager.action('destroy',expected_root=Path(read(binding)['directory']))
+            bound = Path(read(binding)['directory'])
+            if nodes in self.managers and manager.root != bound:
+                raise ValueError('fleet binding differs from the acquired testbed')
+            return manager.action('destroy',expected_root=bound)
+        if self.authorization.get('kind') == 'delugi-fabric-run-v1':
+            # External inventories have no paid leases to recover. Never act
+            # on an unrelated current pointer after a controller restart.
+            if nodes not in self.managers:
+                return {'status':'unbound'}
+            return manager.action('destroy',expected_root=manager.root)
         return manager.action('destroy')
+
+
+@contextmanager
+def _rollback_new_testbeds(managers):
+    """Undo a partial create/install without releasing reused fleets."""
+    try:
+        yield
+    except BaseException as error:
+        pending = []
+        for nodes, manager in reversed(managers.items()):
+            created = getattr(manager, 'created_root', None)
+            if created is None:
+                continue
+            try:
+                manager.action('destroy', expected_root=created)
+            except Exception as failure:
+                pending.append(f'{nodes} ({type(failure).__name__})')
+        if pending:
+            raise RuntimeError('cleanup pending for testbeds ' + ', '.join(pending)) from error
+        raise
 
 
 class Bench:
     def __init__(self,settings='settings.json',params='parameters.json',*,manager_factory=InstanceManager,backend_factory=Backend):
-        self.settings=Settings(settings);self.params=read(params)
+        self.settings=Settings(settings)
+        self.params=copy.deepcopy(params) if isinstance(params,dict) else read(params)
         self.plan,self.resolved=self.settings.plan(self.params)
         self.manager_factory=manager_factory;self.backend_factory=backend_factory
 
@@ -141,9 +178,15 @@ class Bench:
 
     def _lifecycle(self,action):
         result={}
-        for n in self.plan['config']['committees']:
-            manager=self.manager_factory(self.settings,n)
-            result[str(n)]=manager.create() if action=='create' else manager.action(action)
+        acquired={}
+        with _rollback_new_testbeds(acquired):
+            for n in self.plan['config']['committees']:
+                manager=self.manager_factory(self.settings,n)
+                if action=='create':
+                    result[str(n)]=manager.create()
+                    acquired[n]=manager
+                else:
+                    result[str(n)]=manager.action(action)
         return result
 
     def install(self):
@@ -155,16 +198,13 @@ class Bench:
     def _install(self):
         bindings=self.validate()
         authorization={'catalog':self.settings.data['artifacts'],'artifact_bindings':bindings}
-        backend=self.backend_factory(self.settings,authorization,self.settings.root/'installation')
+        backend=self.backend_factory(self.settings,authorization,self.settings.root/'installation',
+                                     manager_factory=self.manager_factory)
         records={}
-        try:
+        with _rollback_new_testbeds(backend.managers):
             for n in self.plan['config']['committees']:
                 backend.acquire(n)
                 records[str(n)]={p:backend.publish(n,p) for p in self.plan['config']['protocols']}
-        except BaseException:
-            backend.failed=True
-            for n in backend.managers:backend.release(n)
-            raise
         return {'status':'installed','committees':list(records),'reuses_publications':True}
 
     def remote(self,name=None):
@@ -206,12 +246,19 @@ class Bench:
         return self.settings.root/'runs'/(name or self.plan['plan_sha256'][:24])
 
 
-def manage(settings, action):
+def manage(settings, action, nodes=None):
     """Cleanup never depends on a valid workload, specification or artifacts."""
     selected=Settings(settings)
     selected.root.mkdir(parents=True,exist_ok=True,mode=0o700)
     with cloud.lease_lock(selected.root/'dispatch'):
-        nodes=set(selected.data['testbeds'])
-        nodes.update(p.parent.name for p in (selected.root/'testbeds').glob('*/current.json'))
-        if not nodes<=set(('4','10','50')):raise ValueError('unexpected saved testbed identity')
-        return {n:InstanceManager(selected,int(n)).action(action) for n in sorted(nodes,key=int)}
+        available={committee_key(key) for key in selected.data['testbeds']}
+        available.update(committee_key(p.parent.name)
+                         for p in (selected.root/'testbeds').glob('*/current.json'))
+        if nodes is None:
+            nodes=sorted(available)
+        elif (not isinstance(nodes, list) or not nodes
+              or any(type(n) is not int or n not in available for n in nodes)
+              or len(nodes) != len(set(nodes))):
+            raise ValueError('select distinct configured or previously saved committee sizes')
+        # Check the entire selector before performing even the first mutation.
+        return {str(n):InstanceManager(selected,n).action(action) for n in nodes}

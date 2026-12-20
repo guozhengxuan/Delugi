@@ -25,6 +25,7 @@ import time
 
 import remote_worker as resources
 import runtime_evidence
+from compact_campaign import SHARED_COMMITTEES
 
 MAX_JSON = 16 * 1024**2
 MAX_LOG = 64 * 1024**2
@@ -37,7 +38,7 @@ def envelope(request):
     profile = request.get('evaluation_profile')
     if profile not in (None, COMPACT):
         raise ValueError('unknown evaluation lifecycle profile')
-    return ({'nodes':(4,10,50), 'seconds':600, 'file_bytes':16*1024**3,
+    return ({'nodes':SHARED_COMMITTEES, 'seconds':600, 'file_bytes':16*1024**3,
              'export_bytes':16*1024**3, 'disk_bytes':64*1024**3} if profile == COMPACT else
             {'nodes':(4,), 'seconds':240, 'file_bytes':512*1024**2,
              'export_bytes':512*1024**2, 'disk_bytes':4*1024**3})
@@ -65,6 +66,16 @@ def read(path):
     if path.is_symlink() or path.stat().st_size > MAX_JSON:
         raise ValueError('unsafe or oversized control file')
     return json.loads(path.read_text())
+
+
+def raptr_private_profile(members):
+    if type(members) is not int or members not in SHARED_COMMITTEES:
+        raise ValueError('unsupported private Raptr committee')
+    if members == 4:
+        return 'private-ipv4-n4-v1'
+    if members in (10, 50):
+        return 'private-ipv4-n10-n50-v1'
+    return 'private-ipv4-3f1-v1'
 
 
 def root_for(nonce):
@@ -153,7 +164,7 @@ def prepare(request):
             with os.fdopen(os.open(root / 'keys' / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
                 out.write(payload)
         if request['protocol'] == 'raptr':
-            expected_profile = 'private-ipv4-n4-v1' if members==4 else 'private-ipv4-n10-n50-v1'
+            expected_profile = raptr_private_profile(members)
             if (config.get('deployment_profile') != expected_profile
                     or config['key_directory'] != str(root / 'keys')
                     or config['output_directory'] != str(root / 'replicas')

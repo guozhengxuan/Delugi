@@ -4,10 +4,13 @@
 Only a fresh nonce-owned directory and a full Git commit are accepted. The
 compiler is pinned and all eight implementations share one locked build.
 Build targets are removed after publication (also after a failed build).
+Only dedicated builders may reuse the C++ compiler cache between builds.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +18,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -67,11 +71,47 @@ def download(url, destination, maximum):
             out.write(data)
 
 
-def run_build(nonce, commit, install_packages=False):
+@contextmanager
+def cxx_environment(root, environment, state):
+    """Cache C++ translation units only, never a previous Rust target or workspace."""
+    ccache = shutil.which('ccache', path=environment['PATH'])
+    if not ccache:
+        state['cxx_cache'] = {'enabled':False, 'reason':'ccache unavailable'}
+        yield environment
+        return
+    cache = Path.home()/'.delugi-builder-ccache'
+    cache.mkdir(mode=0o700, exist_ok=True)
+    info = cache.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('builder cache must be a real owner-only directory')
+    with os.fdopen(os.open(cache/'build.lock', os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW, 0o600), 'r+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError('another build is using the dedicated C++ cache') from exc
+        # The pinned cc-rs accepts CXX="ccache c++". Prefix rewriting permits
+        # hits across fresh per-nonce Cargo registries. Preprocess on each call
+        # so changed headers, defines, compiler, or flags invalidate the object.
+        # Do not inherit user/system ccache settings, remote stores or sloppiness.
+        config = root/'ccache.conf'
+        config.write_text('max_size = 10G\ncompiler_check = content\ndirect_mode = false\n')
+        key = {'compiler':state['compiler_archive']['sha256'], 'ccache':digest(ccache),
+               'lock':digest(root/'source/core/build/Cargo.lock'),
+               'build_script':digest(root/'source/scripts/build_unified_native.py')}
+        save(cache/'inputs.json', key)
+        state['cxx_cache'] = {'enabled':True, 'extra_inputs':key, 'config_sha256':digest(config)}
+        yield dict(environment, CXX='ccache c++', CCACHE_CONFIGPATH=str(config), CCACHE_DIR=str(cache),
+                   CCACHE_BASEDIR=str(root), CCACHE_EXTRAFILES=str(cache/'inputs.json'))
+
+
+def run_build(nonce, commit, install_packages=False, *, dedicated=False):
     revision(commit); root = root_for(nonce)
     owner = json.loads((root/'owner.json').read_text())
-    if owner != {'nonce': nonce, 'revision': commit, 'worker_sha256': digest(__file__),
-                 'runtime_sha256': digest(remote_worker.__file__), 'install_packages': install_packages}:
+    expected_owner = {'nonce': nonce, 'revision': commit, 'worker_sha256': digest(__file__),
+                      'runtime_sha256': digest(remote_worker.__file__), 'install_packages': install_packages}
+    if dedicated:
+        expected_owner['dedicated_builder'] = True
+    if owner != expected_owner:
         raise ValueError('build request differs from dispatched ownership record')
     if (root/'status.json').exists(): raise ValueError('build already attempted; use a fresh build plan')
     state = {'schema': 1, **owner, 'status': 'running', 'started_unix_ns': time.time_ns(),
@@ -111,7 +151,8 @@ def run_build(nonce, commit, install_packages=False):
             if os.geteuid() != 0 or not Path('/usr/bin/apt-get').is_file():
                 raise ValueError('explicit package installation requires a root Ubuntu/Debian builder')
             command('apt-update', ['apt-get', 'update'])
-            command('apt-install', ['apt-get', 'install', '-y', '--no-install-recommends', *PACKAGES], timeout=1200,
+            packages = PACKAGES + (['ccache'] if dedicated else [])
+            command('apt-install', ['apt-get', 'install', '-y', '--no-install-recommends', *packages], timeout=1200,
                     env=dict(environment, DEBIAN_FRONTEND='noninteractive'))
         missing = [name for name in ('git','clang','ld.lld','cmake','pkg-config','protoc') if shutil.which(name, path=environment['PATH']) is None]
         if missing: raise ValueError('missing build tools: '+', '.join(missing))
@@ -140,9 +181,14 @@ def run_build(nonce, commit, install_packages=False):
         shutil.rmtree(root/'compiler-source'); archive.unlink()
         build_env = dict(environment, PATH=str(toolchain/'bin')+':'+environment['PATH'],
                          PYTHONDONTWRITEBYTECODE='1')
-        command('unified-release', [sys.executable, str(source/'scripts/build_unified_native.py'),
-                '--toolchain', 'system', '--work-dir', str(root/'unified'), '--cargo-home', str(root/'cargo'),
-                '--release', '--online', '--jobs', str(BUILD_JOBS)], source, timeout=BUILD_DEADLINE, env=build_env)
+        with (cxx_environment(root,build_env,state) if dedicated else nullcontext(build_env)) as compile_env:
+            if 'CCACHE_DIR' in compile_env:
+                command('ccache-before', ['ccache', '--show-stats'], env=compile_env)
+            command('unified-release', [sys.executable, str(source/'scripts/build_unified_native.py'),
+                    '--toolchain', 'system', '--work-dir', str(root/'unified'), '--cargo-home', str(root/'cargo'),
+                    '--release', '--online', '--jobs', str(BUILD_JOBS)], source, timeout=BUILD_DEADLINE, env=compile_env)
+            if 'CCACHE_DIR' in compile_env:
+                command('ccache-after', ['ccache', '--show-stats'], env=compile_env)
         command('publish', [sys.executable, str(source/'scripts/sweep_artifacts.py'), 'pack',
                 '--receipt', str(target/'release/unified-build.json'), '--output', str(root/'publication')],
                 source, timeout=900, env=build_env)
@@ -184,9 +230,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--nonce', required=True); parser.add_argument('--revision')
     parser.add_argument('--install-system-packages', action='store_true')
+    parser.add_argument('--dedicated-builder', action='store_true')
     parser.add_argument('--export', action='store_true'); args = parser.parse_args()
     if args.export: export(args.nonce); return 0
-    state = run_build(args.nonce,args.revision,args.install_system_packages)
+    state = run_build(args.nonce,args.revision,args.install_system_packages,dedicated=args.dedicated_builder)
     print(json.dumps(state)); return 0 if state['status']=='completed' else 1
 
 

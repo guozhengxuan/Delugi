@@ -24,12 +24,57 @@ fields start at the repository root. A changed manuscript requires its own
 reviewed manifest or the matching archived paper tree. For Delugi, the
 ordering mode must agree with the reviewed wire profile.
 
+### Select an experiment on the command line
+
+From `benchmark/`, run a workload check without cloud settings. This
+example plans 105 healthy trials across three committees and seven rates.
+
+```sh
+fab plan --workload-only --params parameters.shared-1gbps.example.json \
+  --protocols delugi,raptr,simpleit-mempool,commit-moonshot,autobahn \
+  --nodes 7,10,50 --rate 100,500,2000,4000,8000,16000,32000 \
+  --tx-size 512 --refine-points 0 --output /tmp/delugi-workload.json
+```
+
+Use a fresh output path. The summary reports the effective inputs, plan
+hash and trial counts. The output includes every adapter resolution.
+Omit `--workload-only` and pass `--settings "$SETTINGS"` to check the saved
+placement too. Each selected size needs its own testbed entry. Increasing
+the committee does not authorize adding instances to a smaller lease.
+
+The same four selectors work on `plan`, `local`, `create`, `install`,
+`remote`, `logs`, `plot` and `download`. Use one value or a comma-separated
+list for protocols, nodes and rates. Use one transaction size per invocation.
+Arguments override a fresh copy of the parameters before hashing. Omitted
+values, protocol-specific options, fault cases and the separate fault rate
+come from the file. A single explicit rate disables inherited refinement.
+For several rates the file's refinement policy remains active unless
+overridden. Use `--refine-points 0` for exactly the supplied healthy rates,
+or 1–16 to budget additional points shared across protocols. Keep the
+same selectors when reopening an unnamed run, and use a fresh run name
+for changed inputs. No build is needed when changing only these inputs.
+
+| Protocol in a Fabric sweep | Accepted committee sizes |
+| --- | --- |
+| Delugi recovery and Raptr | 4, 7, 10, 13, 16, 19, 22, 25, 28, 31 and 50 |
+| Commit Moonshot | 3f+1 from 4 through 49, plus the reviewed experimental 50-member profile |
+| Simple-IT Mempool and Dispersed, Autobahn and BLIP, Mysticeti-C | Every integer from 4 through 50 |
+
+All selected protocols must support **every** requested size. The planner
+rejects an incompatible combination before acquiring any fleet. Keep the
+reviewed n=50 manifest when a Delugi grid includes 50. If the Delugi
+resource profile is omitted, the adapter selects the appropriate default
+per size. Committee admission in the benchmark is separate from paper
+scope and from qualification of actual WAN deployments. The legacy
+compact lease profile and four-node uniform-loopback tests retain
+their original scopes.
+
 | Setting | Meaning |
 | --- | --- |
 | `bench.protocols`, `bench.nodes` | Select implementations and committees. All eight support 4 and 10. At 50, Commit Moonshot uses the experimental 34-vote extension below. Delugi recovery requires a reviewed specification and runtime for the selected size. |
-| `bench.rate` | One to six distinct increasing integers in 1–80,000 tx/s. The generator distributes arrivals across honest origins. |
+| `bench.rate` | One or more distinct increasing integers in 1–80,000 tx/s. The generator distributes arrivals across honest origins. |
 | `bench.runs`, `duration`, `drain` | 1–10 repeats per cell, 1–60 measurement seconds, 0–15 drain seconds. No offered warmup. |
-| `bench.tx_size` | Useful transaction bytes before protocol-specific envelopes and signatures. The example uses 512. |
+| `bench.tx_size` | 1–4,096 useful bytes per transaction before protocol-specific envelopes and signatures. |
 | `node.Delta_ms` | Common delay bound Δ. Each adapter retains its own timeout formulas. |
 | `node.delay_ms`, `egress_mbps` | Added one-way delay and aggregate egress per validator for controlled links. Set added delay to zero for observed WAN. |
 | `node.protocol_options` | Per-profile overrides. Inspect the effective settings under `resolved/` for every trial. Native remote startup time is separate from measurement. |
@@ -160,8 +205,9 @@ With a unified Linux release, the ceremony host generates one set of public
 commitments and distributes one private share per validator. The remote
 verifier checks the signed workload and decision transcript. The controller
 checks agreement on the output prefix, public commitments and operation
-counts. In the Simple-IT adaptation, signed batch support requires f+1,
-selection requires 2f+1 and lane advancement requires n−f. At 50 validators
+counts. In the Simple-IT adaptation, cut support requires f+1 verified
+batch votes, the remote block certificate requires ⌊n/3⌋+1, selection
+requires 2f+1 and local lane advancement requires n−f. At 50 validators
 the separate 33-share selection key uses the counter named `fast`. It has
 no relation to a fast consensus commit. Cut votes and DECIDE retain native
 signature-free ordering over authenticated channels.
@@ -346,18 +392,49 @@ fab plan --settings "$SETTINGS" --params "$PARAMS" --output "$WORK/plan.json"
 ```
 
 This is offline. Review the resolved settings, worst-case trial count,
-lease lifetime, remaining-time guard, egress and disk budgets. **Build,
-provisioning and remote execution can incur charges.** Start those operations
-only on an authorized fleet. For a clean checkout of the pushed revision,
-build once and bind the collected Linux release to a controller verifier
-compiled from the same sources.
+lease lifetime, remaining-time guard, egress and disk budgets. Allow time
+for startup, export, replay and teardown in addition to trial windows.
+**Build, provisioning and remote execution can incur charges.** Start
+those operations only when authorized.
+
+### Build before acquiring validators
+
+From a clean checkout of the pushed revision, build once and bind the
+collected Linux release to a controller verifier compiled from identical
+sources. Use an existing dedicated x86-64 Linux builder with Python
+3.12+, at least 60 GiB free in `/tmp`, and access to the Git repositories,
+compiler and dependency sources. Copy the [one-host inventory template](builder.example.json)
+outside Git and replace the example values, including absolute paths to
+the local identity and pinned known-hosts file. The builder is independent
+of validator leases, billing, and the `fab destroy` lifecycle.
 
 ```sh
-fab build --settings "$SETTINGS" --nodes 10 --revision "$(git rev-parse HEAD)"
+fab build-native --release --online --work-dir "$WORK/controller"
+RECEIPT="$WORK/controller/target/release/unified-build.json"
+fab build --settings "$SETTINGS" --builder-inventory "$BUILDER" --revision "$(git rev-parse HEAD)"
 fab build-status --settings "$SETTINGS"
 # After successful completion
 fab build-collect --settings "$SETTINGS" --verifier-receipt "$RECEIPT"
 ```
+
+Use `--install-packages` only to authorize installing prerequisites and
+`ccache` on a dedicated Ubuntu/Debian builder as root. Otherwise provision
+the tools beforehand. On a dedicated host with `ccache`, the worker keeps
+an owner-only 10 GB C++ cache in `~/.delugi-builder-ccache`. It normalizes
+the temporary build paths and checks preprocessed source, compiler content,
+flags and pinned inputs. The Rust workspace, lock verification and release
+packaging still run on a fresh build. Check `ccache-before` and
+`ccache-after` logs for actual reuse. A missing cache tool permits a cold
+build. Keep the controller work directory for local Cargo reuse.
+
+The builder fetches a full Git commit ID and checks it out detached.
+Use `build-status` and `build-collect` with the same settings. Collect a
+confirmed failed build before redispatching it. A completed download can
+be verified and rebound locally without an SSH connection. Keep the
+collected release, verifier and catalog in place and reuse them for
+subsequent parameter changes. Explicit `fab build --nodes 10` still
+acquires the **entire** ten-host testbed to build on replica 0. Omitting
+both builder choices fails before acquisition.
 
 Alternatively, build a unified release on a separate x86-64 GNU/Linux host.
 From the repository root on that host, run
@@ -380,8 +457,18 @@ fab download --settings "$SETTINGS" --params "$PARAMS" --name healthy-10
 
 With `keep_alive: true` the successful run retains the fleet and billing can
 continue. Set it to false to release owned instances after a run. Check
-`fab info --settings "$SETTINGS"` and use `fab destroy --settings "$SETTINGS"`
-for final cleanup of the owned deployment. Reusing a run name requires the
+`fab info --settings "$SETTINGS" --nodes 10` and use
+`fab destroy --settings "$SETTINGS" --nodes 10` for that committee alone.
+`info`, `start`, `stop` and `destroy` accept comma-separated sizes. Without
+`--nodes` these actions cover **all configured and previously saved sizes**
+in the selected state directory, even if `--params` names just one.
+Stopping retains billable resources. Verify that teardown closed all owned
+leases, EIPs and packages. External inventory machines remain untouched.
+
+Explicit `create` and `install` can retain several selected fleets at once.
+On failure they roll back only testbeds created by that invocation.
+`remote` with `keep_alive=false` processes and releases one size at a time.
+Reusing a run name requires the
 same plan, runtime, authorization and artifacts. An ambiguous in-flight trial
 is marked interrupted and never silently repeated. Use a new name for a rerun.
 
