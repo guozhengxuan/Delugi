@@ -250,7 +250,8 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
             raise ValueError('incomplete or oversized latency trace')
         indexed = indexes(trace['events'])
         own = {}
-        for output in journal(directory/'output.jsonl', max_rows=900_000):
+        for output in journal(directory/'output.jsonl', max_rows=900_000,
+                              max_bytes=config.get('limits', {}).get('max_journal_bytes', 4*1024**3)):
             for batch in output['batches']:
                 for tx in batch['transactions']:
                     if tx['own_credit']:

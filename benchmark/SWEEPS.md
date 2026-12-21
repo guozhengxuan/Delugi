@@ -6,6 +6,50 @@ Moonshot. Each trial starts fresh replicas at one fixed **aggregate** offered
 rate. Protocol order is shuffled reproducibly at each rate. Trials run
 sequentially. Each committee gets its own load grid.
 
+## Five-second adaptive drain and replica-local evidence
+
+[The high-rate example](parameters.adaptive-n50.example.json) covers Delugi,
+Raptr, Simple-IT Mempool, Commit Moonshot and Autobahn. Preview the workload
+from `benchmark/` without contacting a provider.
+
+```sh
+fab plan --workload-only --params parameters.adaptive-n50.example.json
+```
+
+The six aggregate rates are 10,000, 25,000, 50,000, 100,000, 250,000 and
+500,000 tx/s. With 50 honest origins these give 200, 500, 1,000, 2,000,
+5,000 and 10,000 tx/s per replica. There are 30 fixed trials and up to
+10 additional trials at two shared refinement points. The highest 10 s
+trial schedules 100,000 requests per origin. This is an offered-load limit.
+Delugi allows at most 25,000 tx/s per honest origin. Native spool, trace
+and resource bounds still apply.
+The example establishes neither sustained capacity nor an approved cloud budget.
+
+For these five protocols, `bench.drain: 5` selects adaptive drain on healthy
+compact sweeps. The full offered window always runs. The controller requests
+early stop only after admission has closed and every origin has completed
+all admitted requests. A missing vote leaves the local five-second deadline
+in force. Delugi uses its existing committee-wide execution and ingress
+checks. Its quiescence RPC can arrive late, so the local and remote reducers also
+censor completions after the five-second limit. Remote sweep rows record
+`drain_max_ms`, `drain_mean_ms`, `drain_limit_origins` and
+`replica_evidence_bytes`.
+Shutdown, verification and report transfer can take longer than drain.
+Keep the measured throughput window separate from completion during drain.
+Unadmitted and admitted but unfinished requests remain in the report.
+
+Each remote worker verifies its native evidence locally and returns an
+origin summary, including exact compressed microsecond distributions for
+completed and censored observations. The controller checks identities,
+counts and overlapping ordered prefixes, pools the distributions for
+percentiles and combines available stage summaries. The report byte count
+measures compact JSON before transport framing. Use network counters for
+actual traffic. The controller relies on authenticated connections to honest
+workers. The summaries and their checksums do not replace the original
+signed journals for independent replay. Raw journals remain on the hosts
+until cleanup. Use a different drain duration for the full remote archive
+path. Local runs and fault trials keep their full evidence paths.
+
 ## Replica-local latency decomposition
 
 [The traced diagnostic](parameters.stages-n50.example.json) resolves ten
@@ -190,8 +234,8 @@ their original scopes.
 | Setting | Meaning |
 | --- | --- |
 | `bench.protocols`, `bench.nodes` | Select implementations and committees. All eight support 4 and 10. At 50, Commit Moonshot uses the experimental 34-vote extension below. Delugi recovery requires a reviewed specification and runtime for the selected size. |
-| `bench.rate` | One or more distinct increasing integers in 1–80,000 tx/s. The generator distributes arrivals across honest origins. |
-| `bench.runs`, `duration`, `drain` | 1–10 repeats per cell, 1–60 measurement seconds, 0–15 drain seconds. No offered warmup. |
+| `bench.rate` | Distinct increasing aggregate rates from 1 to 500,000 tx/s for the five protocols above. Sweeps including other protocols retain the 80,000 tx/s limit. The generator distributes arrivals across honest origins. |
+| `bench.runs`, `duration`, `drain` | 1–10 repeats per cell, 1–60 measurement seconds, 0–15 drain seconds. Five seconds selects adaptive drain on supported healthy sweeps. No offered warmup. |
 | `bench.tx_size` | 1–4,096 useful bytes per transaction before protocol-specific envelopes and signatures. |
 | `node.Delta_ms` | Common delay bound Δ. Each adapter retains its own timeout formulas. |
 | `node.delay_ms`, `egress_mbps` | Added one-way delay and aggregate egress per validator for controlled links. Set added delay to zero for observed WAN. |

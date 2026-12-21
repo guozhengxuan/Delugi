@@ -320,7 +320,7 @@
 +}
 --- /dev/null
 +++ b/primary/src/evaluation.rs
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,853 @@
 +//! Independent finite evaluation ingress and application observer.
 +//! Protocol voting, timers and certificate rules are outside this module.
 +use config::{Import, KeyPair};
@@ -394,6 +394,10 @@
 +    withheld: Vec<NativeDigest>,
 +    fault_events: Vec<Value>,
 +    attacker_headers: usize,
++}
++static QUIESCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++pub fn quiesced() -> bool {
++    QUIESCED.load(std::sync::atomic::Ordering::Acquire)
 +}
 +static STATE: OnceCell<Arc<Mutex<State>>> = OnceCell::new();
 +pub fn enabled() -> bool {
@@ -527,7 +531,7 @@
 +            && *cfg.honest_origins.last().unwrap() < cfg.members.len()
 +    );
 +    assert!(
-+        cfg.total_rate <= 80_000
++        cfg.total_rate <= 500_000
 +            && cfg.duration_ms > 0
 +            && cfg.duration_ms <= 60_000
 +            && cfg.drain_ms <= 15_000
@@ -614,9 +618,28 @@
 +        }
 +    });
 +    thread::spawn(move || {
-+        while now() < epoch + (cfg.duration_ms + cfg.drain_ms) * 1000 {
-+            while flush_one() {}
++        let end = epoch + cfg.duration_ms * 1000;
++        let limit = end + cfg.drain_ms * 1000;
++        let mut ready = false;
++        let mut poll = end;
++        while now() < limit {
++            while now() < limit && flush_one() {}
++            if cfg.drain_ms == 5000 && now() >= poll {
++                poll = now() + 20_000;
++                if !ready
++                    && state.lock().unwrap().rows.iter().all(|r| r.admitted == 0 || r.done != 0)
++                {
++                    fs::write(cfg.directory.join("drain.ready"), b"").unwrap();
++                    ready = true;
++                }
++                if ready && cfg.directory.join("drain.release").is_file() {
++                    break;
++                }
++            }
 +            thread::sleep(Duration::from_millis(1));
++        }
++        if cfg.drain_ms == 5000 {
++            QUIESCED.store(true, std::sync::atomic::Ordering::Release);
 +        }
 +        let mut s = state.lock().unwrap();
 +        s.frozen = true;
@@ -624,6 +647,7 @@
 +        s.output.flush().unwrap();
 +        s.output.get_ref().sync_all().unwrap();
 +        let mut requests = BufWriter::new(new_file(&cfg.directory.join("requests.jsonl")));
++        s.deadline = s.deadline.min(freeze);
 +        let mut populations = [0u64; 6];
 +        for (seq, row) in s.rows.iter().enumerate() {
 +            let opt = |time| if time == 0 { None } else { Some(time) };
@@ -923,7 +947,7 @@
 +        assert!(n <= 64 * 1024 * 1024 && bytes.last() == Some(&b'\n'));
 +        f(serde_json::from_slice(&bytes).unwrap());
 +        ordinal += 1;
-+        assert!(ordinal <= 4_800_000);
++        assert!(ordinal <= 30_000_000);
 +    }
 +    ordinal
 +}
@@ -940,7 +964,7 @@
 +        cfg.schema == 1 && (4..=50).contains(&cfg.members.len()) && cfg.id < cfg.members.len()
 +    );
 +    assert!(
-+        cfg.total_rate <= 80_000
++        cfg.total_rate <= 500_000
 +            && cfg.duration_ms > 0
 +            && cfg.duration_ms <= 60_000
 +            && cfg.drain_ms <= 15_000
@@ -979,8 +1003,10 @@
 +    assert_eq!(body["id"], cfg.id);
 +    let epoch = body["epoch_us"].as_u64().unwrap();
 +    let end = epoch + cfg.duration_ms * 1000;
-+    let deadline = end + cfg.drain_ms * 1000;
-+    assert_eq!(body["deadline_us"], deadline);
++    let limit = end + cfg.drain_ms * 1000;
++    let deadline = body["deadline_us"].as_u64().unwrap();
++    assert!(deadline == limit || (cfg.drain_ms == 5000 && (end..limit).contains(&deadline)
++        && body["populations"]["unfinished"] == 0));
 +    assert!(body["freeze_us"].as_u64().unwrap() >= deadline);
 +    if let Some(traffic) = body.get("traffic") {
 +        assert_eq!(traffic["window_start_us"], epoch);
@@ -1483,6 +1509,19 @@
      }
  
      #[async_recursion]
+@@ -1086,8 +1086,11 @@
+             .expect("failed to send cert to proposer");
+         let _ = self.try_propose_cut_for_current_round().await;
+         self.schedule_cut_timer(self.cut_round);
+-
++        // Keep channels alive until the supervisor reaps the signed observer.
+         loop {
++            if crate::evaluation::quiesced() {
++                std::future::pending::<()>().await;
++            }
+             let result = tokio::select! {
+                 // We receive here messages from other primaries.
+                 Some(message) = self.rx_primaries.recv() => {
 --- a/primary/src/aggregators.rs
 +++ b/primary/src/aggregators.rs
 @@ -185,7 +185,10 @@

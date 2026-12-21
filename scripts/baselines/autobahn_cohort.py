@@ -79,7 +79,7 @@ def canonical_slot(headers, previous):
     return ordered
 
 
-def primary_roles(path, epoch_ns, deadline):
+def primary_roles(path, epoch_ns, deadline, cutoff_us=None):
     """The primary's periodic IO snapshot can precede the final SIGSTOP."""
     if not path.is_file():
         return {}
@@ -93,11 +93,15 @@ def primary_roles(path, epoch_ns, deadline):
         raise ValueError("invalid Autobahn primary timing cutoff")
     # The primary stops accepting observations at the deadline even if a
     # final IO update happens later. Report the actual sampled coverage.
+    limit = deadline
+    if cutoff_us is not None:
+        deadline = min(deadline, cutoff_us)
     cutoff = min(at, deadline)
     if deadline - cutoff > min(100_000, deadline // 10):
         return {"role_timing_unavailable": "stale_snapshot"}
     return {"role_timing": snapshot["role_timing"],
-            "role_timing_window_us": {"observed": cutoff, "deadline": deadline}}
+            "role_timing_window_us": {"observed": cutoff, "deadline": deadline},
+            **({"role_drain_limit_us": limit} if deadline < limit else {})}
 
 
 def origin_stages(ledger, protocol, origin, run_id):
@@ -189,10 +193,11 @@ def collect(args):
                 due=args.epoch_ns+scheduled(sequence)*1000
                 while time.clock_gettime_ns(time.CLOCK_MONOTONIC)<due:
                     time.sleep(max(0,min(0.001,(due-time.clock_gettime_ns(time.CLOCK_MONOTONIC))/1e9)))
-                if now()>=admission_end:break
                 payload=application_payload(args.origin,sequence,args.useful_bytes)
+                stamp=now()
+                if stamp>=admission_end:break
                 admitted[sequence//8]|=1<<(sequence%8)
-                if detailed:rows[sequence]["admitted_us"]=now()
+                if detailed:rows[sequence]["admitted_us"]=stamp
                 # Admission is this independent application ingress; native send
                 # backpressure delays subsequent arrivals but never their schedule.
                 stream.sendall(struct.pack(">I",len(payload))+payload)
@@ -207,7 +212,20 @@ def collect(args):
     headers=[]; pending=0; offset=0; buffer=b""; seen=set(); available={}
     worker_offsets={worker: [0,b""] for worker in range(args.workers)}
     slot_buffer={};next_slot=1;previous_headers={}
+    adaptive = detailed and global_rate is not None and args.drain_us == 5_000_000
+    poll_at = admission_end
+    ready = False
     while now()<deadline:
+        if adaptive and now() >= poll_at:
+            poll_at = now()+20_000
+            if not ready and not thread.is_alive() and all(
+                    r["admitted_us"] is None or r["materialized_us"] is not None
+                    for r in requests.values()):
+                (args.observer_dir / "drain.ready").touch(exist_ok=False)
+                ready = True
+            if ready and (args.observer_dir / "drain.release").is_file():
+                ledger["observed_us"] = min(now(), deadline)
+                break
         if header_path.exists():
             with header_path.open("rb") as stream:
                 stream.seek(offset);chunk=stream.read();offset+=len(chunk);buffer+=chunk
@@ -292,6 +310,8 @@ def collect(args):
                 continue
             break
         time.sleep(0.001)
+    if adaptive:
+        (args.observer_dir / "drain.closed").touch()
     ledger["native_ordered_headers"]=headers
     ledger["contiguous_headers_materialized"]=pending
     ledger["payload_blocked_headers"]=len(headers)-pending
@@ -306,7 +326,7 @@ def collect(args):
     if detailed and getattr(args, "stage_run_id", None):
         ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
         ledger["origin_stages"].update(primary_roles(
-            args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline))
+            args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline, ledger["observed_us"]))
     args.output.write_text(json.dumps(ledger,indent=2)+"\n")
     return ledger
 

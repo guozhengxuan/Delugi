@@ -28,6 +28,12 @@ def replace(text,old,new,count=1):
     return text.replace(old,new)
 
 
+def workload_source(variant):
+    if variant == 'simpleit-mempool':
+        return ROOT/'core/simple-it/mempool/primary/src/evaluation.rs'
+    return ROOT/'scripts/baselines/simpleit_workload.rs'
+
+
 def sources(variant):
     if variant not in ('simpleit-mempool','simpleit-dispersed'):raise ValueError('explicit Simple-IT variant required')
     source=ROOT/'benchmark/baselines'/variant
@@ -38,7 +44,7 @@ def sources(variant):
     output={}
     output['network/src/eval_tls.rs']=(ROOT/'scripts/baselines/simpleit_tls.rs').read_text()
     output['network/examples/eval_tls_probe.rs']=(ROOT/'scripts/baselines/simpleit_tls_probe.rs').read_text()
-    output['primary/src/evaluation.rs']=(ROOT/'scripts/baselines/simpleit_workload.rs').read_text()
+    output['primary/src/evaluation.rs']=workload_source(variant).read_text()
     output['primary/src/lib.rs']=original('primary/src/lib.rs')+'\npub mod evaluation;\n'
     pcargo=original('primary/Cargo.toml')
     output['primary/Cargo.toml']=replace(pcargo,'[dependencies]','''[dependencies]
@@ -204,6 +210,14 @@ rustls-pemfile = "=1.0.4"''')
             if self.tx_committer.send(ConsensusMessage::Commit{round:cut.round,proposals}).await.is_err(){return;}
             self.sent_commit_rounds.insert(cut.round);
         }'''+core[finish:]
+        select='            let result = tokio::select! {'
+        core=replace(core,'\n\n        loop {\n'+select,'''
+        // Keep channels alive until the supervisor reaps the signed observer.
+        loop {
+            if crate::evaluation::quiesced() {
+                std::future::pending::<()>().await;
+            }
+'''+select)
         output['primary/src/core.rs']=core
         aggregators=original('primary/src/aggregators.rs')
         aggregators=replace(aggregators,'if self.weight >= committee.optimistic_threshold() {',
@@ -329,7 +343,7 @@ def source_identity(variant):
     return {'variant':variant,'source_commit':pin,'patch_sha256':guard.sha256(patch),
             'cargo_lock_sha256':guard.sha256(lock),
             'adapter_sources':{str(p.relative_to(ROOT)):guard.sha256(p) for p in
-                [Path(__file__),ROOT/'scripts/baselines/simpleit_workload.rs',ROOT/'scripts/baselines/simpleit_tls.rs',ROOT/'scripts/baselines/simpleit_tls_probe.rs']}}
+                [Path(__file__),workload_source(variant),ROOT/'scripts/baselines/simpleit_tls.rs',ROOT/'scripts/baselines/simpleit_tls_probe.rs']}}
 
 
 def build(variant,directory,release=False):

@@ -55,7 +55,7 @@ def settings(value, nodes, protocol="autobahn"):
         if type(nodes) is not int or nodes not in compact_campaign.COMMITTEE_RANGE or protocol not in ('mysticeti','autobahn','autobahn-blips','simpleit-mempool','simpleit-dispersed'):
             raise ValueError('compact native placement requires 4..50 validators and a supported implementation')
         if (result['warmup']!=0 or not 0<result['duration']<=60 or not 0<=result['drain']<=15
-                or result['rate']>80000 or result['useful_bytes']>4096):
+                or result['rate']>(500_000 if protocol in ('autobahn','simpleit-mempool') else 80_000) or result['useful_bytes']>4096):
             raise ValueError('compact native workload envelope exceeded')
     elif nodes < 4 or nodes > 31 or (nodes - 1) % 3: raise ValueError("expected n=3f+1 in 4..31")
     if any(type(result[k]) is not int or result[k] <= 0 for k in ("rate", "useful_bytes", "bound_ms", "batch_ms", "batch_bytes", "tokio_workers")):

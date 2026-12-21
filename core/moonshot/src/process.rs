@@ -630,6 +630,10 @@ pub fn run_replica_with_endpoint(
     {
         return Err("Moonshot arm does not match measurement and drain durations".into());
     }
+    // Capture identities before enqueue moves each payload into the engine.
+    let drain_ids = (config.drain_us == 5_000_000).then(|| {
+        ingress_schedule.iter().map(|(_, tx)| sha256(tx)).collect::<Vec<_>>()
+    });
     let mut admitted_us = Vec::with_capacity(ingress_schedule.len());
     let mut traffic_windows = BTreeMap::new();
     let output_path = node_entry.observer_dir.join("output.jsonl");
@@ -674,11 +678,32 @@ pub fn run_replica_with_endpoint(
         )?;
         dispatch_outbound(id, committee.n, ep, &init_step.outbound)?;
 
+        let mut cutoff = arm.freeze_us;
+        let mut next_check = arm.measurement_end_us;
+        let mut checked = 0;
+        let mut ready = false;
         while monotonic_us() < arm.freeze_us {
             let now = monotonic_us();
             if !sampled_end && now >= arm.measurement_end_us {
                 sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
                 sampled_end = true;
+            }
+            if let Some(ids) = &drain_ids {
+                if now >= next_check {
+                    next_check = now + 10_000;
+                    while checked < admitted_us.len() && seen_requests.contains(&ids[checked]) {
+                        checked += 1;
+                    }
+                    if !ready && checked == admitted_us.len() {
+                        fs::write(node_entry.observer_dir.join("drain.ready"), b"")
+                            .map_err(|e| e.to_string())?;
+                        ready = true;
+                    }
+                    if ready && node_entry.observer_dir.join("drain.release").is_file() {
+                        cutoff = now.min(arm.freeze_us);
+                        break;
+                    }
+                }
             }
             admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, now)?;
             ep.retry_deferred()?;
@@ -753,7 +778,7 @@ pub fn run_replica_with_endpoint(
             sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
         }
         ep.shutdown();
-        sample_traffic(&mut traffic_windows, ep, "after_shutdown", arm.freeze_us);
+        sample_traffic(&mut traffic_windows, ep, "after_shutdown", cutoff);
     }
 
     output_writer.flush().map_err(|e| e.to_string())?;

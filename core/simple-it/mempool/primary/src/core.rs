@@ -1086,8 +1086,11 @@ impl Core {
             .expect("failed to send cert to proposer");
         let _ = self.try_propose_cut_for_current_round().await;
         self.schedule_cut_timer(self.cut_round);
-
+        // Keep channels alive until the supervisor reaps the signed observer.
         loop {
+            if crate::evaluation::quiesced() {
+                std::future::pending::<()>().await;
+            }
             let result = tokio::select! {
                 // We receive here messages from other primaries.
                 Some(message) = self.rx_primaries.recv() => {

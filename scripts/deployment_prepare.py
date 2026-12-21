@@ -37,6 +37,7 @@ CONTROLLER_COMMON = ("scripts/deployment_prepare.py", "scripts/remote_deployment
                      "scripts/run_network.py", "scripts/run_sustained.py",
                      "scripts/network_delay.py", "scripts/timing_calibration.py",
                      "scripts/latency_decomposition.py", "scripts/delugi_trace.py",
+                     "scripts/adaptive_drain.py", "scripts/replica_evidence.py",
                      "scripts/delugi_origin.py", "scripts/stage_summary.py", "scripts/role_summary.py",
                      "scripts/spec_provenance.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py",
                      "scripts/shared_core_conformance.py",

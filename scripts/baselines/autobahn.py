@@ -139,7 +139,7 @@ def main():
         view_timeout=view_timeout_ms(args)
     except ValueError as error:p.error(str(error))
     compact=args.population_profile=='compact-n10-n50-v1'
-    if compact and (not 4 <= args.nodes <= 50 or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
+    if compact and (not 4 <= args.nodes <= 50 or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>500_000 or args.useful_bytes>4096):
         p.error('compact native workload envelope exceeded')
     if min(args.duration,args.rate,args.useful_bytes,args.ingress_batch_ms,args.batch_bytes,args.bound_ms,args.tokio_workers,args.deadline_ms)<=0 or min(args.warmup,args.drain)<0 or (not compact and (args.nodes<4 or args.nodes>31 or (args.nodes-1)%3)) or len(set(args.faulty_replica))>(args.nodes-1)//3 or any(i<0 or i>=args.nodes for i in args.faulty_replica):
         p.error("invalid positive settings or Byzantine budget (n4 f1)")
@@ -316,6 +316,13 @@ def main():
         end=epoch+int((args.warmup+args.duration+args.drain)*1e9)
         while time.clock_gettime_ns(time.CLOCK_MONOTONIC)<end or any(process.poll() is None for process in applications):
             now=(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-epoch)/1e9
+            if (compact and profile == "autobahn" and args.drain == 5 and len(correct) == args.nodes
+                    and not args.faulty_replica and args.pause_replica is None and now >= args.warmup+args.duration
+                    and not manifest.get("drain_release")):
+                import adaptive_drain
+                if adaptive_drain.poll([output/f"observer-{i}" for i in correct]):
+                    manifest["drain_release"] = True
+                    end = min(end, time.clock_gettime_ns(time.CLOCK_MONOTONIC))
             if cpu_before is None and now>=args.warmup:cpu_before=native_faults.cpu_snapshot(output)
             if cpu_after is None and now>=args.warmup+args.duration:cpu_after=native_faults.cpu_snapshot(output)
             if args.pause_replica is not None:

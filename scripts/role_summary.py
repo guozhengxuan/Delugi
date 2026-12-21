@@ -141,7 +141,10 @@ def aggregate(protocol, reports):
                     or not all(map(_uint, window.values())) or not window['deadline']
                     or not 0 <= window['deadline'] - window['observed'] <= min(100_000, window['deadline']//10)):
                 raise ValueError('invalid role timing cutoff')
-            windows[str(r['replica'])] = window
+            limit = r.get('role_drain_limit_us', window['deadline'])
+            if not _uint(limit) or not 0 <= limit - window['deadline'] <= 5_000_000:
+                raise ValueError('invalid adaptive drain timing limit')
+            windows[str(r['replica'])] = (dict(window, limit=limit) if 'role_drain_limit_us' in r else window)
         for k, row in timing.items():
             groups[k].append(row)
     if sampling is not None:
@@ -149,7 +152,7 @@ def aggregate(protocol, reports):
                 or set(sampling) != {'detail_stride', 'detail_width'} or not all(map(_uint, sampling.values()))
                 or not 0 < sampling['detail_width'] <= sampling['detail_stride']):
             raise ValueError('invalid role timing sampling')
-    if (autobahn and len(windows) != len(per_replica)) or len({w['deadline'] for w in windows.values()}) > 1:
+    if (autobahn and len(windows) != len(per_replica)) or len({w.get('limit', w['deadline']) for w in windows.values()}) > 1:
         raise ValueError('partial role timing cutoff coverage')
     sampled = sampling is not None and sampling['detail_width'] < sampling['detail_stride']
     return dict(schema='role-timing-v1', replicas=len(reports), sampling=sampling, windows_us=windows,

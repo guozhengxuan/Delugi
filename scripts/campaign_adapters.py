@@ -32,7 +32,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol not in config['protocols'] or type(nodes) is not int or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
     if case not in ('healthy',*config['fault_cases']):raise ValueError('case is outside the campaign')
-    contract.integer(rate,1,80000,'total honest tx/s')
+    contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
     allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
@@ -78,6 +78,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
         'timing':{'Delta_ms':delta},'faulty_identities':[] if faulty is None else [faulty]}
+    import adaptive_drain
+    if adaptive_drain.enabled(protocol, case, config['duration']['drain_s']):
+        effective['drain_policy'] = 'all-origins-complete-or-5s'
+        effective['remote_evidence'] = 'replica-local-v1'
     if case=='pause-first-leader':
         pause=options['leader_pause']
         contract.fields(pause,('after_ms','duration_ms'),'leader_pause')
@@ -98,6 +102,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
                                     'publish_to_replicas':list(range(2,nodes)),'withheld_from':[1]}
     if selected_transport is not None:effective['transport']=selected_transport
     if protocol=='delugi':
+        if rate > 25_000 * len(origins):
+            raise ValueError('Delugi supports at most 25,000 tx/s per honest origin')
         effective['causal_trace']=options.get('causal_trace')
         if effective['causal_trace'] is not None:
             trace=effective['causal_trace']

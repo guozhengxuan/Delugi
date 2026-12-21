@@ -692,11 +692,15 @@ def resource_sample(children, output, rss_limit, disk_limit):
     return {"observed_us": clock_us(), "owned_rss_bytes": rss, "run_bytes": size}
 
 
-def await_completion(children, correct, deadline, output, *, rss_limit, disk_limit):
+def await_completion(children, correct, deadline, output, *, rss_limit, disk_limit, observers=None):
     with (Path(output) / "resources.jsonl").open("xb") as stream:
         while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError("correct replicas did not finish before the whole-run deadline")
+            if observers:
+                import adaptive_drain
+                if adaptive_drain.poll(observers):
+                    observers = None
             sample = resource_sample(children, output, rss_limit, disk_limit)
             stream.write(json.dumps(sample, separators=(",", ":")).encode() + b"\n")
             stream.flush()

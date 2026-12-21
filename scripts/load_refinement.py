@@ -25,7 +25,7 @@ def settings(config):
     if type(drop) not in (float, int) or not 0 < drop <= 1:
         raise ValueError('refinement min_slope_drop must be in (0, 1]')
     return {'max_points': contract.integer(value['max_points'], 1, 16, 'refinement max_points'),
-            'min_step_tps': contract.integer(value.get('min_step_tps', 1), 1, 80000, 'min_step_tps'),
+            'min_step_tps': contract.integer(value.get('min_step_tps', 1), 1, 500_000, 'min_step_tps'),
             'min_slope_drop': drop}
 
 

@@ -251,7 +251,7 @@ impl Config {
                 .try_fold(0_u64, |a, &v| a.checked_add(v))
                 .context("workload count overflow")?
                 <= if config.schema == 2 {
-                    4_800_000
+                    30_000_000
                 } else {
                     100_000
                 },
@@ -316,7 +316,7 @@ impl Config {
         );
         if let Some(s) = &config.sustained_workload {
             ensure!(
-                s.total_honest_input_tps <= 80_000
+                s.total_honest_input_tps <= 500_000
                     && !s.honest_origins.is_empty()
                     && s.honest_origins.windows(2).all(|w| w[0] < w[1])
                     && s.honest_origins.iter().all(|&i| (i as usize) < n)
@@ -568,6 +568,32 @@ mod deployment_tests {
             changed[name] = bad;
             assert!(Config::parse(&serde_json::to_vec(&changed).unwrap(), 0).is_err());
         }
+    }
+
+    #[test]
+    fn fifty_member_sustained_envelope_accepts_five_million_requests() {
+        use serde_json::json;
+        let mut value = json!({
+            "schema": 2, "epoch": 1, "run_id": "00".repeat(32),
+            "addresses": (1..=50).map(|i| format!("10.0.0.{i}:8000")).collect::<Vec<_>>(),
+            "deployment_profile": "private-ipv4-n10-n50-v1",
+            "key_directory": "keys", "output_directory": "out", "arm_path": "arm.json",
+            "measurement_duration_ms": 10_000, "drain_ms": 5000, "delta_ms": 2000,
+            "finite_workload": {"counts": vec![100_000;50], "useful_bytes": 250,
+                                "interval_us": 0, "start_delay_ms": 0},
+            "sustained_workload": {"total_honest_input_tps": 500_000,
+                                    "honest_origins": (0..50).collect::<Vec<_>>(),
+                                    "spool_limit_bytes": 894_200_000}
+        });
+        Config::parse(&serde_json::to_vec(&value).unwrap(), 49).unwrap();
+        value["sustained_workload"]["total_honest_input_tps"] = json!(500_001);
+        value["finite_workload"]["counts"] = json!((0..50).map(|i| if i < 10 {
+            100_001
+        } else {
+            100_000
+        }).collect::<Vec<_>>());
+        value["sustained_workload"]["spool_limit_bytes"] = json!(900_000_000);
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap(), 49).is_err());
     }
 
     #[test]

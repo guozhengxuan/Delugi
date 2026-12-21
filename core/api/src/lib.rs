@@ -46,5 +46,8 @@ pub trait ProtocolFactory {
     fn run(&self, configuration: &[u8], id: u32) -> Result<(), String>;
     fn generate_keys(&self, directory: &std::path::Path, nodes: usize) -> Result<String, String>;
     fn verify_archive(&self, configuration: &[u8], path: &std::path::Path) -> Result<String, String>;
+    fn verify_shard(&self, _: &[u8], _: &std::path::Path, _: u32) -> Result<String, String> {
+        Err("single-replica archive verification unavailable".into())
+    }
     fn verify_ledger(&self, configuration: &[u8], path: &std::path::Path) -> Result<String, String>;
 }

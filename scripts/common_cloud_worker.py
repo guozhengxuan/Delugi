@@ -478,6 +478,10 @@ def rpc(request):
             i = saved['replica']
             report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value})
             value['origin_stages'] = report['origin_stages'][0]
+        if request.get('local_summary'):
+            sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
+            from replica_evidence import raptr_report
+            value['local_summary'] = raptr_report(root, saved['replica'], value, read(root/'config.json'))
         write(root/'verification.json', value)
         return value
     raise ValueError('unsupported lifecycle action')

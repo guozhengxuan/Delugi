@@ -544,7 +544,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             generated = sum(s["load"]["inserted"] for s in snapshots.values()) + sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
             if pause_done and len(snapshots) == nodes and all(snapshots[i]["executed_count"] == generated and arrivals_drained(snapshots[i]) for i in origins):
                 break
-            time.sleep(.1)
+            time.sleep(min(.1, max(0, deadline-time.monotonic())))
         result["drain_seconds"] = time.monotonic() - drain_started
         advance_fault()
         result["collection_deadline_controller_monotonic_ns"] = round(final_deadline * 1e9)
@@ -614,7 +614,12 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         # Both observer modes authenticate the same bounded finite receipts.
         parallel_archive = deployment is not None and nodes == 50
         stage_collection = causal_trace is not None and cohort_accounting and cohort_observer == 'full'
-        if stage_collection and hasattr(deployment, 'origin_stages'):
+        adaptive = (cohort_accounting and cohort_observer == 'full' and global_arrivals
+                    and drain_seconds == 5 and warmup_seconds == 0 and faulty is None)
+        local_shards = adaptive and hasattr(deployment, 'evidence_shards')
+        if local_shards:
+            result['shards'] = deployment.evidence_shards(origins, snapshots, frozen_at)
+        elif stage_collection and hasattr(deployment, 'origin_stages'):
             result['origin_stages'] = deployment.origin_stages(origins, snapshots, warmup_seconds, measurement_seconds)
         elif causal_trace is not None:
             from latency_decomposition import collect
@@ -623,10 +628,10 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             receipt_archive, receipt_index = observer_receipts.collect(
                 controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
                 cohort_observer, workers=50 if parallel_archive else 1)
-        if cohort_accounting and cohort_observer == "full":
+        if cohort_accounting and cohort_observer == "full" and not local_shards:
             archive = collect_sharded(controller, snapshots, directory / "cohorts", warmup_seconds,
                                       measurement_seconds, frozen_at=frozen_at, workers=8 if parallel_archive else 1)
-        # All signed data and frozen prefix replies are local now. Offline
+        # All signed data and frozen prefix replies are sealed now. Offline
         # verification and SQLite reduction must not consume the process TTL.
         controller.many(list(range(nodes)), "stop")
         for child in children:
@@ -655,7 +660,10 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                 "boundary": "whole committee actual TCP writes through quiescence and transport drain; one declared output prefix; honest event-latched origin eligibility; receipt control bytes excluded"}
         result["cohort_observer"] = cohort_observer
         result["observer_cost_boundary"] = "detailed observer above common finite bitmaps and exact receipts; post-freeze receipt signing, queries and verification excluded from measured protocol interval"
-        if cohort_accounting and cohort_observer == "full":
+        if local_shards:
+            from delugi_origin import finish_shards
+            completed_mean_ms = finish_shards(result, config, deployment.evidence_shards(origins))
+        elif cohort_accounting and cohort_observer == "full":
             result["cohort_ledger"] = {"path": str(archive.path), "sha256": archive.index_sha256,
                                       "schema": 2, "resource_contract": archive.index["resource_contract"]}
             verification = subprocess.run([str(binary), "--config", str(config_path), "--verify-workload-archive", str(archive.path)],
@@ -670,6 +678,9 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             database = CohortDatabase(directory / "cohort.sqlite", archive.ledgers)
             try:
                 database.ingest(archive.rows)
+                if adaptive and deployment is None:
+                    from delugi_origin import cap_local_drain
+                    result['outputs_after_drain_limit'] = cap_local_drain(database)
                 result["cohort"] = database.summarize(correct_replicas=origins, deadline_ms=deadline_ms)
                 completed_mean_ms = database.completed_mean_ms
                 result["cohort_output_exclusions"] = database.output_exclusions
@@ -685,12 +696,14 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                         trace = json.loads((directory/'causal-traces'/f'replica-{i}.json').read_text())
                         result['origin_stages'].append(reduce_origin(
                             i, ledger['manifest']['body']['instance'], ledger['window_start_us'],
-                            ledger['window_end_us'], trace, archive.rows(i, 'requests'), archive.rows(i, 'outputs')))
+                            ledger['window_end_us'], trace, archive.rows(i, 'requests'), archive.rows(i, 'outputs'),
+                            cutoff=database.ledgers[i]['observed_us']))
                 result['stage_run_id'] = bytes(config['instance']).hex()
                 merge(result['origin_stages'], 'delugi', result['stage_run_id'], origins, expected=result['cohort'])
             result["cohort_database"] = {"path": str(database.path), "sha256": sha_file(database.path),
                 "bytes": database.path.stat().st_size, "cache_bytes": 16 * 1024 * 1024,
                 "temporary_sorting": "file-backed", "quantiles": "exact nearest-rank SQL; censored cohort retained"}
+        if cohort_accounting and cohort_observer == "full":
             result["cost"] = cost_ratios(result["comparison"]["replica_tcp_written_bytes"], result["cohort"])
             result["total_run_tcp_written_bytes"] = sum(t["written_bytes"] for t in final_traffic)
             result["finite_run_cost"] = cost_ratios(result["total_run_tcp_written_bytes"], result["cohort"], boundary="finite_run")

@@ -13,6 +13,7 @@ import shutil
 import time
 import uuid
 
+import adaptive_drain
 import aliyun_bench as cloud
 import common_cloud_worker as worker
 import deployment_prepare as prep
@@ -59,6 +60,22 @@ class DelugiDeployment(RemoteDeployment):
     egress_rpc=NativeNetwork.egress_rpc
     configure_network=NativeNetwork.configure_network
     clear_network=NativeNetwork.clear_network
+
+    def evidence_shards(self, origins, snapshots=None, frozen_at=None):
+        def invoke(host):
+            i = host['replica']
+            script = host['artifact']['directory']+'/source/scripts/delugi_origin.py'
+            command = [self.remote_python(host), '-B', script, self.remote_directory+'/config.json']
+            data = None
+            if snapshots is not None:
+                command += ['collect', str(i)]
+                snapshot = {k:snapshots[i][k] for k in ('load','elapsed_us','executed_count','batch_output_identity')
+                            if k in snapshots[i]}
+                data = json.dumps(dict(snapshot=snapshot, frozen_at=frozen_at[i]))
+            else:
+                command += ['verify', str(i), host['binary']['path']]
+            return json.loads(self.execute(host, command, input=data, timeout=900).stdout)
+        return all_ok([self.hosts[i] for i in origins], invoke, 'Delugi replica evidence')
 
     def origin_stages(self, origins, snapshots, warmup, duration):
         def collect(host):
@@ -192,6 +209,9 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
         result['ready']=all_ok(hosts,wait_ready,'committee readiness')
         if case=='silent-first-leader':result['pause']=rpc(hosts[1],'pause')
         result['arm']=all_ok(selected,lambda h:rpc(h,'arm'),'arm')
+        if adaptive_drain.enabled('raptr', case, config['drain_ms']/1000):
+            result['adaptive_drain'] = adaptive_drain.remote(connections,
+                {i: root/'replicas'/f'node-{i}' for i in correct}, config['measurement_duration_ms']/1000+10)
         def completion(h):
             deadline=time.monotonic()+100
             while time.monotonic()<deadline:
@@ -203,6 +223,25 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 time.sleep(.5)
             raise TimeoutError('native measurement/drain did not finish')
         result['completion']=all_ok(selected,completion,'finite completion')
+        if 'adaptive_drain' in result:
+            import replica_evidence
+            auth = all_ok(selected, lambda h:rpc(h, 'verify', local_summary=True), 'Raptr local verification')
+            result['authentication'] = auth
+            local = [auth[i].pop('local_summary') for i in correct]
+            if any(s['config_sha256'] != config_hash or auth[i]['signer'] != i
+                   or s['report']['binding'] != auth[i]['receipt_sha256'] for i,s in enumerate(local)):
+                raise ValueError('Raptr local verification binding differs')
+            stages = [auth[i]['origin_stages'] for i in correct] if config.get('latency_trace') else None
+            cohort = replica_evidence.finish(result, [s['report'] for s in local], 'raptr', config['run_id'],
+                config['finite_workload']['counts'], config['measurement_duration_ms']*1000,
+                config['finite_workload']['useful_bytes'], stages)
+            totals = {k:sum(s['counts'][k] for s in local) for k in
+                      ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
+            result['reduction'] = dict(cohort=cohort, populations=totals,
+                per_origin={str(i):s['counts'] for i,s in enumerate(local)},
+                traffic={str(i):s['traffic'] for i,s in enumerate(local)})
+            result['status'] = 'completed'
+            return result
         result['authentication']=all_ok(selected,lambda h:rpc(h,'verify'),'typed receipt verification')
         if case=='silent-first-leader':
             # Reconfirm exact stopped process identity before waking it for cleanup.

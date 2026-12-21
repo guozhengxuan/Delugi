@@ -235,15 +235,19 @@ def signed_measurements(directory, replica, arm, receipt, settings):
         raise ValueError("native final receipt changed after replay")
     body = json.loads(path.read_bytes())["body"]
     measured = body["measurements"]
+    cutoff = measured["traffic_windows"].get("after_shutdown", {}).get("target_us", arm["freeze_us"])
+    if cutoff != arm["freeze_us"] and not (settings["drain_ms"] == 5000 and
+            arm["measurement_end_us"] <= cutoff < arm["freeze_us"]):
+        raise ValueError("invalid Moonshot drain cutoff")
     if (body["observer"] != replica or not body["active"] or body["run_id"] != arm["run_id"]
-            or body["finalized_us"] < arm["freeze_us"] or receipt["admitted"] != len(measured["admitted_us"])
+            or body["finalized_us"] < cutoff or receipt["admitted"] != len(measured["admitted_us"])
             or arm["measurement_end_us"] - arm["epoch_us"] != settings["allocation"]["duration_us"]
             or arm["freeze_us"] - arm["measurement_end_us"] != settings["drain_ms"] * 1000):
         raise ValueError("signed Moonshot measurement identity or boundary mismatch")
     if not measured["traffic_windows"]:
         raise ValueError("native TCP measurement requires signed traffic snapshots")
     traffic = traffic_windows(
-        {"epoch_us": arm["epoch_us"], "deadline_us": arm["freeze_us"],
+        {"epoch_us": arm["epoch_us"], "deadline_us": cutoff,
          "traffic_windows": measured["traffic_windows"]},
         {"measurement_duration_ms": settings["allocation"]["duration_us"] // 1000},
     )
@@ -261,9 +265,9 @@ def stage_report(replica, stage_run_id, samples, role_timing):
     return report
 
 
-def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256):
+def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256, *, evidence=None):
     """After native replay, stream this validator's signed output and retain only its own workload."""
-    admissions, _, role_timing = signed_measurements(directory, replica, arm, receipt, settings)
+    admissions, traffic, role_timing = signed_measurements(directory, replica, arm, receipt, settings)
     ingress = directory / "ingress" / f"{replica}.jsonl"
     ledger = directory / f"observer-{replica}" / "output.jsonl"
     if digest(ingress) != ingress_sha256 or digest(ledger) != receipt["output_sha256"]:
@@ -281,16 +285,40 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
         raise ValueError("unexpected Moonshot replica admission population")
     # Deduplicate by first verified appearance, even if its timing is incomplete.
     outputs = {}
+    prefix = []
+    previous = arm["epoch_us"]
     with ledger.open("rb") as stream:
         for ordinal, line in enumerate(stream):
             row = json.loads(line)
             if row["ordinal"] != ordinal or row["run_id"] != arm["run_id"]:
                 raise ValueError("unexpected Moonshot replica ledger")
+            if evidence is not None:
+                from replica_evidence import fingerprint
+                if row["observed_us"] < previous:
+                    raise ValueError("regressing Moonshot output clock")
+                previous = row["observed_us"]
+                prefix.append(fingerprint([row["view"], row["block_id"], row["request_ids"]]))
             if row["observed_us"] > arm["freeze_us"]:
                 continue
             for rid in row["request_ids"]:
                 if rid in origin:
                     outputs.setdefault(origin[rid], (row["observed_us"], row.get("proposal_us"), row.get("commit_us")))
+    if evidence is not None:
+        from replica_evidence import summarize
+        if len(prefix) != receipt["blocks"]:
+            raise ValueError("Moonshot signed block count differs")
+        body = json.loads((directory/f"observer-{replica}"/"final.json").read_bytes())["body"]
+        cutoff = body["measurements"]["traffic_windows"]["after_shutdown"]["target_us"]
+        ledger_info = dict(window_start_us=arm["epoch_us"], window_end_us=arm["measurement_end_us"],
+                           observed_us=cutoff, batch_ready_available=False)
+        def timed():
+            for key, seq in origin.items():
+                yield dict(origin=replica, sequence=seq, request_id=key, useful_bytes=settings["useful_bytes"],
+                           scheduled_us=arm["epoch_us"] + arrival_offset_us(settings["allocation"], replica, seq),
+                           admitted_us=admissions[seq] if seq < len(admissions) else None,
+                           materialized_us=outputs.get(seq, (None,))[0])
+        evidence.update(traffic=traffic, report=summarize(PROFILE, stage_run_id, replica, ledger_info, timed(),
+            prefix, binding=receipt["final_sha256"], size=settings["useful_bytes"], count=count))
     return stage_report(replica, stage_run_id, (
         (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
         for seq in range(count)
@@ -364,6 +392,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             CREATE TABLE blocks (observer INTEGER, block_id TEXT, count INTEGER, done INTEGER);
             CREATE TABLE local_latency (observer INTEGER, sample_us INTEGER, in_window INTEGER);
         """)
+        cutoffs = {}
         for source in ingress:
             i = source["origin"]
             count = settings["allocation"]["counts"][i]
@@ -377,6 +406,8 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                     raise ValueError("observer arm belongs to another run")
                 admissions, traffic[str(i)], role_timings[i] = signed_measurements(
                     directory, i, arms[i], verified[str(i)], settings)
+                body = json.loads((directory/f"observer-{i}"/"final.json").read_bytes())["body"]
+                cutoffs[i] = body["measurements"]["traffic_windows"]["after_shutdown"]["target_us"]
                 if len(admissions) > count:
                     raise ValueError("admissions exceed the scheduled population")
             previous = 0
@@ -483,7 +514,12 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             cohort = cohort_summary(db, sqlite_path.parent / "cohorts.sqlite", settings, arms)
             if (cohort["scheduled"], cohort["completed"], cohort["window"]["completion_count"]) != (planned, count, window):
                 raise ValueError("cohort differs from verified output counts")
-            result.update(cohort=cohort, traffic=traffic)
+            for i, cutoff in cutoffs.items():
+                if cutoff < arms[i]["freeze_us"] and db.execute(
+                        "SELECT count(*) FROM expected WHERE origin=? AND admitted_us IS NOT NULL "
+                        "AND (done IS NULL OR done>?)", (i,cutoff)).fetchone()[0]:
+                    raise ValueError("early Moonshot cutoff with unfinished admissions")
+            result.update(cohort=cohort, traffic=traffic, observed_cutoffs_us=cutoffs)
             result["origin_stages"] = [
                 stage_report(i, stage_run_id or run_id, db.execute(
                     "SELECT admitted_us,done,proposal_us,commit_us FROM expected WHERE origin=? ORDER BY sequence",
@@ -556,6 +592,9 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
         manifest["status"] = "running"
         atomic_json(status_file, manifest)
         deadline = time.monotonic() + (arm["freeze_us"] - clock_us()) / 1_000_000 + 45
+        if settings["case"] == "healthy" and settings["drain_ms"] == 5000:
+            import adaptive_drain
+            manifest["drain_release"] = adaptive_drain.local(observers, (arm["freeze_us"]-clock_us())/1e6)
         wait_for_files([d / "final.json" for d in observers], processes, deadline, allow_clean_exit=True)
         archive = {"schema": "commit-moonshot-archive-v1", "run_id": run_id,
                    "config_sha256": digest(cfg_path), "arm_sha256": digest(directory / "arm.json"), "observers": active}

@@ -409,6 +409,11 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
         observed=run['correct'] if run['case']=='silent-first-leader' else list(range(run['nodes']))
         with (directory/'resources.jsonl').open('x') as log:
             while not all((directory/f'observer-{i}'/'final.json').is_file() for i in observed):
+                if (run['case']=='healthy' and options.get('drain_ms') == 5000 and
+                        'drain_release' not in record):
+                    import adaptive_drain
+                    if adaptive_drain.poll([directory/f'observer-{i}' for i in observed]):
+                        record['drain_release'] = True
                 rss=check();log.write(json.dumps({'sample_us':clock_us(),'owned_rss_bytes':rss})+'\n');log.flush()
                 if time.monotonic()>run_deadline:raise TimeoutError('native final receipts timeout')
                 time.sleep(.2)

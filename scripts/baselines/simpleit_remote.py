@@ -252,7 +252,7 @@ def run_host(request,root,preflight):
                 store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
                 try:
                     store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),
-                        'observed_us':deadline,'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
+                        'observed_us':body['deadline_us'],'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
                     for row in journal(observer/'requests.jsonl',max_line=16384):
                         if stages is not None:
                             stages.request(row)

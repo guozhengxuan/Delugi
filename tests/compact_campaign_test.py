@@ -97,7 +97,7 @@ class CompactCampaignTests(unittest.TestCase):
             lambda c: c['duration'].update(measure_s=300),
             lambda c: c['duration'].update(warmup_s=10),
             lambda c: c['duration'].update(drain_s=60),
-            lambda c: c['total_honest_input_tps'].append(80_001),
+            lambda c: c['total_honest_input_tps'].append(500_001),
             lambda c: c.update(total_honest_input_tps=[]),
             lambda c: c.update(total_honest_input_tps=[4000, 1000]),
             lambda c: c.update(total_honest_input_tps=[True]),

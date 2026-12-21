@@ -15,18 +15,20 @@ pub fn execute(
     let mut nodes = 4;
     let mut verify_ledger = None;
     let mut verify_archive = None;
+    let mut shard = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--protocol" => protocol = args.next().ok_or("missing protocol name")?,
             "--config" => config = Some(PathBuf::from(args.next().ok_or("missing configuration path")?)),
             "--id" => id = Some(args.next().ok_or("missing id")?.parse::<u32>().map_err(|e| e.to_string())?),
             "--keygen" => keygen = Some(PathBuf::from(args.next().ok_or("missing key directory")?)),
+            "--verify-workload-shard" => shard = Some(PathBuf::from(args.next().ok_or("missing replica index")?)),
             "--verify-workload-archive" => verify_archive = Some(PathBuf::from(args.next().ok_or("missing archive index")?)),
             "--verify-workload-ledger" => verify_ledger = Some(PathBuf::from(args.next().ok_or("missing ledger path")?)),
             "--nodes" => nodes = args.next().ok_or("missing nodes")?.parse::<usize>().map_err(|e| e.to_string())?,
             "--help" => {
                 let names: Vec<_> = factories.iter().map(|factory| factory.name()).collect();
-                println!("delugi-node --protocol {} --config FILE --id ID\ndelugi-node --protocol NAME --keygen DIRECTORY --nodes N\ndelugi-node --protocol NAME --config FILE --verify-workload-ledger FILE\ndelugi-node --protocol NAME --config FILE --verify-workload-archive INDEX", names.join("|"));
+                println!("delugi-node --protocol {} --config FILE --id ID\ndelugi-node --protocol NAME --keygen DIRECTORY --nodes N\ndelugi-node --protocol NAME --config FILE --verify-workload-ledger FILE\ndelugi-node --protocol NAME --config FILE --verify-workload-archive INDEX\ndelugi-node --protocol NAME --config FILE --verify-workload-shard INDEX --id ID", names.join("|"));
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {arg}")),
@@ -34,11 +36,18 @@ pub fn execute(
     }
     let factory = factories.iter().find(|factory| factory.name() == protocol)
         .ok_or_else(|| format!("protocol {protocol} has no installed runtime factory"))?;
+    if shard.is_some() && (keygen.is_some() || verify_archive.is_some() || verify_ledger.is_some()) {
+        return Err("choose one verification scope".into());
+    }
     if let Some(directory) = keygen {
         println!("{}", factory.generate_keys(&directory, nodes)?);
         return Ok(());
     }
     let configuration = std::fs::read(config.ok_or("--config is required")?).map_err(|e| e.to_string())?;
+    if let Some(path) = shard {
+        println!("{}", factory.verify_shard(&configuration, &path, id.ok_or("shard requires --id")?)?);
+        return Ok(());
+    }
     if let Some(path) = verify_archive {
         if verify_ledger.is_some() { return Err("choose one ledger verification format".into()); }
         println!("{}", factory.verify_archive(&configuration, &path)?);

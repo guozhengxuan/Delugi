@@ -20,6 +20,9 @@ impl ProtocolFactory for DelugiFactory {
     fn verify_archive(&self, bytes: &[u8], path: &Path) -> Result<String, String> {
         Ok(ledger::verify_workload_archive(&configuration(bytes)?, path)?.to_string())
     }
+    fn verify_shard(&self, bytes: &[u8], path: &Path, id: u32) -> Result<String, String> {
+        Ok(ledger::verify_replica(&configuration(bytes)?, path, id)?.to_string())
+    }
     fn verify_ledger(&self, bytes: &[u8], path: &Path) -> Result<String, String> {
         let config = configuration(bytes)?;
         if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 * 1024 {

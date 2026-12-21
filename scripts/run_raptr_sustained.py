@@ -66,7 +66,7 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
             'sustained_workload':{'total_honest_input_tps':allocation['rate_tps'],
                                   'honest_origins':origins, 'spool_limit_bytes':spool},
             'limits':dict(native.DEFAULT_LIMITS, **native.EXECUTOR_LIMITS,
-                          ingress_capacity=ingress_capacity, max_journal_bytes=4*1024**3),
+                          ingress_capacity=ingress_capacity, max_journal_bytes=(12 if allocation["total_requests"] > 4_800_000 else 4)*1024**3),
             'materialization_delay_ms':0,
             'payload_fault':{'node':0,'drop_initial_batch_messages':3} if case == 'missing-payload-recovery' else None}
     result['transport']=validate_transport(transport or {})
@@ -80,7 +80,7 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
 
 
 
-def journal(path, *, max_bytes=4*1024**3, max_rows=4_800_000, max_line=64*1024**2):
+def journal(path, *, max_bytes=4*1024**3, max_rows=30_000_000, max_line=64*1024**2):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
         raise ValueError('journal is absent, linked or oversized')
@@ -177,7 +177,10 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
         native.validate_executor_lifecycle(body,required=True,expected_limits={
             k:config['limits'][k] for k in native.EXECUTOR_LIMITS})
         epoch = body['epoch_us']; end = epoch+config['measurement_duration_ms']*1000
-        if body['freeze_us']<end or body['deadline_us']!=end+config['drain_ms']*1000:
+        limit = end + config['drain_ms']*1000
+        early = (config['drain_ms'] == 5000 and end <= body['deadline_us'] == body['freeze_us'] < limit
+                 and body['counts']['unfinished'] == 0)
+        if body['freeze_us'] < body['deadline_us'] or (body['deadline_us'] != limit and not early):
             raise ValueError('incorrect finite observation boundary')
         ledgers[i] = {'window_start_us':epoch,'window_end_us':end,'observed_us':body['deadline_us'],
                       'collected_us':body['freeze_us'],'batch_ready_available':False,
@@ -293,7 +296,9 @@ def execute(binary, receipt, output, *, source_root=native.ROOT, uniform_delay_m
         native.atomic_json(config['arm_path'],{'schema':1,'run_id':config['run_id'],
             'configuration_sha256':config_hash,'epoch_us':epoch})
         record['completion']=native.await_completion(children,correct,deadline-120,output,
-            rss_limit=12*1024**3,disk_limit=32*1024**3)
+            rss_limit=12*1024**3,disk_limit=32*1024**3,
+            observers=([output/'replicas'/f'node-{i}' for i in correct]
+                       if case=='healthy' and config['drain_ms']==5000 else None))
         if pause is not None:
             observed=children[1]._leader()
             if not observed['state'].startswith(('T','t')):

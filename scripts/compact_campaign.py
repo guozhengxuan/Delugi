@@ -93,8 +93,12 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
     rates = config['total_honest_input_tps']
     if not isinstance(rates, list) or not rates:
         raise ValueError('choose at least one input rate')
+    # Other adapters retain their original tested native population envelope.
+    cap = 500_000 if set(config['protocols']) <= {
+        'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn'
+    } else 80_000
     for rate in rates:
-        integer(rate, 1, 80_000, 'total honest tx/s')
+        integer(rate, 1, cap, 'total honest tx/s')
     if rates != sorted(set(rates)):
         raise ValueError('load rates must be unique and increasing')
     integer(config['useful_transaction_bytes'], 1, 4096, 'useful transaction bytes')
@@ -105,7 +109,7 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('finite run requires 1..60s measurement, no offered warmup, and at most 15s drain')
     integer(config['repeats'], 1, 10, 'repeats')
     if config.get('fault_input_tps') is not None:
-        integer(config['fault_input_tps'],1,80000,'fixed fault input rate')
+        integer(config['fault_input_tps'],1,cap,'fixed fault input rate')
     integer(config['supplemental_points_or_reruns_per_curve'], 0, 2, 'supplemental allowance')
     if 'refinement' in config:
         from load_refinement import settings
@@ -146,7 +150,7 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
 
 def origin_plan(rate, duration_us, members, honest_origins):
     """Compact exact integer allocation, matching shared_mempool::RatePlan."""
-    integer(rate, 0, 80_000, 'total honest tx/s')
+    integer(rate, 0, 500_000, 'total honest tx/s')
     integer(duration_us, 1, 60_000_000, 'duration us')
     integer(members, 4, 50, 'members')
     if (not isinstance(honest_origins, list) or not honest_origins or

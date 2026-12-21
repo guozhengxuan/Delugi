@@ -463,6 +463,16 @@ fn verify_receipt_archive(
 }
 
 pub fn verify_workload_archive(config: &Config, index_path: &Path) -> Result<Value, String> {
+    verify_scope(config, index_path, None)
+}
+
+/// Verify exactly one detailed observer. A shard cannot stand in for the
+/// committee archive or the separate authenticated compact receipt check.
+pub fn verify_replica(config: &Config, index_path: &Path, id: Id) -> Result<Value, String> {
+    verify_scope(config, index_path, Some(id))
+}
+
+fn verify_scope(config: &Config, index_path: &Path, replica: Option<Id>) -> Result<Value, String> {
     let committee = config.validate(0)?;
     let load = config
         .sustained
@@ -470,16 +480,19 @@ pub fn verify_workload_archive(config: &Config, index_path: &Path) -> Result<Val
         .ok_or("archive verification requires sustained configuration")?;
     let raw = bounded(index_file(index_path)?, MAX_MANIFEST)?;
     let index: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    if index["schema"] == 3 {
+    if replica.is_none() && index["schema"] == 3 {
         return verify_receipt_archive(config, index_path, &index, &raw);
     }
     if index["schema"] != 2 || index["format"] != "delugi-cohort-pages-v2" {
         return Err("unknown cohort archive schema".into());
     }
     let ledgers = index["replicas"].as_object().ok_or("missing replica map")?;
-    if ledgers.len() != committee.keys.len() {
-        return Err("archive must include every replica".into());
-    }
+    let ids = match replica {
+        Some(id) if (id as usize) < committee.keys.len() && ledgers.len() == 1 => id..id+1,
+        Some(_) => return Err("expected exactly one selected replica".into()),
+        None if ledgers.len() == committee.keys.len() => 0..committee.keys.len() as Id,
+        None => return Err("archive must include every replica".into()),
+    };
     let root: PathBuf = index_path
         .parent()
         .unwrap_or(Path::new("."))
@@ -487,7 +500,7 @@ pub fn verify_workload_archive(config: &Config, index_path: &Path) -> Result<Val
         .map_err(|e| e.to_string())?;
     let (mut verified_requests, mut verified_outputs, mut verified_batches, mut signed_manifests) =
         (0u64, 0u64, 0u64, 0u64);
-    for id in 0..committee.keys.len() as Id {
+    for id in ids {
         let ledger = ledgers
             .get(&id.to_string())
             .ok_or("missing replica ledger")?;
@@ -617,7 +630,7 @@ pub fn verify_workload_archive(config: &Config, index_path: &Path) -> Result<Val
         })?;
     }
     Ok(
-        json!({"verified":true,"identity_version":if load.global_arrivals {3} else {2},"archive_schema":2,"index_sha256":hash(&raw),
+        json!({"verified":replica.is_none(),"verified_replica":replica,"identity_version":if load.global_arrivals {3} else {2},"archive_schema":2,"index_sha256":hash(&raw),
         "signed_manifests":signed_manifests,"verified_requests":verified_requests,
         "verified_output_rows":verified_outputs,"verified_exact_batch_rows":verified_batches,
         "authentication":"strict Ed25519 manifests and canonical SHA256 request contents; exact schedule/population, bounded hashed pages and stream indexes",
@@ -939,6 +952,21 @@ mod tests {
         assert_eq!(result["verified_requests"], 150);
         assert_eq!(result["signed_manifests"], 50);
         assert_eq!(result["resource_contract"]["manifest_header_limit"], 50);
+    }
+    #[test]
+    fn shard_scope_never_satisfies_full_replay() {
+        let f = Fixture::new("");
+        let path = f.root.join("index.json");
+        assert!(verify_replica(&f.config, &path, 2).is_err());
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        index["replicas"] = json!({"2":index["replicas"]["2"]});
+        std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(f.verify().is_err());
+        assert!(verify_replica(&f.config, &path, 1).is_err());
+        let verified = verify_replica(&f.config, &path, 2).unwrap();
+        assert_eq!(verified["verified_replica"], 2);
+        assert_eq!(verified["verified"], false);
+        assert_eq!(verified["verified_requests"], 3);
     }
     #[test]
     fn authenticates_multiple_pages_without_whole_population_buffer() {

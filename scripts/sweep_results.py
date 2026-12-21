@@ -404,6 +404,13 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
+    if 'replica_evidence_bytes' in result:
+        drains = [campaign_traffic.count(o['drain_us']) for o in cohort['origins']]
+        if len(drains) != nodes or not drains or max(drains) > 5_000_000:
+            raise ValueError('invalid adaptive drain coverage')
+        data.update(replica_evidence_bytes=campaign_traffic.count(result['replica_evidence_bytes']),
+                    drain_max_ms=max(drains)/1000, drain_mean_ms=sum(drains)/nodes/1000,
+                    drain_limit_origins=drains.count(5_000_000))
     archived = _archive_bytes(result, row['protocol'])
     if archived is not None:
         data['evidence_archive_bytes'] = archived

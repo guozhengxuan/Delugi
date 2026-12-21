@@ -38,7 +38,7 @@ class SustainedTests(unittest.TestCase):
             self.assertEqual(cfg['finite_workload']['interval_us'],0)
 
     def test_finite_envelopes_reject_before_launch(self):
-        for kw in ({'nodes':49},{'rate':80001},{'duration_ms':60001},{'drain_ms':15001},
+        for kw in ({'nodes':49},{'rate':500_001},{'duration_ms':60001},{'drain_ms':15001},
                    {'useful_bytes':4097},{'case':'unreviewed-fault'},{'ingress_capacity':0}):
             with self.assertRaises(ValueError):self.config(**kw)
         self.assertEqual(sum(self.config(case='empty')['finite_workload']['counts']),0)

@@ -170,8 +170,23 @@ def rpc(request):
             raise ValueError("unexpected Moonshot replica replay identity")
         arm = json.loads((root / "arm.json").read_bytes())
         member = json.loads((root / CONFIG).read_bytes())["nodes"][i]
+        evidence = {} if request.get("local_summary") else None
         report = local.replica_stages(root, i, request["nonce"], arm, verified["observers"][str(i)],
-                                      request["settings"], member["ingress_sha256"])
+                                      request["settings"], member["ingress_sha256"], evidence=evidence)
+        if evidence is not None:
+            ready = request["expected_ready"]
+            startup = request["expected_arm"]
+            process = json.loads((root/"process.json").read_bytes())
+            summary = verified["observers"][str(i)]
+            if (index != archive_index(request, startup["sha256"]) or startup["arm"] != arm
+                    or prep.sha(root/CONFIG) != request["config_sha256"]
+                    or json.loads((root/f"observer-{i}/ready.json").read_bytes()) != ready
+                    or process["pid"] != ready["pid"] or process["nonce"] != request["nonce"]
+                    or process["binary_sha256"] != request["host"]["binary"]["sha256"]
+                    or summary.get("verified_proof_summaries") is not True
+                    or prep.sha(root/f"observer-{i}/evidence.json") != summary["evidence_sha256"]):
+                raise ValueError("Moonshot local replay identity or cleanup mismatch")
+            return dict(evidence, origin_stages=report, receipt=summary, index=index)
         return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout")), "origin_stages": report}
     raise ValueError("unexpected Moonshot control action")
 
@@ -340,11 +355,36 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             try:
                 result["ready"] = all_ok(active, ready, "Moonshot readiness")
                 result["arms"] = all_ok(active, arm, "Moonshot arming")
+                import adaptive_drain
+                if adaptive_drain.enabled(PROFILE, settings["case"], settings["drain_ms"]/1000):
+                    result["adaptive_drain"] = adaptive_drain.remote(connections,
+                        {i: root/f"observer-{i}" for i in settings["active"]}, config["duration_us"]/1e6+10)
                 result["resources"] = all_ok(active, lambda h: futures[h["replica"]].result(), "Moonshot completion")
             except BaseException:
                 every(active, lambda h: control(h, "cleanup"))
                 raise
 
+        if "adaptive_drain" in result:
+            import replica_evidence
+            def verify_summary(host):
+                i = host["replica"]
+                return control(host, "verify", local_summary=True,
+                               expected_ready=result["ready"][i], expected_arm=result["arms"][i])
+            auth = all_ok(active, verify_summary, "Moonshot replica replay")
+            result["authentication"] = auth
+            ids = settings["active"]
+            reports = [auth[i].pop("report") for i in ids]
+            stages = [auth[i].pop("origin_stages") for i in ids]
+            for i in ids:
+                if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
+                        or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
+                    raise ValueError("Moonshot report differs from signed replay")
+            cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
+                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages)
+            result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})
+            result["agreement"] = cohort["agreement"]
+            result["status"] = "completed"
+            return result
         result["authentication"] = all_ok(active, lambda h: control(h, "verify"), "signed Moonshot replay")
 
         def collect(host):

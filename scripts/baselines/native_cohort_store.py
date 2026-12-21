@@ -28,7 +28,7 @@ def native_arrival_offset(start, sequence):
         rate,k,rank=start['global_rate'],start['honest_origin_count'],start['origin_rank']
         if (start.get('population_profile')!='compact-n10-n50-v1' or
                 any(type(v) is not int for v in (rate,k,rank,sequence)) or
-                not 1<=rate<=80000 or not 1<=k<=50 or not 0<=rank<k or not 0<=sequence<start['count']):
+                not 1<=rate<=500_000 or not 1<=k<=50 or not 0<=rank<k or not 0<=sequence<start['count']):
             raise ValueError('invalid global native arrival schedule')
         total=(start['window_end_us']-start['window_start_us'])*rate//1_000_000
         if start['count']!=(total+k-1-rank)//k:raise ValueError('native global request count differs')

@@ -475,9 +475,12 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         core_module,
         NativeTimer::new(),
     ));
-    let deadline_us = arm.epoch_us + (config.measurement_duration_ms + config.drain_ms) * 1000;
+    let mut deadline_us = arm.epoch_us + (config.measurement_duration_ms + config.drain_ms) * 1000;
     let measurement_end = arm.epoch_us + config.measurement_duration_ms * 1000;
     let mut sampled_end = traffic_windows.is_none();
+    let adaptive = config.schema == 2 && config.drain_ms == 5000;
+    let mut ready = false;
+    let mut next_check = measurement_end;
     let (mut result, protocol_finished) = loop {
         tokio::select! {
             biased;
@@ -487,12 +490,24 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
                 sampled_end = true;
             },
             end=until(deadline_us)=>break (end,false),
+            check=until(next_check), if adaptive && sampled_end => {
+                check?;
+                next_check = clock()? + 10_000;
+                if !ready && workload.drained() {
+                    fs::write(directory.join("drain.ready"), b"")?;
+                    ready = true;
+                }
+                if ready && directory.join("drain.release").is_file() {
+                    break (Ok(()), false);
+                }
+            },
             error=sender.failed()=>break (Err(anyhow!(error)),false),
             ended=&mut protocol=>break (Err(anyhow!("native protocol ended before observer deadline: {ended:?}")),true),
         }
     };
     ingress.stop();
     let (freeze_us, frozen, mut counts) = workload.freeze_archive()?;
+    deadline_us = deadline_us.min(freeze_us);
     if !counts["ingress_error"].is_null() {
         result = Err(anyhow!(
             "independent ingress failed: {}",

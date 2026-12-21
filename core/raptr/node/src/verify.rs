@@ -546,10 +546,12 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
         );
     }
     executor_evidence(&body)?;
+    let end = epoch.checked_add(config.measurement_duration_ms * 1000).context("end overflow")?;
+    let limit = end.checked_add(config.drain_ms * 1000).context("deadline overflow")?;
+    let drained = config.schema == 2 && config.drain_ms == 5000 && deadline == freeze
+        && (end..limit).contains(&deadline) && body["counts"]["unfinished"] == 0;
     ensure!(
-        epoch.checked_add((config.measurement_duration_ms + config.drain_ms) * 1000)
-            == Some(deadline)
-            && freeze >= deadline,
+        (deadline == limit || drained) && freeze >= deadline,
         "finite deadline/freeze mismatch"
     );
     let root = path.parent().context("receipt has no directory")?;

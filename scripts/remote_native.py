@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 
+import adaptive_drain
 import deployment_prepare as prep
 import remote_worker
 import linux_netem
@@ -440,6 +441,11 @@ def rpc(request):
         for path in (root/"fixture").rglob("*"):
             if path.is_file():path.chmod(0o600)
         return {"installed":True}
+    if action == "summary":
+        import replica_evidence
+        state = bounded_json(root/"result.json")
+        report = replica_evidence.native_report(root, request, state)
+        return {"state": state, "report": report}
     if action=="collect":
         result=bounded_json(root/"result.json")
         return {"format":runtime_evidence.FORMAT,"metadata":{"nonce":request["nonce"],
@@ -561,6 +567,9 @@ def run_host(request):
             if cfg["crypto_meter"]=="on":
                 if cpu_before is None and elapsed>=cfg["warmup"]:cpu_before=native.native_faults.cpu_snapshot(root)
                 if cpu_after is None and elapsed>=cfg["warmup"]+cfg["duration"]:cpu_after=native.native_faults.cpu_snapshot(root)
+            if (protocol == "autobahn" and cfg["drain"] == 5 and elapsed >= cfg["warmup"] + cfg["duration"]
+                    and (root/"observer/drain.closed").is_file()):
+                break
             if index==cfg["pause_replica"]:
                 if not paused and elapsed>=cfg["warmup"]+cfg["pause_after"]:
                     for p in native_processes:os.kill(p.pid,signal.SIGSTOP)
@@ -645,7 +654,7 @@ class Connection(prep.Connection):
     def rpc_native(self,root,request):
         limits = {"timeout": min(10, request["settings"]["startup_seconds"])} if request["action"] in ("readiness", "arm") else {}
         if request["action"] == "cleanup":limits = {"timeout": 30}
-        if request["action"] == "collect":limits = {"timeout": 900}
+        if request["action"] in ("collect", "summary"):limits = {"timeout": 900}
         return json.loads(self.command([interpreter(self.host),str(root/"controller/scripts/remote_native.py"),"_rpc"],input=json.dumps(request),text=True,capture_output=True,**limits).stdout)
 
 
@@ -830,12 +839,31 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                             try:result["startup_failure"]["cleanup"][i]=future.result()
                             except Exception as cleanup_error:
                                 result["startup_failure"]["cleanup"][i]={"error":f"{type(cleanup_error).__name__}: {cleanup_error}"}
+            if (startup_error is None and in_tree and can_sample_logs(cfg)
+                    and adaptive_drain.enabled(selected["protocol"], cfg["case"], cfg["drain"])):
+                observers = {i: (root/"fixture"/f"observer-{i}" if selected["protocol"] == "simpleit-mempool"
+                                 else root/"observer") for i in connections}
+                result["adaptive_drain"] = adaptive_drain.remote(connections, observers,
+                    cfg["duration"]+cfg["startup_seconds"]+10)
             failures={}
             for i,future in futures.items():
                 try:future.result()
                 except Exception as error:failures[i]=type(error).__name__
             result["dispatch"]={"controller_started_ns":started,"controller_finished_ns":time.monotonic_ns(),"failures":failures}
             if startup_error is not None:raise startup_error
+        if (in_tree and "adaptive_drain" in result and can_sample_logs(cfg) and not failures):
+            import replica_evidence
+            def summary(i):
+                reply = connections[i].rpc_native(root, requests[i] | {"action":"summary"})
+                if reply["report"]["binding"]["plan_sha256"] != plan_hash:
+                    raise ValueError("wrong replica evidence plan")
+                result["hosts"][i]["result"] = reply["state"]
+                return i, reply["report"]
+            reports = dict(host_stage(connections, summary, len(connections)))
+            replica_evidence.native_finish(result, selected["protocol"], cfg, selected["nonce"], generated,
+                                           [reports[i] for i in cfg["correct"]])
+            result["status"] = "completed"
+            return result
         archives={};shoal_receipts={}
         compressed=cfg.get('population_profile')=='compact-n10-n50-v1'
         # Some native faults are expressed as omission settings even when

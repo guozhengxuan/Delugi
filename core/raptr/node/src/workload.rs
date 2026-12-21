@@ -207,6 +207,7 @@ struct State {
     sustained: bool,
     error: Option<String>,
     next_event: u64,
+    pending_outputs: usize,
     unadmitted_first_outputs: u64,
 }
 struct Seen {
@@ -282,6 +283,7 @@ fn admit(
                 row.admitted_us = Some(finished_us);
                 row.admission_event = Some(event);
                 state.retained += 1;
+                state.pending_outputs += 1;
             }
             Err(error) => {
                 row.rejected_us = Some(finished_us);
@@ -562,6 +564,7 @@ impl Workload {
                 sustained,
                 error: None,
                 next_event: 1,
+                pending_outputs: 0,
                 unadmitted_first_outputs: 0,
             })),
         })
@@ -859,6 +862,7 @@ impl Workload {
         }
         state.next_event += 1;
         state.unadmitted_first_outputs += unadmitted;
+        state.pending_outputs -= completed.len();
         for sequence in completed {
             let mut row = state.rows.read(sequence)?;
             row.first_materialized_us = Some(append_us);
@@ -866,6 +870,9 @@ impl Workload {
             state.rows.write(sequence, row)?;
         }
         Ok(())
+    }
+    pub fn drained(&self) -> bool {
+        self.state.lock().unwrap().pending_outputs == 0
     }
     pub fn freeze_archive(&self) -> Result<(u64, Frozen, Value)> {
         let mut state = self.state.lock().unwrap();
@@ -1426,6 +1433,7 @@ mod endpoint_tests {
             sustained: false,
             error: None,
             next_event: 1,
+            pending_outputs: 0,
             unadmitted_first_outputs: 0,
         }
     }

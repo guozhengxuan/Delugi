@@ -67,9 +67,11 @@ class Selectors(unittest.TestCase):
         self.assertNotIn('refinement', self.selected(rate='25,50', refine_points='0')['bench'])
         refinement = self.selected(rate='25,50', refine_points='2')['bench']['refinement']
         self.assertEqual(refinement, dict(max_points=2, min_step_tps=50, min_slope_drop=0.1))
+        self.assertEqual(config.parameters(self.selected(rate='80001,500000'))['total_honest_input_tps'],
+                         [80_001, 500_000])
         for bad in [dict(rate='10', refine_points='1'), dict(refine_points='17'),
                     dict(tx_size='0'), dict(tx_size='4097'), dict(rate='10, 9'),
-                    dict(rate='10,10'), dict(rate='80001'), dict(protocols='raptr,'),
+                    dict(rate='10,10'), dict(rate='500001'), dict(protocols='raptr,'),
                     dict(protocols='typo'), dict(rate=''), dict(rate='1e3'), dict(nodes='7,07')]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 config.parameters(self.selected(**bad))
