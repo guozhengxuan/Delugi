@@ -137,6 +137,50 @@ class Lifecycle(unittest.TestCase):
     def setup_network(self):
         return shared.Network(self.lease).ensure(self.lease._refresh())
 
+    def monitored_region(self, allowed):
+        import alibaba_deployment as cloud
+        self.lease = FakeLease(self.lease.path, n=10)
+        self.lease.plan['monitored_budget'] = cloud.N50_POLICY
+        token = cloud.budget_monitor.set(allowed)
+        self.addCleanup(cloud.budget_monitor.reset, token)
+        return self.lease
+
+    def test_monitored_pairs_wait_for_first_limit_then_interleave(self):
+        lease = self.monitored_region(lambda plan: True)
+        self.assertEqual(len(self.setup_network()), 10)
+        changes = [a for a, _ in lease.calls if not a.startswith('Describe')]
+        create = 'CreateCommonBandwidthPackage'
+        cap = 'ModifyCommonBandwidthPackageIpBandwidth'
+        second = changes.index(create, 1)
+        self.assertEqual(changes[:second].count(cap), 2)
+        self.assertEqual(changes[second:second+4], [create]*4)
+        self.assertEqual(changes.count(cap), 10)
+        self.assertEqual(sum(row[0] == 'AssociateEipAddress' for row in lease.calls), 10)
+        saved = lease.restart()
+        self.assertTrue(saved.data['ready'])
+        self.assertEqual(len({e['id'] for g in saved.groups for e in g['eips']}), 10)
+        saved.destroy()
+        self.assertFalse(lease.eips or lease.packages)
+
+    def test_first_pair_without_limit_prevents_any_additional_packages(self):
+        lease = self.monitored_region(lambda plan: True)
+        lease.skip_limit = True
+        with self.assertRaisesRegex(TimeoutError, 'secondary EIP limit'):
+            self.setup_network()
+        self.assertEqual((len(lease.packages), len(lease.eips)), (1, 1))
+        lease.restart().destroy()
+        self.assertFalse(lease.eips or lease.packages)
+
+    def test_lost_monitor_aborts_every_pending_group_and_retains_teardown(self):
+        lease = self.monitored_region(lambda plan: len(self.lease.eips) < 5)
+        with self.assertRaisesRegex(ValueError, 'live traffic'):
+            self.setup_network()
+        self.assertEqual((len(lease.packages), len(lease.eips)), (5, 5))
+        network = lease.restart()
+        self.assertEqual(sum('id' in e for g in network.groups for e in g['eips']), 5)
+        network.destroy()
+        self.assertFalse(lease.eips or lease.packages)
+
     def test_compute_placement_and_exact_replay(self):
         lease = self.lease
         lease.delay['cbwp-0'] = 1

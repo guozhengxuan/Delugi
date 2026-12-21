@@ -161,10 +161,10 @@ class MonitoredFabricTest(unittest.TestCase):
         status = read(self.settings.root / 'spend.json')
         self.assertEqual({k: status[k] for k in row}, row)
 
-    def fleet(self):
-        manager = InstanceManager(self.settings, 4)
+    def fleet(self, nodes=4, regions=4):
+        manager = InstanceManager(self.settings, nodes)
         root = manager.base / 'owned'
-        paths = [str(root / f'lease-{i}.json') for i in range(4)]
+        paths = [str(root / f'lease-{i}.json') for i in range(regions)]
         for path in paths:
             cloud.save(path, dict(closed=False))
         cloud.save(root / 'testbed.json', dict(schema=1, closed=False, leases=paths))
@@ -204,6 +204,20 @@ class MonitoredFabricTest(unittest.TestCase):
                 manager._destroy_region(paths[1])
         self.assertEqual(destroy.call_count, 3)
         sleep.assert_called_once()
+
+    def test_five_regions_start_teardown_before_any_region_finishes(self):
+        manager, root, paths = self.fleet(nodes=50, regions=5)
+        started = threading.Barrier(len(paths), timeout=3)
+
+        def release(path):
+            started.wait()
+            cloud.save(path, dict(closed=True))
+            return dict(closed=True)
+
+        self.provider.side_effect = lambda path: SimpleNamespace(destroy=lambda: release(path))
+        manager.action('destroy', expected_root=root)
+        self.assertTrue(manager.load(expected_root=root)['closed'])
+        self.assertTrue(all(read(p)['closed'] for p in paths))
 
     def test_parallel_cleanup_persists_failed_region_and_recovers_exact_leases(self):
         manager, root, paths = self.fleet()

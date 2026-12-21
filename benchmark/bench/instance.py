@@ -353,7 +353,7 @@ class InstanceManager:
             if action=='destroy':
                 # Each region has its own SDK clients and lease lock. Initiate
                 # every release promptly even if one provider call is slow.
-                with ThreadPoolExecutor(max_workers=4) as pool:
+                with ThreadPoolExecutor(max_workers=max(1, len(self.record['leases']))) as pool:
                     tasks=[pool.submit(self._destroy_region,path) for path in self.record['leases']]
                     for index,task in enumerate(tasks):
                         try:results.append(task.result())

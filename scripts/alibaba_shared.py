@@ -7,13 +7,14 @@ No create, add, or associate request may run during refresh or destruction.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import zip_longest
 import ipaddress
 import re
 import time
 import uuid
 
 from alibaba_bandwidth_quotas import METER
-from alibaba_deployment import save
+from alibaba_deployment import N50_POLICY, save
 
 
 RATE = 1000
@@ -265,7 +266,8 @@ class Network:
             return secondary is None or secondary is False
         return (secondary is None or secondary is True) and bool(limits) and all(x == str(RATE) for x in limits)
 
-    def _link(self, group, eip):
+    def _link_steps(self, group, eip):
+        """Yield after journaling each change, before polling its readback."""
         row = self._create(eip, 'AllocateEipAddress', InternetChargeType='PayByTraffic',
                            InstanceChargeType='PostPaid', Bandwidth='1')
         self._address(eip, group, row)
@@ -273,6 +275,7 @@ class Network:
             self._call('AssociateEipAddress', AllocationId=eip['id'], InstanceType='EcsInstance',
                        InstanceId=eip['instance_id'], ClientToken=self._token(eip, 'attach_token'))
             self._save()
+            yield
         _wait(lambda: self._attached(eip, self._address(eip, group)), 'EIP attachment incomplete')
         package_id = group['id']
         package = _wait(lambda: self._package(group, polling=True), 'package modification incomplete')
@@ -281,6 +284,7 @@ class Network:
             self._call('AddCommonBandwidthPackageIp', BandwidthPackageId=package_id, IpType='EIP',
                        IpInstanceId=eip['id'], ClientToken=self._token(eip, 'join_token'))
             self._save()
+            yield
 
         def linked(require_limit=False):
             package = self._package(group, polling=True)
@@ -299,6 +303,7 @@ class Network:
             self._call('ModifyCommonBandwidthPackageIpBandwidth', BandwidthPackageId=package_id,
                        EipId=eip['id'], Bandwidth=str(RATE))
             self._save()
+            yield
             _wait(lambda: linked(require_limit=True), 'secondary EIP limit missing or contradictory')
 
     def _check_hosts(self, instances):
@@ -330,14 +335,29 @@ class Network:
         self._check_hosts(instances)
         if self.data['ready']:
             return self.verify(instances)
-        for group in self.groups:
+
+        def configure(group):
             _check(expiry > _now(), 'lease expired during network setup')
             row = self._create(group, 'CreateCommonBandwidthPackage', InternetChargeType=METER,
                                Bandwidth=len(group['eips']) * RATE)
-            if not self._package(group, row, polling=True):
+            pending = not self._package(group, row, polling=True)
+            yield
+            if pending:
                 _wait(lambda: self._package(group, polling=True), 'package modification incomplete')
             for eip in group['eips']:
-                self._link(group, eip)
+                yield from self._link_steps(group, eip)
+
+        # First verify that this region accepts both secondary limits. During
+        # the remaining packages' propagation waits, advance other packages
+        # one step. Keep one RPC in flight, the same lease lock and the live
+        # monitor context. An exception stops all further allocations.
+        if self.plan.get('monitored_budget') == N50_POLICY:
+            batches = (self.groups[:1], self.groups[1:])
+        else:
+            batches = ([group] for group in self.groups)
+        for batch in batches:
+            for _ in zip_longest(*(configure(group) for group in batch)):
+                pass
 
         def refresh():
             live = self.lease._refresh(verify=False)
