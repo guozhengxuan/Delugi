@@ -1,5 +1,6 @@
 """Local, source-specific TCP replay with one serialization clock per sender."""
 import asyncio
+import errno
 import hashlib
 import json
 import math
@@ -33,7 +34,7 @@ def matrix(nodes, delay_ms):
 class _Routes(delay.DelayProxy):
     """A private address book for each process. Local role calls bypass shaping."""
 
-    def __init__(self, roles, delay_ms, egress_mbps, exclude):
+    def __init__(self, roles, delay_ms, egress_mbps, exclude, *, delays=None):
         if not enabled(delay_ms, egress_mbps):
             raise ValueError("uniform delay and egress required")
         if len(roles) < 2 or not roles[0] or any(len(row) != len(roles[0]) for row in roles):
@@ -45,7 +46,15 @@ class _Routes(delay.DelayProxy):
             raise ValueError("distinct role addresses required")
         self.reserved.update(delay.address_tuple(addr) for addr in exclude)
         self.routes, self.accepted, self.stopping = [], set(), False
-        super().__init__([row[0] for row in self.roles], 0, matrix(len(roles), delay_ms), egress_mbps)
+        if delays is None:
+            delays = matrix(len(roles), delay_ms)
+            self.listener_ports = None
+        else:
+            # A 50-member, six-role replay needs 14,700 listeners in addition
+            # to both sides of the actual streams. Leave the ephemeral ports
+            # free for clients on macOS. Bind only on loopback, without reuse.
+            self.listener_ports = iter(range(16000, 49000))
+        super().__init__([row[0] for row in self.roles], 0, delays, egress_mbps)
 
     async def _route(self, source, dest, target):
         async def accept(reader, writer):
@@ -59,6 +68,19 @@ class _Routes(delay.DelayProxy):
                 self.accepted.discard(writer.transport)
 
         # The native processes may not yet have bound their assigned ports.
+        if self.listener_ports is not None:
+            for port in self.listener_ports:
+                if ("127.0.0.1", port) in self.reserved:
+                    continue
+                try:
+                    server = await asyncio.start_server(accept, "127.0.0.1", port, reuse_address=False)
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                self.servers.append(server)
+                return f"127.0.0.1:{port}"
+            raise RuntimeError("insufficient loopback ports for matrix replay")
         for _ in range(10):
             server = await asyncio.start_server(accept, "127.0.0.1", 0)
             endpoint = server.sockets[0].getsockname()
@@ -102,6 +124,12 @@ class _Routes(delay.DelayProxy):
 
 def start_roles(roles, delay_ms, egress_mbps, *, exclude=()):
     return _Routes(roles, delay_ms, egress_mbps, exclude).start()
+
+
+def start_matrix_roles(roles, delays, egress_mbps, *, exclude=()):
+    """Use an explicit one-way matrix with the same peer and traffic checks."""
+    delays = delay.validate_delay_matrix(delays, len(roles))
+    return _Routes(roles, 0, egress_mbps, exclude, delays=delays).start()
 
 
 def start(targets, delay_ms, egress_mbps, *, exclude=()):

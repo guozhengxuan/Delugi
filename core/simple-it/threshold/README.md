@@ -161,3 +161,46 @@ of the full population. A slow sender stream retains its original deadlines.
 Each pass repeats all cryptographic, ordering and selected-tip assertions.
 The fixture changes only vote release times. It does not transmit payloads
 or change the configured batch budget of any deployment.
+
+### A single 50-validator canary
+
+From `benchmark/`, preview the first healthy Simple-IT cell without contacting
+the provider or starting replicas.
+
+```sh
+fab plan --workload-only --params parameters.simpleit-canary-n50.example.json
+```
+
+This selects 10,000 aggregate transactions/s for 10 seconds, 250 useful
+bytes each, up to 5 seconds of drain, a 2,000 ms bound and zero added delay.
+Keep the threshold lanes, signature-free ordering and 64 KiB batch target.
+Check the observed WAN independently. A valid signed journal can contain
+zero outputs. Inspect progress, output prefixes, role counts, unoffered
+requests and unfinished admissions before using the cell for a sweep.
+
+For a local sensitivity test, export a JSON object with `regions` in
+replica order and `observed_rtt` from a prior run. Keep one row per
+source i, destination (i + 1) mod n and protocol_role_index 0, 1 or 2,
+with 20 raw `samples_ms` and their `median_rtt_ms`. Omit IP addresses
+and credentials. From the repository root, with a fresh output path
+and enough file descriptors for 14,700 listeners plus the live streams,
+run the following command.
+
+```sh
+python3 scripts/run_simpleit_local.py --variant simpleit-mempool \
+  --source-build-receipt "$WORK/target/release/unified-build.json" \
+  --threshold-signatures --threshold-lanes-only --no-fast-path \
+  --nodes 50 --rate 10000 --duration-ms 10000 --drain-ms 5000 \
+  --useful-bytes 250 --batch-bytes 65536 --delta-ms 2000 \
+  --round-timeout-multiplier 8 --case healthy --uniform-egress-mbps 1000 \
+  --wan-ring echo-ring.json --output "$WORK/local-ring-trial"
+```
+
+The manifest records the input digest, matrix and source of each estimate.
+The model assumes symmetric links, takes the median of half-RTTs per
+region pair and estimates missing inter-region pairs by the shortest
+sampled path. It requires a sampled intra-region link wherever two members
+share a region. The sender cap includes private traffic. Compare actual
+forwarding delays in `proxy.json` with the requested matrix. A single
+host and TCP proxy can introduce substantial extra queuing. Neither
+this replay nor an idle ring probe qualifies the WAN under load.

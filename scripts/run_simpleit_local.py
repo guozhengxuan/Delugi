@@ -345,9 +345,16 @@ def summarize_threshold(rows, run):
     return summary
 
 
-def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None,uniform_egress_mbps=None,**options):
+def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None,uniform_egress_mbps=None,
+            wan_ring=None,**options):
     import uniform_replay
-    replay = uniform_replay.enabled(uniform_delay_ms, uniform_egress_mbps)
+    model = None
+    if wan_ring is not None:
+        import simpleit_wan
+        if uniform_delay_ms is not None or variant != 'simpleit-mempool':
+            raise ValueError('WAN ring requires Mempool without an additional uniform delay')
+        model = simpleit_wan.replay_model(wan_ring, options.get('nodes', 4))
+    replay = uniform_replay.enabled(0 if model else uniform_delay_ms, uniform_egress_mbps)
     proxy = config = None
     public_cli = None
     if source_build:
@@ -368,7 +375,11 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
         if replay:
             committee = json.loads((directory / 'committee.json').read_text())
             roles = [[group[field] for group, field in row] for row in role_fields(committee)]
-            proxy = uniform_replay.start_roles(roles, uniform_delay_ms, uniform_egress_mbps)
+            if model:
+                record['wan_model'] = model
+                proxy = uniform_replay.start_matrix_roles(roles, model['matrix_ms'], uniform_egress_mbps)
+            else:
+                proxy = uniform_replay.start_roles(roles, uniform_delay_ms, uniform_egress_mbps)
             routed = route_configurations(run, directory, committee, config, proxy)
         atomic_json(directory/'resolved.json',run)
         for i in range(run['nodes']):
@@ -430,6 +441,8 @@ def execute(receipt,variant,directory,*,source_build=False,uniform_delay_ms=None
             try:
                 active = run['correct'] if run['case'] == 'silent-first-leader' else range(run['nodes'])
                 record['proxy'] = uniform_replay.finish(proxy, directory, active)
+                if model and record['proxy']['delay_matrix_ms'] != model['matrix_ms']:
+                    raise ValueError('forwarded delays differ from the requested WAN model')
             except Exception as error:
                 record.update(status='failed', proxy_error=f'{type(error).__name__}: {error}')
                 record.setdefault('error', record['proxy_error'])
@@ -459,6 +472,9 @@ def main():
     import uniform_replay
     p=argparse.ArgumentParser(description=__doc__)
     uniform_replay.add_arguments(p)
+    p.add_argument('--wan-ring', type=Path,
+                   help='Local Mempool replay from regional placement and raw TCP echo rings. '
+                        'Requires --uniform-egress-mbps. Missing region pairs are estimated.')
     p.add_argument('--variant',required=True,choices=('simpleit-mempool','simpleit-dispersed'))
     p.add_argument('--threshold-signatures', action='store_true',
                    help='Experimental BLS-authenticated Mempool votes, requires the unified build')
