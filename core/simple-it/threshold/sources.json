@@ -1,6 +1,6 @@
 {
   "scope": "Optional authenticated Simple-IT Mempool adaptation applied after the witnessed source overlay in the unified build. The author variant uses signature-free votes.",
-  "patch_sha256": "398e4f36e90697f6e27cebdb9dc6253201d7ca10e1c90eae92dea2c0fa3c3ae6",
+  "patch_sha256": "da6cdf16f7dfbc0f59cf4202c99514f7e813d0cf273dad85cc2aff2229f533b6",
   "module_sha256": "59c71de7b63ab3a98fe53b94717e7efaa91c290fc5d07eb66b7e7ee63386ae1d",
   "inputs_sha256": {
     "primary/Cargo.toml": "779fe52891684cc4a9aa0b07ee0ceb9e3a07b0cdb0e3a5a74983676e7b46da58",
@@ -11,17 +11,21 @@
     "primary/src/messages.rs": "a8d091151a6cd1823616fc7dec6eef0fc3a217c7b8eef9309f6acf1e885eeb15",
     "primary/src/core.rs": "d99741020c9545f0a44e6d618145dd6e834b9884ec3f59deaecde78b81e68e98",
     "primary/src/aggregators.rs": "18cde08bfe58c1800770967bc637dc5914b6f55c81697c4e8e22a4cfc2676349",
-    "primary/src/proposer.rs": "fbfa5004d8b813833330d3c170b497b7408e84e2956ce874c21468d4dce78f42"
+    "primary/src/proposer.rs": "fbfa5004d8b813833330d3c170b497b7408e84e2956ce874c21468d4dce78f42",
+    "primary/src/committer.rs": "78d586a31f67c0e4ed1593eee79dab7720006e3f91fd37e8e37a506a43064474",
+    "primary/src/header_waiter.rs": "1cd232ad151a53f17e36a0392072cb06583160bfd05b371f050e4fc14b16afec"
   },
   "outputs_sha256": {
     "primary/Cargo.toml": "c080797db036c26c8ae80896263943e55b83c55dd6eff21e69f05a05f9d83896",
     "primary/src/lib.rs": "6a0beb2e0661aff7e02b097fd921465ffd3c0c9e1515ab65e38506f34b552af6",
-    "primary/src/primary.rs": "6cb8459a52aeec4ba9a9da7a25ae1d9022ccefb05d83ef9474854dfb560c0277",
+    "primary/src/primary.rs": "1b6f31cb4a65c915895514a6cb03cbc85e45366e8e6b9b4f815a0d8694db3a4e",
     "node/src/main.rs": "a20c463983f7750e032eb938e8b1b02f6ad4c02359da36b51b3dcbcacc41121f",
     "primary/src/evaluation.rs": "b447623fbe6b78ea3ca82ac9501467c96a29708addb35daa444d38b95a3cf88c",
     "primary/src/messages.rs": "4900b55dcff490d6ce35327a49c5bae9d4a72a348ecc6c067809b279074836f8",
     "primary/src/core.rs": "0326bb58f8c8c3c3d99b9b5ed8b21193cdff3b92c525ebdd2047e29ee6b3f658",
     "primary/src/aggregators.rs": "aa0d184f21216fb124f4652b7524c457220eaf4da714aa7cfb1c409d222b161b",
-    "primary/src/proposer.rs": "69e2cc428d8ba6bbc0cd33e0dc1d1553e48bfba893864a77dba3fa03f0ed4c5e"
+    "primary/src/proposer.rs": "69e2cc428d8ba6bbc0cd33e0dc1d1553e48bfba893864a77dba3fa03f0ed4c5e",
+    "primary/src/committer.rs": "30f0d3d21729ffdde910458772ef01368206d544a92b928eefc342eb2d41d866",
+    "primary/src/header_waiter.rs": "68ef9c2ec27d0bf51fcab40156c3fd85be6eb189c475616cf0e9f962b53b8ab6"
   }
 }

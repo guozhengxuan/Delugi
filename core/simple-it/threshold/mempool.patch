@@ -392,11 +392,15 @@
              PrimaryReceiverHandler {
 +                lane_verifier: crate::auth::LaneVerifier::for_primary(&committee),
                  tx_primary_messages,
-@@ -309,2 +311,3 @@
+@@ -223,2 +225,3 @@
+             parameters.gc_depth,
++            parameters.sync_retry_delay,
+             rx_mempool,
+@@ -309,2 +312,3 @@
  struct PrimaryReceiverHandler {
 +    lane_verifier: Option<crate::auth::LaneVerifier>,
      tx_primary_messages: Sender<PrimaryMessage>,
-@@ -338,2 +341,11 @@
+@@ -338,2 +342,11 @@
          if let Some(author) = direct_author { network::eval_tls::require_peer(author.as_ref())?; }
 +        drop(serialized);
 +        // Bind the peer on the TLS task before moving any vote to a worker.
@@ -424,3 +428,157 @@
 +                    // Expiry cannot authorize a child. Poll this deadline only
 +                    // once, then wait for a parent to reset it after sending.
                  }
+--- a/primary/src/committer.rs
++++ b/primary/src/committer.rs
+@@ -13,2 +13,7 @@
+ use log::info;
++use tokio::time::{Duration, Instant};
++
++#[cfg(test)]
++#[path = "../../../../threshold/repair_tests.rs"]
++mod repair_tests;
+ use std::borrow::BorrowMut;
+@@ -32,2 +37,3 @@
+     pending_commits: HashMap<Slot, ConsensusMessage>,
++    blocker: Option<(Slot, Digest, &'static str)>,
+ }
+@@ -35,2 +41,10 @@
+ impl State {
++    fn blocked(&mut self, round: Slot, digest: &Digest, reason: &'static str) {
++        let next = (round, digest.clone(), reason);
++        if self.blocker.as_ref() != Some(&next) {
++            info!("event=commit_blocked round={} tip={:?} reason={}", round, digest, reason);
++            self.blocker = Some(next);
++        }
++    }
++
+     fn new(genesis: Vec<Certificate>) -> Self {
+@@ -46,2 +60,3 @@
+             pending_commits: HashMap::new(),
++            blocker: None,
+         }
+@@ -52,2 +67,3 @@
+     gc_depth: Height,
++    repair_delay: Option<Duration>,
+     rx_mempool: Receiver<Certificate>,
+@@ -65,2 +81,3 @@
+         gc_depth: Height,
++        sync_retry_delay: u64,
+         rx_mempool: Receiver<Certificate>,
+@@ -80,2 +97,4 @@
+                 gc_depth,
++                repair_delay: bls::threshold::enabled()
++                    .then(|| Duration::from_millis(sync_retry_delay.max(1))),
+                 rx_mempool,
+@@ -105,8 +124,18 @@
+                 .map(|(_,c)|c.header_id==proposal.header_digest).unwrap_or(false);
+-            if !matching { return Err(DagError::MalformedHeader(proposal.header_digest.clone())); }
++            if !matching {
++                if self.repair_delay.is_some() {
++                    state.blocked(round, &proposal.header_digest, "certificate");
++                }
++                return Err(DagError::MalformedHeader(proposal.header_digest.clone()));
++            }
+             let stop = *state.last_executed_heights.get(pk).unwrap_or(&0);
+             if proposal.height>stop {
+-                prepared.extend(self.synchronizer.get_all_headers_for_proposal(proposal.clone(),stop).await?);
+-            }
+-        }
++                let chain = self.synchronizer.get_all_headers_for_proposal(proposal.clone(),stop).await;
++                if chain.is_err() && self.repair_delay.is_some() {
++                    state.blocked(round, &proposal.header_digest, "header_chain");
++                }
++                prepared.extend(chain?);
++            }
++        }
++        state.blocker = None;
+         prepared.sort_by_key(|header|(header.height,header.author,header.id.clone()));
+@@ -185,2 +214,5 @@
+                 state.pending_commits.remove(&round);
++            } else {
++                // No later cut can pass the oldest unexpanded cut.
++                break;
+             }
+@@ -192,5 +224,21 @@
+         let mut state = State::new(self.genesis.clone());
++        // A repaired body arrives in the store without a certificate or
++        // commit notification. Recheck only while waiting on a header chain.
++        let mut retry_at = None;
+
+         loop {
++            let retry = match (self.repair_delay, &state.blocker) {
++                (Some(delay), Some((_, _, "header_chain"))) => {
++                    Some(*retry_at.get_or_insert_with(|| Instant::now() + delay))
++                }
++                _ => {
++                    retry_at = None;
++                    None
++                }
++            };
+             tokio::select! {
++                _ = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => {
++                    retry_at = None;
++                    self.process_pending_commits(&mut state).await;
++                }
+                 Some(_) = self.rx_mempool.recv() => {},
+--- a/primary/src/header_waiter.rs
++++ b/primary/src/header_waiter.rs
+@@ -69,3 +69,3 @@
+     //same, but for special parents
+-    header_requests: HashMap<Digest, (Height, u128)>,
++    header_requests: HashMap<Digest, Instant>,
+     /// Keeps the digests of the all tx batches for which we sent a sync request,
+@@ -76,2 +76,19 @@
+     pending: HashMap<Digest, (Height, Sender<()>)>,
++}
++
++// A committed tip has already passed the certificate gate. Only a fresh
++// request from an unresolved lookup can trigger another bounded fan-out.
++pub(crate) fn request_due(
++    sent: &mut HashMap<Digest, Instant>,
++    digest: Digest,
++    now: Instant,
++    retry: Option<Duration>,
++) -> bool {
++    if let Some(last) = sent.get(&digest) {
++        if retry.map_or(true, |delay| now.duration_since(*last) < delay) {
++            return false;
++        }
++    }
++    sent.insert(digest, now);
++    true
+ }
+@@ -210,14 +227,6 @@
+                         WaiterMessage::SyncHeader(missing) => {
+-                            let now = SystemTime::now()
+-                            .duration_since(UNIX_EPOCH)
+-                            .expect("Failed to measure time")
+-                            .as_millis();
+-
+-                            let mut requires_sync = Vec::new();
+-                            self.header_requests.entry(missing.clone()).or_insert_with(|| {
+-                                requires_sync.push(missing);
+-                                (0, now)
+-                            });
+-
+-                            if !requires_sync.is_empty() {
++                            let retry = bls::threshold::enabled()
++                                .then(|| Duration::from_millis(self.sync_retry_delay.max(1)));
++                            if request_due(&mut self.header_requests, missing.clone(), Instant::now(), retry) {
++                                let requires_sync = vec![missing];
+                                 let addresses = self.committee
+@@ -387,2 +396,6 @@
+
++                    if bls::threshold::enabled() {
++                        let delay = Duration::from_millis(self.sync_retry_delay.max(1));
++                        self.header_requests.retain(|_, sent| sent.elapsed() < delay);
++                    }
+                     let mut retry = Vec::new();
+@@ -421,3 +434,6 @@
+                 self.parent_requests.retain(|_, (r, _)| r > &mut gc_round);
+-                self.header_requests.retain(|_, (r, _)| r > &mut gc_round);
++                // The original SyncHeader entries used height zero.
++                if !bls::threshold::enabled() {
++                    self.header_requests.clear();
++                }
+             }

@@ -80,6 +80,39 @@ pairing checks to that path. With 50 members each vote carries three shares
 for availability (17), selection (33) and advancement (34). This applies
 even when ordering itself is signature-free.
 
+### Why the Autobahn cost differs
+
+At 50 members, consider one new lane header and assume all eligible
+replicas vote, all votes arrive once and every ballot is processed.
+The following counts describe lane work only. They exclude ordering,
+payload distribution, retransmission and group verification.
+
+| Per header | Standard Autobahn, ride-sharing off | Simple-IT with threshold lanes |
+|---|---:|---:|
+| Voters, including the author | 34 | 50 |
+| Remote destinations per voter | 1 for remote voters, 0 for the author | 49 |
+| Remote vote deliveries | 33 | 2,450 |
+| BLS shares on each vote | 1 | 3 |
+| BLS shares delivered remotely | 33 | 7,350 |
+| Combinations with all ballots processed | 1 | 101 |
+
+Autobahn [skips f voters on pure lane headers and unicasts the rest](../../autobahn/profiles/normal/primary/src/core.rs#L435-L517).
+The author combines at 17 votes and carries the certificate in its next
+header. Peers still verify certificates, and Prepare and Confirm have
+their own costs. Switching off the ordering fast path retains this
+dissemination rule.
+
+Simple-IT [broadcasts the votes](../mempool/primary/src/core.rs#L400-L423)
+so each primary can evaluate support for a cut and eligibility of lane
+tips. The [experimental BLS adaptation](auth.rs#L279-L365) adds one
+17-share and one 33-share combination at each of the 50 primaries and
+one 34-share combination at the origin. These are traffic and operation
+counts for a complete wave. They do not predict a latency ratio. Measure
+actual completions with the per-role histograms. Avoid dividing counters
+from a stalled run by the number of planned headers.
+
+### Receiver scheduling
+
 The receiver first binds the author to the authenticated connection.
 Threshold lane votes then acquire a permit shared by all connections at
 the primary. The limit is the detected CPU count minus one, clamped to
@@ -161,6 +194,26 @@ of the full population. A slow sender stream retains its original deadlines.
 Each pass repeats all cryptographic, ordering and selected-tip assertions.
 The fixture changes only vote release times. It does not transmit payloads
 or change the configured batch budget of any deployment.
+
+### Recovery of committed lane bodies
+
+In the threshold profile, a missing committed tip or ancestor can lose
+its initial request or reply. The committer checks the oldest blocked
+cut again at the configured `sync_retry_delay` even if ordering goes idle.
+The header waiter uses a monotonic clock and allows at most one request
+per digest per retry interval, with the existing `sync_retry_nodes` fan-out.
+The timer sends nothing for a completed cut. A missing or mismatched
+lane certificate still blocks expansion until a matching certificate
+arrives through the normal verified path. No new proof is synthesized
+and no partial cut is published. The signature-free reference retains
+its original one-shot header requests.
+
+The local event `commit_blocked` distinguishes `certificate` from
+`header_chain` failures. The latter includes storage errors. The
+50-member committer test uses certificates at the internal channel
+after Core verification. It exercises lost requests, recovery without
+new decisions, a missing parent, a wrong certificate and duplicate
+commits. The separate signed fan-in test exercises the BLS operations.
 
 ### A single 50-validator canary
 
