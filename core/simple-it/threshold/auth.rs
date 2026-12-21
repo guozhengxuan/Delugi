@@ -1,7 +1,7 @@
 //! Optional authenticated Simple-IT Mempool experiment. The reference wire
 //! layout serializes each extra field as zero bytes (bincode unit).
 use crate::error::{DagError, DagResult};
-use crate::messages::{CutCertificate, Decide};
+use crate::messages::{CutCertificate, Decide, Vote};
 use bls::{
     threshold::{self as t, Phase},
     Digest, PublicKey as Member, Signature,
@@ -10,9 +10,79 @@ use config::Committee;
 use crypto::{Digest as Id, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{convert::TryInto, env, fs, path::Path};
+use std::{convert::TryInto, env, fs, path::Path, sync::Arc, time::Instant};
+use tokio::sync::Semaphore;
 
 type Votes = Vec<(Member, Signature)>;
+
+// The unified build copies this module to profiles/mempool/primary/src.
+#[cfg(test)]
+#[path = "../../../../threshold/verification_tests.rs"]
+mod verification_tests;
+
+/// One limit shared by every incoming connection at this primary. Only
+/// threshold lane votes need the pairing work. Local votes still go through
+/// Core::process_vote directly.
+#[derive(Clone)]
+pub(crate) struct LaneVerifier {
+    committee: Arc<Committee>,
+    slots: Arc<Semaphore>,
+}
+
+impl LaneVerifier {
+    pub(crate) fn for_primary(committee: &Committee) -> Option<Self> {
+        if !t::enabled() {
+            return None;
+        }
+        // Leave capacity for the reactor, proposer, and local aggregation.
+        let limit = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3));
+        log::info!("Simple-IT threshold lane verification workers: {}", limit);
+        Some(Self {
+            committee: Arc::new(committee.clone()),
+            slots: Arc::new(Semaphore::new(limit)),
+        })
+    }
+
+    /// The connection awaits its own check before reading the next frame.
+    /// The local verification marker on the moved proof lets the core repeat
+    /// all its authorization checks without repeating successful pairings.
+    pub(crate) async fn verify(&self, vote: Vote) -> Result<Option<Vote>, tokio::task::JoinError> {
+        if crate::evaluation::quiesced() {
+            return Ok(None);
+        }
+        let queued = Instant::now();
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("private semaphore");
+        let committee = self.committee.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            // Cancelling the socket task cannot release capacity while its
+            // non-cancellable blocking work is still running.
+            let _permit = permit;
+            if crate::evaluation::quiesced() {
+                return None;
+            }
+            t::observe_role("lane_vote_queue", queued);
+            let start = Instant::now();
+            match vote.verify(&committee) {
+                Ok(()) => {
+                    t::observe_role("lane_vote_verify", start);
+                    Some(vote)
+                }
+                Err(error) => {
+                    log::warn!("Rejected lane vote: {}", error);
+                    None
+                }
+            }
+        })
+        .await?;
+        Ok(checked.filter(|_| !crate::evaluation::quiesced()))
+    }
+}
 
 pub fn dealer(committee: config::Comm, dir: &Path) -> Result<(), String> {
     let members = committee.authorities.keys().map(|k| Member(k.0)).collect();

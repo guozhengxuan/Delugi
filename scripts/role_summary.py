@@ -15,7 +15,8 @@ ALLOWED = {
     'raptr': COMMON | {PROPOSER, 'availability_generate_rejected'},
     'commit-moonshot': COMMON,
     'simpleit-mempool': COMMON | {PROPOSER, 'proposal_verify_support',
-                                  'lane_advance_generate', 'lane_selection_generate', *AC},
+                                  'lane_advance_generate', 'lane_selection_generate',
+                                  'lane_vote_queue', 'lane_vote_verify', *AC},
     'autobahn': COMMON | {PROPOSER, *AC},
 }
 ALLOWED['autobahn-blips'] = ALLOWED['autobahn']

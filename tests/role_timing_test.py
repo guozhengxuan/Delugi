@@ -42,6 +42,19 @@ def instrument(root):
 
 
 class OperationTimings(unittest.TestCase):
+    def test_lane_queue_and_service_times_are_separate_and_simpleit_only(self):
+        row = dict(replica=0, role_timing={
+            'lane_vote_queue': encode([1_000_000, 5_000_000]),
+            'lane_vote_verify': encode([3_000_000, 7_000_000]),
+            'availability_verify_share': encode([2_000_000, 2_000_000]),
+        })
+        ops = aggregate('simpleit-mempool', [row])['operations']
+        self.assertEqual(ops['lane_vote_queue']['mean_ms'], 3)
+        self.assertEqual(ops['lane_vote_verify']['mean_ms'], 5)
+        self.assertEqual(ops['availability_verify_share']['mean_ms'], 2)
+        with self.assertRaises(ValueError):
+            aggregate('autobahn', [row])
+
     def test_weighted_pooled_distribution_and_wire_compatibility(self):
         self.assertEqual(role_plot.upper_label(2.621439), '2.63')
         self.assertEqual(encode([0, 7, 8, 15, 16, 17, 31, 32]),

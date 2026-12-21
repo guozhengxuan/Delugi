@@ -140,6 +140,15 @@ class NativeRemoteLifecycle(unittest.TestCase):
             names=simpleit_remote.evidence_files(root,i)
             self.assertTrue(any(name.endswith('final.json') for name in names))
             self.assertFalse(any('/private-' in name for name in names))
+            if variant == 'simpleit-mempool':
+                body = json.loads((root/f'fixture/observer-{i}/final.json').read_bytes())['body']
+                timings = body.get('role_timing', {})
+                for label in ('lane_vote_queue', 'lane_vote_verify'):
+                    if threshold:
+                        self.assertGreater(timings[label][0], 0)
+                        self.assertEqual(timings[label], hosts[i]['result']['origin_stages']['role_timing'][label])
+                    else:
+                        self.assertNotIn(label, timings)
             if threshold:
                 self.assertIn(f'fixture/threshold-{i}/threshold-metrics.json',names)
                 self.assertIn(f'fixture/observer-{i}/decisions.jsonl',names)

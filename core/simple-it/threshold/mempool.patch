@@ -384,11 +384,43 @@
 +}
 --- a/primary/src/primary.rs
 +++ b/primary/src/primary.rs
-@@ -121,6 +121,7 @@
- 
-         // Write the parameters to the logs.
+@@ -123,2 +123,3 @@
          // NOTE: These log entries are needed to compute performance.
 +        crate::auth::start(&committee, name);
          crate::evaluation::start(name);
-         crate::evaluation::decision_event(|| serde_json::json!({
-             "event":"committee", "f":committee.f_num, "threshold":committee.quorum_threshold(),
+@@ -144,2 +145,3 @@
+             PrimaryReceiverHandler {
++                lane_verifier: crate::auth::LaneVerifier::for_primary(&committee),
+                 tx_primary_messages,
+@@ -309,2 +311,3 @@
+ struct PrimaryReceiverHandler {
++    lane_verifier: Option<crate::auth::LaneVerifier>,
+     tx_primary_messages: Sender<PrimaryMessage>,
+@@ -338,2 +341,11 @@
+         if let Some(author) = direct_author { network::eval_tls::require_peer(author.as_ref())?; }
++        drop(serialized);
++        // Bind the peer on the TLS task before moving any vote to a worker.
++        let message = match (&self.lane_verifier, message) {
++            (Some(verifier), PrimaryMessage::Vote(vote)) => match verifier.verify(vote).await? {
++                Some(checked) => PrimaryMessage::Vote(checked),
++                None => return Ok(()),
++            },
++            (_, other) => other,
++        };
+         if let PrimaryMessage::Header(header,true)=&message {
+--- a/primary/src/proposer.rs
++++ b/primary/src/proposer.rs
+@@ -140,3 +140,4 @@
+                 // Receive own certificate from core (we are the author)
+-                Some(parent) = self.rx_core.recv() => {
++                parent = self.rx_core.recv() => {
++                    let Some(parent) = parent else { return };
+                     if parent.height < self.height {
+@@ -157,4 +158,5 @@
+                 // }
+-                () = &mut timer => {
+-                    // Nothing to do.
++                () = &mut timer, if !timer.is_elapsed() => {
++                    // Expiry cannot authorize a child. Poll this deadline only
++                    // once, then wait for a parent to reset it after sending.
+                 }
