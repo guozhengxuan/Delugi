@@ -29,8 +29,8 @@ budget_monitor = ContextVar('budget_monitor', default=None)
 # One shared, monitored envelope across the five regions. Regional
 # reservations are ledger shares. The worker also meters the combined cost
 # of all 50 hosts. Ordinary launches still require the full traffic reserve.
-N50_POLICY = {'stop_fen': 8500, 'stop_seconds': 2400}
-N50_CEILING_FEN = 10_000
+N50_POLICY = {'stop_fen': 33_500, 'stop_seconds': 2400}
+N50_CEILING_FEN = 35_000
 REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
                         'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}
 
@@ -118,11 +118,11 @@ def _shared_budget(plan):
                 or plan['lifetime_hours'] != 1 or options['cny_per_gb'] > 0.80):
             raise ValueError('invalid one-hour monitored traffic policy')
         if policy == N50_POLICY:
-            # Five equal 2,000-fen shares. Each rate is a ceiling checked
+            # Five equal 7,000-fen shares. Each rate is a ceiling checked
             # against the live hourly ECS + disk quote before launch.
             if (plan['maximum_instances'] != 10 or options['eips_per_package'] != 2
                     or plan.get('instance_type') != 'ecs.g9i.xlarge' or plan.get('system_disk_gib') != 200
-                    or plan['budget_cny'] != 19 or options['traffic_budget_cny'] != 1
+                    or plan['budget_cny'] != 19 or options['traffic_budget_cny'] != 51
                     or plan['cost_margin_cny'] < 0.50 or plan['hourly_quote_cny'] > 1.85):
                 raise ValueError('invalid 50-host monitored regional allocation')
             return

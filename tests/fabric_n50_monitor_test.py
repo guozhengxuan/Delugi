@@ -32,17 +32,17 @@ class FabricBudgetImport(unittest.TestCase):
         loom = read(fixture.loom)
         loom['instances']['regions'] = list(cloud.REGIONAL_TRAFFIC_CNY)
         cloud.save(fixture.loom,loom)
-        params = read(config.ROOT/'benchmark/parameters.stages-n50.example.json')
-        auth = dict(plan_sha256=plan_for(params)['plan_sha256'], budget_fen=10000, monitored_budget=cloud.N50_POLICY)
+        params = read(config.ROOT/'benchmark/parameters.monitored-n50.example.json')
+        auth = dict(plan_sha256=plan_for(params)['plan_sha256'], budget_fen=35000, monitored_budget=cloud.N50_POLICY)
         cloud.save(root/'auth.json', auth)
         digest = campaign_budget.digest(auth)
         ledger = campaign_budget.Ledger(root/'monitored-ledger.json')
-        ledger.initialize(10000, digest)
+        ledger.initialize(35000, digest)
         paths = []
         for region, rate in cloud.REGIONAL_TRAFFIC_CNY.items():
             plan = dict(fixture.leases[0].plan, region=region, maximum_instances=10,
                         hourly_quote_cny=1.8, budget_cny=19, cost_margin_cny=.5,
-                        shared_bandwidth=dict(eips_per_package=2, cny_per_gb=rate, traffic_budget_cny=1),
+                        shared_bandwidth=dict(eips_per_package=2, cny_per_gb=rate, traffic_budget_cny=51),
                         campaign_budget=dict(path=str(ledger.path), authorization_sha256=digest),
                         monitored_budget=cloud.N50_POLICY)
             paths.append(root/(region+'.json'))
@@ -56,8 +56,11 @@ class FabricBudgetImport(unittest.TestCase):
                 patch.object(fabfile,'show') as show:
             fabfile.monitored.body(None, root/'auth.json', files['settings'], files['parameters'], check_only=True)
             self.assertEqual(show.call_args.args[0]['nodes'], 50)
+            self.assertEqual(show.call_args.args[0]['budget_fen'], 35000)
+            self.assertEqual(params['bench']['rate'], [10000, 25000, 50000, 100000])
+            self.assertEqual(params['bench']['refinement']['max_points'], 2)
             self.assertFalse(Path(files['state_directory']).exists())
-            params['bench']['rate'] = [100]
+            params['bench']['rate'] = [100, 200]
             with self.assertRaisesRegex(ValueError,'budget'):
                 fabfile.monitored.body(None, root/'auth.json', files['settings'], params, check_only=True)
 
@@ -71,10 +74,10 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.enterContext(patch.object(monitored, 'direct_controller', return_value='192.0.2.1/32'))
         self.ctx = self.enterContext(patch.object(monitored.multiprocessing, 'get_context')).return_value
         self.meter = self.enterContext(patch.object(monitored, 'TrafficWatch'))
-        self.auth = dict(plan_sha256='c'*64, budget_fen=10000, monitored_budget=dict(stop_seconds=2400, stop_fen=8500))
+        self.auth = dict(plan_sha256='c'*64, budget_fen=35000, monitored_budget=dict(stop_seconds=2400, stop_fen=33500))
         self.book = campaign_budget.Ledger(base/'ledger.json')
         self.digest = campaign_budget.digest(self.auth)
-        self.book.initialize(10000, self.digest)
+        self.book.initialize(35000, self.digest)
         self.paths, self.hosts = [], []
         self.plans = []
         for region, rate in cloud.REGIONAL_TRAFFIC_CNY.items():
@@ -82,7 +85,7 @@ class FiftyHostMonitorTest(unittest.TestCase):
                         instance_type='ecs.g9i.xlarge', system_disk_gib=200, settings='offline.json',
                         controller_cidr='192.0.2.1/32', user_authorization='test fixture only',
                         internet_charge_type=cloud.METER, internet_max_bandwidth_out=1000,
-                        shared_bandwidth=dict(cny_per_gb=rate, eips_per_package=2, traffic_budget_cny=1),
+                        shared_bandwidth=dict(cny_per_gb=rate, eips_per_package=2, traffic_budget_cny=51),
                         budget_cny=19, hourly_quote_cny=1.8, lifetime_hours=1, cost_margin_cny=.5,
                         campaign_budget=dict(path=str(self.book.path), authorization_sha256=self.digest),
                         monitored_budget=self.auth['monitored_budget'])
@@ -102,14 +105,16 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.enterContext(patch.object(monitored, 'Bench', return_value=self.bench))
 
     def test_exact_policy_ledger_and_no_standalone_launch(self):
-        self.assertEqual(sum(map(cloud.reservation_fen, monitored.validate(self.bench, self.auth))), 10000)
+        self.assertEqual(sum(map(cloud.reservation_fen, monitored.validate(self.bench, self.auth))), 35000)
         plan = self.plans[0]
         with self.assertRaisesRegex(ValueError, 'monitor'):
             cloud.require_monitor(plan)
         for change in [dict(maximum_instances=9), dict(hourly_quote_cny=1.851), dict(system_disk_gib=100),
                        dict(instance_type='ecs.g9i.2xlarge'), dict(lifetime_hours=2), dict(cost_margin_cny=.49),
-                       dict(monitored_budget=dict(stop_fen=8500., stop_seconds=2400)),
-                       dict(monitored_budget=dict(stop_fen=8501, stop_seconds=2400)),
+                       dict(monitored_budget=dict(stop_fen=8500, stop_seconds=2400)),
+                       dict(shared_bandwidth=dict(plan['shared_bandwidth'], traffic_budget_cny=1)),
+                       dict(monitored_budget=dict(stop_fen=33500., stop_seconds=2400)),
+                       dict(monitored_budget=dict(stop_fen=33501, stop_seconds=2400)),
                        dict(shared_bandwidth=dict(plan['shared_bandwidth'], eips_per_package=1)),
                        dict(shared_bandwidth=dict(plan['shared_bandwidth'], cny_per_gb=.49))]:
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -125,7 +130,7 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.provider.assert_not_called()
 
     def test_reject_partial_or_replaced_fleet_and_budget(self):
-        for obj, change in [(self.auth, dict(budget_fen=10001)), (self.auth, dict(original_start_unix=1)),
+        for obj, change in [(self.auth, dict(budget_fen=10000)), (self.auth, dict(budget_fen=35001)), (self.auth, dict(original_start_unix=1)),
                             (self.auth, dict(prior_setup_fen=500)), (self.auth, dict(plan_sha256='e'*64)),
                             (self.bed, dict(lease_plans=self.paths[:4] + self.paths[:1])),
                             (self.bed, dict(lease_plans=self.paths[:4])), (self.bed, dict(network_mode='controlled')),
@@ -170,6 +175,24 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.assertEqual(meter.status(1802)['traffic_fen'], 9750)
         self.assertTrue(meter.status(1802)['includes_private'])
 
+    def test_worker_reads_a_new_complete_poll_after_each_boundary(self):
+        meter = monitored.FleetCost(self.plans)
+        meter.record(self.row(1, 50), 50)
+        stale = meter.status(200)
+        meter.record(self.row(2, 50, GB), 50)
+        fresh = meter.status(201)
+        with patch.object(monitored, 'read', side_effect=[stale, fresh]), \
+                patch.object(time, 'monotonic_ns', side_effect=[GB, GB, GB, 2*GB, 2*GB]), \
+                patch.object(time, 'sleep'):
+            sample = monitored.refinement_sample(self.root, lambda: True)
+        self.assertEqual(sample, dict(sequence=2, elapsed_ms=201000, estimated_fen=fresh['estimated_fen']))
+        for update in [dict(metered_hosts=49), dict(estimated_fen=5), dict(includes_private=False)]:
+            with patch.object(monitored, 'read', return_value=dict(fresh, **update)), \
+                    self.assertRaisesRegex(RuntimeError, 'invalid'):
+                monitored.refinement_sample(self.root, lambda: True)
+        with patch.object(time, 'monotonic_ns', side_effect=[GB, 4*GB]), self.assertRaises(TimeoutError):
+            monitored.refinement_sample(self.root, lambda: True)
+
     def test_changing_direction_never_nets_or_repeatedly_rounds(self):
         meter = monitored.FleetCost(self.plans)
         meter.record(self.row(1, 10, GB, GB), 10)
@@ -180,9 +203,9 @@ class FiftyHostMonitorTest(unittest.TestCase):
             meter.record(self.row(102, 9), 10)
 
     def test_equal_limit_and_deadline_both_stop(self):
-        monitored.check(cloud.N50_POLICY, 2399.9, dict(estimated_fen=8499))
+        monitored.check(cloud.N50_POLICY, 2399.9, dict(estimated_fen=33499))
         with self.assertRaisesRegex(RuntimeError, 'combined'):
-            monitored.check(cloud.N50_POLICY, 100, dict(estimated_fen=8500))
+            monitored.check(cloud.N50_POLICY, 100, dict(estimated_fen=33500))
         with self.assertRaises(TimeoutError):
             monitored.check(cloud.N50_POLICY, 2400, dict(estimated_fen=5000))
 
@@ -209,11 +232,13 @@ class FiftyHostMonitorTest(unittest.TestCase):
 
         def run(name, log_sample_hosts):
             self.assertEqual((name, log_sample_hosts), ('sweep', 1))
+            self.assertTrue(callable(self.bench.refinement_meter))
             manager = self.bench.manager_factory(self.settings, 50)
             manager.record = dict(leases=paths)
             manager._acquire()
             return dict(status='complete')
 
+        self.bench.plan['config']['refinement'] = dict(max_points=2)
         self.bench.remote = run
         gate = Mock()
         gate.wait.side_effect = acknowledge
@@ -271,10 +296,10 @@ class FiftyHostMonitorTest(unittest.TestCase):
         return metered, meter
 
     def test_early_region_over_limit_prevents_second_region(self):
-        gate, meter = self.simulate([self.row(1, 10, 16*GB)], RuntimeError, 'combined')
+        gate, meter = self.simulate([self.row(1, 10, 66*GB)], RuntimeError, 'combined')
         gate.set.assert_not_called()
         meter.extend.assert_not_called()
-        self.assertEqual(read(self.root/'spend.json')['estimated_fen'], 8500)
+        self.assertEqual(read(self.root/'spend.json')['estimated_fen'], 33500)
         self.assertEqual(read(self.root/'stop.json')['limit'], 'stop_fen')
 
     def test_setup_timeout_prevents_network_access(self):

@@ -106,7 +106,7 @@ class SummaryTests(unittest.TestCase):
                 patch('bench.monitored.supervise') as run, patch('bench.monitored.validate') as validate, \
                 patch.object(fabfile,'show') as show:
             approval = Path(root)/'auth.json'
-            approval.write_text(json.dumps(dict(budget_fen=10000,monitored_budget=dict(stop_fen=8500))))
+            approval.write_text(json.dumps(dict(budget_fen=35000,monitored_budget=dict(stop_fen=33500))))
             bench.return_value.settings.root = Path(root)/'new'
             validate.return_value = [dict(maximum_instances=10,region=str(i)) for i in range(5)]
             fabfile.monitored.body(None,str(approval),check_only=True)

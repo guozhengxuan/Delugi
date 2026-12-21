@@ -58,6 +58,8 @@ class LogParser:
             if rate is not None and rate != record.get('rate'):
                 raise ParseError('trial input rate differs from plan')
             row = {k: record.get(k) for k in ('trial_id', 'protocol', 'nodes', 'case', 'rate', 'status', 'error')}
+            if 'meter' in record:
+                row['meter'] = record['meter']
             row['repeat'] = record.get('repeat', cell.get('repeat'))
             row['phase'] = record.get('phase', 'coarse' if row['case'] == 'healthy' else 'fault')
             resolved_path = self.directory / 'resolved' / (record['trial_id'] + '.json')
@@ -191,6 +193,8 @@ class LogParser:
                   'added_delay_ms':self.plan['config'].get('network',{}).get('added_one_way_delay_ms'),
                   'network_modes':sorted(self.network_modes)}}
         data['refinements'] = self.state.get('refinements', {})
+        if 'refinement_admissions' in self.state:
+            data['refinement_admissions'] = self.state['refinement_admissions']
         if self.bandwidth_checks:
             data['bandwidth_checks'] = self.bandwidth_checks
         if self.network_modes == {'loopback'}:

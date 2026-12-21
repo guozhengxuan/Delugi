@@ -26,6 +26,7 @@ import compact_campaign as contract
 import deployment_prepare as prep
 import remote_native
 import load_refinement
+import refinement_budget
 
 KIND='delugi-compact-execution-v1'
 NATIVE={'mysticeti-c':'mysticeti','autobahn':'autobahn','simpleit-mempool':'simpleit-mempool','simpleit-dispersed':'simpleit-dispersed'}
@@ -464,11 +465,14 @@ class Backend:
         raise TimeoutError('owned instance deletion is not confirmed; auto-release lease remains in force')
 
 
-def execute(plan,authorization,output,*,backend_factory=Backend,validate=validate_authorization,minimum_remaining_s=1800):
+def execute(plan,authorization,output,*,backend_factory=Backend,validate=validate_authorization,minimum_remaining_s=1800,
+            refinement_meter=None):
     import sweep_results
     contract.validate_plan(plan);bindings=validate(plan,authorization)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True,mode=0o700)
     identity={'plan_sha256':plan['plan_sha256'],'authorization_sha256':contract.digest(authorization),'bindings':bindings}
+    if refinement_meter is not None:
+        identity['refinement_budget'] = refinement_budget.policy(plan, minimum_remaining_s)
     testbeds = authorization.get('settings', {}).get('testbeds', {})
     required = {str(n):testbeds[str(n)]['bandwidth_test'] for n in plan['config']['committees']
                 if 'bandwidth_test' in testbeds.get(str(n), {})}
@@ -483,6 +487,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
             state={'schema':1,'sweep_schema':1,'refinements':{},'identity':identity,'status':'prepared',
                    'source':authorization.get('kind','compact-campaign'),
                    'rows':[],'fleets':{},'active_trial':None,'comparison_eligible':False}
+            if refinement_meter is not None:
+                state['refinement_admissions'] = {}
             aliyun_bench.save(output/'plan.json',plan);aliyun_bench.save(state_path,state)
         backend=backend_factory(authorization,output)
         if state['active_trial']:
@@ -541,10 +547,25 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         if report['passed'] is not True:
                             raise RuntimeError('WAN bandwidth qualification failed before the next trial')
                     for trial in itertools.chain((first,),pending):
-                        if backend.remaining(n)<minimum_remaining_s:raise TimeoutError('lease has insufficient remaining time for preparation, verification, export and cleanup')
                         rate=trial['total_honest_input_tps'] or fault_rate(state['rows'],plan['config'],n)
                         row=dict(trial_row(trial,plan),rate=rate)
-                        if rate is None:
+                        measure_cost = refinement_meter is not None and row['phase'] == 'coarse'
+                        skip = None
+                        if refinement_meter is not None and row['phase'] == 'refined':
+                            admissions = state['refinement_admissions']
+                            if str(rate) not in admissions:
+                                previous = next(reversed(admissions.values()))['sample'] if admissions else None
+                                reading = refinement_budget.sample(refinement_meter(), previous)
+                                admissions[str(rate)] = refinement_budget.project(
+                                    plan, state['rows'], rate, reading, int(backend.remaining(n) * 1000),
+                                    identity['refinement_budget'])
+                                aliyun_bench.save(state_path, state)
+                            skip = admissions[str(rate)]['reason']
+                        if skip:
+                            row.update(status='not_run', error=skip)
+                        elif backend.remaining(n)<minimum_remaining_s:
+                            raise TimeoutError('lease has insufficient remaining time for preparation, verification, export and cleanup')
+                        elif rate is None:
                             row.update(status='not_run',error='no shared accepted healthy input rate; fault cell retained')
                         else:
                             contract.validate_plan(plan)
@@ -557,6 +578,9 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             selected=output/'resolved'/f'{trial["id"]}.json';aliyun_bench.save(selected,resolved)
                             state['active_trial']=row;state['status']='running';aliyun_bench.save(state_path,state)
                             directory=output/'trials'/trial['id']
+                            if measure_cost:
+                                previous = state['rows'][-1]['meter']['after'] if state['rows'] else None
+                                before = refinement_budget.sample(refinement_meter(), previous)
                             result=backend.run(resolved,directory)
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
@@ -572,6 +596,10 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             row.update(status=result['status'],error=result.get('error'),result=file_binding(path))
                             row['metrics']=sweep_results.metrics(result,row)
                         state['rows'].append(row);state['active_trial']=None
+                        # A lost post-trial poll stops the sweep, but the verified result
+                        # must keep its actual status when failure handling saves the rows.
+                        if measure_cost and row.get('result'):
+                            row['meter'] = dict(before=before, after=refinement_budget.sample(refinement_meter(), before))
                         aliyun_bench.save(state_path,state);table(state['rows'],output/'results.csv')
                         if row['status']=='failed':raise RuntimeError('trial failed; bounded sweep stopped and evidence retained')
                 finally:

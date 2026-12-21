@@ -156,12 +156,32 @@ class FleetCost:
         traffic = sum(ceil(Decimal(str(p['shared_bandwidth']['cny_per_gb'])) * self.charged[p['region']]
                            / 10_000_000) for p in self.plans)
         row = self.last
-        return dict(elapsed_s=round(elapsed, 2), compute_fen=compute, traffic_fen=traffic,
+        return dict(elapsed_s=round(elapsed, 2), elapsed_ms=ceil(elapsed * 1000),
+                    poll_started_ns=row['started_ns'] if row else None,
+                    compute_fen=compute, traffic_fen=traffic,
                     estimated_fen=compute + traffic, prior_setup_fen=0, includes_private=True,
                     traffic_model='regional-host-direction-max-per-interval',
                     estimated_bytes_by_region=self.charged.copy(),
                     total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
                     sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
+
+
+def refinement_sample(root, live):
+    """Wait for a complete poll started after this trial boundary, including SSH traffic."""
+    requested = time.monotonic_ns()
+    deadline = requested + int(ACTIVE_GAP_S * 1e9)
+    while live() and time.monotonic_ns() < deadline:
+        status = read(root/'spend.json')
+        started = status['poll_started_ns']
+        if (status['metered_hosts'] != 50 or status['includes_private'] is not True
+                or type(started) is not int or started > time.monotonic_ns()
+                or status['estimated_fen'] != status['compute_fen'] + status['traffic_fen']):
+            raise RuntimeError('invalid 50-host refinement meter')
+        if started >= requested:
+            check(cloud.N50_POLICY, status['elapsed_ms'] / 1000, status)
+            return {key: status[key] for key in ('sequence', 'elapsed_ms', 'estimated_fen')}
+        time.sleep(.04)
+    raise TimeoutError('no fresh 50-host refinement sample')
 
 
 def _binding(bench, plans):
@@ -255,6 +275,8 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
 
     threading.Thread(target=parent_guard, daemon=True).start()
     bench.manager_factory = WatchedManager
+    if nodes == 50 and 'refinement' in bench.plan['config']:
+        bench.refinement_meter = lambda: refinement_sample(root, live)
     result = bench.remote('sweep', log_sample_hosts=1)
     cloud.save(root/'outcome.json', result)
 

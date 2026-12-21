@@ -244,7 +244,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     params=example_parameters(n)
     if shared:
         if n == 50:
-            name = 'parameters.stages-n50.example.json' if monitored else 'parameters.shared-1gbps.example.json'
+            name = 'parameters.monitored-n50.example.json' if monitored else 'parameters.shared-1gbps.example.json'
             params=read(ROOT/'benchmark'/name)
         params['node'].update(egress_mbps=1000,delay_ms=0)
         params['node']['protocol_options']['delugi']['proposal_compression']='off'

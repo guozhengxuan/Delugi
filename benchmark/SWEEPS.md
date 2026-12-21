@@ -508,6 +508,38 @@ fault. Moonshot supports a withheld first leader and excludes missing-data
 trials. For local Mysticeti trials use the uniform replay below to omit its
 first leader from launch.
 
+### Budget-aware refinement
+
+The [monitored 50-host example](parameters.monitored-n50.example.json)
+uses the five protocols above, experimental compact VOTE, original uncompressed
+proposals, 250 useful bytes, a 10 s window and up to 5 s adaptive drain.
+The four aggregate rates correspond to 200, 500, 1,000 and 2,000 tx/s
+per node. One repeat gives 20 required trials and up to 10 optional trials
+at two shared rates. Preview with
+`fab plan --workload-only --params parameters.monitored-n50.example.json`.
+
+Only the supervised 50-host run applies the budget check. It waits for a
+fresh physical NIC poll at each end of each coarse trial. Differences
+include setup for the trial, consensus, drain, verification and collection.
+Fleet setup and the bandwidth check are already in cumulative spend.
+The live meter includes private traffic and assumes zero free traffic.
+
+For each proposed rate in ascending order, take the higher observed cost
+and longer duration across the two neighboring coarse rates and all repeats,
+separately for each protocol. Sum across protocols, multiply by repeats
+and reserve each later fault trial at its protocol's maximum coarse cost
+and time. Add 10% to both totals. Require both estimates to fit strictly
+within the remaining [monitor limits](SHARED_BANDWIDTH.md#monitored-50-host-diagnostic)
+and retain the minimum lease time for shutdown. Recheck on a fresh sample
+before the next rate. These estimates can be wrong. The independent
+supervisor can interrupt even a previously admitted group.
+
+`state.json` retains the nominated rates in `refinements` and the
+per-rate readings, estimates and decisions in `refinement_admissions`.
+Offline replay recomputes those decisions. Each declined rate leaves a
+`not_run` row and reason for every protocol and repeat, with no synthetic
+throughput or latency. The run status then becomes `completed_with_unrun_cells`.
+
 ## Local diagnostic run
 
 Use a private working directory outside the checkout. Set `PARAMS` to a

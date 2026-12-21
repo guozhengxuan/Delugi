@@ -146,6 +146,8 @@ def _rollback_new_testbeds(managers):
 
 
 class Bench:
+    refinement_meter = None
+
     def __init__(self,settings='settings.json',params='parameters.json',*,manager_factory=InstanceManager,backend_factory=Backend):
         self.settings=Settings(settings)
         self.params=copy.deepcopy(params) if isinstance(params,dict) else read(params)
@@ -242,10 +244,13 @@ class Bench:
         def backend(authorization,root):
             return self.backend_factory(self.settings,authorization,root,manager_factory=self.manager_factory)
         state=execution.execute(self.plan,auth,output,validate=validate,backend_factory=backend,
-            minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'])
-        return {'status':state['status'],'output':str(output),'runs':len(state['rows']),
+            minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'],
+            refinement_meter=self.refinement_meter)
+        skipped = sum(row['status'] == 'not_run' for row in state['rows'])
+        return {'status':state['status'],'output':str(output),'runs':len(state['rows']) - skipped,'not_run':skipped,
                 'results':str(output/'results.csv'),'error':state.get('error'),
-                'reports':state.get('reports'),'plots':state.get('plots'),'refinements':state.get('refinements')}
+                'reports':state.get('reports'),'plots':state.get('plots'),'refinements':state.get('refinements'),
+                'refinement_admissions':state.get('refinement_admissions')}
 
     def logs(self,name=None):
         from .logs import LogParser

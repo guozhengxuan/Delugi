@@ -130,4 +130,6 @@ def trials(plan, state):
                 raise ValueError('saved refinement differs from measured coarse results')
             out.extend(supplemental(plan, expected))
         out.extend(t for t in cells if t['case'] != 'healthy')
+    import refinement_budget
+    refinement_budget.verify(plan, state)
     return out

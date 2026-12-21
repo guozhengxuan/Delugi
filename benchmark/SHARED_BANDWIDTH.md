@@ -122,35 +122,35 @@ verification, retries and teardown beyond the trial windows.
 
 ### Monitored 50-host diagnostic
 
-This is a **soft ¥100 campaign budget**. It requires explicit authorization
+This is a **soft ¥350 campaign budget**. It requires explicit authorization
 for one fresh five-region fleet. Ordinary launches retain the full-rate
-reservation. Use the [diagnostic workload](parameters.stages-n50.example.json)
+reservation. Use the [diagnostic workload](parameters.monitored-n50.example.json)
 and [stage analysis](SWEEPS.md#replica-local-latency-decomposition). Prepare
 the Linux release artifacts separately, outside the paid test window.
 
-Run `fab plan --workload-only --params parameters.stages-n50.example.json`
+Run `fab plan --workload-only --params parameters.monitored-n50.example.json`
 from `benchmark/` and copy the resulting plan digest into a private
 authorization file. Its full contents have this form.
 
 ```json
 {
   "plan_sha256": "<approved workload SHA-256>",
-  "budget_fen": 10000,
-  "monitored_budget": {"stop_seconds": 2400, "stop_fen": 8500}
+  "budget_fen": 35000,
+  "monitored_budget": {"stop_seconds": 2400, "stop_fen": 33500}
 }
 ```
 
 Use `campaign_budget.digest(authorization)` on the decoded JSON and
-`campaign_budget.Ledger(path).initialize(10000, digest)` once for the new ledger.
+`campaign_budget.Ledger(path).initialize(35000, digest)` once for the new ledger.
 Bind all five lease plans to the same `campaign_budget.path` and
 `campaign_budget.authorization_sha256`. Each plan also needs the exact
 `monitored_budget` object above. Allocate ten 4-vCPU, 16 GiB
 `ecs.g9i.xlarge` hosts with 200 GiB disks per region for one hour, two EIPs
 per package, 1 Gbps per EIP. Use the reviewed regional CNY/GB rates, a
 per-host hourly quote of at most ¥1.85 including disk, `cost_margin_cny` of
-at least 0.50, `budget_cny=19` and `shared_bandwidth.traffic_budget_cny=1`.
-These two ledger shares reserve ¥20 per region. The live meter pools the
-entire ¥100 across compute and traffic.
+at least 0.50, `budget_cny=19` and `shared_bandwidth.traffic_budget_cny=51`.
+These two ledger shares reserve ¥70 per region. The live meter pools the
+entire ¥350 across compute and traffic.
 
 `fab init` for these plans selects the diagnostic parameters, a 1 s warmup
 and 3 s measured WAN bandwidth check, a 600 s minimum remaining lease guard
@@ -167,7 +167,10 @@ artifacts or SSH connectivity. Removing `--check-only` starts a paid campaign
 and requires a separate decision to deploy. The supervisor checks artifacts,
 the controller address, quotes and quotas before the associated provisioning
 steps. The only run name is `sweep`. It requests one sampled process log host
-per eligible trial. Full verification and receipt transfer remain enabled.
+per eligible trial. The five-second adaptive drain uses replica-local
+verification and aggregation. Retain the compact reports before cleanup.
+The [adaptive controller](SWEEPS.md#budget-aware-refinement) checks spend
+and time again before each extra rate. The meter assumes no CDT credit.
 
 After each region authenticates, the supervisor requires a sample from all
 hosts acquired so far before proceeding. All 50 sessions must be ready within
@@ -178,13 +181,13 @@ boundaries. This includes private traffic that may be free. Read
 `spend.json` for the combined estimate and `traffic.jsonl` for physical
 counters. The latter also contains a separate legacy RX-plus-TX estimate.
 
-At ¥85 estimated cost or 40 minutes total elapsed, whichever comes first,
+At ¥335 estimated cost or 40 minutes total elapsed, whichever comes first,
 the supervisor cancels work and requests teardown. Stale or invalid telemetry,
 lost supervision and interruptions also stop work. It never replaces a fleet.
 Check `stop.json` on early termination, `end.json` and the regional lease
 records for cleanup. Reconcile delayed charges after deletion. Hosts that
 never reported, teardown traffic, sampling delay or failed cleanup can exhaust
-the ¥15 reserve. A provider bill above ¥100 remains possible.
+the ¥15 reserve. A provider bill above ¥350 remains possible.
 
 ### Monitored four-host diagnostic
 
