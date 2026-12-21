@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'benchmark'))
-from bench import instance, remote
+from bench import fleet_python, instance, remote
 import wan_overlay
 
 
@@ -140,6 +140,55 @@ class ManagedRouting(unittest.TestCase):
             self.testbed['lease_plans'] = []
             remote.Backend.qualify_bandwidth(backend, 50, 1000)
             self.assertFalse(qualify.call_args.kwargs['private_intra_region'])
+
+    def test_monitored_setup_rejects_mixed_interpreters_before_opening_overlay(self):
+        for lease in self.leases:
+            lease.plan['monitored_budget'] = instance.cloud.N50_POLICY
+        def command(args, **kwargs):
+            if fleet_python.PROBE in args:
+                changed = args[0].endswith('3.12')
+                return SimpleNamespace(stdout=json.dumps(dict(
+                    package='revision', path='/usr/bin/python3.12', sha256=('a' if changed else 'b')*64)))
+            if fleet_python.INSTALL in args:
+                self.assertEqual(args[-1], 'align')
+            return self.command(args, **kwargs)
+        self.hosts[16]['python_executable'] = '/usr/bin/python3.12'
+        self.conn.return_value.command.side_effect = command
+        with self.assertRaisesRegex(RuntimeError, 'mixed Python'):
+            self.manager._overlay(self.hosts, self.leases)
+        receipts = instance.read(self.manager.root/'python-installed.json')
+        self.assertEqual(len(receipts), 50)
+        self.assertNotEqual(receipts['16']['sha256'], receipts['0']['sha256'])
+        for lease in self.leases:
+            lease.call.assert_not_called()
+
+    def test_monitored_wan_rechecks_python_against_installation(self):
+        for path in self.testbed['lease_plans']:
+            instance.cloud.save(path, dict(instance.read(path), monitored_budget=instance.cloud.N50_POLICY))
+        backend = SimpleNamespace(settings=self.settings, remaining=lambda n: 500, managers={50:self.manager},
+            inventories={50: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))
+        receipt = dict(package='revision', path='/usr/bin/python3.12', sha256='a'*64)
+        self.conn.return_value.command.side_effect = lambda *a, **kw: SimpleNamespace(stdout=json.dumps(receipt))
+        fleet_python.verify(self.hosts, self.manager.root)
+        with patch.object(remote.wan_bandwidth, 'qualify', return_value=dict(passed=True)) as qualify:
+            remote.Backend.qualify_bandwidth(backend, 50, 1000)
+            qualify.assert_called_once()
+            receipt['sha256'] = 'b'*64
+            with self.assertRaisesRegex(RuntimeError, 'changed before WAN'):
+                remote.Backend.qualify_bandwidth(backend, 50, 1000)
+            qualify.assert_called_once()
+            self.assertTrue(backend.failed)
+
+    def test_only_monitored_setup_requests_versioned_python(self):
+        version = 'python%d.%d' % sys.version_info[:2]
+        for policy in ('network', 'align'):
+            with patch.object(sys, 'argv', ['-c', policy]), patch('subprocess.run') as run:
+                exec(fleet_python.INSTALL, {})
+                self.assertEqual(run.call_count, 2)
+                packages = run.call_args.args[0]
+                for p in (version, version+'-minimal', 'lib'+version+'-stdlib', 'lib'+version+'-minimal'):
+                    self.assertEqual(p in packages, policy == 'align')
+                self.assertIn('wireguard-tools', packages)
 
 
 if __name__ == '__main__':

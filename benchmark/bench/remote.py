@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from .config import Settings, committee_key, read, ROOT
 from .instance import InstanceManager
+from . import fleet_python
 import alibaba_deployment as cloud
 import campaign_execute as execution
 import compact_campaign as contract
@@ -67,6 +68,9 @@ class Backend:
             hosts = self.inventories[nodes]['hosts']
             if len(hosts) != nodes:
                 raise ValueError('incomplete WAN qualification fleet')
+            if (nodes == 50 and testbed.get('lease_plans')
+                    and read(testbed['lease_plans'][0]).get('monitored_budget') == cloud.N50_POLICY):
+                fleet_python.verify(hosts, self.managers[nodes].root, recheck=True)
             report = wan_bandwidth.qualify(hosts, target, options=opts,
                 private_intra_region=bool(testbed.get('lease_plans') and testbed.get('overlay')))
             report.update(plan_sha256=self.authorization['plan_sha256'],

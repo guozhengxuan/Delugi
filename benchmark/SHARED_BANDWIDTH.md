@@ -174,7 +174,15 @@ and time again before each extra rate. The meter assumes no CDT credit.
 
 After each region authenticates, the supervisor requires a sample from all
 hosts acquired so far before proceeding. All 50 sessions must be ready within
-600 s. The estimate charges all machines from startup for at least 120 s.
+600 s. On this fresh Ubuntu fleet, network setup also asks apt to bring the
+installed Python minor version and its standard library up to date. Fabric
+records the interpreter path, package revision and executable SHA-256 in
+`python-installed.json` in the testbed directory. It rejects mixed builds
+before opening peer access and checks all 50 again in `python-before-wan.json`
+before the bandwidth probe. The per-host executable checks at launch still
+apply. A later system update can still abort a trial.
+
+The estimate charges all machines from startup for at least 120 s.
 It uses the larger physical RX or TX delta per host and interval at its
 regional rate, counting both directions on first contact and across hourly
 boundaries. This includes private traffic that may be free. Read

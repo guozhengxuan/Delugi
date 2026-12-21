@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 import uuid
 from .config import read, ROOT, shared_fleet
+from . import fleet_python
 import alibaba_deployment as cloud
 import alibaba_bandwidth_quotas
 import deployment_prepare as prep
@@ -277,13 +278,16 @@ class InstanceManager:
             request={'action':action,'nonce':nonce,'replica':h['replica'],'settings':overlay,**extra}
             return json.loads(prep.Connection(h).command([h['python_executable'],helper],
                 input=json.dumps(request),text=True,capture_output=True,timeout=self.settings.data['timeouts']['install_s']).stdout)
+        align = self.nodes == 50 and all(l.plan.get('monitored_budget') == cloud.N50_POLICY for l in leases)
         def install(h):
             c=prep.Connection(h)
-            code="import os,subprocess;env=dict(os.environ,DEBIAN_FRONTEND='noninteractive');subprocess.run(['apt-get','update'],env=env,check=True,stdout=subprocess.DEVNULL);subprocess.run(['apt-get','install','-y','--no-install-recommends','wireguard-tools','iputils-ping','iproute2','libssl3'],env=env,check=True,stdout=subprocess.DEVNULL)"
-            c.command([h['python_executable'],'-c',code],capture_output=True,timeout=self.settings.data['timeouts']['install_s'])
+            c.command([h['python_executable'],'-c',fleet_python.INSTALL,'align' if align else 'network'],
+                      capture_output=True,timeout=self.settings.data['timeouts']['install_s'])
             c.upload(ROOT/'scripts/wan_overlay.py',helper)
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')
+        if align:
+            fleet_python.verify(hosts, self.root)
         # A regional group needs the union of its hosts' inbound /32 sources.
         # The group drops intra-group traffic too. Never open local EIPs.
         for lease in leases:
