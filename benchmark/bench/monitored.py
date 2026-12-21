@@ -26,7 +26,9 @@ from .traffic_watch import TrafficWatch
 import alibaba_deployment as cloud
 import campaign_budget
 
-SETUP_LIMIT_S = 600
+# Five serial regions must authenticate and join the NIC meter. The total
+# campaign clock starts before the first region and never resets at this gate.
+SETUP_LIMIT_S = 900
 ACTIVE_GAP_S = 2.5
 # Avoid losing an in-flight create response. During acquisition no peer
 # traffic is enabled, and the worker checks liveness before each allocation.
@@ -55,7 +57,15 @@ def validate(bench, authorization):
     plans = [cloud.validate_plan(read(path)) for path in bed['lease_plans']]
     if nodes == 50:
         policy = authorization.get('monitored_budget')
-        if (set(authorization) != {'budget_fen', 'plan_sha256', 'monitored_budget'}
+        fields = {'budget_fen', 'plan_sha256', 'monitored_budget'}
+        if 'prior_setup_fen' in authorization:
+            fields.update(('prior_setup_fen', 'prior_teardown_sha256', 'replacement_authorization'))
+            amount = campaign_budget.money(authorization['prior_setup_fen'])
+            campaign_budget.identity(authorization.get('prior_teardown_sha256'))
+            if (authorization.get('replacement_authorization') is not True or amount <= 0
+                    or FleetCost(plans, amount).status(0)['estimated_fen'] >= cloud.N50_POLICY['stop_fen']):
+                raise ValueError('replacement requires explicit authorization and remaining setup budget')
+        if (set(authorization) != fields
                 or policy != cloud.N50_POLICY or any(type(v) is not int for v in policy.values())
                 or len(plans) != 5 or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
                 or bed['network_mode'] != 'observed-wan-v1'
@@ -66,7 +76,9 @@ def validate(bench, authorization):
         if len(plans) != 4 or len({p['region'] for p in plans}) != 4:
             raise ValueError('four distinct monitored regions required')
         ceiling = 5000
-    prior = authorization.get('prior_setup_fen', 0)
+    # The 50-host ledger holds five fixed shares. Its live meter includes
+    # the prior setup cost. The four-host ledger itself is reduced instead.
+    prior = authorization.get('prior_setup_fen', 0) if nodes == 4 else 0
     if type(prior) is not int or prior not in (0, 500):
         raise ValueError('invalid prior setup reservation')
     if prior:
@@ -118,7 +130,8 @@ class FleetCost:
     safely distinguish VPC bytes from public bytes. Round only cumulative
     charges, never each heartbeat.
     """
-    def __init__(self, plans):
+    def __init__(self, plans, prior_setup_fen=0):
+        self.prior = campaign_budget.money(prior_setup_fen)
         self.plans = plans
         self.regions = [p['region'] for p in plans for _ in range(p['maximum_instances'])]
         self.charged = {r: 0 for r in self.regions}
@@ -159,14 +172,14 @@ class FleetCost:
         return dict(elapsed_s=round(elapsed, 2), elapsed_ms=ceil(elapsed * 1000),
                     poll_started_ns=row['started_ns'] if row else None,
                     compute_fen=compute, traffic_fen=traffic,
-                    estimated_fen=compute + traffic, prior_setup_fen=0, includes_private=True,
+                    estimated_fen=self.prior + compute + traffic, prior_setup_fen=self.prior, includes_private=True,
                     traffic_model='regional-host-direction-max-per-interval',
                     estimated_bytes_by_region=self.charged.copy(),
                     total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
                     sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
 
 
-def refinement_sample(root, live):
+def refinement_sample(root, live, prior_setup_fen=0):
     """Wait for a complete poll started after this trial boundary, including SSH traffic."""
     requested = time.monotonic_ns()
     deadline = requested + int(ACTIVE_GAP_S * 1e9)
@@ -175,7 +188,8 @@ def refinement_sample(root, live):
         started = status['poll_started_ns']
         if (status['metered_hosts'] != 50 or status['includes_private'] is not True
                 or type(started) is not int or started > time.monotonic_ns()
-                or status['estimated_fen'] != status['compute_fen'] + status['traffic_fen']):
+                or status['prior_setup_fen'] != prior_setup_fen
+                or status['estimated_fen'] != prior_setup_fen + status['compute_fen'] + status['traffic_fen']):
             raise RuntimeError('invalid 50-host refinement meter')
         if started >= requested:
             check(cloud.N50_POLICY, status['elapsed_ms'] / 1000, status)
@@ -232,13 +246,25 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
                 cloud.budget_monitor.reset(token)
 
         def _sample(self, hosts):
+            if not live():
+                raise TimeoutError('expired meter before enrollment')
             metered.clear()
             cloud.save(root/'meter-hosts.json', hosts)
-            if not metered.wait(22) or not live():
-                raise TimeoutError('no active physical NIC meter')
+            deadline = time.monotonic() + 22
+            while live():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if metered.wait(min(.1, remaining)):
+                    if live():
+                        return
+                    break
+            raise TimeoutError('no active physical NIC meter')
 
         def _authenticated_region(self, instances, known, offset):
             if nodes == 50:
+                if not live():
+                    raise TimeoutError('expired meter during regional authentication')
                 self.sampled.extend(self._hosts(instances, known, offset))
                 self._sample(self.sampled)
 
@@ -276,7 +302,7 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
     threading.Thread(target=parent_guard, daemon=True).start()
     bench.manager_factory = WatchedManager
     if nodes == 50 and 'refinement' in bench.plan['config']:
-        bench.refinement_meter = lambda: refinement_sample(root, live)
+        bench.refinement_meter = lambda: refinement_sample(root, live, authorization.get('prior_setup_fen', 0))
     result = bench.remote('sweep', log_sample_hosts=1)
     cloud.save(root/'outcome.json', result)
 
@@ -326,11 +352,13 @@ def supervise(settings, params, authorization, *, on_sample=None):
                                                pulse, metered, teardown, cancel, _binding(bench, plans)))
     policy = authorization['monitored_budget']
     nodes = bench.plan['config']['committees'][0]
-    cost = FleetCost(plans) if nodes == 50 else None
+    cost = FleetCost(plans, authorization.get('prior_setup_fen', 0)) if nodes == 50 else None
     hourly = sum(p['hourly_quote_cny'] * p['maximum_instances'] for p in plans)
     watch = None
     hosts = []
+    setup_complete = False
     cloud.save(root/'start.json', dict(unix=start[1], attempt_unix=now, hourly_cny=hourly, policy=policy,
+                                       prior_setup_fen=authorization.get('prior_setup_fen', 0),
                                        budget_fen=authorization['budget_fen'], nodes=nodes))
     worker.start()
     try:
@@ -338,7 +366,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
             while worker.is_alive() and not teardown.is_set():
                 elapsed = _elapsed(start)
                 check(policy, elapsed, cost.status(elapsed) if cost else None)
-                if cost and len(hosts) < nodes and elapsed >= SETUP_LIMIT_S:
+                if cost and not setup_complete and elapsed >= SETUP_LIMIT_S:
                     raise TimeoutError('monitored setup deadline')
                 joining = False
                 if len(hosts) < nodes and (root/'meter-hosts.json').exists():
@@ -390,10 +418,14 @@ def supervise(settings, params, authorization, *, on_sample=None):
                 pulse.value = time.monotonic()
                 if joining:
                     metered.set()
+                    setup_complete = len(hosts) == nodes
                 teardown.wait(0.25 if cost else 0.8)
             # The worker's independent deadline may have initiated teardown
             # between polls. Keep that event in the budget record too.
-            check(policy, _elapsed(start))
+            elapsed = _elapsed(start)
+            check(policy, elapsed)
+            if cost and not setup_complete and elapsed >= SETUP_LIMIT_S:
+                raise TimeoutError('monitored setup deadline')
         worker.join(300)
     except BaseException as exc:
         cancel.set()
@@ -404,12 +436,12 @@ def supervise(settings, params, authorization, *, on_sample=None):
                 stop['limit'] = 'stop_fen'
             elif stop['elapsed_s'] >= policy['stop_seconds']:
                 stop['limit'] = 'stop_seconds'
-            elif len(hosts) < nodes and stop['elapsed_s'] >= SETUP_LIMIT_S:
+            elif not setup_complete and stop['elapsed_s'] >= SETUP_LIMIT_S:
                 stop['limit'] = 'setup'
         cloud.save(root/'stop.json', stop)
         grace = 3
         if cost:
-            grace = 1 if len(hosts) == nodes else PROVISION_CANCEL_GRACE_S
+            grace = 1 if setup_complete else PROVISION_CANCEL_GRACE_S
         teardown.wait(grace)
         if teardown.is_set():
             worker.join(300)

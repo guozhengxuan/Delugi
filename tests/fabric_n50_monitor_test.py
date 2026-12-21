@@ -209,16 +209,19 @@ class FiftyHostMonitorTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             monitored.check(cloud.N50_POLICY, 2400, dict(estimated_fen=5000))
 
-    def worker(self, fail_at=None):
+    def worker(self, fail_at=None, *, late_auth=False):
         paths = []
         for i, plan in enumerate(self.plans):
             p = self.root/f'lease-{i}.json'
             cloud.save(p, dict(plan=plan, run_id=str(i)))
             paths.append(p)
         accepted = []
-        def acknowledge(_):
+        cancel = threading.Event()
+        def acknowledge(timeout):
+            self.assertLessEqual(timeout, .1)
             n = len(read(self.root/'meter-hosts.json'))
             if n == fail_at:
+                cancel.set()
                 return False
             accepted.append(n)
             return True
@@ -227,6 +230,8 @@ class FiftyHostMonitorTest(unittest.TestCase):
             for i in range(0, 50, 10):
                 self.assertEqual(i, accepted[-1] if accepted else 0)
                 cloud.require_monitor(self.plans[i//10])
+                if late_auth and i+10 == fail_at:
+                    cancel.set()
                 manager._authenticated_region(self.hosts[i:i+10], 'known', i)
             manager._overlay(self.hosts, self.plans)
 
@@ -249,7 +254,7 @@ class FiftyHostMonitorTest(unittest.TestCase):
                 patch.object(monitored.InstanceManager, '_hosts', lambda _, rows, *_args: rows), \
                 patch.object(monitored.InstanceManager, '_overlay') as overlay:
             args = ('unused', {}, self.auth, start, SimpleNamespace(value=start[0]), gate,
-                    threading.Event(), threading.Event(), monitored._binding(self.bench, self.plans))
+                    threading.Event(), cancel, monitored._binding(self.bench, self.plans))
             if fail_at:
                 with self.assertRaisesRegex(TimeoutError, 'meter'):
                     monitored._worker(*args)
@@ -269,7 +274,11 @@ class FiftyHostMonitorTest(unittest.TestCase):
     def test_worker_losing_the_third_gate_never_reaches_overlay(self):
         self.worker(fail_at=30)
 
-    def simulate(self, samples, error, pattern, *, setup_timeout=False):
+    def test_late_authentication_does_not_request_an_ack_after_stop(self):
+        self.worker(fail_at=50, late_auth=True)
+        self.assertEqual(len(read(self.root/'meter-hosts.json')), 40)
+
+    def simulate(self, samples, error, pattern, *, elapsed=200):
         metered, teardown, cancel = (Mock() for _ in range(3))
         teardown.is_set.return_value = False
         self.ctx.Event.side_effect = [metered, teardown, cancel]
@@ -284,7 +293,7 @@ class FiftyHostMonitorTest(unittest.TestCase):
             if n <= 50:
                 cloud.save(self.root/'meter-hosts.json', self.hosts[:n])
         metered.set.side_effect = append_region
-        with patch.object(monitored, '_elapsed', return_value=600 if setup_timeout else 200), \
+        with patch.object(monitored, '_elapsed', side_effect=lambda _: elapsed() if callable(elapsed) else elapsed), \
                 patch.object(monitored, 'cleanup') as cleanup, self.assertRaisesRegex(error, pattern):
             monitored.supervise('fixture', {}, self.auth)
         self.assertEqual(read(self.root/'start.json')['hourly_cny'], 90)
@@ -302,10 +311,60 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.assertEqual(read(self.root/'spend.json')['estimated_fen'], 33500)
         self.assertEqual(read(self.root/'stop.json')['limit'], 'stop_fen')
 
+    def test_replacement_needs_own_authorization_and_reserves_prior_setup(self):
+        extra = dict(prior_setup_fen=2500, prior_teardown_sha256='a'*64,
+                     replacement_authorization=True)
+        self.auth.update(extra)
+        digest = campaign_budget.digest(self.auth)
+        replacement = campaign_budget.Ledger(self.root.parent/'separate-ledger.json')
+        replacement.initialize(35000, digest)
+        for path, plan in zip(self.paths, self.plans):
+            plan['campaign_budget'] = dict(path=str(replacement.path), authorization_sha256=digest)
+            cloud.save(path, plan)
+        for change in (dict(replacement_authorization=False), dict(prior_setup_fen=-1),
+                       dict(prior_setup_fen=33200), dict(prior_teardown_sha256='missing')):
+            with patch.dict(self.auth, change), self.assertRaises(ValueError):
+                monitored.validate(self.bench, self.auth)
+        # 10 hosts at 61 GB each cost 30,500 fen at the first region's
+        # rate. Compute at 200 s costs 500 fen. Prior setup brings it to 33500.
+        gate, _ = self.simulate([self.row(1, 10, 61*GB)], RuntimeError, 'combined')
+        gate.set.assert_not_called()
+        self.assertEqual(read(self.root/'start.json')['prior_setup_fen'], 2500)
+        self.assertEqual(read(self.root/'spend.json')['estimated_fen'], 33500)
+        self.assertEqual(read(self.root/'stop.json')['limit'], 'stop_fen')
+        self.assertEqual(read(self.root/'end.json')['estimate_through_last_sample']['prior_setup_fen'], 2500)
+
+    def test_refinements_must_include_exact_setup_reserve(self):
+        meter = monitored.FleetCost(self.plans, 2500)
+        meter.record(self.row(1, 50), 50)
+        status = meter.status(200)
+        with patch.object(monitored, 'read', return_value=status), \
+                patch.object(time, 'monotonic_ns', side_effect=[1, 2, GB]):
+            sample = monitored.refinement_sample(self.root, lambda: True, 2500)
+            self.assertEqual(sample['estimated_fen'], 3000)
+        with patch.object(monitored, 'read', return_value=status), self.assertRaisesRegex(RuntimeError, 'invalid'):
+            monitored.refinement_sample(self.root, lambda: True, 0)
+
     def test_setup_timeout_prevents_network_access(self):
-        gate, meter = self.simulate([], TimeoutError, 'setup', setup_timeout=True)
+        gate, meter = self.simulate([], TimeoutError, 'setup', elapsed=monitored.SETUP_LIMIT_S)
         gate.set.assert_not_called()
         meter.poll.assert_not_called()
+
+    def test_last_sample_crossing_deadline_is_a_setup_stop(self):
+        # The fifth SSH group has been added but has no accepted sample.
+        times = iter([602.737]*9)
+        samples = [self.row(i, i*10) for i in range(1, 6)]
+        gate, meter = self.simulate(samples, TimeoutError, 'setup',
+                                    elapsed=lambda: next(times, monitored.SETUP_LIMIT_S))
+        self.assertEqual(gate.set.call_count, 4)
+        self.assertEqual(meter.poll.call_count, 5)
+        self.assertEqual(read(self.root/'stop.json')['limit'], 'setup')
+
+    def test_observed_late_seoul_join_still_requires_full_meter(self):
+        samples = [self.row(i, i*10) for i in range(1, 6)] + [TimeoutError('stale')]
+        gate, meter = self.simulate(samples, TimeoutError, 'stale', elapsed=602.737)
+        self.assertEqual(gate.set.call_count, 5)
+        self.assertNotIn('limit', read(self.root/'stop.json'))
 
     def test_partial_region_telemetry_fails_and_retains_last_good_sample(self):
         gate, _ = self.simulate([self.row(1, 10), self.row(2, 19)], RuntimeError, 'incomplete')

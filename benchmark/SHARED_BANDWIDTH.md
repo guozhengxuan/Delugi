@@ -152,6 +152,15 @@ at least 0.50, `budget_cny=19` and `shared_bandwidth.traffic_budget_cny=51`.
 These two ledger shares reserve ¥70 per region. The live meter pools the
 entire ¥350 across compute and traffic.
 
+For a **separately authorized** replacement after a verified teardown, bind
+a fresh ledger to the new authorization. Include `replacement_authorization`
+set to true, `prior_teardown_sha256` identifying the deletion audit and
+`prior_setup_fen` covering the earlier attempt. Regional shares still lock
+the full envelope. The live meter adds the reserve to every estimate,
+including refinement checks. For example, a ¥25 reserve leaves a ¥310
+stop for the new fleet within the combined ¥335 stop. This never retries a
+failed deployment automatically.
+
 `fab init` for these plans selects the diagnostic parameters, a 1 s warmup
 and 3 s measured WAN bandwidth check, a 600 s minimum remaining lease guard
 and a separate, unused `monitored-run` state directory. Validate the budget
@@ -173,8 +182,11 @@ The [adaptive controller](SWEEPS.md#budget-aware-refinement) checks spend
 and time again before each extra rate. The meter assumes no CDT credit.
 
 After each region authenticates, the supervisor requires a sample from all
-hosts acquired so far before proceeding. All 50 sessions must be ready within
-600 s. On this fresh Ubuntu fleet, network setup also asks apt to bring the
+hosts acquired so far before proceeding. All 50 sessions must provide a
+verified sample within 900 s. This setup window is part of the 40-minute
+campaign limit. The 600 s remaining-lease guard applies separately. A late
+authentication response after cancellation cannot open another enrollment
+gate. On this fresh Ubuntu fleet, network setup also asks apt to bring the
 installed Python minor version and its standard library up to date. Fabric
 then copies the executable and standard library, including compiled extensions,
 to a fresh private directory under `/opt` on each disposable host. Each copy

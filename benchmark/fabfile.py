@@ -96,6 +96,7 @@ def monitored(ctx, authorization, settings='settings.json', params='parameters.j
             raise FileExistsError(bench.settings.root)
         show(dict(no_cloud_calls=True, budget_only=True, plan_sha256=bench.plan['plan_sha256'],
                   nodes=sum(p['maximum_instances'] for p in plans), budget_fen=approval['budget_fen'],
+                  prior_setup_fen=approval.get('prior_setup_fen', 0),
                   policy=approval['monitored_budget'], regions=[p['region'] for p in plans]))
         return
     result = supervise(settings, params, approval)
