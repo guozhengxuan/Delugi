@@ -287,7 +287,7 @@ class InstanceManager:
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')
         if align:
-            fleet_python.verify(hosts, self.root)
+            fleet_python.verify(hosts, self.root, nonce)
         # A regional group needs the union of its hosts' inbound /32 sources.
         # The group drops intra-group traffic too. Never open local EIPs.
         for lease in leases:

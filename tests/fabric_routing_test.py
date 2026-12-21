@@ -141,21 +141,37 @@ class ManagedRouting(unittest.TestCase):
             remote.Backend.qualify_bandwidth(backend, 50, 1000)
             self.assertFalse(qualify.call_args.kwargs['private_intra_region'])
 
-    def test_monitored_setup_rejects_mixed_interpreters_before_opening_overlay(self):
+    def monitored_interpreters(self):
         for lease in self.leases:
             lease.plan['monitored_budget'] = instance.cloud.N50_POLICY
-        def command(args, **kwargs):
+            instance.cloud.save(lease.path, lease.state)
+        for path in self.testbed['lease_plans']:
+            instance.cloud.save(path, dict(instance.read(path), monitored_budget=instance.cloud.N50_POLICY))
+        prefix = '/opt/delugi-python-' + self.manager.record['overlay_nonce']
+        self.private = prefix + '/bin/python3'
+        self.copies = {i:dict(path=self.private, sha256='b'*64, stdlib_sha256='c'*64) for i in range(50)}
+        self.interpreters = {i:[] for i in range(50)}
+        def command(i, args, **kwargs):
             if fleet_python.PROBE in args:
-                changed = args[0].endswith('3.12')
-                return SimpleNamespace(stdout=json.dumps(dict(
-                    package='revision', path='/usr/bin/python3.12', sha256=('a' if changed else 'b')*64)))
+                self.assertEqual(args[-1], prefix)
+                self.interpreters[i].append(args[0])
+                entry = self.copies[i].copy()
+                if args[-2] == 'create':
+                    entry['package'] = 'revision'
+                return SimpleNamespace(stdout=json.dumps(entry))
             if fleet_python.INSTALL in args:
                 self.assertEqual(args[-1], 'align')
             return self.command(args, **kwargs)
-        self.hosts[16]['python_executable'] = '/usr/bin/python3.12'
-        self.conn.return_value.command.side_effect = command
+        self.conn.side_effect = lambda h: Mock(command=lambda *a, **kw: command(h['replica'], *a, **kw))
+
+    def test_monitored_setup_rejects_mixed_interpreters_before_opening_overlay(self):
+        self.monitored_interpreters()
+        self.copies[16]['sha256'] = 'a'*64
+        self.copies[47]['stdlib_sha256'] = 'd'*64
+        original = deepcopy(self.hosts)
         with self.assertRaisesRegex(RuntimeError, 'mixed Python'):
             self.manager._overlay(self.hosts, self.leases)
+        self.assertEqual(original, self.hosts)
         receipts = instance.read(self.manager.root/'python-installed.json')
         self.assertEqual(len(receipts), 50)
         self.assertNotEqual(receipts['16']['sha256'], receipts['0']['sha256'])
@@ -163,18 +179,25 @@ class ManagedRouting(unittest.TestCase):
             lease.call.assert_not_called()
 
     def test_monitored_wan_rechecks_python_against_installation(self):
-        for path in self.testbed['lease_plans']:
-            instance.cloud.save(path, dict(instance.read(path), monitored_budget=instance.cloud.N50_POLICY))
+        self.monitored_interpreters()
         backend = SimpleNamespace(settings=self.settings, remaining=lambda n: 500, managers={50:self.manager},
             inventories={50: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))
-        receipt = dict(package='revision', path='/usr/bin/python3.12', sha256='a'*64)
-        self.conn.return_value.command.side_effect = lambda *a, **kw: SimpleNamespace(stdout=json.dumps(receipt))
-        fleet_python.verify(self.hosts, self.manager.root)
+        self.manager._overlay(self.hosts, self.leases)
+        self.assertEqual({h['python_executable'] for h in self.hosts}, {self.private})
         with patch.object(remote.wan_bandwidth, 'qualify', return_value=dict(passed=True)) as qualify:
             remote.Backend.qualify_bandwidth(backend, 50, 1000)
             qualify.assert_called_once()
-            receipt['sha256'] = 'b'*64
-            with self.assertRaisesRegex(RuntimeError, 'changed before WAN'):
+            for commands in self.interpreters.values():
+                self.assertEqual(commands, ['/usr/bin/python3', self.private, self.private])
+            for key in ('sha256', 'stdlib_sha256'):
+                original = deepcopy(self.copies)
+                for receipt in self.copies.values():
+                    receipt[key] = 'f'*64
+                with self.assertRaisesRegex(RuntimeError, 'changed before WAN'):
+                    remote.Backend.qualify_bandwidth(backend, 50, 1000)
+                self.copies = original
+            self.hosts[47]['python_executable'] = '/usr/bin/python3'
+            with self.assertRaisesRegex(RuntimeError, 'private Python missing'):
                 remote.Backend.qualify_bandwidth(backend, 50, 1000)
             qualify.assert_called_once()
             self.assertTrue(backend.failed)

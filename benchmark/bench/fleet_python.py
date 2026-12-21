@@ -1,5 +1,6 @@
 """Check the Ubuntu supervisor runtime on fresh monitored 50-host fleets."""
 import json
+from pathlib import Path
 import re
 
 import alibaba_deployment as cloud
@@ -22,42 +23,53 @@ subprocess.run(['apt-get', *options, 'install', '-y',
                 '--no-install-recommends', *packages], env=env, check=True, stdout=subprocess.DEVNULL)
 """
 
-# Use a fresh process after apt. A running interpreter can still refer to
-# the previous inode even if the package manager has replaced its path.
-PROBE = """import hashlib, json, os, subprocess, sys
-from pathlib import Path
-exe = Path(sys.executable).resolve(strict=True)
-python = 'python%d.%d' % sys.version_info[:2]
-version = subprocess.check_output(['dpkg-query', '-W', '-f=${Version}', python + '-minimal'], text=True)
-with open(exe, 'rb') as f:
-    digest = hashlib.file_digest(f, 'sha256').hexdigest()
-    if not all(os.path.samestat(os.fstat(f.fileno()), os.stat(path))
-               for path in ('/proc/self/exe', sys.executable)):
-        raise RuntimeError('Python changed during interpreter check')
-print(json.dumps(dict(path=str(exe), package=version, sha256=digest)))
-"""
+PROBE = Path(__file__).with_name('python_snapshot.py').read_text()
 
 
-def verify(hosts, directory, *, recheck=False):
+def verify(hosts, directory, nonce, *, recheck=False):
     from common_sustained_remote import all_ok
 
+    if not re.fullmatch('[0-9a-f]{32}', nonce):
+        raise ValueError('invalid testbed Python nonce')
+    prefix = '/opt/delugi-python-' + nonce
+    binary = prefix + '/bin/python3'
+    initial = directory / 'python-installed.json'
+    previous = read(initial) if recheck else None
+
     def inspect(host):
-        result = prep.Connection(host).command(
-            [host['python_executable'], '-I', '-B', '-c', PROBE],
-            capture_output=True, text=True, timeout=30)
-        return json.loads(result.stdout)
+        connection = prep.Connection(host)
+        def run(python, action):
+            result = connection.command([python, '-I', '-B', '-c', PROBE, action, prefix],
+                                        capture_output=True, text=True, timeout=30)
+            return json.loads(result.stdout)
+        if recheck:
+            if host['python_executable'] != binary:
+                raise ValueError('private Python missing from inventory')
+            expected = previous[str(host['replica'])]
+        else:
+            expected = run(host['python_executable'], 'create')
+        actual = run(binary, 'inspect')
+        # Package revision belongs to the snapshot, even if apt has moved on.
+        actual['package'] = expected['package']
+        if not recheck and actual != expected:
+            raise RuntimeError('private Python differs from its installation receipt')
+        return actual
 
     rows = all_ok(hosts, inspect, 'Ubuntu Python runtime check')
-    initial = directory / 'python-installed.json'
     cloud.save(directory / 'python-before-wan.json' if recheck else initial, rows)
     if set(rows) != set(range(50)):
         raise ValueError('missing Python runtime receipts')
     ref = rows[0]
-    if (not isinstance(ref, dict) or set(ref) != {'path', 'package', 'sha256'}
-            or not ref['package'] or not ref['path'].startswith('/')
-            or not re.fullmatch('[0-9a-f]{64}', ref['sha256'])):
+    if (set(ref) != {'path', 'package', 'sha256', 'stdlib_sha256'}
+            or not ref['package'] or ref['path'] != binary
+            or not all(re.fullmatch('[0-9a-f]{64}', ref[k]) for k in ('sha256', 'stdlib_sha256'))):
         raise ValueError('invalid Python runtime receipt')
     if any(row != ref for row in rows.values()):
         raise RuntimeError('mixed Python runtimes across the monitored fleet')
-    if recheck and read(initial) != {str(i): row for i, row in rows.items()}:
+    if recheck and previous != {str(i): row for i, row in rows.items()}:
         raise RuntimeError('Python runtime changed before WAN qualification')
+    if not recheck:
+        # Publish only after the whole fleet agrees. The physical NIC monitor
+        # retains its independent, already-authenticated boot connections.
+        for host in hosts:
+            host['python_executable'] = binary
