@@ -97,13 +97,26 @@ header delay used to remain ready on every poll while waiting. Expiry now
 fires at most once per header. It cannot authorize a proposal or advance
 the height. The ordering timeout is unchanged.
 
-The signed observer includes two extra histograms in threshold runs.
-`lane_vote_queue` measures elapsed time from requesting capacity through
-the start of blocking work. `lane_vote_verify` measures a successful remote
-vote check including its membership and share checks. The latter overlaps
-`availability_verify_share` and can run in parallel on multiple workers.
-The times must not be added to each other or to transaction latency.
-An invalid or in-flight vote can contribute to only the queue histogram.
+Each threshold primary includes the following wall-clock histograms in
+its signed observer report. The first timestamp follows frame decoding
+and TLS peer binding. Time in the sender, TCP buffers and unread frames
+on that connection precedes this timestamp.
+
+| Histogram | Measured interval |
+|---|---|
+| `lane_vote_queue` | Capacity request to the start of the blocking job |
+| `lane_vote_permit` | Capacity request until the receiver resumes with a permit, including wake-up delay |
+| `lane_vote_dispatch` | Submission preparation through the start of the blocking job |
+| `lane_vote_verify` | Successful remote membership and share checks |
+| `lane_vote_resume` | End of a successful check until the receiver resumes, before forwarding to the primary |
+
+The permit and dispatch intervals explain the queue interval. Their sample
+counts may differ at cancellation or freeze. An invalid vote can contribute
+waiting time without a successful check. The verification interval overlaps
+`availability_verify_share`. Intervals on different workers run concurrently.
+Do not add these means to transaction latency. Older reports contain only
+the queue and verification histograms. A high mean wait alone gives no
+information about the growth of the queue over time.
 
 ### Local qualification
 
@@ -132,3 +145,19 @@ The timed interval includes dispatch to a bounded channel, verification and
 ballot aggregation. It excludes key generation, signing, decoding, sockets,
 ordering and application output. A successful replay alone cannot establish
 the latency or liveness of 50 distributed validators.
+
+The same opt-in test then paces the 50 waves of 49 votes at 26.2, 52.4,
+52.4 and 26.2 ms per wave in four passes. These gaps model ideal, full
+headers with 64 or 128 KiB of useful data, 250 useful bytes per transaction
+and 10,000 aggregate transactions per second. At 64 KiB, one header fits
+262 transactions. A primary would need to process 49 × 10,000 / 262 ≈ 1,870
+remote votes per second to keep up with every broadcast. Empty and partial
+headers raise this demand. The application may progress before every vote
+has been processed.
+
+`lane_paced` reports the votes tallied before the end of 50 scheduled gaps,
+the elapsed time to tally all 2,450 votes and the schedule-to-tally latency
+of the full population. A slow sender stream retains its original deadlines.
+Each pass repeats all cryptographic, ordering and selected-tip assertions.
+The fixture changes only vote release times. It does not transmit payloads
+or change the configured batch budget of any deployment.

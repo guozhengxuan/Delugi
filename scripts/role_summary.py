@@ -16,7 +16,8 @@ ALLOWED = {
     'commit-moonshot': COMMON,
     'simpleit-mempool': COMMON | {PROPOSER, 'proposal_verify_support',
                                   'lane_advance_generate', 'lane_selection_generate',
-                                  'lane_vote_queue', 'lane_vote_verify', *AC},
+                                  'lane_vote_queue', 'lane_vote_permit', 'lane_vote_dispatch',
+                                  'lane_vote_verify', 'lane_vote_resume', *AC},
     'autobahn': COMMON | {PROPOSER, *AC},
 }
 ALLOWED['autobahn-blips'] = ALLOWED['autobahn']

@@ -58,6 +58,8 @@ impl LaneVerifier {
             .acquire_owned()
             .await
             .expect("private semaphore");
+        t::observe_role("lane_vote_permit", queued);
+        let submitted = Instant::now();
         let committee = self.committee.clone();
         let checked = tokio::task::spawn_blocking(move || {
             // Cancelling the socket task cannot release capacity while its
@@ -67,11 +69,12 @@ impl LaneVerifier {
                 return None;
             }
             t::observe_role("lane_vote_queue", queued);
+            t::observe_role("lane_vote_dispatch", submitted);
             let start = Instant::now();
             match vote.verify(&committee) {
                 Ok(()) => {
                     t::observe_role("lane_vote_verify", start);
-                    Some(vote)
+                    Some((vote, Instant::now()))
                 }
                 Err(error) => {
                     log::warn!("Rejected lane vote: {}", error);
@@ -80,7 +83,10 @@ impl LaneVerifier {
             }
         })
         .await?;
-        Ok(checked.filter(|_| !crate::evaluation::quiesced()))
+        Ok(checked.and_then(|(vote, finished)| {
+            t::observe_role("lane_vote_resume", finished);
+            (!crate::evaluation::quiesced()).then_some(vote)
+        }))
     }
 }
 

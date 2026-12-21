@@ -143,7 +143,8 @@ class NativeRemoteLifecycle(unittest.TestCase):
             if variant == 'simpleit-mempool':
                 body = json.loads((root/f'fixture/observer-{i}/final.json').read_bytes())['body']
                 timings = body.get('role_timing', {})
-                for label in ('lane_vote_queue', 'lane_vote_verify'):
+                for label in ('lane_vote_queue', 'lane_vote_permit', 'lane_vote_dispatch',
+                              'lane_vote_verify', 'lane_vote_resume'):
                     if threshold:
                         self.assertGreater(timings[label][0], 0)
                         self.assertEqual(timings[label], hosts[i]['result']['origin_stages']['role_timing'][label])

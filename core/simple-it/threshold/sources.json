@@ -1,7 +1,7 @@
 {
   "scope": "Optional authenticated Simple-IT Mempool adaptation applied after the witnessed source overlay in the unified build. The author variant uses signature-free votes.",
   "patch_sha256": "398e4f36e90697f6e27cebdb9dc6253201d7ca10e1c90eae92dea2c0fa3c3ae6",
-  "module_sha256": "20931ab8d229dd27b4f8e0d47f5b6d9b1b2fab625404d0cf02bae96aeb74b7d5",
+  "module_sha256": "59c71de7b63ab3a98fe53b94717e7efaa91c290fc5d07eb66b7e7ee63386ae1d",
   "inputs_sha256": {
     "primary/Cargo.toml": "779fe52891684cc4a9aa0b07ee0ceb9e3a07b0cdb0e3a5a74983676e7b46da58",
     "primary/src/lib.rs": "7f9e0ae637df9676f02f3370e0c05c4fe2d80e5894197239df3e71c01f69fffd",

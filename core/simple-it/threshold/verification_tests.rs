@@ -187,6 +187,7 @@ fn signed_lanes() {
     // Runtime shutdown waits for the detached blocking check.
     assert_eq!(verifier.slots.available_permits(), limit);
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
         .block_on(replay(&dir, n));
@@ -231,18 +232,38 @@ async fn replay(dir: &Path, n: usize) {
         checked.verify(&c).is_err(),
         "verification marker reused for a changed statement"
     );
-    let mut all = Vec::new();
-    for parallel in [false, true, true, false] {
+    let mut passes = vec![(false, 0), (true, 0), (true, 0), (false, 0)];
+    // Keep the 50-member burst replay, then pace one 49-vote wave per
+    // hypothetical full header. 10,000 aggregate tx/s and 250 useful bytes
+    // give 26.2 and 52.4 ms spacing at 64 and 128 KiB. These are input
+    // schedules for decoded votes, not a change to the protocol's batching.
+    if n == 50 {
+        for kib in [64, 128, 128, 64] {
+            let gap_us = (kib * 1024 / 250) * 1_000_000u64 / 10_000;
+            passes.push((true, gap_us));
+        }
+    }
+    for (parallel, gap_us) in passes {
         let streams: Vec<_> = (1..n).map(read).collect();
         let before = counters(dir);
         let (tx, mut rx) = tokio::sync::mpsc::channel(crate::primary::CHANNEL_CAPACITY);
+        let mut batches = BatchVotes::new(&c, 10);
+        let mut received = vec![0; n];
+        let mut certificates = 0;
+        let mut sojourn = Vec::with_capacity(n * (n - 1));
+        let mut in_window = 0;
+        let due = |i: usize| std::time::Duration::from_micros(gap_us * i as u64);
+        let start = Instant::now();
         let send = async {
             let mut jobs = Vec::new();
             for stream in streams {
                 let verifier = &verifier;
                 let out = tx.clone();
                 jobs.push(async move {
-                    for vote in stream {
+                    for (index, vote) in stream.into_iter().enumerate() {
+                        if gap_us > 0 && start.elapsed() < due(index) {
+                            tokio::time::sleep_until((start + due(index)).into()).await;
+                        }
                         let v = if parallel {
                             verifier.verify(vote).await.unwrap().unwrap()
                         } else {
@@ -255,9 +276,6 @@ async fn replay(dir: &Path, n: usize) {
             drop(tx);
             futures::future::join_all(jobs).await;
         };
-        let mut batches = BatchVotes::new(&c, 10);
-        let mut received = vec![0; n];
-        let mut certificates = 0;
         let collect = async {
             while let Some(v) = rx.recv().await {
                 let next = &mut received[v.author.0[0] as usize - 1];
@@ -266,9 +284,13 @@ async fn replay(dir: &Path, n: usize) {
                 v.verify(&c).unwrap();
                 let (cert, _) = batches.record(&v, &c, key(0)).unwrap();
                 certificates += usize::from(cert.is_some());
+                if gap_us > 0 {
+                    let done = start.elapsed();
+                    in_window += usize::from(done < due(n));
+                    sojourn.push(done.checked_sub(due(*next - 1)).unwrap().as_micros());
+                }
             }
         };
-        let start = Instant::now();
         tokio::join!(send, collect);
         let elapsed = start.elapsed();
         let after = counters(dir);
@@ -298,15 +320,23 @@ async fn replay(dir: &Path, n: usize) {
             assert_eq!(delta("verify_certificate"), combines);
         }
         assert_eq!(verifier.slots.available_permits(), limit);
-        all.push((parallel, elapsed.as_micros()));
-    }
-    for (parallel, micros) in all {
-        println!(
-            "lane_replay n={} remote_votes={} workers={} elapsed_us={}",
-            n,
-            n * (n - 1),
-            if parallel { limit } else { 0 },
-            micros
-        );
+        if gap_us == 0 {
+            println!(
+                "lane_replay n={} remote_votes={} workers={} elapsed_us={}",
+                n,
+                count,
+                if parallel { limit } else { 0 },
+                elapsed.as_micros()
+            );
+        } else {
+            assert_eq!(sojourn.len(), count as usize);
+            sojourn.sort_unstable();
+            let percentile = |q: usize| sojourn[(sojourn.len() * q).div_ceil(100) - 1];
+            println!(
+                "lane_paced gap_us={} workers={} window_us={} remote_votes={} in_window={} elapsed_us={} p50_us={} p95_us={} p99_us={}",
+                gap_us, limit, due(n).as_micros(), count, in_window, elapsed.as_micros(),
+                percentile(50), percentile(95), percentile(99)
+            );
+        }
     }
 }

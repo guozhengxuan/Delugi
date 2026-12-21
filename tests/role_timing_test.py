@@ -45,15 +45,29 @@ class OperationTimings(unittest.TestCase):
     def test_lane_queue_and_service_times_are_separate_and_simpleit_only(self):
         row = dict(replica=0, role_timing={
             'lane_vote_queue': encode([1_000_000, 5_000_000]),
+            'lane_vote_permit': encode([800_000, 4_000_000, 1_200_000]),
+            'lane_vote_dispatch': encode([200_000, 1_000_000]),
             'lane_vote_verify': encode([3_000_000, 7_000_000]),
+            'lane_vote_resume': encode([100_000]),
             'availability_verify_share': encode([2_000_000, 2_000_000]),
         })
         ops = aggregate('simpleit-mempool', [row])['operations']
         self.assertEqual(ops['lane_vote_queue']['mean_ms'], 3)
+        self.assertEqual(ops['lane_vote_permit']['mean_ms'], 2)
+        self.assertEqual(ops['lane_vote_dispatch']['mean_ms'], 0.6)
+        self.assertEqual(ops['lane_vote_resume']['mean_ms'], 0.1)
+        self.assertEqual(ops['lane_vote_resume']['count'], 1)
         self.assertEqual(ops['lane_vote_verify']['mean_ms'], 5)
         self.assertEqual(ops['availability_verify_share']['mean_ms'], 2)
         with self.assertRaises(ValueError):
             aggregate('autobahn', [row])
+        # Historical journals cover only queue and verification. Never infer
+        # a zero wait for a stage missing from the old observation.
+        old = dict(replica=1, role_timing={k: row['role_timing'][k]
+                                         for k in ('lane_vote_queue', 'lane_vote_verify')})
+        pooled = aggregate('simpleit-mempool', [row, old])['operations']
+        self.assertEqual(pooled['lane_vote_queue']['observers'], 2)
+        self.assertEqual(pooled['lane_vote_dispatch']['observers'], 1)
 
     def test_weighted_pooled_distribution_and_wire_compatibility(self):
         self.assertEqual(role_plot.upper_label(2.621439), '2.63')
