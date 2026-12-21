@@ -600,6 +600,7 @@ pub struct Committee {
     pub context: Context,
     pub keys: Vec<PublicKey>,
     recovery: Option<(&'static str, u64, u64)>,
+    compact_vote: bool,
     resource_profile: ResourceProfile,
     input_budget: usize,
     signature_cache: Arc<Mutex<SignatureCache>>,
@@ -619,6 +620,24 @@ impl Committee {
             chunk_capacity,
         ));
         self.recovery = Some((tag, bound_ms, chunk_capacity));
+    }
+
+    /// Opt in before cloning the committee for any protocol layer. Bind the
+    /// repair contract to every signature, including the transport and ledger.
+    pub fn bind_compact_vote(&mut self) -> Result<(), String> {
+        if !matches!(self.recovery, Some(("recovery", _, _))) || self.compact_vote {
+            return Err("compact votes require a fresh full recovery context".into());
+        }
+        self.context.configuration = hash(&(
+            "delugi/reference/compact-vote-v1",
+            self.context.configuration,
+        ));
+        self.compact_vote = true;
+        Ok(())
+    }
+
+    pub fn compact_vote(&self) -> bool {
+        self.compact_vote
     }
 
     pub fn recovery_binding(&self) -> Option<(&'static str, u64, u64)> {
@@ -689,6 +708,7 @@ impl Committee {
             },
             keys,
             recovery: None,
+            compact_vote: false,
             resource_profile,
             input_budget,
             signature_cache: Arc::new(Mutex::new(SignatureCache::new(

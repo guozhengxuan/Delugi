@@ -475,7 +475,7 @@ class Child:
         self.reader.start()
 
     def _read(self, directory):
-        with (directory / f"replica-{self.id}.stdout.jsonl").open("w") as raw, \
+        with self.process.stdout, (directory / f"replica-{self.id}.stdout.jsonl").open("w") as raw, \
                 (directory / f"replica-{self.id}.observed.jsonl").open("w") as observed:
             for line in self.process.stdout:
                 received_ns = time.monotonic_ns()

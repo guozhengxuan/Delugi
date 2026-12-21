@@ -24,6 +24,15 @@ pub enum Message {
     },
     Data(Data),
     DataPart(DataPart),
+    // Append only, so the existing dissemination discriminants stay stable.
+    GetDescriptor {
+        round: u64,
+        digest: Digest,
+    },
+    Descriptor {
+        header: Signed<wire::Header>,
+        value: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -431,6 +440,20 @@ impl Node {
         }
         self.committee.encoded_size(&message)?;
         match message {
+            Message::GetDescriptor { round, digest } => {
+                let reply = self.ordering.serve_descriptor(from, round, digest);
+                return Ok(reply
+                    .into_iter()
+                    .map(|(header, value)| Effect::Send {
+                        to: Some(from),
+                        message: Message::Descriptor { header, value },
+                    })
+                    .collect());
+            }
+            Message::Descriptor { header, value } => {
+                let effects = self.ordering.receive_descriptor(now, from, header, value)?;
+                return self.handle_ordering(now, effects);
+            }
             Message::Batch(record) => {
                 let identity = self.causal.as_ref().map(|trace| {
                     (
@@ -652,6 +675,12 @@ impl Node {
                 }
             }
             result.push(Effect::Ordering(effect));
+        }
+        for (round, digest) in self.ordering.take_descriptor_requests() {
+            result.push(Effect::Send {
+                to: None,
+                message: Message::GetDescriptor { round, digest },
+            });
         }
         result.extend(self.materialize(now)?);
         Ok(result)

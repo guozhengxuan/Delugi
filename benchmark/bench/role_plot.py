@@ -9,7 +9,7 @@ from role_summary import PROPOSER, VOTER
 
 IDENTITY = ('trial_id', 'protocol', 'nodes', 'case', 'repeat', 'rate', 'duration_s',
             'useful_transaction_bytes', 'signature_mode', 'threshold_lanes_only',
-            'use_fast_path', 'proposal_compression', 'result_sha256')
+            'use_fast_path', 'proposal_compression', 'compact_vote', 'result_sha256')
 METRICS = ('observers', 'count', 'total_ns', 'min_ns', 'max_ns', 'mean_ms',
            'p50_upper_ms', 'p95_upper_ms', 'p99_upper_ms')
 LABELS = {'unavailable': 'Unavailable', 'stale_snapshot': 'Stale snapshot',

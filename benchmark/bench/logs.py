@@ -157,6 +157,8 @@ class LogParser:
             label = r['protocol']
             if label == 'delugi' and r.get('proposal_compression', 'off') != 'off':
                 label += f" ({r['proposal_compression']}, experimental)"
+            if r['protocol'] == 'delugi' and r.get('compact_vote'):
+                label += " (compact VOTE, experimental)"
             if r.get('signature_mode'):
                 label += f" ({r['signature_mode']})"
             if r.get('threshold_lanes_only'):

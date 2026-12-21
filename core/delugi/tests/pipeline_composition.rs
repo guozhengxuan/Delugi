@@ -35,6 +35,8 @@ impl Packet {
             Self::Availability(message) => match message {
                 composed::Message::Batch(record) => ("BATCH", record.header.body.height),
                 composed::Message::Observation(obs) => ("OBS", obs.body.round),
+                composed::Message::GetDescriptor { round, .. } => ("GET_DESCRIPTOR", *round),
+                composed::Message::Descriptor { header, .. } => ("DESCRIPTOR", header.body.round),
                 composed::Message::Fetch { target, .. } => ("FETCH", target.height),
                 composed::Message::Data(data) => ("DATA", data.to.height),
                 composed::Message::DataPart(part) => ("DATA", part.requested_to.height),
@@ -106,6 +108,10 @@ impl Harness {
     }
 
     fn with_members(members: Id, rounds: u64, schedule: OrderingSchedule) -> Self {
+        Self::with_profile(members, rounds, schedule, false)
+    }
+
+    fn with_profile(members: Id, rounds: u64, schedule: OrderingSchedule, compact: bool) -> Self {
         let mut committee = Committee::with_profile(
             [91; 32],
             (0..members)
@@ -120,6 +126,9 @@ impl Harness {
         .unwrap();
         if let Some(tag) = schedule.recovery_tag() {
             committee.bind_recovery(tag, BOUND, 4);
+        }
+        if compact {
+            committee.bind_compact_vote().unwrap();
         }
         let availability = AvailabilityConfig::new(committee.clone(), 4).unwrap();
         let nodes = (0..members)
@@ -590,7 +599,11 @@ impl Harness {
 }
 
 fn four_round_replay(members: Id, mute: bool, mode: ProposalCompression) -> Harness {
-    let mut run = Harness::with_members(members, 4, OrderingSchedule::Recovery);
+    replay_profile(members, mute, mode, false)
+}
+
+fn replay_profile(members: Id, mute: bool, mode: ProposalCompression, compact: bool) -> Harness {
+    let mut run = Harness::with_profile(members, 4, OrderingSchedule::Recovery, compact);
     run.proposal_compression = mode;
     if mute {
         // Silence L(1) and f-1 others. L(2)..L(4) remain correct.
@@ -607,6 +620,109 @@ fn four_round_replay(members: Id, mute: bool, mode: ProposalCompression) -> Harn
         })
     });
     run
+}
+
+fn assert_compact_replay(members: Id, mute: bool) {
+    let run = replay_profile(members, mute, ProposalCompression::Off, true);
+    let first = &run.nodes[usize::from(mute)];
+    for node in &run.nodes {
+        if run.silent.contains(&node.id) {
+            continue;
+        }
+        assert_eq!(node.executed.len(), members as usize - run.silent.len());
+        assert_eq!(node.executed, first.executed);
+        assert_eq!(node.ordering.deliveries(), first.ordering.deliveries());
+        assert_eq!(node.ordering.snapshot()["descriptor_repair"]["requests"], 0);
+        for delivery in node.ordering.deliveries() {
+            let sent = run.sends(node.id, "VOTE", delivery.round);
+            assert_eq!(sent.len(), 1);
+            let Packet::Ordering(Message::Vote {
+                vote,
+                header: Some(header),
+                value: None,
+            }) = &sent[0].packet
+            else {
+                panic!("vote must carry only the signed statement and leader header");
+            };
+            run.committee.verify_statement(vote).unwrap();
+            run.committee.verify_header(header).unwrap();
+            assert_eq!(vote.body.digest, Some(wire::proposal_digest(&header.body)));
+            let full = Message::Vote {
+                vote: vote.clone(),
+                header: Some(header.clone()),
+                value: Some(delivery.value.clone()),
+            };
+            let old = run.committee.encode(&full).unwrap().len();
+            let compact = sent[0].packet.canonical(&run.committee).len();
+            assert_eq!(old - compact, delivery.value.len() + 8);
+            if node.id == first.id && !mute {
+                eprintln!(
+                    "n={members} round={} VOTE canonical bytes full={old} compact={compact}",
+                    delivery.round
+                );
+            }
+        }
+    }
+    assert!(!run
+        .sent
+        .iter()
+        .any(|s| matches!(s.packet.key().0, "GET_DESCRIPTOR" | "DESCRIPTOR")));
+}
+
+#[test]
+fn compact_vote_has_no_repair_for_timely_or_silent_leaders() {
+    for mute in [false, true] {
+        assert_compact_replay(N, mute);
+    }
+}
+
+#[test]
+#[ignore = "50-member signed committee qualification"]
+fn fifty_compact_vote_healthy_and_sixteen_silent() {
+    for mute in [false, true] {
+        assert_compact_replay(50, mute);
+    }
+}
+
+#[test]
+#[ignore = "50-member signed committee qualification"]
+fn fifty_compact_vote_selective_leader_and_fifteen_silent() {
+    let mut run = Harness::with_profile(50, 4, OrderingSchedule::Recovery, true);
+    run.silent.extend(35..50);
+    run.workload(1, 0);
+    run.run_until(3 * DELTA);
+    // L(1) supplies its proposal and vote to 33 other replicas, withholds
+    // both from 34, and stops. Exactly 34 correct processes remain.
+    run.events.retain(|_, event| {
+        !matches!(
+            event,
+            Event::Deliver {
+                from: 0,
+                to: 34,
+                packet: Packet::Ordering(Message::Propose(_) | Message::Vote { .. }),
+                ..
+            }
+        )
+    });
+    run.silent.insert(0);
+    run.advance_until(|r| r.commits.contains_key(&(34, 1)));
+    assert_eq!(run.nodes[34].ordering.last_delivered(), 0);
+    assert_eq!(run.sends(34, "GET_DESCRIPTOR", 1).len(), 1);
+    run.advance_until(|r| (1..=34).all(|i| r.nodes[i].executed_rounds.contains(&1)));
+    assert!(run.sends(34, "VOTE", 1).is_empty());
+    let repair = &run.nodes[34].ordering.snapshot()["descriptor_repair"];
+    assert_eq!(repair["accepted"], 1);
+    assert_eq!(repair["pending"], 0);
+    assert!(run.sends(0, "DESCRIPTOR", 1).is_empty());
+    for id in 1..=33 {
+        assert_eq!(run.sends(id, "DESCRIPTOR", 1).len(), 1);
+        assert_eq!(
+            run.nodes[id as usize].ordering.deliveries()[0],
+            run.nodes[34].ordering.deliveries()[0]
+        );
+        assert_eq!(run.nodes[id as usize].executed, run.nodes[34].executed);
+    }
+    assert_eq!(run.nodes[34].executed.len(), 35);
 }
 
 fn compare_proposal_modes(members: Id, mute: bool) -> Harness {
@@ -941,7 +1057,16 @@ fn cutoff_paced_full_proposals_enable_progress_before_remote_closed_arrives() {
 // Run the leader through its first signed proposal, then let it choose which
 // recipients see the proposal or vote. Its original PROG(2) stays in flight.
 fn withholding_leader(schedule: OrderingSchedule) -> (Harness, Proposal, Proposal) {
-    let mut run = Harness::with_schedule(None, 4, schedule);
+    selective_leader(schedule, false, ProposalCompression::Off)
+}
+
+fn selective_leader(
+    schedule: OrderingSchedule,
+    compact: bool,
+    mode: ProposalCompression,
+) -> (Harness, Proposal, Proposal) {
+    let mut run = Harness::with_profile(N, 4, schedule, compact);
+    run.proposal_compression = mode;
     run.workload(1, 0);
     run.run_until(3 * DELTA);
     run.silent.insert(0);
@@ -1213,8 +1338,142 @@ fn recovery_split_votes_and_one_promise_release_the_successor_only_with_mixed_pr
 }
 
 #[test]
+fn compact_vote_reordered_correct_multicast_still_requires_verified_batch_data() {
+    let mut run = Harness::with_profile(N, 4, OrderingSchedule::Recovery, true);
+    run.workload(1, 0);
+    run.run_until(0);
+    // Defer one batch and the first proposal on a reordering channel.
+    // All four replicas follow the protocol and every send eventually arrives.
+    let defer = |run: &mut Harness, kind: &str| {
+        let key = *run
+            .events
+            .iter()
+            .find(|(_, event)| {
+                matches!(event,
+                    Event::Deliver { from: 0, to: 3, packet, .. } if packet.key() == (kind, 1)
+                )
+            })
+            .unwrap()
+            .0;
+        run.events.remove(&key).unwrap()
+    };
+    let batch = defer(&mut run, "BATCH");
+    run.run_until(3 * DELTA);
+    let proposal = defer(&mut run, "PROPOSE");
+    run.advance_until(|r| r.commits.contains_key(&(3, 1)));
+    let now = run.now;
+    run.schedule(now + 5 * DELTA, proposal);
+    run.schedule(now + 5 * DELTA, batch);
+    run.run_until(now + 2 * DELTA);
+    assert_eq!(
+        run.nodes[3].ordering.snapshot()["descriptor_repair"]["accepted"],
+        1
+    );
+    assert!(run.nodes[3].ordered_at.contains_key(&1));
+    assert!(run.nodes[3].executed.is_empty());
+    assert!(run.sends(3, "VOTE", 1).is_empty());
+    assert!(run.sends(3, "FETCH", 1).iter().any(|s| s.to.is_none()));
+    run.run_until(now + 4 * DELTA);
+    assert_eq!(run.nodes[3].executed, run.nodes[1].executed);
+    assert_eq!(run.nodes[3].executed.len(), 4);
+    run.run_until(now + 5 * DELTA);
+    assert_eq!(run.nodes[3].executed.len(), 4);
+}
+
+#[test]
+fn compact_vote_direct_commit_repairs_without_prior_header_or_accepts_late_proposal() {
+    for late_proposal in [false, true] {
+        let (mut run, a, _) =
+            selective_leader(OrderingSchedule::Recovery, true, ProposalCompression::Off);
+        let digest = wire::proposal_digest(&a.header.body);
+        let Packet::Ordering(vote) = run.sends(0, "VOTE", 1)[0].packet.clone() else {
+            unreachable!()
+        };
+        // The Byzantine leader gives only 1 and 2 the proposal and vote.
+        // Delay both correct votes to 3 until after its certificate.
+        for id in [1, 2] {
+            run.from_faulty_leader(4 * DELTA, id, Message::Propose(a.clone()));
+            run.from_faulty_leader(4 * DELTA, id, vote.clone());
+        }
+        run.run_until(4 * DELTA);
+        let mut delayed = Vec::new();
+        run.events.retain(|_, event| {
+            if let Event::Deliver {
+                from,
+                to: 3,
+                packet: Packet::Ordering(m @ Message::Vote { vote, .. }),
+                ..
+            } = &*event
+            {
+                if vote.body.round == 1 {
+                    delayed.push((*from, m.clone()));
+                    return false;
+                }
+            }
+            true
+        });
+        assert_eq!(delayed.len(), 2);
+        assert!(run.sends(3, "GET_DESCRIPTOR", 1).is_empty());
+        run.advance_until(|r| r.commits.contains_key(&(3, 1)));
+        let now = run.now;
+        assert_eq!(run.nodes[3].ordering.statuses()[&1], Status::Commit(digest));
+        assert_eq!(run.nodes[3].ordering.last_delivered(), 0);
+        assert_eq!(run.only_send_time(3, "GET_DESCRIPTOR", 1), now);
+        assert!(run.sends(3, "VOTE", 1).is_empty());
+        if late_proposal {
+            run.from_faulty_leader(now + 1, 3, Message::Propose(a.clone()));
+        }
+        for (from, m) in delayed {
+            run.schedule(
+                now + 3 * DELTA,
+                Event::Deliver {
+                    from,
+                    to: 3,
+                    packet: Packet::Ordering(m),
+                    reject: false,
+                },
+            );
+        }
+        run.run_until(now + 3 * DELTA);
+        let recipient = &run.nodes[3];
+        assert_eq!(recipient.ordering.deliveries()[0].value, a.value);
+        assert_eq!(
+            recipient
+                .executed_rounds
+                .iter()
+                .filter(|&&r| r == 1)
+                .count(),
+            1
+        );
+        assert_eq!(
+            recipient.ordering.snapshot()["descriptor_repair"]["accepted"],
+            u64::from(!late_proposal)
+        );
+        assert_eq!(
+            recipient.ordering.snapshot()["descriptor_repair"]["pending"],
+            0
+        );
+        if !late_proposal {
+            assert!(run.sends(3, "VOTE", 1).is_empty());
+        }
+        run.assert_typed_causality();
+    }
+}
+
+#[test]
 fn recovery_two_matching_votes_survive_equivocation_and_late_private_proof() {
-    let (mut run, a, b) = withholding_leader(OrderingSchedule::Recovery);
+    private_proof(false, ProposalCompression::Off);
+}
+
+#[test]
+fn compact_vote_selective_indirect_commit_waits_for_exact_repair() {
+    for mode in [ProposalCompression::Off, ProposalCompression::Zstd1] {
+        private_proof(true, mode);
+    }
+}
+
+fn private_proof(compact: bool, mode: ProposalCompression) {
+    let (mut run, a, b) = selective_leader(OrderingSchedule::Recovery, compact, mode);
     let digest = wire::proposal_digest(&a.header.body);
     let signed = |kind, digest| {
         wire::sign(
@@ -1277,12 +1536,63 @@ fn recovery_two_matching_votes_survive_equivocation_and_late_private_proof() {
         }],
     };
     run.from_faulty_leader(fork_at + 1, leader(4), Message::History3(report));
-    run.run_until(12 * DELTA);
+    run.advance_until(|r| r.commits.contains_key(&(3, 4)));
+    if compact {
+        let lagging = &run.nodes[3];
+        assert_eq!(lagging.ordering.statuses()[&1], Status::Commit(digest));
+        assert_eq!(lagging.ordering.last_delivered(), 0);
+        assert!(lagging.executed.is_empty());
+        assert_eq!(
+            run.only_send_time(3, "GET_DESCRIPTOR", 1),
+            run.commits[&(3, 4)].0
+        );
+        assert!(run.sends(3, "VOTE", 1).is_empty());
+        // The leader is silent and the conflicting signed header B even
+        // binds identical descriptor bytes. B cannot release A.
+        let now = run.now;
+        let mut bad = a.clone();
+        bad.header.signature[0] ^= 1;
+        let mut corrupt = a.clone();
+        corrupt.value[0] ^= 1;
+        for wrong in [b, bad, corrupt] {
+            let reply = composed::Message::Descriptor {
+                header: wrong.header,
+                value: wrong.value,
+            };
+            assert!(run.nodes[3].receive(now, 0, reply).is_err());
+            assert_eq!(run.nodes[3].ordering.last_delivered(), 0);
+        }
+        run.run_until(now + DELTA);
+        for voter in [1, 2] {
+            let response = run.sends(voter, "DESCRIPTOR", 1);
+            assert_eq!(response.len(), 1);
+            assert_eq!(response[0].to, Some(3));
+            // A repeated authenticated request cannot amplify the reply.
+            let request = composed::Message::GetDescriptor { round: 1, digest };
+            assert!(run.nodes[voter as usize]
+                .receive(now + DELTA, 3, request)
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(run.nodes[3].ordering.last_delivered(), 0);
+        run.run_until(now + 2 * DELTA);
+        assert!(run.sends(3, "VOTE", 1).is_empty());
+        let snapshot = run.nodes[3].ordering.snapshot();
+        assert_eq!(snapshot["descriptor_repair"]["accepted"], 1);
+        assert_eq!(snapshot["descriptor_repair"]["pending"], 0);
+    } else {
+        run.run_until(12 * DELTA);
+    }
     for node in &run.nodes[1..] {
         assert!(!run.commits.contains_key(&(node.id, 1)));
         assert!(node.ordering.exclusion_proof(1).is_none());
         assert_eq!(node.ordering.statuses()[&1], Status::Commit(digest));
-        assert_eq!(node.ordered_at[&1], run.commits[&(node.id, 4)].0);
+        let repair = if compact && node.id == 3 {
+            2 * DELTA
+        } else {
+            0
+        };
+        assert_eq!(node.ordered_at[&1], run.commits[&(node.id, 4)].0 + repair);
         assert_eq!(node.executed_rounds, [1, 2, 3, 4]);
         assert_eq!(node.executed, run.nodes[1].executed);
     }

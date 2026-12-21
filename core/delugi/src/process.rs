@@ -89,6 +89,9 @@ pub struct Config {
     /// Experimental wire optimization. Omission preserves the historical config.
     #[serde(default, skip_serializing_if = "ProposalCompression::is_off")]
     pub proposal_compression: ProposalCompression,
+    /// Experimental recovery profile. False keeps the original wire domain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_vote: bool,
     /// Defaults to immediate PROG. Recovery requires all replicas to select the same mode.
     #[serde(default)]
     pub ordering_mode: Option<OrderingMode>,
@@ -459,6 +462,9 @@ impl Config {
             // Derive once before constructing transport, ordering, MMR or availability
             // verifiers. Ledger verification uses this same configuration path.
             c.bind_recovery(tag, self.bound_ms, self.chunk_capacity);
+        }
+        if self.compact_vote {
+            c.bind_compact_vote()?;
         }
         mmr::Config {
             context: c.context.clone(),
@@ -1118,6 +1124,12 @@ impl Runtime {
                             ("BATCH", r.header.body.height, r.payload.len())
                         }
                         composed::Message::Observation(o) => ("OBS", o.body.round, 0),
+                        composed::Message::GetDescriptor { round, .. } => {
+                            ("GET_DESCRIPTOR", *round, 0)
+                        }
+                        composed::Message::Descriptor { header, .. } => {
+                            ("DESCRIPTOR", header.body.round, 0)
+                        }
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height, 0),
                         composed::Message::Data(d) => (
                             "DATA",
@@ -1384,7 +1396,7 @@ impl Runtime {
                 // Bincode Record ends with its payload vector. Its length word,
                 // signed header and outer enum tag remain evidence/control.
                 "BATCH" => PayloadAccounting::BatchPayloadTail { bytes: payload },
-                "FETCH" | "DATA" => PayloadAccounting::Repair,
+                "FETCH" | "DATA" | "GET_DESCRIPTOR" | "DESCRIPTOR" => PayloadAccounting::Repair,
                 _ => PayloadAccounting::EvidenceControl,
             };
             let receipt =
@@ -1586,6 +1598,7 @@ impl Runtime {
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         self.node.ordering.record_recovery_committee(&mut snapshot);
+        self.node.ordering.record_descriptor_repair(&mut snapshot);
         self.compression_stats
             .record(self.config.proposal_compression, &mut snapshot);
         snapshot["observation_trigger"] = json!("round_entry");
@@ -1629,6 +1642,7 @@ impl Runtime {
         snapshot["ordering_mode"] = json!(self.config.ordering_mode);
         snapshot["configuration_digest"] = json!(self.committee.context.configuration);
         self.node.ordering.record_recovery_committee(&mut snapshot);
+        self.node.ordering.record_descriptor_repair(&mut snapshot);
         self.compression_stats
             .record(self.config.proposal_compression, &mut snapshot);
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
@@ -2609,6 +2623,23 @@ mod tests {
             x: 0,
             pi: 0,
         }
+    }
+
+    #[test]
+    fn compact_vote_requires_full_recovery_and_a_separate_signing_domain() {
+        let mut config = ordering_config();
+        config.ordering_mode = Some(OrderingMode::Recovery);
+        assert!(json!(config).get("compact_vote").is_none());
+        let baseline = config.validate(0).unwrap();
+        config.compact_vote = true;
+        let compact = config.validate(0).unwrap();
+        assert!(compact.compact_vote());
+        assert_ne!(compact.context, baseline.context);
+        assert_eq!(compact.context, config.validate(1).unwrap().context);
+        config.ordering_mode = Some(OrderingMode::RecoveryStrict);
+        assert!(config.validate(0).is_err());
+        config.ordering_mode = Some(OrderingMode::Canonical);
+        assert!(config.validate(0).is_err());
     }
 
     #[test]

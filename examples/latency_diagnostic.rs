@@ -318,6 +318,12 @@ impl Run {
                         composed::Message::Observation(observation) => {
                             ("OBS", observation.body.round)
                         }
+                        composed::Message::GetDescriptor { round, .. } => {
+                            ("GET_DESCRIPTOR", *round)
+                        }
+                        composed::Message::Descriptor { header, .. } => {
+                            ("DESCRIPTOR", header.body.round)
+                        }
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height),
                         composed::Message::Data(data) => ("DATA", data.to.height),
                         composed::Message::DataPart(part) => {

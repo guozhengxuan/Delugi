@@ -93,10 +93,11 @@ class DelugiDeployment(RemoteDeployment):
 
 
 def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled'):
-    from compact_campaign import delugi_compression
+    from compact_campaign import delugi_compression, delugi_compact_vote
     from run_network import verify_shared_delugi_build, archive_shared_delugi_build
     from spec_provenance import archive_current_spec as archive_spec, verify_spec_unchanged
     compression=delugi_compression(resolved)
+    compact_vote=delugi_compact_vote(resolved)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     binary=Path(verifier['binary']);receipt=Path(verifier['build_receipt'])
     verify_shared_delugi_build(binary,receipt,delugi.STORAGE_PROFILES[1])
@@ -108,6 +109,8 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
                           ordering_mode=e['ordering_mode'],nodes=resolved['nodes'])
     if 'committee' in selected.get('ordering', {}):
         expected = selected['ordering']
+        if compact_vote:
+            expected = dict(expected, evaluation_role='experimental_compact_vote')
         members = [h['replica'] for h in hosts['hosts']]
         if (sorted(members) != list(range(resolved['nodes']))
                 or any(e.get(k) != expected[k] for k in ('committee','resource_profile','history_lag',
@@ -125,7 +128,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         drain_seconds=e['duration']['drain_s'],nodes=resolved['nodes'],resource_profile=e['resource_profile'],
         global_arrivals=True,silent_first_leader=case=='silent-first-leader',
         causal_trace=e.get('causal_trace'),ordering_mode=e['ordering_mode'],specification=selected,
-        proposal_compression=compression,
+        proposal_compression=compression,compact_vote=compact_vote,
         storage_profile=delugi.STORAGE_PROFILES[1],
         deployment=DelugiDeployment(hosts),transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)

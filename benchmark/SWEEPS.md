@@ -288,6 +288,24 @@ once. It preserves page order, checks all 50 signed archives and compares
 overlapping correct prefixes. A successful offline plan or simulated run
 does not qualify a Linux release or WAN experiment.
 
+### Compact Delugi votes
+
+The default V5 recovery profile includes the descriptor in each vote. To
+test the [compact VOTE addendum](../docs/compact-vote-proof.md), set
+`node.protocol_options.delugi.compact_vote` to `true` with
+`ordering_mode` set to `"recovery"`. The sustained runner also accepts
+`--compact-vote`. All replicas must use the same signing context. Proposal
+compression is independent. The original paper manifests remain unchanged.
+
+The controller archives the addendum and its SHA-256 digest. Each replica
+reports whole-run logical request broadcasts, unicast replies, accepted
+responses and pending requests in `descriptor_repair`. Transport repair
+bytes include both descriptor messages. A late full proposal can resolve a
+request before any response is accepted. If an origin never validated that
+proposal, its verified output still counts toward completion. The detailed
+latency breakdown excludes that observation and records the missing boundary.
+Keep experimental and baseline curves separate.
+
 ### Experimental Delugi proposal compression
 
 The default is `off`. To opt in, set

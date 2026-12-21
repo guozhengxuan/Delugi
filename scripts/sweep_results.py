@@ -87,7 +87,8 @@ def local_result(protocol, trial_directory):
         if key in trial:
             result[key] = trial[key]
     if protocol == 'delugi':
-        for key in ('proposal_compression', 'proposal_compression_role', 'proposal_compression_stats'):
+        for key in ('proposal_compression', 'proposal_compression_role', 'proposal_compression_stats',
+                    'compact_vote', 'compact_vote_role', 'compact_vote_proof_sha256', 'descriptor_repair'):
             if key in trial:
                 result[key] = trial[key]
     elif protocol == 'commit-moonshot' and 'controls' in trial:
@@ -147,6 +148,23 @@ def check_controls(result, row, options, *, recorded_mode=None):
     p = row['protocol']
     if p == 'delugi':
         from spec_provenance import PROPOSAL_COUNTERS, compression_profile, valid_proposal_counts
+        from spec_provenance import compact_vote_profile
+        vote = compact_vote_profile(options.get('compact_vote', False), options.get('ordering_mode', 'recovery'))
+        keys = ('compact_vote', 'compact_vote_role', 'compact_vote_proof_sha256')
+        if vote != {k: result[k] for k in keys if k in result}:
+            raise ValueError('Delugi compact_vote differs from requested profile')
+        if vote:
+            repairs = result.get('descriptor_repair')
+            if (not isinstance(repairs, dict) or len(repairs) != row['nodes']
+                    or set(map(str, repairs)) != {str(i) for i in range(row['nodes'])}):
+                raise ValueError('missing descriptor repair observations')
+            for counters in repairs.values():
+                if (not isinstance(counters, dict) or set(counters) != {'requests', 'replies', 'accepted', 'pending'}
+                        or any(type(v) is not int or v < 0 for v in counters.values())
+                        or counters['accepted'] + counters['pending'] > counters['requests']):
+                    raise ValueError('inconsistent descriptor repair counters')
+        elif 'descriptor_repair' in result:
+            raise ValueError('unexpected descriptor repair observations')
         expected = compression_profile(options.get('proposal_compression', 'off'))
         if (result.get('proposal_compression', 'off') != expected.get('proposal_compression', 'off')
                 or result.get('proposal_compression_role') != expected.get('proposal_compression_role')):
@@ -417,6 +435,11 @@ def metrics(result, row):
     for key in ('threshold_lanes_only','use_fast_path','ordering_rbc','log_sampling'):
         if key in result:
             data[key]=result[key]
+    if row['protocol'] == 'delugi' and result.get('compact_vote'):
+        for name in ('compact_vote', 'compact_vote_role', 'compact_vote_proof_sha256'):
+            data[name] = result[name]
+        for name in ('requests', 'replies', 'accepted', 'pending'):
+            data['descriptor_' + name] = sum(c[name] for c in result['descriptor_repair'].values())
     if row['protocol'] == 'delugi' and 'proposal_compression_stats' in result:
         data.update(proposal_compression=result['proposal_compression'],
                     proposal_compression_role=result['proposal_compression_role'])
@@ -513,7 +536,8 @@ def grouped(rows):
         if any('signature_mode' in r for r in measured):
             item['signature_mode'] = next(iter(modes))
         for field in ('threshold_lanes_only','use_fast_path','ordering_rbc',
-                      'proposal_compression','proposal_compression_role'):
+                      'proposal_compression','proposal_compression_role',
+                      'compact_vote','compact_vote_role','compact_vote_proof_sha256'):
             if any(field in r for r in measured):
                 policies = {r.get(field) for r in measured}
                 if len(policies) != 1:

@@ -361,6 +361,12 @@ impl Run {
                             ("BATCH", r.header.body.height, r.payload.len())
                         }
                         composed::Message::Observation(o) => ("OBS", o.body.round, 0),
+                        composed::Message::GetDescriptor { round, .. } => {
+                            ("GET_DESCRIPTOR", *round, 0)
+                        }
+                        composed::Message::Descriptor { header, .. } => {
+                            ("DESCRIPTOR", header.body.round, 0)
+                        }
                         composed::Message::Fetch { target, .. } => ("FETCH", target.height, 0),
                         composed::Message::Data(d) => (
                             "DATA",

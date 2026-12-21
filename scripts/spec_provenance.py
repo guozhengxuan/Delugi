@@ -24,6 +24,27 @@ N50_PROFILE = "complete-64mib-n50-v1"
 N50_COMMITTEE = {"nodes": 50, "faults": 16, "quorum": 34, "amplification": 17}
 
 
+COMPACT_VOTE_PROOF = "docs/compact-vote-proof.md"
+COMPACT_VOTE_SHA256 = "7492dc650c008041601e04685171f15d8366db42b5572f3c9a6c3c388f42852c"
+
+
+def compact_vote_profile(enabled, mode):
+    """Record the opt-in addendum separately from the frozen paper snapshot."""
+    if type(enabled) is not bool or (enabled and mode != PAPER_ORDERING_MODE):
+        raise ValueError("compact_vote must be boolean and requires full recovery")
+    if not enabled:
+        return {}
+    return {"compact_vote": True, "compact_vote_role": "experimental",
+            "compact_vote_proof_sha256": COMPACT_VOTE_SHA256}
+
+
+def compact_vote_proof():
+    raw = (ROOT / COMPACT_VOTE_PROOF).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != COMPACT_VOTE_SHA256:
+        raise ValueError("compact VOTE proof differs from the selected revision")
+    return raw
+
+
 def compression_options(mode):
     """Keep legacy config bytes unchanged when proposal compression is off."""
     if mode not in PROPOSAL_COMPRESSION:
@@ -265,5 +286,9 @@ def scheduling_provenance(options, *, transport="bounded_pipelined_authenticated
                       theorem_scope="5 Delta bounds local completion from post-GST admission. Ordered release and batch output can take longer.")
     if mode in RECOVERY_MODES and len(options.get("addresses", [])) == 50:
         record.update(evaluation_role="reviewed_n50_extension", committee=N50_COMMITTEE.copy())
+    record.update(compact_vote_profile(options.get("compact_vote", False), mode))
+    if record.get("compact_vote"):
+        record.update(evaluation_role="experimental_compact_vote",
+                      wire_profile="delugi/reference/compact-vote-v1")
     record.update(compression_profile(options.get("proposal_compression", "off")))
     return record

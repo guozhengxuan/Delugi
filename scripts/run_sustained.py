@@ -22,6 +22,7 @@ from network_delay import configure_from_environment, clear_from_environment
 from cohort_metrics import cost_ratios, ENDPOINT
 from cohort_store import collect_sharded, CohortDatabase, sha_file
 import observer_receipts
+from spec_provenance import compact_vote_profile, compact_vote_proof
 from spec_provenance import N50_PROFILE, n50_ordering, require_n50_review, validate_recovery_committee
 from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 
@@ -330,7 +331,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
               measure_costs=False, deployment=None, fault_batches=0, fault_batch_transactions=64, fault_payload_bytes=472,
               cohort_observer="full", storage_profile=STORAGE_PROFILES[0], global_arrivals=False,
               silent_first_leader=False, transport=None, causal_trace=None, specification=None,
-              proposal_compression="off"):
+              proposal_compression="off", compact_vote=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     if deployment is not None and storage_profile != STORAGE_PROFILES[0] and not getattr(deployment,'shared_storage',False):
@@ -342,6 +343,10 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
     from evaluation_parameters import transport as validate_transport
     transport = validate_transport(transport or {})
     mode = ordering["ordering_mode"]
+    vote_profile = compact_vote_profile(compact_vote, mode)
+    if compact_vote:
+        (directory / "compact-vote-proof.md").write_bytes(compact_vote_proof())
+        ordering["compact_vote"] = True
     validate_recovery_committee(nodes, mode, resource_profile, transport)
     if nodes == 50 and mode in RECOVERY_MODES:
         require_n50_review(mode, (specification or {}).get("manifest_sha256"))
@@ -411,7 +416,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
     fault_submissions = []
     result = {"status": "failed", "config": str(config_path), "settings": config["sustained"],
               "protocol_bound_ms": bound_ms, "children": [],
-              "ordering_options": {k: config[k] for k in ("ordering_batch", "ordering_mode", "round_barrier_ms", "progress_pacing_ms") if k in config}}
+              "ordering_options": {k: config[k] for k in ("ordering_batch", "ordering_mode", "round_barrier_ms", "progress_pacing_ms", "compact_vote") if k in config}}
     result["scheduling"] = scheduling_provenance(config)
     result["fault"] = {"kind": "finite_process_pause_all_traffic" if pause_replica is not None else "none",
                        "replica": pause_replica, "correct_origins": origins,
@@ -574,6 +579,11 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
                 proposal_compression_stats=result["proposal_compression_stats"]["measurement_window"])
         if config["ordering_mode"] in RECOVERY_MODES:
             result["recovery"] = validate_recovery_snapshots(config, snapshots)
+            if any(s.get("compact_vote", False) is not compact_vote for s in snapshots.values()):
+                raise AssertionError("replica compact_vote mode differs from configuration")
+            if compact_vote:
+                result.update(vote_profile, descriptor_repair={
+                    i: s["descriptor_repair"] for i, s in snapshots.items()})
         if pause_replica is not None:
             whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
             for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
@@ -856,6 +866,8 @@ def main():
     parser.add_argument("--fault-batch-transactions", type=int, default=64)
     parser.add_argument("--fault-payload-bytes", type=int, default=472)
     add_ordering_arguments(parser)
+    parser.add_argument("--compact-vote", action="store_true",
+                        help="Use the experimental recovery profile with on-demand descriptors")
     add_spec_arguments(parser)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/delugi-replica")
@@ -865,6 +877,7 @@ def main():
     args = parser.parse_args()
     resolve_ordering_arguments(args)
     try:
+        compact_vote_profile(args.compact_vote, args.ordering_mode)
         validate_recovery_committee(args.nodes, args.ordering_mode, args.resource_profile)
     except ValueError as error:
         parser.error(str(error))
@@ -953,7 +966,7 @@ def main():
                                args.duration, transaction_size, args.batch_ms, args.bound_ms, args.drain,
                                ordering_batch=args.ordering_batch, round_barrier_ms=args.round_barrier_ms,
                                progress_pacing_ms=args.progress_pacing_ms, ordering_mode=args.ordering_mode,
-                               proposal_compression=args.proposal_compression,
+                               proposal_compression=args.proposal_compression, compact_vote=args.compact_vote,
                                useful_bytes=useful_bytes, max_batch_transactions=args.max_batch_transactions,
                                arrival_queue_capacity=args.arrival_queue_capacity, deadline_ms=args.deadline_ms,
                                pause_replica=args.pause_replica, pause_after=args.pause_after, pause_duration=args.pause_duration,

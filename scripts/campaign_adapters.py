@@ -35,7 +35,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
@@ -117,6 +117,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective.update(compression_profile(options.get('proposal_compression','off')))
         mode=contract.delugi_ordering_mode(options,[nodes])
         effective['ordering_mode']=mode
+        if options.get('compact_vote'):
+            from spec_provenance import compact_vote_profile, compact_vote_proof
+            compact_vote_proof()
+            effective.update(compact_vote_profile(True, mode))
         if mode in RECOVERY_MODES:
             effective.update(history_lag=PAPER_HISTORY_LAG,exclusion=RECOVERY_MODES[mode])
             effective['timing'].update(recovery_timing(delta))
@@ -137,6 +141,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
             require_n50_review(mode, hashlib.sha256(manifest.read_bytes()).hexdigest())
             validate_recovery_committee(nodes, mode, effective['resource_profile'], selected_transport)
             effective.update(committee=N50_COMMITTEE.copy(), evaluation_role='reviewed_n50_extension')
+        if effective.get('compact_vote'):
+            effective['evaluation_role']='experimental_compact_vote'
         effective['storage']='shared-rocksdb-written-v1; WAL enabled, sync=false; fresh database'
     elif protocol=='raptr':
         effective['storage']='native Quorum Store and consensus storage through shared RocksDB; fresh databases'
@@ -257,6 +263,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
             '--resource-profile',e['resource_profile'],'--arrival-queue-capacity',str(e['arrival_queue_capacity']),
             '--paper-repository',str(ROOT/resolved['requested']['specification']['paper_repository'])]
         args+=['--ordering-mode',e['ordering_mode']]
+        if contract.delugi_compact_vote(resolved):
+            args.append('--compact-vote')
         compression=contract.delugi_compression(resolved)
         if compression!='off':
             args+=['--proposal-compression',compression]

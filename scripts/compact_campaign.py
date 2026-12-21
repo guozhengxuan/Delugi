@@ -177,6 +177,7 @@ def arrival_offset_us(plan, origin, sequence):
 def delugi_ordering_mode(options, committees):
     spec_provenance.compression_options(options.get('proposal_compression', 'off'))
     mode = options.get('ordering_mode', spec_provenance.PAPER_ORDERING_MODE)
+    spec_provenance.compact_vote_profile(options.get('compact_vote', False), mode)
     if mode not in ('canonical', 'cutoff_paced', *spec_provenance.RECOVERY_MODES):
         raise ValueError('unsupported Delugi campaign ordering mode')
     from evaluation_parameters import transport
@@ -184,6 +185,18 @@ def delugi_ordering_mode(options, committees):
     for n in committees:
         spec_provenance.validate_recovery_committee(n, mode, options.get('resource_profile'), overrides)
     return mode
+
+
+def delugi_compact_vote(resolved):
+    options = resolved['requested']['protocol_options']['delugi']
+    effective = resolved['effective']
+    selected = spec_provenance.compact_vote_profile(
+        options.get('compact_vote', False), effective['ordering_mode'])
+    keys = ('compact_vote', 'compact_vote_role', 'compact_vote_proof_sha256')
+    if (selected != {k: effective[k] for k in keys if k in effective}
+            or bool(selected) != (effective.get('evaluation_role') == 'experimental_compact_vote')):
+        raise ValueError('Delugi compact_vote disagrees with requested profile')
+    return bool(selected)
 
 
 def delugi_compression(resolved):

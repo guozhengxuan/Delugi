@@ -282,6 +282,8 @@ pub(crate) fn dissemination_key(
     match message {
         M::Observation(o) => ("OBS", o.body.round, Some(o.signer)),
         M::Batch(_) => ("BATCH", 0, None),
+        M::GetDescriptor { round, .. } => ("GET_DESCRIPTOR", *round, None),
+        M::Descriptor { header, .. } => ("DESCRIPTOR", header.body.round, Some(header.signer)),
         M::Fetch { .. } => ("FETCH", 0, None),
         M::Data(_) | M::DataPart(_) => ("DATA", 0, None),
     }

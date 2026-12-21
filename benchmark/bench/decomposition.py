@@ -14,7 +14,7 @@ COLORS = dict(zip((*COMMON, LEADER[0]), ('#117A77', '#55BDB2', '#3C558A', '#E497
 FIELDS = ('trial_id', 'protocol', 'nodes', 'case', 'phase', 'repeat', 'rate', 'status',
           'duration_s', 'useful_transaction_bytes', 'scheduled', 'admitted', 'completed',
           'unadmitted', 'admitted_unfinished', 'actual_offered_tps', 'admission_tps', 'goodput_tps',
-          'signature_mode', 'threshold_lanes_only', 'use_fast_path', 'proposal_compression',
+          'signature_mode', 'threshold_lanes_only', 'use_fast_path', 'proposal_compression', 'compact_vote',
           'result_sha256')
 CONTRACT = ('Each bar is a transaction-weighted arithmetic mean from admission to verified origin output. '
             'Only completions with every local boundary enter a bar. Missing stages are unavailable. '

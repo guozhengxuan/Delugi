@@ -82,6 +82,11 @@ def request_stages(request, output, sealed, materialized, rounds):
     # descriptor-wide barrier before any output.
     payload = next((e for e in events if e['event'] == 'payload_ready' and (
         'producer' not in e['detail'] or e['detail']['producer'] == materialized['detail'].get('producer'))), None)
+    # Recovery authenticates the descriptor alone. Retain the verified
+    # completion, but never substitute its arrival for full proposal validation.
+    if proposal is None and any(e['event'] == 'descriptor_accepted'
+                                and identity(e['detail']['digest']) == digest for e in events):
+        raise ValueError('recovered_descriptor_without_local_proposal')
     if proposal is None or decision is None or payload is None:
         raise ValueError('missing_proposal_decision_or_payload')
     points = [request['admitted_us'], sealed['at_us'], proposal['at_us'],

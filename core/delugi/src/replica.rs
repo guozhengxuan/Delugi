@@ -16,6 +16,7 @@ use ed25519_dalek::Keypair;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod descriptor;
 mod recovery;
 pub use recovery::Exclusion;
 
@@ -2251,6 +2252,7 @@ pub struct Replica {
     dirty_slots: BTreeSet<u64>,
     open_outcomes: BTreeSet<u64>,
     pending_proposals: BTreeSet<u64>,
+    descriptor_repair: descriptor::Repair,
     votes: Signatures,
     cers: Signatures,
     progress: BTreeMap<u64, BTreeMap<Id, Signed<Statement>>>,
@@ -2344,6 +2346,7 @@ impl Replica {
             dirty_slots: BTreeSet::new(),
             open_outcomes: BTreeSet::new(),
             pending_proposals,
+            descriptor_repair: descriptor::Repair::default(),
             votes: BTreeMap::new(),
             cers: BTreeMap::new(),
             progress: BTreeMap::new(),
@@ -3194,11 +3197,21 @@ impl Replica {
         {
             return;
         }
+        let checked = value.filter(|v| self.committee.hash(v) == header.body.value_hash);
+        self.retain_checked_header(r, d, header, checked);
+    }
+    // Caller has verified the leader, round, proposal digest and any value hash.
+    fn retain_checked_header(
+        &mut self,
+        r: u64,
+        d: Digest,
+        header: Signed<Header>,
+        value: Option<Vec<u8>>,
+    ) {
         if let Some(value) = value {
-            if self.committee.hash(&value) == header.body.value_hash
-                && !self.values.contains_key(&(r, d))
-            {
+            if !self.values.contains_key(&(r, d)) {
                 self.values.insert((r, d), value);
+                self.descriptor_repair.resolve(r, d);
                 self.version += 1;
             }
         }
@@ -3371,13 +3384,14 @@ impl Replica {
                     let signed = self.signed(Kind::Vote, r, Some(d));
                     self.retain_statement(signed.clone());
                     let header = self.headers[&(r, d)].clone();
-                    let value = self.values[&(r, d)].clone();
+                    let value =
+                        (!self.committee.compact_vote()).then(|| self.values[&(r, d)].clone());
                     self.send(
                         None,
                         Message::Vote {
                             vote: signed,
                             header: Some(header),
-                            value: Some(value),
+                            value,
                         },
                     )?;
                 }
@@ -3988,6 +4002,9 @@ impl Replica {
                 }
             }
         }
+        if self.committee.compact_vote() {
+            self.queue_missing_descriptors(&statuses);
+        }
         self.statuses.extend(statuses);
         let previous_cursor = self.cursor;
         self.release_prefix();
@@ -4205,6 +4222,7 @@ impl Replica {
             "main_timers":self.main_timers.iter().map(|(r,t)|json!({"round":r,"deadline":t.deadline,"acted":t.acted})).collect::<Vec<_>>(),
             "catchup_timers":self.catchup_timers.iter().map(|(h,t)|json!({"horizon":h,"deadline":t.deadline,"acted":t.acted})).collect::<Vec<_>>(),
             "headers":self.headers.values().collect::<Vec<_>>()});
+        self.record_descriptor_repair(&mut snapshot);
         snapshot["ordering_schedule"] = json!(match self.ordering_schedule() {
             OrderingSchedule::Canonical => "canonical",
             OrderingSchedule::CutoffPaced => "cutoff_paced",

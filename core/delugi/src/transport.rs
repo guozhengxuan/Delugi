@@ -373,7 +373,7 @@ impl Authentication for DelugiAuth {
         self.committee.resource_profile().identifier().to_string()
     }
     fn written_category_boundary(&self) -> String {
-        "disjoint successful stream writes, including partial attempts and replay: original BATCH payload; remaining evidence/control; complete FETCH/DATA repair; frame/auth/bundle framing and ACK overhead; excludes TCP/IP headers and kernel retransmissions".into()
+        "disjoint successful stream writes, including partial attempts and replay: original BATCH payload; remaining evidence/control; complete FETCH/DATA and GET_DESCRIPTOR/DESCRIPTOR repair; frame/auth/bundle framing and ACK overhead; excludes TCP/IP headers and kernel retransmissions".into()
     }
     fn encode_frame(
         &self,
