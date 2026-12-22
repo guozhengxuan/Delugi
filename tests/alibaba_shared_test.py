@@ -299,11 +299,18 @@ class Lifecycle(unittest.TestCase):
                 self.assertFalse(self.lease.packages or self.lease.eips)
 
     def test_first_frankfurt_package_refusal_releases_compute(self):
+        self.frankfurt_rejection(1000, initializing=False)
+
+    def test_smaller_package_refusal_while_ecs_still_initializing(self):
+        self.frankfurt_rejection(500, initializing=True)
+
+    def frankfurt_rejection(self, mbps, *, initializing):
         from types import SimpleNamespace
         import alibaba_deployment as cloud
 
         fake = self.lease = FakeLease(self.lease.path, n=7)
         fake.plan.update(region='eu-central-1', monitored_budget=cloud.N50_POLICY, schema=1,
+                         internet_max_bandwidth_out=mbps,
                          profile='configured-evaluation-v1', lifetime_hours=1, budget_cny=19,
                          cost_margin_cny=.5, hourly_quote_cny=1.8, controller_cidr='192.0.2.10/32',
                          instance_type='ecs.g9i.xlarge', system_disk_gib=200, user_authorization='offline',
@@ -318,11 +325,30 @@ class Lifecycle(unittest.TestCase):
                 self.setup_network()
         self.assertNotIn('private response', str(raised.exception))
         self.assertEqual([a for a, _ in fake.calls], ['CreateCommonBandwidthPackage'])
+        self.assertEqual(fake.calls[0][1]['Bandwidth'], 2 * mbps)
         self.assertTrue(fake.restart().groups[0]['refused'])
         lease = object.__new__(cloud.Lease)
         lease.plan, lease.path, lease.state, lease.vpc = fake.plan, fake.path, fake.state, fake.vpc
         lease.models = SimpleNamespace(DeleteInstancesRequest=dict)
         lease._refresh = fake._refresh
+        if initializing:
+            pending = RuntimeError('private ECS response')
+            pending.status_code, pending.code = 403, 'IncorrectInstanceStatus.Initializing'
+            lease.call = mock.Mock(side_effect=pending)
+            result = lease.destroy()
+            self.assertEqual((result['deletion_requested'], result['initializing']), (0, 7))
+            self.assertFalse(lease.state.get('closed'))
+            self.assertNotIn('private ECS response', fake.path.read_text())
+            with mock.patch.object(lease, '_refresh', side_effect=ValueError('ownership mismatch')):
+                with self.assertRaisesRegex(ValueError, 'ownership mismatch'):
+                    lease.destroy()
+            self.assertEqual(lease.call.call_count, 1)
+            pending.status_code = 500
+            with self.assertRaises(RuntimeError):
+                lease.destroy()
+            pending.status_code, pending.code = 403, 'InvalidOperation.DeletionProtection'
+            with self.assertRaises(RuntimeError):
+                lease.destroy()
         lease.call = mock.Mock()
         self.assertEqual(lease.destroy()['deletion_requested'], 7)
         self.assertEqual([a for a, _ in fake.calls[1:]], ['DescribeCommonBandwidthPackages'])

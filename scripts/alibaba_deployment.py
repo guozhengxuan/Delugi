@@ -547,8 +547,20 @@ class Lease:
         else:
             instances = self._refresh()
         if instances:
-            self.call('delete_instances', self.models.DeleteInstancesRequest(region_id=self.plan['region'],
-                instance_id=[item['InstanceId'] for item in instances], force=True))
+            request = self.models.DeleteInstancesRequest(region_id=self.plan['region'],
+                instance_id=[item['InstanceId'] for item in instances], force=True)
+            try:
+                self.call('delete_instances', request)
+            except Exception as error:
+                # ECS can report Running before it allows deletion. Leave the
+                # lease open for the bounded polling loop to recheck ownership.
+                status = getattr(error, 'status_code', None)
+                if status is None:
+                    status = getattr(error, 'statusCode', None)
+                if status != 403 or getattr(error, 'code', None) != 'IncorrectInstanceStatus.Initializing':
+                    raise
+                return {'deletion_requested': 0, 'initializing': len(instances),
+                        'next': 'retry destroy after ECS initialization'}
             return {'deletion_requested': len(instances), 'next': 'refresh and destroy again after instance deletion completes'}
         group = self.state.get('security_group')
         if group and not self.state.get('group_deleted'):
