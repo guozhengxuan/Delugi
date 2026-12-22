@@ -243,8 +243,8 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     cross=shared or len({p['region'] for p in leases})>1
     params=example_parameters(n)
     if shared:
-        if n == 50:
-            name = 'parameters.monitored-n50.example.json' if monitored else 'parameters.shared-1gbps.example.json'
+        if n == 50 or (monitored and n in cloud.POOLED_LAYOUTS):
+            name = f'parameters.monitored-n{n}.example.json' if monitored else 'parameters.shared-1gbps.example.json'
             params=read(ROOT/'benchmark'/name)
         params['node'].update(egress_mbps=1000,delay_ms=0)
         params['node']['protocol_options']['delugi']['proposal_compression']='off'
@@ -282,7 +282,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
             # Inputs must exist before authorization. The single-use supervisor
             # exclusively creates its own separate state tree upon launch.
             data['state_directory'] = str(private/'monitored-run')
-            if n == 50:
+            if n in cloud.POOLED_LAYOUTS:
                 testbed['bandwidth_test'] = wan_bandwidth.settings(dict(warmup_s=1, measure_s=3))
                 data['timeouts']['minimum_remaining_s'] = 600
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)

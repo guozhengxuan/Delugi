@@ -1,4 +1,4 @@
-"""Offline fleet meter, lease gating, cancellation and cleanup for the 50-host diagnostic."""
+"""Offline fleet meter, lease gating, cancellation and cleanup for pooled diagnostics."""
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +21,12 @@ GB = 10**9
 
 class FabricBudgetImport(unittest.TestCase):
     def test_init_and_fabric_preview_with_real_authorization_binding(self):
+        self.preview(50, (10,) * 5)
+
+    def test_31_preview_with_real_authorization_binding(self):
+        self.preview(31, (6, 7, 6, 6, 6))
+
+    def preview(self, nodes, counts):
         from bench import config
         import fabfile
         from shared_deployment_test import SharedController
@@ -32,15 +38,15 @@ class FabricBudgetImport(unittest.TestCase):
         loom = read(fixture.loom)
         loom['instances']['regions'] = list(cloud.REGIONAL_TRAFFIC_CNY)
         cloud.save(fixture.loom,loom)
-        params = read(config.ROOT/'benchmark/parameters.monitored-n50.example.json')
+        params = read(config.ROOT/f'benchmark/parameters.monitored-n{nodes}.example.json')
         auth = dict(plan_sha256=plan_for(params)['plan_sha256'], budget_fen=35000, monitored_budget=cloud.N50_POLICY)
         cloud.save(root/'auth.json', auth)
         digest = campaign_budget.digest(auth)
         ledger = campaign_budget.Ledger(root/'monitored-ledger.json')
         ledger.initialize(35000, digest)
         paths = []
-        for region, rate in cloud.REGIONAL_TRAFFIC_CNY.items():
-            plan = dict(fixture.leases[0].plan, region=region, maximum_instances=10,
+        for count, (region, rate) in zip(counts, cloud.REGIONAL_TRAFFIC_CNY.items()):
+            plan = dict(fixture.leases[0].plan, region=region, maximum_instances=count,
                         hourly_quote_cny=1.8, budget_cny=19, cost_margin_cny=.5,
                         shared_bandwidth=dict(eips_per_package=2, cny_per_gb=rate, traffic_budget_cny=51),
                         campaign_budget=dict(path=str(ledger.path), authorization_sha256=digest),
@@ -50,15 +56,20 @@ class FabricBudgetImport(unittest.TestCase):
         files = config.initialize(root/'campaign', fixture.loom, paths, state_directory=root/'private')
         self.assertEqual(read(files['parameters']), params)
         settings = read(files['settings'])
-        self.assertEqual(settings['testbeds']['50']['bandwidth_test']['measure_s'],3)
+        self.assertEqual(settings['testbeds'][str(nodes)]['bandwidth_test']['measure_s'],3)
         with patch.object(monitored,'supervise',side_effect=AssertionError('no launch')), \
                 patch.object(monitored,'direct_controller',side_effect=AssertionError('no network')), \
                 patch.object(fabfile,'show') as show:
             fabfile.monitored.body(None, root/'auth.json', files['settings'], files['parameters'], check_only=True)
-            self.assertEqual(show.call_args.args[0]['nodes'], 50)
+            self.assertEqual(show.call_args.args[0]['nodes'], nodes)
             self.assertEqual(show.call_args.args[0]['budget_fen'], 35000)
-            self.assertEqual(params['bench']['rate'], [10000, 25000, 50000, 100000])
-            self.assertEqual(params['bench']['refinement']['max_points'], 2)
+            if nodes == 50:
+                self.assertEqual(params['bench']['rate'], [10000, 25000, 50000, 100000])
+                self.assertEqual(params['bench']['refinement']['max_points'], 2)
+            else:
+                self.assertEqual(params['bench']['rate'], [2000])
+                self.assertNotIn('refinement', params['bench'])
+                self.assertEqual(settings['timeouts']['minimum_remaining_s'], 600)
             self.assertFalse(Path(files['state_directory']).exists())
             params['bench']['rate'] = [100, 200]
             with self.assertRaisesRegex(ValueError,'budget'):
@@ -284,25 +295,59 @@ class FiftyHostMonitorTest(unittest.TestCase):
         self.ctx.Event.side_effect = [metered, teardown, cancel]
         worker = self.ctx.Process.return_value
         worker.exitcode = 1
-        worker.start.side_effect = lambda: cloud.save(self.root/'meter-hosts.json', self.hosts[:10])
+        nodes = len(self.hosts)
+        from itertools import accumulate
+        ends = list(accumulate(plan['maximum_instances'] for plan in self.plans))
+        worker.start.side_effect = lambda: cloud.save(self.root/'meter-hosts.json', self.hosts[:ends[0]])
         worker.is_alive.side_effect = [True]*max(len(samples), 1) + [False]
         meter = self.meter.return_value.__enter__.return_value
         meter.poll.side_effect = samples
         def append_region():
-            n = metered.set.call_count*10 + 10
-            if n <= 50:
+            if metered.set.call_count < len(ends):
+                n = ends[metered.set.call_count]
                 cloud.save(self.root/'meter-hosts.json', self.hosts[:n])
         metered.set.side_effect = append_region
         with patch.object(monitored, '_elapsed', side_effect=lambda _: elapsed() if callable(elapsed) else elapsed), \
                 patch.object(monitored, 'cleanup') as cleanup, self.assertRaisesRegex(error, pattern):
             monitored.supervise('fixture', {}, self.auth)
-        self.assertEqual(read(self.root/'start.json')['hourly_cny'], 90)
+        self.assertAlmostEqual(read(self.root/'start.json')['hourly_cny'], nodes*1.8)
         self.assertEqual(read(self.root/'stop.json')['reason'], error.__name__)
         worker.start.assert_called_once()
         cancel.set.assert_called_once()
-        cleanup.assert_called_once_with(self.settings, nodes=50)
+        cleanup.assert_called_once_with(self.settings, nodes=nodes)
         self.provider.assert_not_called()
         return metered, meter
+
+    def switch_to_31(self):
+        self.bed['overlay']['nodes'] = 31
+        self.settings.data['testbeds'] = {'31': self.bed}
+        self.bench.plan['config']['committees'] = [31]
+        self.hosts.clear()
+        for plan, path, count in zip(self.plans, self.paths, (7, 6, 6, 6, 6)):
+            plan.update(maximum_instances=count)
+            cloud.save(Path(path), plan)
+            for _ in range(count):
+                self.hosts.append(dict(replica=len(self.hosts), region=plan['region']))
+
+    def test_uneven_enrollment_and_31_host_cleanup(self):
+        self.switch_to_31()
+        rows = [self.row(i, n, GB, GB) for i, n in enumerate((7, 13, 19, 25, 31), 1)]
+        gate, _ = self.simulate(rows + [TimeoutError('lost')], TimeoutError, 'lost')
+        self.assertEqual(gate.set.call_count, 5)
+        last = read(self.root/'spend.json')
+        self.assertEqual(last['metered_hosts'], 31)
+        # Each host's first sample charges both directions.
+        self.assertEqual(last['traffic_fen'], 4000)
+
+    def test_31_reject_mixed_layout_and_unmetered_refinement(self):
+        self.switch_to_31()
+        self.bench.plan['config']['refinement'] = dict(max_points=1)
+        with self.assertRaisesRegex(ValueError, 'refinement'):
+            monitored.validate(self.bench, self.auth)
+        del self.bench.plan['config']['refinement']
+        cloud.save(Path(self.paths[1]), dict(self.plans[1], maximum_instances=10))
+        with self.assertRaisesRegex(ValueError, 'balanced'):
+            monitored.validate(self.bench, self.auth)
 
     def test_early_region_over_limit_prevents_second_region(self):
         gate, meter = self.simulate([self.row(1, 10, 66*GB)], RuntimeError, 'combined')

@@ -1,11 +1,11 @@
-"""Check the Ubuntu supervisor runtime on fresh monitored 50-host fleets."""
+"""Check the Ubuntu supervisor runtime on fresh pooled monitored fleets."""
 import json
 from pathlib import Path
 import re
 
+from .config import read
 import alibaba_deployment as cloud
 import deployment_prepare as prep
-from .config import read
 
 
 # Let apt finish the versioned interpreter and stdlib updates along with
@@ -26,11 +26,26 @@ subprocess.run(['apt-get', *options, 'install', '-y',
 PROBE = Path(__file__).with_name('python_snapshot.py').read_text()
 
 
-def verify(hosts, directory, nonce, *, recheck=False):
+def requires_alignment(nodes, plans):
+    """Use the same policy when installing the overlay and checking the WAN."""
+    if nodes not in cloud.POOLED_LAYOUTS:
+        return False
+    monitored = [p.get('monitored_budget') == cloud.N50_POLICY for p in plans]
+    if any(monitored) and not all(monitored):
+        raise ValueError('inconsistent monitored Python policy across regions')
+    return any(monitored)
+
+
+def verify(hosts, directory, nonce, *, nodes, recheck=False):
     from common_sustained_remote import all_ok
 
     if not re.fullmatch('[0-9a-f]{32}', nonce):
         raise ValueError('invalid testbed Python nonce')
+    # A partial 50-host fleet must never pass as a complete 31-host fleet.
+    if (nodes not in cloud.POOLED_LAYOUTS or len(hosts) != nodes
+            or any(type(h.get('replica')) is not int for h in hosts)
+            or {h['replica'] for h in hosts} != set(range(nodes))):
+        raise ValueError('incomplete monitored Python fleet')
     prefix = '/opt/delugi-python-' + nonce
     binary = prefix + '/bin/python3'
     initial = directory / 'python-installed.json'
@@ -57,7 +72,7 @@ def verify(hosts, directory, nonce, *, recheck=False):
 
     rows = all_ok(hosts, inspect, 'Ubuntu Python runtime check')
     cloud.save(directory / 'python-before-wan.json' if recheck else initial, rows)
-    if set(rows) != set(range(50)):
+    if set(rows) != set(range(nodes)):
         raise ValueError('missing Python runtime receipts')
     ref = rows[0]
     if (set(ref) != {'path', 'package', 'sha256', 'stdlib_sha256'}

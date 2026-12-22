@@ -278,7 +278,7 @@ class InstanceManager:
             request={'action':action,'nonce':nonce,'replica':h['replica'],'settings':overlay,**extra}
             return json.loads(prep.Connection(h).command([h['python_executable'],helper],
                 input=json.dumps(request),text=True,capture_output=True,timeout=self.settings.data['timeouts']['install_s']).stdout)
-        align = self.nodes == 50 and all(l.plan.get('monitored_budget') == cloud.N50_POLICY for l in leases)
+        align = fleet_python.requires_alignment(self.nodes, (lease.plan for lease in leases))
         def install(h):
             c=prep.Connection(h)
             c.command([h['python_executable'],'-c',fleet_python.INSTALL,'align' if align else 'network'],
@@ -287,7 +287,7 @@ class InstanceManager:
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')
         if align:
-            fleet_python.verify(hosts, self.root, nonce)
+            fleet_python.verify(hosts, self.root, nonce, nodes=self.nodes)
         # A regional group needs the union of its hosts' inbound /32 sources.
         # The group drops intra-group traffic too. Never open local EIPs.
         for lease in leases:

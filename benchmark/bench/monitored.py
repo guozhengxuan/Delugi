@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal
 import ipaddress
+from itertools import accumulate
 from math import ceil
 import multiprocessing
 import os
@@ -50,12 +51,14 @@ def direct_controller():
 def validate(bench, authorization):
     cfg = bench.settings.data
     committees = bench.plan['config']['committees']
-    if committees not in ([4], [50]):
-        raise ValueError('a single monitored committee of 4 or 50 is required')
+    if len(committees) != 1 or committees[0] not in (4, *cloud.POOLED_LAYOUTS):
+        raise ValueError('a single monitored committee of 4, 31 or 50 is required')
     nodes = committees[0]
     bed = cfg['testbeds'][str(nodes)]
     plans = [cloud.validate_plan(read(path)) for path in bed['lease_plans']]
-    if nodes == 50:
+    if nodes in cloud.POOLED_LAYOUTS:
+        if nodes != 50 and 'refinement' in bench.plan['config']:
+            raise ValueError('pooled refinement requires the 50-host monitor')
         policy = authorization.get('monitored_budget')
         fields = {'budget_fen', 'plan_sha256', 'monitored_budget'}
         if 'prior_setup_fen' in authorization:
@@ -68,15 +71,17 @@ def validate(bench, authorization):
         if (set(authorization) != fields
                 or policy != cloud.N50_POLICY or any(type(v) is not int for v in policy.values())
                 or len(plans) != 5 or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
+                or tuple(sorted(p['maximum_instances'] for p in plans)) != cloud.POOLED_LAYOUTS[nodes]
+                or (bed.get('overlay') or {}).get('nodes') != nodes
                 or bed['network_mode'] != 'observed-wan-v1'
                 or cfg['resources'] != dict(cpus=[0, 1, 2, 3], memory_bytes=16 * 2**30)):
-            raise ValueError('50-host monitor requires five fresh 10-host regions and a single authorization')
+            raise ValueError(f'{nodes}-host monitor requires five balanced regions and a single authorization')
         ceiling = cloud.N50_CEILING_FEN
     else:
         if len(plans) != 4 or len({p['region'] for p in plans}) != 4:
             raise ValueError('four distinct monitored regions required')
         ceiling = 5000
-    # The 50-host ledger holds five fixed shares. Its live meter includes
+    # The pooled ledger holds five fixed shares. Its live meter includes
     # the prior setup cost. The four-host ledger itself is reduced instead.
     prior = authorization.get('prior_setup_fen', 0) if nodes == 4 else 0
     if type(prior) is not int or prior not in (0, 500):
@@ -91,7 +96,7 @@ def validate(bench, authorization):
             or type(authorization['budget_fen']) is not int or authorization['budget_fen'] != ceiling
             or any(p.get('monitored_budget') != authorization['monitored_budget']
                    or not p.get('monitored_budget')
-                   or p['maximum_instances'] * len(plans) != nodes
+                   or (nodes == 4 and p['maximum_instances'] != 1)
                    or p['campaign_budget'] != plans[0]['campaign_budget']
                    or p['campaign_budget']['authorization_sha256'] != campaign_budget.digest(authorization)
                    or cloud.reservation_fen(p) != available // len(plans) for p in plans)):
@@ -133,6 +138,7 @@ class FleetCost:
     def __init__(self, plans, prior_setup_fen=0):
         self.prior = campaign_budget.money(prior_setup_fen)
         self.plans = plans
+        self.enrollment_ends = tuple(accumulate(p['maximum_instances'] for p in plans))
         self.regions = [p['region'] for p in plans for _ in range(p['maximum_instances'])]
         self.charged = {r: 0 for r in self.regions}
         self.last = None
@@ -215,8 +221,8 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
 
     def live():
         active = ready.is_set()
-        ttl = ACTIVE_GAP_S if nodes == 50 and active else 24
-        limit = SETUP_LIMIT_S if nodes == 50 and not active else policy['stop_seconds']
+        ttl = ACTIVE_GAP_S if nodes in cloud.POOLED_LAYOUTS and active else 24
+        limit = SETUP_LIMIT_S if nodes in cloud.POOLED_LAYOUTS and not active else policy['stop_seconds']
         return (multiprocessing.parent_process().is_alive() and not cancel.is_set()
                 and 0 <= time.monotonic() - pulse.value < ttl and _elapsed(start) < limit)
 
@@ -262,7 +268,7 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
             raise TimeoutError('no active physical NIC meter')
 
         def _authenticated_region(self, instances, known, offset):
-            if nodes == 50:
+            if nodes in cloud.POOLED_LAYOUTS:
                 if not live():
                     raise TimeoutError('expired meter during regional authentication')
                 self.sampled.extend(self._hosts(instances, known, offset))
@@ -271,7 +277,7 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
         def _overlay(self, hosts, leases):
             if len(hosts) != nodes or len(leases) != len(plans):
                 raise ValueError('incomplete monitored fleet')
-            if nodes == 50:
+            if nodes in cloud.POOLED_LAYOUTS:
                 # The final inventory references the combined pinned file.
                 if [dict(h, known_hosts_file=None) for h in hosts] != [
                         dict(h, known_hosts_file=None) for h in self.sampled]:
@@ -289,12 +295,12 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
             return super().action(action, expected_root=expected_root)
 
     def parent_guard():
-        while not teardown.wait(0.1 if nodes == 50 else 0.5):
+        while not teardown.wait(0.1 if nodes in cloud.POOLED_LAYOUTS else 0.5):
             if not live():
                 # Do not interrupt an in-flight creation RPC mid-response.
                 # Cancel makes subsequent permission checks fail immediately.
                 cancel.set()
-                if nodes == 50 and not ready.is_set() and teardown.wait(PROVISION_CANCEL_GRACE_S):
+                if nodes in cloud.POOLED_LAYOUTS and not ready.is_set() and teardown.wait(PROVISION_CANCEL_GRACE_S):
                     return
                 os.kill(os.getpid(), signal.SIGINT)
                 return
@@ -352,7 +358,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
                                                pulse, metered, teardown, cancel, _binding(bench, plans)))
     policy = authorization['monitored_budget']
     nodes = bench.plan['config']['committees'][0]
-    cost = FleetCost(plans, authorization.get('prior_setup_fen', 0)) if nodes == 50 else None
+    cost = FleetCost(plans, authorization.get('prior_setup_fen', 0)) if nodes in cloud.POOLED_LAYOUTS else None
     hourly = sum(p['hourly_quote_cny'] * p['maximum_instances'] for p in plans)
     watch = None
     hosts = []
@@ -373,7 +379,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
                     selected = read(root/'meter-hosts.json')
                     if selected != hosts:
                         expected = cost.regions if cost else [p['region'] for p in plans]
-                        count = len(hosts) + (10 if cost else 4)
+                        count = next(n for n in cost.enrollment_ends if n > len(hosts)) if cost else nodes
                         if (selected[:len(hosts)] != hosts or len(selected) != count
                                 or [h['region'] for h in selected] != expected[:count]):
                             raise ValueError('monitor placement mismatch')

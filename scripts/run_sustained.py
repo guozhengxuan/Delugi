@@ -454,7 +454,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         # The remote SSH handshake precedes node startup. This is a controller
         # readiness budget only, independent of every consensus timer.
         ready_seconds = 10
-        if deployment is not None and nodes == 50:
+        if deployment is not None and nodes in (31, 50):
             ready_seconds += max(h.get("ssh_connect_timeout_s", 15) for h in deployment.hosts.values())
         deadline = time.monotonic() + ready_seconds
         while time.monotonic() < deadline:
@@ -622,7 +622,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["final_backlog"] = [s["load"]["pending"] for s in snapshots.values()]
         result["observer_window_metrics"] = dict(result["comparison"])
         # Both observer modes authenticate the same bounded finite receipts.
-        parallel_archive = deployment is not None and nodes == 50
+        parallel_archive = deployment is not None and nodes in (31, 50)
         stage_collection = causal_trace is not None and cohort_accounting and cohort_observer == 'full'
         adaptive = (cohort_accounting and cohort_observer == 'full' and global_arrivals
                     and drain_seconds == 5 and warmup_seconds == 0 and faulty is None)
@@ -637,7 +637,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         if cohort_accounting or cohort_observer == "compact":
             receipt_archive, receipt_index = observer_receipts.collect(
                 controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
-                cohort_observer, workers=50 if parallel_archive else 1)
+                cohort_observer, workers=nodes if parallel_archive else 1)
         if cohort_accounting and cohort_observer == "full" and not local_shards:
             archive = collect_sharded(controller, snapshots, directory / "cohorts", warmup_seconds,
                                       measurement_seconds, frozen_at=frozen_at, workers=8 if parallel_archive else 1)
