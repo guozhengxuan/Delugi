@@ -281,6 +281,53 @@ class Lifecycle(unittest.TestCase):
                 self.lease.restart().destroy()
                 self.assertFalse(self.lease.packages or self.lease.eips)
 
+    def test_first_frankfurt_package_refusal_releases_compute(self):
+        from types import SimpleNamespace
+        import alibaba_deployment as cloud
+
+        fake = self.lease = FakeLease(self.lease.path, n=7)
+        fake.plan.update(region='eu-central-1', monitored_budget=cloud.N50_POLICY, schema=1,
+                         profile='configured-evaluation-v1', lifetime_hours=1, budget_cny=19,
+                         cost_margin_cny=.5, hourly_quote_cny=1.8, controller_cidr='192.0.2.10/32',
+                         instance_type='ecs.g9i.xlarge', system_disk_gib=200, user_authorization='offline',
+                         campaign_budget=dict(path=str(fake.path.parent/'ledger.json'), authorization_sha256='1'*64))
+        fake.plan['shared_bandwidth'].update(cny_per_gb=.50, traffic_budget_cny=51)
+        token = cloud.budget_monitor.set(lambda plan: True)
+        self.addCleanup(cloud.budget_monitor.reset, token)
+        error = RuntimeError('private response')
+        error.status_code, error.code = 400, 'RISK.RISK_CONTROL_REJECTION'
+        with mock.patch.object(fake, 'execute', side_effect=error):
+            with self.assertRaisesRegex(shared._Refused, error.code) as raised:
+                self.setup_network()
+        self.assertNotIn('private response', str(raised.exception))
+        self.assertEqual([a for a, _ in fake.calls], ['CreateCommonBandwidthPackage'])
+        self.assertTrue(fake.restart().groups[0]['refused'])
+        lease = object.__new__(cloud.Lease)
+        lease.plan, lease.path, lease.state, lease.vpc = fake.plan, fake.path, fake.state, fake.vpc
+        lease.models = SimpleNamespace(DeleteInstancesRequest=dict)
+        lease._refresh = fake._refresh
+        lease.call = mock.Mock()
+        self.assertEqual(lease.destroy()['deletion_requested'], 7)
+        self.assertEqual([a for a, _ in fake.calls[1:]], ['DescribeCommonBandwidthPackages'])
+        lease.call.assert_called_once_with('delete_instances', dict(
+            instance_id=[r['InstanceId'] for r in fake._refresh()], region_id='eu-central-1', force=True))
+        self.assertTrue(lease.state['shared_network']['closed'])
+
+    def test_risk_refusal_is_exact_and_cannot_clear_an_ambiguous_attempt(self):
+        for status, suffix, prior in [(500, '', False), (400, '.OTHER', False), (400, '', True)]:
+            with self.subTest(status=status, suffix=suffix, prior=prior):
+                self.lease = FakeLease(self.lease.path)
+                if prior:
+                    with mock.patch.object(self.lease, 'vpc', side_effect=TimeoutError), self.assertRaises(RuntimeError):
+                        self.setup_network()
+                    self.lease.restart()
+                error = RuntimeError('private response')
+                error.status_code, error.code = status, 'RISK.RISK_CONTROL_REJECTION' + suffix
+                with mock.patch.object(self.lease, 'execute', side_effect=error), self.assertRaises(RuntimeError):
+                    self.setup_network()
+                with self.assertRaisesRegex(ValueError, 'uncertain'):
+                    self.lease.restart().destroy()
+
     def test_cannot_close_on_lost_unknown_result(self):
         with mock.patch.object(self.lease, 'vpc', side_effect=TimeoutError), self.assertRaises(RuntimeError):
             self.setup_network()

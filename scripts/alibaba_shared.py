@@ -148,7 +148,13 @@ class Network:
             status = getattr(exc, 'status_code', None)
             if status is None:
                 status = getattr(exc, 'statusCode', None)
-            rejected = status in (400, 403, 404) and code.startswith(CREATE_REFUSALS)
+            # Aliyun can decline the package order after ECS acquisition.
+            # Only the documented, exact 400 is a definitive risk refusal.
+            # _create still requires the first attempt and _recover still
+            # checks the live name and ownership before releasing the lease.
+            rejected = ((status in (400, 403, 404) and code.startswith(CREATE_REFUSALS))
+                        or (action == 'CreateCommonBandwidthPackage' and status == 400
+                            and code == 'RISK.RISK_CONTROL_REJECTION'))
             error = _Refused if rejected else RuntimeError
             raise error(f'VPC {action} failed ({code}), retain the lease ledger') from None
         _check(isinstance(result, dict) and result.get('RequestId'),
