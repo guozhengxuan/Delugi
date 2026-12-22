@@ -125,6 +125,10 @@ class SharedController(unittest.TestCase):
             cloud.validate_plan(dict(base,shared_bandwidth=dict(options,traffic_budget_cny=3149.99)))
         with self.assertRaisesRegex(ValueError,'full-rate'):
             cloud.validate_plan(dict(plan,lifetime_hours=2))
+        half = dict(plan, internet_max_bandwidth_out=500, shared_bandwidth=dict(options, traffic_budget_cny=1575))
+        self.assertEqual(cloud.reservation_fen(cloud.validate_plan(half)), (1575+75)*100)
+        with self.assertRaisesRegex(ValueError,'full-rate'):
+            cloud.validate_plan(dict(half,shared_bandwidth=dict(options,traffic_budget_cny=1574.99)))
 
     def test_five_region_import_budget_and_quota_preflight(self):
         prices={'eu-central-1':(.50,2250),'eu-west-1':(.50,2250),'ap-southeast-1':(.75,3375),
@@ -243,6 +247,10 @@ class SharedController(unittest.TestCase):
         self.assertEqual(len(t['lease_plans']),4)
         self.assertEqual(t['overlay']['nodes'],50)
         self.assertTrue(config.shared_fleet([l.plan for l in self.leases],t))
+        mixed = [l.plan for l in self.leases]
+        mixed[0] = dict(mixed[0], internet_max_bandwidth_out=500)
+        with self.assertRaisesRegex(ValueError, 'same shared EIP rate'):
+            config.shared_fleet(mixed, t)
         for bad in (dict(t,overlay=None),dict(t,network_mode='controlled')):
             with self.assertRaises(ValueError):config.shared_fleet([l.plan for l in self.leases],bad)
         with self.assertRaises(ValueError):config.shared_fleet([self.leases[0].plan]*2,t)

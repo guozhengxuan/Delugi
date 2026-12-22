@@ -1,4 +1,20 @@
-# Aliyun shared bandwidth at 1 Gbps per validator
+# Aliyun shared bandwidth at 500 or 1,000 Mbps per validator
+
+Choose the per-validator public rate with `internet_max_bandwidth_out` in
+every regional lease. Fabric imports that rate into `node.egress_mbps`.
+All regions, the workload, the provider readbacks and the WAN check must
+agree. Changing the rate requires a new workload digest and authorization.
+The examples below use 1,000 Mbps unless otherwise stated.
+
+For the 31-host pilot at 500 Mbps, set every lease to 500 and retain
+two EIPs per package. The controller orders fifteen 1,000 Mbps packages
+and one 500 Mbps singleton in Frankfurt. It verifies each paired EIP's
+500 Mbps secondary limit and the singleton's package limit. Intra-region
+peers still use private VPC addresses. The 1 s warmup and 3 s measured
+probe offer at most 7.75 decimal GB across 930 directed paths. Each node
+must deliver at least 400 Mbps in each direction across regions. At this
+rate the ordinary full-lease reservation is 225 decimal GB per node-hour.
+The pooled monitor keeps the same monetary and time limits.
 
 The [50-validator parameters](parameters.shared-1gbps.example.json) select
 Delugi recovery with original proposals (`proposal_compression = off`),

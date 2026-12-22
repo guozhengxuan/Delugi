@@ -30,6 +30,7 @@ budget_monitor = ContextVar('budget_monitor', default=None)
 # reservations are ledger shares. The worker also meters the combined cost
 # of all hosts. Ordinary launches still require the full traffic reserve.
 POOLED_LAYOUTS = {31: (6, 6, 6, 6, 7), 50: (10,) * 5}
+SHARED_RATES_MBPS = (500, 1000)
 N50_POLICY = {'stop_fen': 33_500, 'stop_seconds': 2400}
 N50_CEILING_FEN = 35_000
 REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
@@ -135,10 +136,11 @@ def _shared_budget(plan):
                 or options['traffic_budget_cny'] < 8.25):
             raise ValueError('invalid one-hour monitored traffic policy')
         return
-    # At 1 Gbit/s a node can transfer 450 decimal GB per hour per direction.
+    # Convert the selected Mbps to decimal GB per hour per direction.
     # Each package is billed on the larger direction. Include setup, probe,
     # idle, trials, drain and collection through the entire lease, not just TPS windows.
-    full = (Decimal(450) * plan['maximum_instances'] * Decimal(str(plan['lifetime_hours']))
+    full = (Decimal('0.45') * plan['internet_max_bandwidth_out']
+            * plan['maximum_instances'] * Decimal(str(plan['lifetime_hours']))
             * Decimal(str(options['cny_per_gb'])))
     if Decimal(str(options['traffic_budget_cny'])) < full:
         raise ValueError('traffic reservation must cover full-rate dominant traffic over the entire lease')
@@ -186,8 +188,8 @@ def validate_plan(plan):
     bandwidth = 20 if wan else 5
     selected_bandwidth=plan.get('internet_max_bandwidth_out')
     if shared(plan):
-        if not configurable or type(selected_bandwidth) is not int or selected_bandwidth != 1000:
-            raise ValueError('shared bandwidth requires configured-evaluation-v1 at 1000 Mbps')
+        if not configurable or type(selected_bandwidth) is not int or selected_bandwidth not in SHARED_RATES_MBPS:
+            raise ValueError('shared bandwidth requires configured-evaluation-v1 at 500 or 1000 Mbps')
         _shared_budget(plan)
     elif ('monitored_budget' in plan or 'shared_bandwidth' in plan or plan.get('internet_charge_type') != 'PayByBandwidth'
           or type(selected_bandwidth) is not int

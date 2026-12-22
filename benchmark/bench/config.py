@@ -167,8 +167,9 @@ class Settings:
                 if len({p['region'] for p in leases})>1 and t['overlay'] is None:
                     raise ValueError('cross-region leases require the saved overlay configuration')
                 if shared_fleet(leases, t):
-                    if plan['config']['network']['validator_egress_mbps'] != 1000:
-                        raise ValueError('shared EIP meter and benchmark must both use 1000 Mbps')
+                    rate = leases[0]['internet_max_bandwidth_out']
+                    if plan['config']['network']['validator_egress_mbps'] != rate:
+                        raise ValueError(f'shared EIP meter and benchmark must both use {rate} Mbps')
                     t['bandwidth_test'] = wan_bandwidth.settings(t.get('bandwidth_test'))
             if 'bandwidth_test' in t and t['bandwidth_test']['port'] in self.data['ports'].values():
                 raise ValueError('bandwidth test requires a separate port')
@@ -183,6 +184,8 @@ def shared_fleet(leases, testbed):
     if (not all(cloud.shared(p) for p in leases) or not testbed.get('overlay')
             or testbed['network_mode'] != 'observed-wan-v1'):
         raise ValueError('shared EIPs require an all-shared observed-WAN overlay')
+    if len({p['internet_max_bandwidth_out'] for p in leases}) != 1:
+        raise ValueError('every region must use the same shared EIP rate')
     if (len({p['region'] for p in leases}) != len(leases)
             or len({str(Path(p['settings']).expanduser().resolve()) for p in leases}) != 1
             or any(p['campaign_budget'] != leases[0]['campaign_budget'] for p in leases)):
@@ -246,7 +249,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         if n == 50 or (monitored and n in cloud.POOLED_LAYOUTS):
             name = f'parameters.monitored-n{n}.example.json' if monitored else 'parameters.shared-1gbps.example.json'
             params=read(ROOT/'benchmark'/name)
-        params['node'].update(egress_mbps=1000,delay_ms=0)
+        params['node'].update(egress_mbps=leases[0]['internet_max_bandwidth_out'],delay_ms=0)
         params['node']['protocol_options']['delugi']['proposal_compression']='off'
     if state_directory is None:
         state_home=Path(os.environ.get('XDG_STATE_HOME',''))

@@ -14,10 +14,9 @@ import time
 import uuid
 
 from alibaba_bandwidth_quotas import METER
-from alibaba_deployment import N50_POLICY, save
+from alibaba_deployment import N50_POLICY, SHARED_RATES_MBPS, save
 
 
-RATE = 1000
 CAP_FIELD = 'CommonBandwidthPackageIpBandwidth'
 POLL_ATTEMPTS = 45
 # Only a definitive refusal of the *first* create attempt can be distinguished
@@ -103,8 +102,9 @@ class Network:
         self.region = self.plan['region']
         self.run = self.state['run_id']
         size = self.plan['shared_bandwidth']['eips_per_package']
+        self.rate = self.plan['internet_max_bandwidth_out']
         _check(self.plan['internet_charge_type'] == METER and
-               self.plan['internet_max_bandwidth_out'] == RATE and
+               type(self.rate) is int and self.rate in SHARED_RATES_MBPS and
                type(size) is int and size in (1, 2), 'unsupported shared bandwidth plan')
         ids = sorted(i for b in self.state.get('batches', []) for i in b.get('ids', []))
         self.ids = ids
@@ -237,7 +237,7 @@ class Network:
         _check(row and row.get('Status') in ('Available', 'Modifying') and
                row.get('BusinessStatus') == 'Normal' and row.get('ISP') == 'BGP' and
                row.get('InternetChargeType') == METER and row.get('InstanceChargeType') == 'PostPaid'
-               and str(row['Bandwidth']) == str(RATE * len(group['eips'])),
+               and str(row['Bandwidth']) == str(self.rate * len(group['eips'])),
                'live package is missing or its status, meter or peak differs')
         if row['Status'] == 'Modifying':
             _check(polling, 'shared package is still being modified')
@@ -262,15 +262,14 @@ class Network:
         return (member and member.get('BandwidthPackageIpRelationStatus') == 'BINDED'
                 and member.get('IpAddress') == eip['ip'])
 
-    @staticmethod
-    def _limit_ok(group, member, row):
+    def _limit_ok(self, group, member, row):
         limits = [str(x[CAP_FIELD]) for x in (member, row) if x.get(CAP_FIELD) not in ('', None)]
-        # Singleton packages are already capped at 1,000. Pairs require positive
+        # A singleton inherits its package peak. Pairs require positive
         # proof of a secondary limit. A successful Modify response is insufficient.
         secondary = row.get('SecondLimited')
         if len(group['eips']) == 1 and secondary is not True and all(x == '0' for x in limits):
             return secondary is None or secondary is False
-        return (secondary is None or secondary is True) and bool(limits) and all(x == str(RATE) for x in limits)
+        return (secondary is None or secondary is True) and bool(limits) and all(x == str(self.rate) for x in limits)
 
     def _link_steps(self, group, eip):
         """Yield after journaling each change, before polling its readback."""
@@ -307,7 +306,7 @@ class Network:
         member, row = _wait(linked, 'shared package membership incomplete')
         if len(group['eips']) > 1 and not self._limit_ok(group, member, row):
             self._call('ModifyCommonBandwidthPackageIpBandwidth', BandwidthPackageId=package_id,
-                       EipId=eip['id'], Bandwidth=str(RATE))
+                       EipId=eip['id'], Bandwidth=str(self.rate))
             self._save()
             yield
             _wait(lambda: linked(require_limit=True), 'secondary EIP limit missing or contradictory')
@@ -345,7 +344,7 @@ class Network:
         def configure(group):
             _check(expiry > _now(), 'lease expired during network setup')
             row = self._create(group, 'CreateCommonBandwidthPackage', InternetChargeType=METER,
-                               Bandwidth=len(group['eips']) * RATE)
+                               Bandwidth=len(group['eips']) * self.rate)
             pending = not self._package(group, row, polling=True)
             yield
             if pending:
@@ -398,7 +397,7 @@ class Network:
                 binding = item.get('EipAddress') or {}
                 member = members.get(eip['id'])
                 _check(self._attached(eip, row) and row.get('BandwidthPackageId') == group['id']
-                       and str(row.get('BandwidthPackageBandwidth')) == str(RATE * len(group['eips']))
+                       and str(row.get('BandwidthPackageBandwidth')) == str(self.rate * len(group['eips']))
                        and self._linked(member, eip) and self._limit_ok(group, member, row)
                        and binding.get('AllocationId') == eip['id'] and binding.get('IpAddress') == eip['ip'],
                        'ECS attachment, package membership or per-EIP peak not verified')
@@ -406,7 +405,7 @@ class Network:
         _check(len(set(addresses.values())) == len(instances), 'nonunique public EIPs')
         projected = [dict(x, PublicIpAddress={'IpAddress': [addresses[x['InstanceId']]]}) for x in instances]
         self.state['instances'] = projected
-        self.data.update(ready=True, verified_at=_now().isoformat(), verified_mbps_per_eip=RATE)
+        self.data.update(ready=True, verified_at=_now().isoformat(), verified_mbps_per_eip=self.rate)
         self._save()
         return projected
 

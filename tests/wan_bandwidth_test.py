@@ -47,6 +47,19 @@ class FakeConnection:
 
 
 class QualificationTests(unittest.TestCase):
+    def test_31_host_500_mbps_private_and_public_probe(self):
+        regions = ["frankfurt"] * 7 + [f"other-{i // 6}" for i in range(24)]
+        fleet = [dict(h, region=r) for h, r in zip(hosts(31), regions)]
+        report = wan.qualify(fleet, 500, options=dict(warmup_s=1, measure_s=3),
+                             connection_factory=FakeConnection, private_intra_region=True)
+        wan.verify_pass(report)
+        self.assertEqual(report["measured_streams"], 930)
+        self.assertEqual(report["maximum_payload_bytes"], 7_750_000_000)
+        self.assertEqual(report["options"]["minimum_percent"], 80)
+        for summary in report["hosts"]:
+            self.assertAlmostEqual(summary["out_payload_mbps"], 495, places=3)
+            self.assertGreaterEqual(summary["in_payload_mbps"], 400)
+
     def regional_report(self, regions):
         fleet = [dict(h, region=r) for h, r in zip(hosts(len(regions)), regions)]
         return wan.qualify(fleet[::-1], 1000, connection_factory=FakeConnection, private_intra_region=True)

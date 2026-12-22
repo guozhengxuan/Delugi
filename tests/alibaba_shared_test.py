@@ -100,7 +100,7 @@ class FakeLease:
                        SecondLimited=False, CommonBandwidthPackageIpBandwidth='0')
             members.append(dict(IpAddress=row['IpAddress'], AllocationId=eid, BandwidthPackageIpRelationStatus='BINDED'))
         elif action == 'ModifyCommonBandwidthPackageIpBandwidth':
-            assert q['Bandwidth'] == '1000' and row['BandwidthPackageId'] == pid
+            assert q['Bandwidth'] == str(self.plan['internet_max_bandwidth_out']) and row['BandwidthPackageId'] == pid
             if not self.skip_limit:
                 row.update(SecondLimited=True, CommonBandwidthPackageIpBandwidth=q['Bandwidth'])
                 next(r for r in members if r['AllocationId'] == eid)[shared.CAP_FIELD] = q['Bandwidth']
@@ -200,6 +200,23 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(lease.calls)
         with self.assertRaises(ValueError):
             lease.restart().ensure(lease._refresh())
+
+    def test_500_mbps_odd_region_order_cap_and_readback(self):
+        lease = self.lease = FakeLease(self.lease.path, n=7)
+        lease.plan['internet_max_bandwidth_out'] = 500
+        self.assertEqual(len(self.setup_network()), 7)
+        self.assertEqual([r['Bandwidth'] for r in lease.packages.values()], ['1000'] * 3 + ['500'])
+        self.assertEqual([q['Bandwidth'] for a, q in lease.calls
+                          if a == 'ModifyCommonBandwidthPackageIpBandwidth'], ['500'] * 6)
+        network = lease.restart()
+        self.assertEqual(network.data['verified_mbps_per_eip'], 500)
+        network.verify(lease._refresh())
+        with mock.patch.dict(lease.eips['eip-0'], {shared.CAP_FIELD: '1000'}), self.assertRaises(ValueError):
+            network.verify(lease._refresh())
+        with mock.patch.dict(lease.packages['cbwp-3'], Bandwidth='1000'), self.assertRaises(ValueError):
+            network.verify(lease._refresh())
+        network.destroy()
+        self.assertFalse(lease.packages or lease.eips)
 
     def test_singletons_skip_secondary_cap_api(self):
         self.lease.plan['shared_bandwidth']['eips_per_package'] = 1

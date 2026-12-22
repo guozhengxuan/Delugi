@@ -26,7 +26,10 @@ class FabricBudgetImport(unittest.TestCase):
     def test_31_preview_with_real_authorization_binding(self):
         self.preview(31, (6, 7, 6, 6, 6))
 
-    def preview(self, nodes, counts):
+    def test_31_preview_at_500_mbps(self):
+        self.preview(31, (6, 7, 6, 6, 6), mbps=500)
+
+    def preview(self, nodes, counts, mbps=1000):
         from bench import config
         import fabfile
         from shared_deployment_test import SharedController
@@ -39,6 +42,7 @@ class FabricBudgetImport(unittest.TestCase):
         loom['instances']['regions'] = list(cloud.REGIONAL_TRAFFIC_CNY)
         cloud.save(fixture.loom,loom)
         params = read(config.ROOT/f'benchmark/parameters.monitored-n{nodes}.example.json')
+        params['node']['egress_mbps'] = mbps
         auth = dict(plan_sha256=plan_for(params)['plan_sha256'], budget_fen=35000, monitored_budget=cloud.N50_POLICY)
         cloud.save(root/'auth.json', auth)
         digest = campaign_budget.digest(auth)
@@ -47,6 +51,7 @@ class FabricBudgetImport(unittest.TestCase):
         paths = []
         for count, (region, rate) in zip(counts, cloud.REGIONAL_TRAFFIC_CNY.items()):
             plan = dict(fixture.leases[0].plan, region=region, maximum_instances=count,
+                        internet_max_bandwidth_out=mbps,
                         hourly_quote_cny=1.8, budget_cny=19, cost_margin_cny=.5,
                         shared_bandwidth=dict(eips_per_package=2, cny_per_gb=rate, traffic_budget_cny=51),
                         campaign_budget=dict(path=str(ledger.path), authorization_sha256=digest),
