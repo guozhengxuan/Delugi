@@ -27,8 +27,8 @@ class PooledPython(unittest.TestCase):
 
     def command(self, i, args, **kwargs):
         if fleet_python.INSTALL in args:
-            self.installs[i] = args[-1]
-            return
+            self.installs.setdefault(i, []).append(tuple(args[-2:]))
+            return SimpleNamespace(returncode=0, stderr=b'')
         if fleet_python.PROBE in args:
             data = self.copies[i].copy()
             if args[-2] == 'create':
@@ -72,7 +72,11 @@ class PooledPython(unittest.TestCase):
         manager.root = self.root
         manager.record = dict(overlay_nonce=self.nonce)
         manager._overlay(self.hosts, leases)
-        self.assertEqual(self.installs, dict.fromkeys(range(31), 'align'))
+        self.assertEqual(self.installs, dict.fromkeys(range(31), [('align', 'update'), ('align', 'install')]))
+        for i in range(31):
+            receipt = instance.read(self.root/'package-install'/f'{i}.json')
+            self.assertEqual(receipt['status'], 'completed')
+            self.assertEqual([a['phase'] for a in receipt['attempts']], ['update', 'install'])
         self.assertEqual({h['python_executable'] for h in self.hosts}, {self.private})
         backend = SimpleNamespace(settings=settings, managers={31: manager}, remaining=lambda n: 1500,
             inventories={31: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))

@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 import uuid
 from .config import read, ROOT, shared_fleet
-from . import fleet_python
+from . import aliyun_packages, fleet_python
 import alibaba_deployment as cloud
 import alibaba_bandwidth_quotas
 import deployment_prepare as prep
@@ -281,8 +281,8 @@ class InstanceManager:
         align = fleet_python.requires_alignment(self.nodes, (lease.plan for lease in leases))
         def install(h):
             c=prep.Connection(h)
-            c.command([h['python_executable'],'-c',fleet_python.INSTALL,'align' if align else 'network'],
-                      capture_output=True,timeout=self.settings.data['timeouts']['install_s'])
+            aliyun_packages.install(c, h, self.root, align=align,
+                                    timeout=self.settings.data['timeouts']['install_s'])
             c.upload(ROOT/'scripts/wan_overlay.py',helper)
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')

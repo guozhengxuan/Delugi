@@ -13,14 +13,20 @@ import deployment_prepare as prep
 INSTALL = """import os, subprocess, sys
 env = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
 packages = ['wireguard-tools', 'iputils-ping', 'iproute2', 'libssl3']
-options = []
+env['LC_ALL'] = 'C'
 if sys.argv[1] == 'align':
     python = 'python%d.%d' % sys.version_info[:2]
     packages.extend([python, python + '-minimal', 'lib' + python + '-stdlib', 'lib' + python + '-minimal'])
-    options = ['-o', 'DPkg::Lock::Timeout=60']
-subprocess.run(['apt-get', 'update'], env=env, check=True, stdout=subprocess.DEVNULL)
-subprocess.run(['apt-get', *options, 'install', '-y',
-                '--no-install-recommends', *packages], env=env, check=True, stdout=subprocess.DEVNULL)
+elif sys.argv[1] != 'network':
+    raise ValueError('unknown installation profile')
+if sys.argv[2:] == ['update']:
+    args = ['-o', 'APT::Update::Error-Mode=any', 'update']
+elif sys.argv[2:] == ['install']:
+    args = ['-o', 'DPkg::Lock::Timeout=120', 'install', '-y', '--no-install-recommends', *packages]
+else:
+    raise ValueError('expected exactly one package phase')
+# Preserve APT's status through SSH. Keep its output off the control stream.
+sys.exit(subprocess.call(['apt-get', *args], env=env, stdout=subprocess.DEVNULL))
 """
 
 PROBE = Path(__file__).with_name('python_snapshot.py').read_text()

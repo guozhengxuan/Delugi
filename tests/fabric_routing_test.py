@@ -55,7 +55,7 @@ class ManagedRouting(unittest.TestCase):
     @staticmethod
     def command(args, **kwargs):
         if 'input' not in kwargs:
-            return
+            return SimpleNamespace(returncode=0, stderr=b'')
         req = json.loads(kwargs['input'])
         i = req['replica']
         if req['action'] == 'key':
@@ -160,7 +160,7 @@ class ManagedRouting(unittest.TestCase):
                     entry['package'] = 'revision'
                 return SimpleNamespace(stdout=json.dumps(entry))
             if fleet_python.INSTALL in args:
-                self.assertEqual(args[-1], 'align')
+                self.assertEqual(args[-2], 'align')
             return self.command(args, **kwargs)
         self.conn.side_effect = lambda h: Mock(command=lambda *a, **kw: command(h['replica'], *a, **kw))
 
@@ -205,13 +205,15 @@ class ManagedRouting(unittest.TestCase):
     def test_only_monitored_setup_requests_versioned_python(self):
         version = 'python%d.%d' % sys.version_info[:2]
         for policy in ('network', 'align'):
-            with patch.object(sys, 'argv', ['-c', policy]), patch('subprocess.run') as run:
+            with patch.object(sys, 'argv', ['-c', policy, 'install']), \
+                    patch('subprocess.call', return_value=0) as run, self.assertRaises(SystemExit) as status:
                 exec(fleet_python.INSTALL, {})
-                self.assertEqual(run.call_count, 2)
-                packages = run.call_args.args[0]
-                for p in (version, version+'-minimal', 'lib'+version+'-stdlib', 'lib'+version+'-minimal'):
-                    self.assertEqual(p in packages, policy == 'align')
-                self.assertIn('wireguard-tools', packages)
+            self.assertEqual(status.exception.code, 0)
+            run.assert_called_once()
+            packages = run.call_args.args[0]
+            for p in (version, version+'-minimal', 'lib'+version+'-stdlib', 'lib'+version+'-minimal'):
+                self.assertEqual(p in packages, policy == 'align')
+            self.assertIn('wireguard-tools', packages)
 
 
 if __name__ == '__main__':
