@@ -1,4 +1,7 @@
 from pathlib import Path
+import hashlib
+import json
+import struct
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -6,6 +9,18 @@ import native_receipts as receipts
 
 
 class CompactReceiptTests(unittest.TestCase):
+    def test_fingerprints_preserve_offline_json_encoding_at_every_checkpoint(self):
+        digest = hashlib.sha256()
+        result = receipts.Receipt([15], 25)
+        for i in range(15):
+            identity = f'0:{i}:{"a"*64}' if i % 2 else 'escaped " \n \\ Δ ⛅'
+            batch = f"batch/{i}"
+            raw = json.dumps([i, identity, batch], separators=(",", ":")).encode()
+            digest.update(struct.pack("<Q", len(raw)) + raw)
+            result.output(0, i, 25, identity, batch, True)
+            result.batch(batch, 65)
+            self.assertEqual(result.batches[-1]["output_sha256"], digest.hexdigest())
+
     def receipt(self, identities):
         result=receipts.Receipt([4,4],8)
         for sequence,identity in enumerate(identities):

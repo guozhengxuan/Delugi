@@ -108,6 +108,86 @@ class ReplayTests(unittest.TestCase):
 
 
 class NativeBatchTests(unittest.TestCase):
+    def test_exact_payload_pattern_wrap_and_fallback(self):
+        for useful in (1, 25, 250, 251, 512, 4096, 8193):
+            for sequence in (1, 249, 250, 250000000):
+                body = bytes((1+sequence+j) % 251 for j in range(useful))
+                payload = b"\x01"+bytes(7)+b"DLGCOH01"+struct.pack("<QQQ",1,sequence,useful)+body
+                self.assertEqual(cohort.application_payload(1,sequence,useful),payload)
+                rid = f"1:{sequence}:"+hashlib.blake2b(payload[8:]).digest()[:32].hex()
+                self.assertEqual(cohort.request_identity(payload),(1,sequence,useful,rid))
+                for index in (0, 7, 11, len(payload)-1):
+                    corrupt = bytearray(payload)
+                    corrupt[index] ^= 1
+                    with self.assertRaises(ValueError):
+                        cohort.request_identity(bytes(corrupt))
+
+    def test_streamed_ledger_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"ledger.json"
+            ledger = dict(outputs=[dict(output_index=i, request_id=f"0:{i}:a") for i in range(8200)],
+                          requests=[], batches=[], compact_receipt={"count":8200}, fallback=None)
+            cohort.write_ledger(path,ledger)
+            self.assertEqual(json.loads(path.read_bytes()),ledger)
+
+    def test_bursty_journal_is_verified_once_and_repeated_batches_remain_eligible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker-0"
+            worker.mkdir()
+            (root / "primary").mkdir()
+            ids = []
+            for seq in range(70):
+                raw = encoded([cohort.application_payload(1,seq,25)])
+                digest = hashlib.sha512(raw).digest()[:32].hex()
+                (worker/f"batch-{digest}.bin").write_bytes(raw)
+                ids.append(digest)
+            # The first header requires an earlier marker at the tail of a
+            # long worker backlog. The second references the first batch again.
+            rows = [dict(event="header", slot=1, height=1, author="a", header_id="h1",
+                         parent_id="genesis", batches=[ids[-1]]),
+                    dict(event="header", slot=1, height=2, author="a", header_id="h2",
+                         parent_id="h1", batches=ids),
+                    dict(event="complete", slot=1, ordered_us=40, committed_us=30)]
+            (root/"primary/slots.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+            (worker/"available.jsonl").write_text("".join(
+                json.dumps(dict(digest=d,available_us=90 if d==ids[-1] else 10))+"\n"
+                for d in ids+[ids[0]]))
+            args = SimpleNamespace(origin=0,rate=0,planned_counts="0,70",useful_bytes=25,
+                epoch_ns=0,warmup_us=0,duration_us=500,drain_us=0,workers=1,observer_dir=root,
+                stage_run_id="test",stage_protocol="autobahn",output=root/"ledger.json")
+            # Keep the >64-marker poll boundary deterministic.
+            with patch.object(cohort.threading.Thread,"start"), \
+                 patch.object(cohort.time,"clock_gettime_ns",side_effect=(n*1000 for n in range(100,505))), \
+                 patch.object(cohort.time,"sleep"), \
+                 patch.object(cohort,"request_identity",wraps=cohort.request_identity) as verify:
+                ledger = cohort.collect(args)
+            self.assertEqual(verify.call_count,70)
+            self.assertEqual([r["sequence"] for r in ledger["outputs"]],[69,*range(69)])
+            trace = ledger["materializer"]
+            self.assertEqual(trace["verified_transactions"],70)
+            self.assertEqual(trace["pending_headers"],0)
+            self.assertEqual(trace["unpublished_batches"],0)
+            self.assertEqual(trace["batches"][ids[0]][:2],[40,90])
+
+    def test_materializer_breakdown_uses_only_traced_origin_completions(self):
+        ledger = dict(cohort_observer="full", window_start_us=0, window_end_us=100,
+            batches=[dict(exact_batch_id="batch",sealed_us=10)],
+            requests=[dict(origin=0,sequence=0,request_id="id",scheduled_us=1,admitted_us=2,materialized_us=90)],
+            outputs=[dict(origin=0,sequence=0,request_id="id",exact_batch_id="batch",materialized_us=90)],
+            native_ordered_headers=[dict(batches=["batch"],accepted_us=15,committed_us=20)],
+            materializer=dict(batches={"batch":[25,35,60,80]}))
+        stage = cohort.origin_stages(ledger,"autobahn",0,"test")
+        trace = stage["materializer"]
+        self.assertEqual(trace["covered"],1)
+        self.assertEqual([trace[k] for k in ("slot_delivery_us", "prefix_payload_wait_us",
+            "journal_pickup_us", "batch_validation_us", "ordered_output_us")],[5,10,25,20,10])
+        self.assertEqual(sum(v for k,v in trace.items() if k.endswith("_us")),stage["stages"][-1]["sum_us"])
+        # Incomplete diagnostic coverage cannot remove a credited output.
+        ledger["materializer"]["batches"]["batch"][0] = None
+        stage = cohort.origin_stages(ledger,"autobahn",0,"test")
+        self.assertEqual((stage["covered"],stage["materializer"]["covered"]),(1,0))
+
     def test_cutoff_preserves_only_the_emitted_prefix_of_the_first_incomplete_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -214,10 +294,13 @@ class NativeBatchTests(unittest.TestCase):
             (root/'primary'/'slots.jsonl').write_text('\n'.join(json.dumps(row) for row in [
                 {'event':'header','slot':1,'height':1,'author':'a','header_id':'first','batches':['missing'],'ordered_us':0},
                 {'event':'header','slot':1,'height':2,'author':'a','header_id':'second','parent_id':'first','batches':[digest],'ordered_us':0}, {'event':'complete','slot':1,'ordered_us':0}])+'\n')
-            args=SimpleNamespace(origin=0,rate=0,useful_bytes=8,epoch_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC),warmup_us=0,duration_us=20000,drain_us=0,workers=1,address='127.0.0.1:1',observer_dir=root,output=root/'ledger.json')
+            args=SimpleNamespace(origin=0,rate=0,useful_bytes=8,epoch_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC),warmup_us=0,duration_us=20000,drain_us=0,workers=1,address='127.0.0.1:1',observer_dir=root,output=root/'ledger.json',
+                                 stage_run_id="test",stage_protocol="autobahn")
             ledger=cohort.collect(args)
             self.assertEqual(ledger['outputs'],[])
             self.assertEqual(ledger['payload_blocked_headers'],2)
             self.assertEqual(ledger['contiguous_headers_materialized'],0)
+            self.assertEqual(ledger["origin_stages"]["materializer"]["front_unobserved"],1)
+            self.assertEqual(ledger["origin_stages"]["materializer"]["front_queued"],0)
 
 if __name__=='__main__':unittest.main()

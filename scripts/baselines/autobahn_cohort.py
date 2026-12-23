@@ -8,6 +8,7 @@ It never fetches or fabricates a missing native batch.
 """
 from __future__ import annotations
 import argparse
+from collections import deque
 import hashlib
 import json
 from pathlib import Path
@@ -21,18 +22,29 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import native_receipts
 
 
+_MAGIC = b"\x01" + b"\0" * 7 + b"DLGCOH01"
+_PATTERN = bytes(range(251))
+_BODIES = _PATTERN * 18  # Covers every starting offset and up to 4 KiB.
+
+
+def _body(origin, sequence, size):
+    start = (origin + sequence) % 251
+    end = start + size
+    data = _BODIES if end <= len(_BODIES) else _PATTERN * ((end + 250) // 251)
+    return data[start:end]
+
+
 def application_payload(origin, sequence, useful_bytes):
-    return (b"\x01" + b"\0" * 7 + b"DLGCOH01" + struct.pack("<QQQ", origin, sequence, useful_bytes)
-            + bytes((origin + sequence + i) % 251 for i in range(useful_bytes)))
+    return _MAGIC + struct.pack("<QQQ", origin, sequence, useful_bytes) + _body(origin, sequence, useful_bytes)
 
 
 def request_identity(payload):
-    if len(payload) < 40 or payload[8:16] != b"DLGCOH01":
+    if len(payload) < 40 or not payload.startswith(_MAGIC):
         raise ValueError("native output lacks authenticated workload identity")
     origin, sequence, useful = struct.unpack_from("<QQQ", payload, 16)
     if useful != len(payload)-40:
         raise ValueError("native output content size differs from finite workload")
-    if payload != application_payload(origin, sequence, useful):
+    if payload[40:] != _body(origin, sequence, useful):
         raise ValueError("native output content differs from finite workload")
     return origin, sequence, useful, f"{origin}:{sequence}:{hashlib.blake2b(payload[8:]).digest()[:32].hex()}"
 
@@ -123,6 +135,14 @@ def origin_stages(ledger, protocol, origin, run_id):
             if tx["request_id"] in own:
                 raise ValueError("duplicate Autobahn origin output")
             own[tx["request_id"]] = tx
+    materializer = ledger.get("materializer", {})
+    timing = materializer.get("batches", {})
+    # Count only observations covered by the common four-stage report. Native
+    # readiness is the worker's post-Store timestamp, before file publication.
+    # Pickup therefore includes file publication, polling and earlier work.
+    # The intervals describe remaining waits, not additive CPU service times.
+    split = dict(covered=0, slot_delivery_us=0, prefix_payload_wait_us=0,
+                 journal_pickup_us=0, batch_validation_us=0, ordered_output_us=0)
     for row in ledger["requests"]:
         if row["origin"] != origin:
             raise ValueError("foreign request in Autobahn origin ledger")
@@ -136,11 +156,47 @@ def origin_stages(ledger, protocol, origin, run_id):
         digest = tx["exact_batch_id"] if tx else None
         # The worker's local Store read can lag ordering and must never
         # substitute for the seal at the origin, before batch broadcast.
+        prior = stages.count["covered"]
         stages.add(row["admitted_us"], output,
                    [seals.get(digest), *cuts.get(digest, (None, None))])
+        if stages.count["covered"] != prior and digest in timing:
+            commit = cuts[digest][1]
+            slot, payload, pickup, verified = timing[digest]
+            if slot is None or not commit <= slot <= payload <= pickup <= verified <= output:
+                continue
+            split["covered"] += 1
+            split["slot_delivery_us"] += slot - commit
+            split["prefix_payload_wait_us"] += payload - slot
+            split["journal_pickup_us"] += pickup - payload
+            split["batch_validation_us"] += verified - pickup
+            split["ordered_output_us"] += output - verified
     if own:
         raise ValueError("Autobahn output absent from request schedule")
-    return stages.report()
+    report = stages.report()
+    if materializer:
+        report["materializer"] = dict(schema="autobahn-materializer-v1", **split,
+            **{k: v for k, v in materializer.items() if k != "batches"})
+    return report
+
+
+def write_ledger(path, ledger):
+    """Cap temporary serialization memory without changing any ledger rows."""
+    with path.open("w", encoding="utf-8") as out:
+        out.write("{")
+        for index, (key, value) in enumerate(ledger.items()):
+            if index:
+                out.write(",")
+            out.write(json.dumps(key) + ":")
+            if not isinstance(value, list):
+                out.write(json.dumps(value, separators=(",", ":")))
+                continue
+            out.write("[")
+            for start in range(0, len(value), 4096):
+                if start:
+                    out.write(",")
+                out.write(json.dumps(value[start:start+4096], separators=(",", ":"))[1:-1])
+            out.write("]")
+        out.write("}\n")
 
 
 def collect(args):
@@ -176,9 +232,10 @@ def collect(args):
             "window_start_us":args.warmup_us,"window_end_us":args.warmup_us+args.duration_us,
             "observed_us":deadline,"clock":"same-host CLOCK_MONOTONIC; origin ingress/materializer process",
             "cohort_observer":"full" if detailed else "compact"}
-    errors=[]
+    trace = detailed and bool(getattr(args, "stage_run_id", None))
+    admitted_count = completed_count = 0
     def ingress():
-        nonlocal native_enqueued
+        nonlocal native_enqueued, admitted_count
         stream=None
         try:
             host,port=args.address.rsplit(":",1)
@@ -197,6 +254,7 @@ def collect(args):
                 stamp=now()
                 if stamp>=admission_end:break
                 admitted[sequence//8]|=1<<(sequence%8)
+                admitted_count += 1
                 if detailed:rows[sequence]["admitted_us"]=stamp
                 # Admission is this independent application ingress; native send
                 # backpressure delays subsequent arrivals but never their schedule.
@@ -211,6 +269,10 @@ def collect(args):
     header_path=args.observer_dir/"primary"/"slots.jsonl"
     headers=[]; pending=0; offset=0; buffer=b""; seen=set(); available={}
     worker_offsets={worker: [0,b""] for worker in range(args.workers)}
+    backlog = deque()
+    materializer = dict(batches={}, verified_transactions=0, validation_cpu_ns=0,
+                        publish_cpu_ns=0, max_queued_batches=0)
+    prefix_ready = prefix_pickup = prefix_verified = 0
     slot_buffer={};next_slot=1;previous_headers={}
     adaptive = detailed and global_rate is not None and args.drain_us == 5_000_000
     poll_at = admission_end
@@ -218,9 +280,7 @@ def collect(args):
     while now()<deadline:
         if adaptive and now() >= poll_at:
             poll_at = now()+20_000
-            if not ready and not thread.is_alive() and all(
-                    r["admitted_us"] is None or r["materialized_us"] is not None
-                    for r in requests.values()):
+            if not ready and not thread.is_alive() and admitted_count == completed_count:
                 (args.observer_dir / "drain.ready").touch(exist_ok=False)
                 ready = True
             if ready and (args.observer_dir / "drain.release").is_file():
@@ -230,6 +290,7 @@ def collect(args):
             with header_path.open("rb") as stream:
                 stream.seek(offset);chunk=stream.read();offset+=len(chunk);buffer+=chunk
             lines=buffer.split(b"\n");buffer=lines.pop()
+            pickup = now() if trace and lines else None
             for line in lines:
                 if not line:continue
                 event=json.loads(line)
@@ -243,6 +304,8 @@ def collect(args):
                     complete=slot_buffer.pop(next_slot,[])
                     for header in complete:
                         header.update(accepted_us=event.get("accepted_us"), committed_us=event.get("committed_us"))
+                        if trace:
+                            header.update(slot_ready_us=event.get("ordered_us"), slot_pickup_us=pickup)
                     headers.extend(canonical_slot(complete,previous_headers))
                     next_slot+=1
                 else:raise ValueError("unknown native slot observation")
@@ -256,28 +319,64 @@ def collect(args):
             with journal.open("rb") as stream:
                 stream.seek(state[0]); chunk=stream.read();state[0]+=len(chunk);state[1]+=chunk
             lines=state[1].split(b"\n");state[1]=lines.pop()
+            pickup = now() if trace and lines else None
             for line in lines:
-                if not line:continue
-                meta=json.loads(line);digest=meta["digest"]
-                if digest in available:continue
-                raw=(directory/f"batch-{digest}.bin").read_bytes()
-                transactions=decode_batch(raw,digest)
-                available[digest]=(meta,transactions)
-                for payload in transactions:
-                    origin,sequence,useful,identity=request_identity(payload)
-                    if origin==args.origin:
-                        if sequence>=count or useful!=args.useful_bytes:raise ValueError("native payload absent from own finite manifest")
-                        if not admitted[sequence//8]&(1<<(sequence%8)):raise ValueError("native payload observed before application admission")
-                        if detailed:
-                            row=requests[identity]
-                            row["batch_ready_us"]=max(row["admitted_us"],meta["available_us"])
+                if line:
+                    backlog.append((directory, json.loads(line), pickup))
+        # Interleave validation with prefix publication. A burst of unrelated
+        # future lane tips must not starve already committed slots.
+        validation_start = time.thread_time_ns() if trace and backlog else None
+        if validation_start is not None:
+            materializer["max_queued_batches"] = max(materializer["max_queued_batches"], len(backlog))
+        validated = 0
+        for _ in range(min(64, len(backlog))):
+            directory, meta, pickup = backlog.popleft()
+            digest = meta["digest"]
+            if digest in available or digest in seen:
+                continue
+            raw = (directory/f"batch-{digest}.bin").read_bytes()
+            # Validate the whole native object and every body once before use.
+            # Only immutable identities survive until the header is committed.
+            identities = [request_identity(payload) for payload in decode_batch(raw, digest)]
+            for origin, sequence, useful, identity in identities:
+                if origin == args.origin:
+                    if sequence>=count or useful!=args.useful_bytes:raise ValueError("native payload absent from own finite manifest")
+                    if not admitted[sequence//8]&(1<<(sequence%8)):raise ValueError("native payload observed before application admission")
+                    if detailed:
+                        row=requests[identity]
+                        row["batch_ready_us"]=max(row["admitted_us"],meta["available_us"])
+            payload_bytes = len(raw) - 12 - 8 * len(identities)
+            if trace:
+                materializer["verified_transactions"] += len(identities)
+                meta.update(pickup_us=pickup, verified_us=now())
+            available[digest] = meta, identities, payload_bytes
+            validated += len(identities)
+            if validated >= 4096:
+                break  # Finish the current batch, then give publication a turn.
+        if validation_start is not None:
+            materializer["validation_cpu_ns"] += time.thread_time_ns() - validation_start
+        if trace:
+            started = time.thread_time_ns()
         while pending<len(headers):
             header=headers[pending]
-            if any(digest not in available for digest in header["batches"]):break
+            if any(digest not in available and digest not in seen for digest in header["batches"]):break
+            if trace:
+                # Account for the entire required prefix. A late earlier batch
+                # can stall this header even if all its own bytes arrived early.
+                slot = header["slot_ready_us"]
+                prefix_pickup = max(prefix_pickup, header["slot_pickup_us"])
+                for digest in header["batches"]:
+                    if digest not in seen:
+                        meta = available[digest][0]
+                        prefix_ready = max(prefix_ready, meta["available_us"])
+                        prefix_pickup = max(prefix_pickup, meta["pickup_us"])
+                        prefix_verified = max(prefix_verified, meta["verified_us"])
+                prefix_ready = max(prefix_ready, slot or 0)
+                prefix_verified = max(prefix_verified, prefix_pickup)
             first_batch = len(receipt.batches)
             for digest in header["batches"]:
                 if digest in seen:continue
-                meta,transactions=available[digest]
+                meta,identities,payload_bytes=available[digest]
                 materialized=now()
                 if materialized>deadline:
                     # Preserve on-time batches without advancing past this header.
@@ -286,14 +385,15 @@ def collect(args):
                             row["exact_batch_id"] for row in receipt.batches[first_batch:]]
                     break
                 seen.add(digest)
-                payload_bytes=sum(map(len,transactions))
+                del available[digest]
+                if trace:
+                    materializer["batches"][digest] = [slot, prefix_ready, prefix_pickup, prefix_verified]
                 if detailed:
                     batch = {"exact_batch_id":digest,"payload_bytes":payload_bytes,"materialized_us":materialized}
                     if meta.get("sealed_us") is not None:
                         batch["sealed_us"] = meta["sealed_us"]
                     ledger["batches"].append(batch)
-                for payload in transactions:
-                    origin,sequence,useful,identity=request_identity(payload)
+                for origin,sequence,useful,identity in identities:
                     ordinal=receipt.output_count
                     receipt.output(origin,sequence,useful,identity,digest,args.warmup_us<=materialized<args.warmup_us+args.duration_us)
                     if detailed:
@@ -303,13 +403,18 @@ def collect(args):
                     if origin==args.origin and detailed:
                         row=requests.get(identity)
                         if row is None:raise ValueError("native output absent from own finite manifest")
+                        if row["materialized_us"] is None:
+                            completed_count += 1
                         row["materialized_us"]=materialized
                 receipt.batch(digest,payload_bytes)
             else:
                 pending+=1
                 continue
             break
-        time.sleep(0.001)
+        if trace:
+            materializer["publish_cpu_ns"] += time.thread_time_ns() - started
+        if not backlog:
+            time.sleep(0.001)
     if adaptive:
         (args.observer_dir / "drain.closed").touch()
     ledger["native_ordered_headers"]=headers
@@ -323,11 +428,21 @@ def collect(args):
     for row in ledger["requests"]:
         for field in ("admitted_us","batch_ready_us","materialized_us"):
             if row.get(field) is not None and row[field]>deadline:row[field]=None
-    if detailed and getattr(args, "stage_run_id", None):
+    if trace:
+        # Distinguish a stalled prefix from an observer backlog even when the
+        # stalled transactions have no post-commit latency samples. An unseen
+        # marker means only that this observer has not picked it up by cutoff.
+        front = set(headers[pending]["batches"]) if pending < len(headers) else set()
+        front.difference_update(seen, available)
+        queued = front.intersection(meta["digest"] for _, meta, _ in backlog)
+        materializer.update(queued_markers=len(backlog), unpublished_batches=len(available),
+                            pending_headers=len(headers)-pending, front_queued=len(queued),
+                            front_unobserved=len(front)-len(queued))
+        ledger["materializer"] = materializer
         ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
         ledger["origin_stages"].update(primary_roles(
             args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline, ledger["observed_us"]))
-    args.output.write_text(json.dumps(ledger,indent=2)+"\n")
+    write_ledger(args.output, ledger)
     return ledger
 
 

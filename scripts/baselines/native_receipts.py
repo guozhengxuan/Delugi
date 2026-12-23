@@ -6,7 +6,7 @@ identity bitmaps plus one cumulative exact-order fingerprint per emitted batch.
 Fingerprints are compared within an execution, never between independent orders.
 """
 import hashlib
-import json
+from json.encoder import encode_basestring_ascii
 import struct
 
 
@@ -20,7 +20,11 @@ class Receipt:
     def output(self, origin, sequence, useful_bytes, identity, exact_batch_id, in_window):
         ordinal=self.output_count
         # Include exact native ordinal, batch and identity, with unambiguous lengths.
-        row=json.dumps([ordinal,identity,exact_batch_id],separators=(",",":"),ensure_ascii=True).encode()
+        # The fixed schema contains a nonnegative decimal ordinal and two
+        # strings. Keep JSON escaping and encoding byte-identical to replay,
+        # without constructing a list and JSONEncoder for every transaction.
+        row = (f'[{ordinal},{encode_basestring_ascii(identity)},'
+               f'{encode_basestring_ascii(exact_batch_id)}]').encode('ascii')
         self.digest.update(struct.pack("<Q",len(row)));self.digest.update(row)
         self.output_count+=1
         if 0<=origin<len(self.counts) and 0<=sequence<self.counts[origin] and useful_bytes==self.useful_bytes:
