@@ -252,6 +252,20 @@ class Adapters(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'does not enforce'):adapters.resolve(c,p,50,4000)
             c=copy.deepcopy(self.config);c['protocol_options'][p]={'unknown':1}
             with self.assertRaisesRegex(ValueError,'unreviewed'):adapters.resolve(c,p,50,4000)
+    def test_raptr_overrides_are_labeled_and_reach_the_native_runner(self):
+        self.config['protocol_options']['raptr']={}
+        base=adapters.resolve(self.config,'raptr',4,32000)
+        self.assertIn('defaults',base['effective']['batching']['policy'])
+        options={'quorum_store':{'sender_max_num_batches':3,'sender_max_total_txns':1500},
+                 'network_pipeline':{'split_streams':False,'parallel_verification':True}}
+        self.config['protocol_options']['raptr']=options
+        row=adapters.resolve(self.config,'raptr',4,32000)
+        batching=row['effective']['batching']
+        self.assertIn('overrides',batching['policy'])
+        self.assertEqual(batching['overrides'],options['quorum_store'])
+        command=adapters.local_command(row,{'binary':'node','build_receipt':'receipt'},'/tmp/out')
+        self.assertEqual(json.loads(command[command.index('--node-options-json')+1]),options)
+
     def test_native_header_timeout_is_not_mislabeled_as_batch_wait(self):
         for p in ('simpleit-mempool','simpleit-dispersed'):
             r=adapters.resolve(self.config,p,50,4000)

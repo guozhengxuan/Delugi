@@ -21,6 +21,35 @@ signed effective profile and the final transport snapshot to check the
 configuration. A single-stream snapshot retains the historical limits map.
 Actual connection counts also reflect unused streams and reconnections.
 
+## Isolating the FIFO pull limit
+
+The pinned native defaults allow one batch of at most 500 transactions
+per 150 ms Quorum Store poll. With four continuously backlogged origins
+this gives a nominal 13,333 tx/s across the committee. This arithmetic
+assumes one timely, full pull per tick. Dynamic pull limits, byte caps,
+missed ticks and backpressure also affect the actual service rate.
+Use the number of submitting replicas when extrapolating to other sizes.
+
+For a separate, explicitly tuned local test at high per-origin rates,
+add the following to the Raptr options object. Keep the same network
+switches and compare with the default on the same signed workload profile.
+
+```json
+{
+  "quorum_store": {
+    "sender_max_num_batches": 3,
+    "sender_max_total_txns": 1500
+  }
+}
+```
+
+This changes the pull limit while preserving the 500-transaction batch
+size, polling period, native backpressure and proof verification. Always
+check the signed effective profile, actual wire sizes and receiver limits.
+The count limit must fit the product of batch size and number of batches.
+The 25-useful-byte four-replica diagnostic does not establish that larger
+payloads or committees benefit from the same settings.
+
 ## Traffic separation
 
 [Raptr §6.3](https://arxiv.org/pdf/2504.18649#page=8) separates three

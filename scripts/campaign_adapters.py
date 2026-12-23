@@ -150,6 +150,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['timing']['policy']='native Raptr relationships; effective-profile.json is authoritative'
         from evaluation_parameters import raptr_options
         effective['node_options']=raptr_options({k:options[k] for k in ('limits','consensus','quorum_store','latency_trace','network_pipeline') if k in options})
+        if effective['node_options'].get('quorum_store'):
+            effective['batching']={
+                'policy':'native Quorum Store with overrides; effective-profile.json is authoritative',
+                'overrides':copy.deepcopy(effective['node_options']['quorum_store'])}
     elif protocol.startswith('simpleit'):
         effective['storage']='native RocksDB; fresh database'
         import run_simpleit_local as simpleit
