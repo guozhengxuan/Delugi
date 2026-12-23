@@ -27,6 +27,16 @@ class RaptrMempoolPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.config({'network_pipeline':invalid})
 
+    def test_output_verification_controls_preserve_implicit_default_and_validate_types(self):
+        self.assertNotIn('output_verification', self.config())
+        for parallel in (False, True):
+            policy = {'parallel': parallel, 'min_batch_txns': 64}
+            self.assertEqual(self.config({'output_verification': policy})['output_verification'], policy)
+        for policy in (None, {'parallel': 1}, {'parallel': 'false'}, {'min_batch_txns': True},
+                       {'min_batch_txns': 0}, {'min_batch_txns': 1_000_001}, {'workers': 12}):
+            with self.assertRaises(ValueError):
+                raptr_options({'output_verification': policy})
+
     def test_explicit_policy_with_existing_overrides(self):
         for policy in ('benchmark_fifo', 'retained'):
             options = {'mempool_policy': policy, 'limits': {'ingress_capacity': 100},

@@ -45,6 +45,7 @@ def load_transport(path):
 # These are fields consumed by the pinned native factory, not invented aliases.
 # Protocol-selection switches and unused Aptos settings are intentionally absent.
 RAPTR_FIELDS = {
+    'output_verification': {'parallel':bool, 'min_batch_txns':1_000_000},
     'network_pipeline': {'split_streams':bool, 'parallel_verification':bool},
     'latency_trace': {'max_events':1_000_000},
     'limits': {'max_wire_bytes':2**20, 'inbox_frames':100000, 'inbox_bytes':128*2**20,
@@ -76,9 +77,9 @@ def raptr_options(value):
         if not isinstance(fields,dict) or set(fields)-RAPTR_FIELDS[group].keys():
             raise ValueError('unsupported Raptr '+group+' parameter')
         for name,v in fields.items():
-            if group == 'network_pipeline':
+            if RAPTR_FIELDS[group][name] is bool:
                 if type(v) is not bool:
-                    raise ValueError(f'Raptr network_pipeline.{name} must be a boolean')
+                    raise ValueError(f'Raptr {group}.{name} must be a boolean')
                 continue
             high=min(RAPTR_FIELDS[group][name],300000) if name.endswith('_ms') else RAPTR_FIELDS[group][name]
             if type(v) is not int or not 1<=v<=high:

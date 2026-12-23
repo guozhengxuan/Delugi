@@ -84,6 +84,46 @@ all readers. Socket separation alone cannot guarantee scheduling isolation.
 The `qs_overlap` diagnostic measures overlap with recorded Quorum Store work.
 Concurrent overlap does not establish that it caused the queue delay.
 
+## Application verification
+
+The application checks the benchmark identity and the native transaction
+signature at materialization. This is a workload adapter cost, separate from
+verification of consensus messages and availability proofs. The default for
+new runs uses the existing two Rayon workers for batches of at least 64
+transactions. Smaller batches stay on the serial path. No additional worker
+pool is created.
+
+For a serial control, include this field in the same Raptr options object.
+
+```json
+{
+  "output_verification": {
+    "parallel": false,
+    "min_batch_txns": 64
+  }
+}
+```
+
+The threshold accepts integers from 1 through 1,000,000 and applies to
+individual batches. The two controls are independent of
+`network_pipeline.parallel_verification`. Both are bound to the signed
+effective profile. Archives predating the output policy used serial checks.
+
+The parallel path only distributes the immutable `identify` operation.
+Every occurrence goes through the same checks. Indexed collection preserves
+batch order, including duplicate and ineligible transactions. The output
+consumer joins all workers before reading admission state, assigning credit
+or sampling the output timestamp. The offline verifier still replays the
+journal in order.
+
+With latency tracing, `publication.parallel_batch` and
+`publication.serial_batch` count and time batch checks inside `identify`.
+The sum of per-signature elapsed times may exceed the wall time of a
+parallel batch. For valid benchmark traffic, compare the verification count
+in the signed metrics against the raw transaction occurrences at **every**
+replica. Origin completions alone count each admitted transaction at most
+once across the whole experiment.
+
 ## Publication timing
 
 All profiles serialize publication with archive freeze. Transaction identity

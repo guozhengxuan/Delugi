@@ -131,9 +131,29 @@ pub struct NetworkPipeline {
     pub split_streams: bool,
     pub parallel_verification: bool,
 }
+
+/// Workload identity checks only. This never changes native vote or proof verification.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputVerification {
+    pub parallel: bool,
+    pub min_batch_txns: usize,
+}
+
+impl Default for OutputVerification {
+    fn default() -> Self {
+        Self {
+            parallel: true,
+            min_batch_txns: 64,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_verification: Option<OutputVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_pipeline: Option<NetworkPipeline>,
     #[serde(
@@ -203,6 +223,12 @@ impl Config {
 
     pub fn parse(bytes: &[u8], id: u32) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
+        if let Some(policy) = config.output_verification {
+            ensure!(
+                (1..=1_000_000).contains(&policy.min_batch_txns),
+                "invalid output verification batch threshold"
+            );
+        }
         let n = config.addresses.len();
         let l = &config.limits;
         let figure4 = config.deployment_profile.as_deref() == Some(FIGURE4_PROFILE);

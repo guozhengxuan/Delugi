@@ -19,6 +19,7 @@ use aptos_types::{
 use delugi_raptr_core::{PublishedSection, SectionKind};
 use futures::StreamExt;
 use raptr_qs::mempool::{QuorumStoreRequest, QuorumStoreResponse};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -764,16 +765,16 @@ impl Workload {
         // the full check before taking the admission lock. Eligibility and
         // ordering still linearize together at the timestamp below.
         let validation = profile::now();
+        let policy = self.config.output_verification.unwrap_or_default();
         let mut accepted_batches = Vec::with_capacity(section.batches.len());
         for batch in section.batches {
-            let mut transactions = Vec::with_capacity(batch.transactions.len());
-            for tx in batch.transactions {
+            let check = |tx: SignedTransaction| {
                 let identity = identify(&self.config, &self.committee, &tx).ok();
                 let (origin, sequence, request_id) = match identity {
                     Some((id, seq, key)) => (Some(id), Some(seq), Some(key)),
                     None => (None, None, None),
                 };
-                transactions.push(AcceptedTransaction {
+                AcceptedTransaction {
                     transaction: tx,
                     origin,
                     sequence,
@@ -781,8 +782,23 @@ impl Workload {
                     eligible: origin.is_some(),
                     first_seen: false,
                     own_credit: false,
-                });
-            }
+                }
+            };
+            let started = profile::now();
+            // Indexed collection retains the wire order, including invalid
+            // and repeated transactions. No worker reads admission state.
+            // Join before timestamping or making any first-seen decision.
+            let transactions: Vec<_> = if policy.parallel
+                && batch.transactions.len() >= policy.min_batch_txns
+            {
+                let checked = batch.transactions.into_par_iter().map(check).collect();
+                profile::elapsed("publication", "parallel_batch", started);
+                checked
+            } else {
+                let checked = batch.transactions.into_iter().map(check).collect();
+                profile::elapsed("publication", "serial_batch", started);
+                checked
+            };
             accepted_batches.push((batch.info, batch.first_occurrence, transactions));
         }
         profile::elapsed("publication", "identify", validation);
@@ -1125,6 +1141,101 @@ mod endpoint_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn parallel_publication_matches_serial_with_invalid_and_repeated_requests() -> Result<()> {
+        use aptos_consensus_types::proof_of_store::BatchId;
+        use delugi_raptr_core::{BatchInfo, PublishedBatch};
+        use raptr_qs::quorum_store::types::Batch;
+
+        let fixture = PublicationFixture::with_count(128)?;
+        let keys = config::Keys::load(&fixture.root.join("keys"), 0)?;
+        let prepared = &fixture.workload.transactions;
+        let TransactionAuthenticator::Ed25519 {
+            public_key,
+            signature,
+        } = prepared.get(1)?.authenticator()
+        else {
+            panic!("fixture must use an individual signature");
+        };
+        let invalid = SignedTransaction::new(
+            prepared.get(0)?.into_raw_transaction(),
+            public_key,
+            signature,
+        );
+        assert!(invalid.verify_signature().is_err());
+        let invalid_bytes = shared_crypto_aptos::encode(&invalid)?;
+        let make_batch = |id, transactions: Vec<SignedTransaction>| -> Result<_> {
+            let batch = Batch::new(
+                BatchId::new_for_test(id),
+                transactions.clone(),
+                1,
+                u64::MAX,
+                fixture.author,
+                0,
+            );
+            Ok(PublishedBatch {
+                info: BatchInfo::from_native_bcs(&shared_crypto_aptos::encode(batch.batch_info())?)
+                    .map_err(|e| anyhow!("test batch: {e:?}"))?,
+                first_occurrence: true,
+                transactions,
+            })
+        };
+        let run = |parallel| -> Result<_> {
+            let mut config = (*fixture.workload.config).clone();
+            config.output_verification = Some(config::OutputVerification {
+                parallel,
+                min_batch_txns: 64,
+            });
+            let workload = Workload::prepare(
+                Arc::new(config),
+                fixture.workload.committee.clone(),
+                0,
+                &keys.transport,
+            )?;
+            {
+                let mut state = workload.state.lock().unwrap();
+                state.deadline_us = 100;
+                for sequence in 0..128 {
+                    admit(&mut state, 128, sequence, || Ok(()), || 10)?;
+                }
+            }
+            let mut txs = vec![invalid.clone()];
+            for i in 0..128 {
+                txs.push(prepared.get(i)?);
+            }
+            txs.push(prepared.get(0)?);
+            let mut section = fixture.section(0)?;
+            section.batches = vec![
+                make_batch(1, txs)?,
+                make_batch(2, vec![prepared.get(127)?, invalid.clone()])?,
+            ];
+            let mut stamps = [20, 21, 25].into_iter();
+            workload.publish_observed(
+                section,
+                || stamps.next().unwrap(),
+                shared_crypto_aptos::encode,
+            )?;
+            assert!(workload.drained());
+            let (_, rows, output, counts) = workload.freeze();
+            assert_eq!(counts["origin_completed"], 128);
+            let first = &output[0]["batches"][0]["transactions"];
+            assert_eq!(first[0]["eligible"], false);
+            assert_eq!(first[0]["request_id"], config::digest(&invalid_bytes));
+            assert_eq!(first[1]["own_credit"], true);
+            assert_eq!(first[129]["first_seen"], false);
+            assert_eq!(
+                output[0]["batches"][1]["transactions"][0]["own_credit"],
+                false
+            );
+            assert!(rows.iter().all(|r| r.first_materialized_us == Some(21)));
+            Ok(serde_json::to_vec(&(rows, output, counts))?)
+        };
+        let reference = run(false)?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        assert_eq!(reference, pool.install(|| run(true))?);
+        Ok(())
     }
 
     #[test]

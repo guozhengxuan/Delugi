@@ -54,6 +54,43 @@ fn fixed(text: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected32-byte identity"))
 }
 
+fn check_output_verification(
+    requested: Option<config::OutputVerification>,
+    profile: &Value,
+) -> Result<()> {
+    // Historical profiles used serial identification without a policy field.
+    if requested.is_some() || profile.get("output_verification").is_some() {
+        ensure!(
+            profile.get("output_verification")
+                == Some(&serde_json::to_value(requested.unwrap_or_default())?),
+            "application verification policy differs from configuration"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_output_verification_policy_matches_requested_mode() -> Result<()> {
+    let serial = config::OutputVerification {
+        parallel: false,
+        min_batch_txns: 64,
+    };
+    let legacy = json!({});
+    check_output_verification(None, &legacy)?;
+    let default = json!({"output_verification":config::OutputVerification::default()});
+    check_output_verification(None, &default)?;
+    assert!(check_output_verification(Some(serial), &default).is_err());
+    assert!(check_output_verification(Some(serial), &legacy).is_err());
+    let profile = json!({"output_verification":serial});
+    check_output_verification(Some(serial), &profile)?;
+    let wrong = config::OutputVerification {
+        min_batch_txns: 32,
+        ..serial
+    };
+    assert!(check_output_verification(Some(wrong), &profile).is_err());
+    Ok(())
+}
+
 fn check_pipeline(
     requested: Option<config::NetworkPipeline>,
     profile: &Value,
@@ -663,6 +700,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
     check_mempool(config.mempool_policy, &profile, &body["counts"])?;
     check_pipeline(config.network_pipeline, &profile, &body)?;
+    check_output_verification(config.output_verification, &profile)?;
     if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
         ensure!(
             profile.get("batch_policy") == Some(&serde_json::to_value(&config.batch_policy)?)

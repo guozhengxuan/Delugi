@@ -257,6 +257,7 @@ class Adapters(unittest.TestCase):
         base=adapters.resolve(self.config,'raptr',4,32000)
         self.assertIn('defaults',base['effective']['batching']['policy'])
         options={'quorum_store':{'sender_max_num_batches':3,'sender_max_total_txns':1500},
+                 'output_verification':{'parallel':True,'min_batch_txns':64},
                  'network_pipeline':{'split_streams':False,'parallel_verification':True}}
         self.config['protocol_options']['raptr']=options
         row=adapters.resolve(self.config,'raptr',4,32000)
