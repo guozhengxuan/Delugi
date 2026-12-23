@@ -138,7 +138,24 @@
      timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
      timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
      cut_proposals: HashMap<Digest, CutProposal>,
-@@ -437,13 +437,14 @@
+@@ -187,6 +187,7 @@
+ impl Core {
+     #[allow(clippy::too_many_arguments)]
+     pub fn spawn(
++        network: ReliableSender,
+         name: PublicKey,
+         committee: Committee,
+         store: Store,
+@@ -246,7 +247,7 @@
+                 sent_cert_to_proposer: false,
+                 last_voted: HashMap::with_capacity(2 * gc_depth as usize),
+                 // current_header: Header::default(),
+-                network: ReliableSender::new(),
++                network,
+                 cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
+                 consensus_cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
+                 already_proposed_slots: HashSet::new(),
+@@ -437,13 +438,14 @@
      async fn process_cut_vote(&mut self, vote: CutVote) -> DagResult<()> {
          vote.verify(&self.committee)?;
  
@@ -156,7 +173,7 @@
              if let Some(certificate) = aggregator.append(&vote, &self.committee)? {
                  let addresses = self
                      .committee
-@@ -469,6 +470,7 @@
+@@ -469,6 +471,7 @@
      async fn process_cut_proposal(&mut self, proposal: CutProposal) -> DagResult<()> {
          let mut queue = VecDeque::from([proposal]);
          while let Some(proposal) = queue.pop_front() {
@@ -164,7 +181,7 @@
              proposal.verify(&self.committee)?;
              self.batch_votes.check_cut(&proposal.tips)?;
              let round = proposal.round;
-@@ -499,6 +501,10 @@
+@@ -499,6 +502,10 @@
              // Parent and leader checks passed. Include any wait for local
              // batch-vote support in the consensus stage, even for our own cut.
              if crate::evaluation::enabled() {
@@ -175,7 +192,7 @@
                  self.accepted_cut_us.insert(cut_id, crate::evaluation::now());
              }
              let cut_id = self.record_cut_proposal(proposal);
-@@ -526,14 +532,20 @@
+@@ -526,14 +533,20 @@
          {
              return Ok(());
          }
@@ -196,7 +213,7 @@
                  round,
                  cut_id: cut_id.clone(),
                  author: self.name,
-@@ -591,6 +603,8 @@
+@@ -591,6 +604,8 @@
  
      #[async_recursion]
      async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
@@ -218,18 +235,48 @@
      payload_fault: Option<PayloadFault>,
  }
  #[derive(Clone, Deserialize, Serialize)]
-@@ -244,7 +248,10 @@
+@@ -181,7 +185,7 @@
+     json!({"name":path.file_name().unwrap().to_str().unwrap(),"bytes":bytes,"sha256":hex::encode(hash.finalize())})
+ }
+
+-pub fn start(name: PublicKey) {
++pub fn start(name: PublicKey, committee: &config::Committee, network: &mut network::ReliableSender) {
+     if !enabled() {
+         return;
+     }
+@@ -248,7 +252,15 @@
      let epoch = arm["epoch_us"].as_u64().unwrap();
      assert!(epoch > now(), "arm epoch must be in the future");
      network::eval_tls::arm_traffic(epoch, epoch + cfg.duration_ms * 1000);
+-    wait(epoch);
 +    let start = std::time::Instant::now() + Duration::from_micros(epoch.saturating_sub(now()));
 +    bls::threshold::arm_roles(start, start + Duration::from_millis(cfg.duration_ms + cfg.drain_ms));
-     wait(epoch);
 +    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref(), cfg.threshold_lanes_only);
++    // Only after the controller has observed readiness. Reuse the authenticated
++    // connections without moving the workload epoch or waiting for any peer.
++    let preconnect_us = now();
++    let mut peers: Vec<_> = committee.others_primaries(&name).into_iter()
++        .map(|(_, other)| network.preconnect(other.primary_to_primary))
++        .collect();
      let counts: Vec<_> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
      let output = BufWriter::new(new_file(&cfg.directory.join("output.jsonl")));
      let state = Arc::new(Mutex::new(State {
-@@ -308,6 +315,7 @@
+@@ -271,6 +283,14 @@
+         fault_events: Vec::new(),
+         attacker_headers: 0,
+     }));
++    wait(epoch);
++    let connected = peers.iter_mut().filter_map(|rx| rx.try_recv().ok())
++        .filter(|at| *at < epoch).count();
++    let startup = json!({
++        "preconnect_us": preconnect_us, "primary_peers": peers.len(),
++        "first_tls_completed_before_epoch": connected, "observer_initialized_us": now(),
++        "queue_capacity": cfg.queue_capacity,
++    });
+     assert!(STATE.set(state.clone()).is_ok());
+     let arrivals = state.clone();
+     let plan = cfg.clone();
+@@ -331,6 +351,7 @@
          let mut s = state.lock().unwrap();
          s.frozen = true;
          let freeze = now();
@@ -237,16 +284,43 @@
          s.decisions.finish();
          s.output.flush().unwrap();
          s.output.get_ref().sync_all().unwrap();
-@@ -339,7 +347,7 @@
+@@ -362,11 +383,15 @@
+         requests.flush().unwrap();
          requests.get_ref().sync_all().unwrap();
          let [offered, admitted, rejected, cancelled, completed, _] = populations;
++        let mut traffic = network::eval_tls::traffic();
++        traffic["startup"] = startup;
++        traffic["startup"]["first_rejection_us"] = json!(s.rows.iter().find(|r| r.rejected != 0).map(|r| r.rejected));
++        traffic["startup"]["first_batch_us"] = json!(s.rows.iter().find(|r| r.batch != 0).map(|r| r.batch));
          let body = json!({"schema":1,"run_id":cfg.run_id,"id":cfg.id,"epoch_us":epoch,"deadline_us":s.deadline,
 -            "freeze_us":freeze,"configuration_sha256":hex::encode(Sha256::digest(&raw)),
 +            "freeze_us":freeze,"role_timing":role_timing,"configuration_sha256":hex::encode(Sha256::digest(&raw)),
              "populations":{"planned":s.rows.len(),"offered":offered,"admitted":admitted,"rejected":rejected,
                  "cancelled":cancelled,"completed":completed,"unfinished":admitted-completed,"unoffered":s.rows.len() as u64-offered},
-             "output_rows":s.output_rows,"traffic":network::eval_tls::traffic(),
-@@ -702,7 +710,13 @@
+-            "output_rows":s.output_rows,"traffic":network::eval_tls::traffic(),
++            "output_rows":s.output_rows,"traffic":traffic,
+             "decision_evidence":s.decisions.descriptor(file_record(cfg.directory.join("decisions.jsonl")), "simpleit-mempool"),
+             "payload_fault":{"configuration":cfg.payload_fault,"events":s.fault_events},
+             "files":[file_record(cfg.directory.join("requests.jsonl")),file_record(cfg.directory.join("output.jsonl"))]});
+@@ -703,6 +728,17 @@
+         let begin = traffic["sample_start_us"].as_u64().unwrap();
+         let finish = traffic["sample_end_us"].as_u64().unwrap();
+         assert!(begin >= deadline && finish >= begin);
++        // Older signed ledgers predate the startup diagnostic.
++        if let Some(startup) = traffic.get("startup") {
++            let connections = startup["first_tls_completed_before_epoch"].as_u64().unwrap();
++            let initialized = startup["observer_initialized_us"].as_u64().unwrap();
++            let preconnect = startup["preconnect_us"].as_u64().unwrap();
++            assert_eq!(startup["primary_peers"], cfg.members.len() - 1);
++            assert_eq!(startup["queue_capacity"], cfg.queue_capacity);
++            assert!(connections < cfg.members.len() as u64);
++            assert!(connections == 0 || preconnect < epoch);
++            assert!(preconnect <= initialized && (epoch..=begin).contains(&initialized));
++        }
+         for (window, total) in [
+             ("window_written_bytes", "written_bytes"),
+             ("window_read_bytes", "read_bytes"),
+@@ -728,7 +764,13 @@
          assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
          assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
          assert_eq!(evidence["variant"], "simpleit-mempool");
@@ -384,23 +458,61 @@
 +}
 --- a/primary/src/primary.rs
 +++ b/primary/src/primary.rs
-@@ -123,2 +123,3 @@
+@@ -123,7 +123,4 @@
          // NOTE: These log entries are needed to compute performance.
+-        crate::evaluation::start(name);
+-        crate::evaluation::decision_event(|| serde_json::json!({
+-            "event":"committee", "f":committee.f_num, "threshold":committee.quorum_threshold(),
+-            "stakes":committee.authorities.iter().map(|(k,a)|(k,a.stake)).collect::<std::collections::BTreeMap<_,_>>()
+-        }));
 +        crate::auth::start(&committee, name);
-         crate::evaluation::start(name);
-@@ -144,2 +145,3 @@
++        let (release, gate) = tokio::sync::watch::channel(false);
+         parameters.log();
+@@ -140,3 +137,3 @@
+         address.set_ip("0.0.0.0".parse().unwrap());
+-        NetworkReceiver::spawn(
++        NetworkReceiver::spawn_gated(
+             address,
+@@ -144,2 +141,3 @@
              PrimaryReceiverHandler {
 +                lane_verifier: crate::auth::LaneVerifier::for_primary(&committee),
                  tx_primary_messages,
-@@ -223,2 +225,3 @@
+@@ -148,2 +146,3 @@
+             },
++            gate.clone(),
+         );
+@@ -156,3 +155,3 @@
+         address.set_ip("0.0.0.0".parse().unwrap());
+-        NetworkReceiver::spawn(
++        NetworkReceiver::spawn_gated(
+             address,
+@@ -163,3 +162,12 @@
+             },
+-        );
++            gate,
++        );
++
++        let mut network = network::ReliableSender::new();
++        crate::evaluation::start(name, &committee, &mut network);
++        crate::evaluation::decision_event(|| serde_json::json!({
++            "event":"committee", "f":committee.f_num, "threshold":committee.quorum_threshold(),
++            "stakes":committee.authorities.iter().map(|(k,a)|(k,a.stake)).collect::<std::collections::BTreeMap<_,_>>()
++        }));
++        release.send_replace(true);
+
+@@ -189,2 +197,3 @@
+         Core::spawn(
++            network,
+             name,
+@@ -227,2 +236,3 @@
              parameters.gc_depth,
 +            parameters.sync_retry_delay,
              rx_mempool,
-@@ -309,2 +312,3 @@
+@@ -309,2 +319,3 @@
  struct PrimaryReceiverHandler {
 +    lane_verifier: Option<crate::auth::LaneVerifier>,
      tx_primary_messages: Sender<PrimaryMessage>,
-@@ -338,2 +342,11 @@
+@@ -338,2 +349,11 @@
          if let Some(author) = direct_author { network::eval_tls::require_peer(author.as_ref())?; }
 +        drop(serialized);
 +        // Bind the peer on the TLS task before moving any vote to a worker.
@@ -582,3 +694,185 @@
 +                    self.header_requests.clear();
 +                }
              }
+--- a/network/src/eval_tls.rs
++++ b/network/src/eval_tls.rs
+@@ -28,3 +28,3 @@
+ static WINDOW_READ: AtomicU64 = AtomicU64::new(0);
+-fn clock_us() -> u64 {
++pub(crate) fn clock_us() -> u64 {
+     let mut t = libc::timespec {
+--- a/network/src/receiver.rs
++++ b/network/src/receiver.rs
+@@ -9,3 +9,4 @@
+ use std::net::SocketAddr;
+-use tokio::net::{TcpListener, TcpStream};
++use tokio::net::{TcpListener, TcpSocket, TcpStream};
++use tokio::sync::watch;
+ use tokio_util::codec::{Framed, LengthDelimitedCodec};
+@@ -40,5 +41,23 @@
+     pub fn spawn(address: SocketAddr, handler: Handler) {
++        Self::spawn_gated(address, handler, watch::channel(true).1);
++    }
++
++    /// Bind synchronously so a readiness record can never precede listen().
++    /// TLS can complete while the barrier is closed. No frame is dispatched
++    /// (including its ACK) until the local observer and protocol are armed.
++    pub fn spawn_gated(
++        address: SocketAddr,
++        handler: Handler,
++        gate: watch::Receiver<bool>,
++    ) -> SocketAddr {
++        let socket = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
++            .expect("create listen socket");
++        socket.set_reuseaddr(true).expect("configure listen socket");
++        socket.bind(address).expect("bind listen socket");
++        let listener = socket.listen(1024).expect("listen for connections");
++        let address = listener.local_addr().expect("bound listen address");
+         tokio::spawn(async move {
+-            Self { address, handler }.run().await;
++            Self { address, handler }.run(listener, gate).await;
+         });
++        address
+     }
+@@ -46,8 +65,3 @@
+     /// Main loop responsible to accept incoming connections and spawn a new runner to handle it.
+-    async fn run(&self) {
+-        //println!("receiver address {}", self.address.clone().to_string());
+-        let listener = TcpListener::bind(&self.address)
+-            .await
+-            .expect("Failed to bind TCP port");
+-
++    async fn run(&self, listener: TcpListener, gate: watch::Receiver<bool>) {
+         debug!("Listening on {}", self.address);
+@@ -62,3 +76,3 @@
+             info!("Incoming connection established with {}", peer);
+-            Self::spawn_runner(socket, peer, self.handler.clone()).await;
++            Self::spawn_runner(socket, peer, self.handler.clone(), gate.clone()).await;
+         }
+@@ -68,3 +82,5 @@
+     /// using the provided handler.
+-    async fn spawn_runner(socket: TcpStream, peer: SocketAddr, handler: Handler) {
++    async fn spawn_runner(
++        socket: TcpStream, peer: SocketAddr, handler: Handler, mut gate: watch::Receiver<bool>,
++    ) {
+         tokio::spawn(async move {
+@@ -74,2 +90,5 @@
+             };
++            if gate.wait_for(|open| *open).await.is_err() {
++                return;
++            }
+             crate::eval_tls::PEER.scope(authenticated, async move {
+--- a/network/src/reliable_sender.rs
++++ b/network/src/reliable_sender.rs
+@@ -52,6 +52,20 @@
+     /// Helper function to spawn a new connection.
+-    fn spawn_connection(address: SocketAddr) -> Sender<InnerMessage> {
++    fn spawn_connection(
++        address: SocketAddr,
++        first_connect: Option<oneshot::Sender<u64>>,
++    ) -> Sender<InnerMessage> {
+         let (tx, rx) = channel(1_000);
+-        Connection::spawn(address, rx);
++        Connection::spawn(address, rx, first_connect);
+         tx
++    }
++
++    /// Prime exactly the senders that the first broadcast will use. This
++    /// neither enqueues protocol data nor waits for unreachable peers.
++    pub fn preconnect(&mut self, address: SocketAddr) -> oneshot::Receiver<u64> {
++        let (tx, rx) = oneshot::channel();
++        let std::collections::hash_map::Entry::Vacant(slot) = self.connections.entry(address) else {
++            panic!("duplicate primary address during connection setup");
++        };
++        slot.insert(Self::spawn_connection(address, Some(tx)));
++        rx
+     }
+@@ -63,3 +77,3 @@
+             .entry(address)
+-            .or_insert_with(|| Self::spawn_connection(address))
++            .or_insert_with(|| Self::spawn_connection(address, None))
+             .send(InnerMessage {
+@@ -125,3 +139,7 @@
+ impl Connection {
+-    fn spawn(address: SocketAddr, receiver: Receiver<InnerMessage>) {
++    fn spawn(
++        address: SocketAddr,
++        receiver: Receiver<InnerMessage>,
++        first_connect: Option<oneshot::Sender<u64>>,
++    ) {
+         tokio::spawn(async move {
+@@ -133,3 +151,3 @@
+             }
+-            .run()
++            .run(first_connect)
+             .await;
+@@ -139,3 +157,3 @@
+     /// Main loop trying to connect to the peer and transmit messages.
+-    async fn run(&mut self) {
++    async fn run(&mut self, mut first_connect: Option<oneshot::Sender<u64>>) {
+         let mut delay = self.retry_delay;
+@@ -145,2 +163,5 @@
+                 Ok(stream) => {
++                    if let Some(tx) = first_connect.take() {
++                        let _ = tx.send(crate::eval_tls::clock_us());
++                    }
+                     info!("Outgoing connection established with {}", self.address);
+--- a/network/src/tests/receiver_tests.rs
++++ b/network/src/tests/receiver_tests.rs
+@@ -48 +48,56 @@
+ }
++
++#[tokio::test]
++async fn preconnected_channel_waits_for_release_before_dispatch_and_ack() {
++    let (tx, mut rx) = channel(1);
++    let (release, gate) = watch::channel(false);
++    let address = Receiver::spawn_gated(
++        "127.0.0.1:0".parse().unwrap(), TestHandler { deliver: tx }, gate,
++    );
++    let mut sender = crate::ReliableSender::new();
++    let connected = sender.preconnect(address);
++    tokio::time::timeout(Duration::from_secs(2), connected).await.unwrap().unwrap();
++    let bytes = Bytes::from(bincode::serialize("first").unwrap());
++    let mut ack = sender.send(address, bytes).await;
++    assert!(tokio::time::timeout(Duration::from_millis(40), &mut ack).await.is_err());
++    assert!(rx.try_recv().is_err());
++    release.send_replace(true);
++    let ack = tokio::time::timeout(Duration::from_secs(2), ack).await.unwrap().unwrap();
++    assert_eq!(ack, Bytes::from("Ack"));
++    assert_eq!(rx.recv().await.as_deref(), Some("first"));
++}
++
++#[tokio::test]
++async fn cancelled_gate_never_dispatches_or_acknowledges() {
++    let (tx, mut rx) = channel(1);
++    let (release, gate) = watch::channel(false);
++    let address = Receiver::spawn_gated(
++        "127.0.0.1:0".parse().unwrap(), TestHandler { deliver: tx }, gate,
++    );
++    let stream = TcpStream::connect(address).await.unwrap();
++    let mut transport = Framed::new(stream, LengthDelimitedCodec::new());
++    transport.send(Bytes::from(bincode::serialize("early").unwrap())).await.unwrap();
++    drop(release);
++    let result = tokio::time::timeout(Duration::from_secs(2), transport.next()).await.unwrap();
++    assert!(!matches!(result, Some(Ok(_))));
++    assert!(rx.try_recv().is_err());
++}
++
++#[tokio::test]
++async fn preconnect_sends_no_frames_and_reuses_first_transport() {
++    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listen.local_addr().unwrap();
++    let mut sender = crate::ReliableSender::new();
++    let connected = sender.preconnect(addr);
++    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listen.accept()).await.unwrap().unwrap();
++    drop(listen);
++    tokio::time::timeout(Duration::from_secs(2), connected).await.unwrap().unwrap();
++    let mut transport = Framed::new(stream, LengthDelimitedCodec::new());
++    assert!(tokio::time::timeout(Duration::from_millis(40), transport.next()).await.is_err());
++    let ack = sender.send(addr, Bytes::from("first")).await;
++    let frame = tokio::time::timeout(Duration::from_secs(2), transport.next()).await.unwrap();
++    assert_eq!(frame.unwrap().unwrap(), Bytes::from("first"));
++    transport.send(Bytes::from("Ack")).await.unwrap();
++    let reply = tokio::time::timeout(Duration::from_secs(2), ack).await.unwrap().unwrap();
++    assert_eq!(reply, Bytes::from("Ack"));
++}

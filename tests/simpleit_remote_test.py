@@ -106,6 +106,12 @@ class NativeRemoteLifecycle(unittest.TestCase):
                 while not all((root/'readiness.json').exists() for root in roots):
                     self.assertFalse(any(f.done() for f in futures),'worker exited before readiness')
                     self.assertLess(time.monotonic(),deadline);time.sleep(.02)
+                if variant == 'simpleit-mempool':
+                    for i, root in enumerate(roots):
+                        observer = root / f'fixture/observer-{i}'
+                        self.assertTrue((observer/'ready.json').is_file())
+                        for name in ('decisions.jsonl', 'output.jsonl', 'requests.jsonl', 'final.json'):
+                            self.assertFalse((observer/name).exists())
                 for request,root in zip(requests,roots):
                     remote.publish_startup(root,'arm.json',remote.startup_identity(request)|{'state':'arm_requested',
                         'readiness_sha256':remote.prep.sha(root/'readiness.json')})
@@ -142,6 +148,16 @@ class NativeRemoteLifecycle(unittest.TestCase):
             self.assertFalse(any('/private-' in name for name in names))
             if variant == 'simpleit-mempool':
                 body = json.loads((root/f'fixture/observer-{i}/final.json').read_bytes())['body']
+                if build['identity'].get('format') == counterpart_artifacts.UNIFIED_FORMAT:
+                    startup = body['traffic']['startup']
+                    self.assertEqual(startup, hosts[i]['result']['traffic']['startup'])
+                    self.assertEqual(startup['queue_capacity'], 4096)
+                    self.assertEqual(startup['primary_peers'], nodes - 1)
+                    self.assertEqual(startup['first_tls_completed_before_epoch'], nodes - 1)
+                    self.assertLess(startup['preconnect_us'], body['epoch_us'])
+                    self.assertGreaterEqual(startup['observer_initialized_us'], body['epoch_us'])
+                    self.assertGreaterEqual(startup['first_batch_us'], body['epoch_us'])
+                    self.assertIsNone(startup['first_rejection_us'])
                 timings = body.get('role_timing', {})
                 for label in ('lane_vote_queue', 'lane_vote_permit', 'lane_vote_dispatch',
                               'lane_vote_verify', 'lane_vote_resume'):

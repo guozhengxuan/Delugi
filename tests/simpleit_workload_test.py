@@ -189,6 +189,33 @@ class NativeArchiveTests(unittest.TestCase):
         path=self.root/'output.jsonl';path.write_bytes(path.read_bytes()[:-1]);self.resign()
         self.assertFalse(self.verify())
 
+    def test_mempool_preconnect_preserves_the_signed_input_epoch(self):
+        body = json.loads((self.root/'final.json').read_text())['body']
+        startup = body.get('traffic', {}).get('startup')
+        if startup is None:
+            self.skipTest('requires a unified Mempool startup record')
+        self.assertTrue(self.verify())
+        epoch = body['epoch_us']
+        with (self.root/'requests.jsonl').open() as requests:
+            first = {'batch_ready_us': None, 'rejected_us': None}
+            for line in requests:
+                row = json.loads(line)
+                for key in ('scheduled_us', 'offered_us', 'admitted_us', 'batch_ready_us', 'materialized_us'):
+                    if row[key] is not None:
+                        self.assertGreaterEqual(row[key], epoch)
+                for key in first:
+                    if first[key] is None:
+                        first[key] = row[key]
+        self.assertEqual(first['batch_ready_us'], startup['first_batch_us'])
+        self.assertEqual(first['rejected_us'], startup['first_rejection_us'])
+        # Even a re-signed receipt must respect the committee and epoch.
+        self.resign(lambda b: b['traffic']['startup'].update(observer_initialized_us=epoch - 1))
+        self.assertFalse(self.verify())
+        self.resign(lambda b: b['traffic']['startup'].update(
+            observer_initialized_us=startup['observer_initialized_us'],
+            first_tls_completed_before_epoch=startup['primary_peers'] + 1))
+        self.assertFalse(self.verify())
+
     def test_committed_threshold_key_set_is_required_for_replay(self):
         if not json.loads(self.config.read_bytes()).get('threshold_public_sha256'):
             self.skipTest('requires authenticated Mempool evidence')

@@ -28,6 +28,45 @@ after materialization. The optional implementation shares the unified
 Autobahn crypto crate, the pinned BLS12-381 library and a single lockfile.
 `sources.json` pins both sides of every modified file plus the added module.
 
+## Starting the unified Mempool profile
+
+Both signature modes bind their primary and worker listeners before publishing
+the readiness record. The controller still chooses the future input epoch
+after every required readiness record is present. Each primary uses that
+existing interval to initiate mutually authenticated TLS connections on
+the same reliable senders that will carry its first broadcast. A missing
+peer never delays the epoch. No synthetic headers or requests prime the
+protocol. Receivers release frame processing and ACKs only after the local
+observer starts. Silent replicas remain stopped before arm.
+
+The signed `traffic.startup` record includes the peer count, successful
+first handshakes before the epoch, observer initialization time, FIFO
+capacity and first batch and rejection times. An absent batch or rejection
+has a null timestamp. Pre-epoch TLS bytes count toward total socket traffic.
+The measurement counters still use the original per-operation time filter.
+At 6,250 arrivals/s per origin, a 4,096-entry FIFO absorbs about 655 ms
+without a drain. A first-turn delay can therefore dominate a short trial.
+
+## Healthy reference
+
+The integrated source derives from the [failure build](https://github.com/qyu100/Simple-IT/tree/e9235246880486439265cf86f13fae0ed99e62c0).
+The authors' [healthy proposer](https://github.com/qyu100/Simple-IT/blob/164c139d375bb958b41f59b6e6ca5e06ac2f2fe9/primary/src/proposer.rs#L81)
+generates payload when its parent becomes available. Our proposer drains
+the timed FIFO at that point. The [healthy aggregators](https://github.com/qyu100/Simple-IT/blob/164c139d375bb958b41f59b6e6ca5e06ac2f2fe9/primary/src/aggregators.rs#L35)
+apply the optimistic threshold to local header advancement and the quorum
+threshold to cut formation. The integrated profile uses a quorum for local
+advancement and the larger of the two thresholds for cut formation. At
+n=16 those local/cut counts are 12/11 upstream and 11/12 here. At n=31
+they are 25/21 and 21/25. Both use a quorum for DECIDE. The integrated
+proposal eligibility and local vote support checks separately enforce
+2f+1 and f+1 batch votes as described in §5.
+
+These are separate profiles. A healthy trial alone cannot demonstrate
+equivalence to the [paper's local safe-delivery condition](https://arxiv.org/pdf/2606.14404#page=7).
+In particular, both artifacts process forwarded cut certificates. A
+committee tally on such a certificate does not itself demonstrate that
+the receiver has locally delivered the proposal.
+
 ## What the primary verifies
 
 The benchmark dealer writes a fresh public key set and independent private
