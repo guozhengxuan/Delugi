@@ -196,7 +196,6 @@ struct State {
     pool: Pool,
     retained: usize,
     frozen: bool,
-    output: Outputs,
     journal_bytes: u64,
     seen: Seen,
     native_commits: u64,
@@ -309,6 +308,9 @@ pub struct Workload {
     transactions: Arc<Prepared>,
     planned_file: Option<Value>,
     state: Arc<Mutex<State>>,
+    // Publication and freeze always take this gate before state. Pool pulls
+    // and admission need only state, even during verification and journal I/O.
+    publication: Arc<Mutex<Outputs>>,
 }
 enum Prepared {
     Memory(Vec<SignedTransaction>),
@@ -548,12 +550,12 @@ impl Workload {
             id,
             transactions: Arc::new(transactions),
             planned_file,
+            publication: Arc::new(Mutex::new(output)),
             state: Arc::new(Mutex::new(State {
                 rows,
                 pool,
                 retained: 0,
                 frozen: false,
-                output,
                 journal_bytes: 0,
                 seen: Seen::new(population),
                 native_commits: 0,
@@ -751,62 +753,79 @@ impl Workload {
         mut diagnostic_encode: impl FnMut(&SignedTransaction) -> Result<Vec<u8>>,
     ) -> Result<()> {
         let app_processing_start_us = now();
-        let (mut state, _held) = profile::lock(&self.state, "publication");
-        if state.frozen || app_processing_start_us >= state.deadline_us {
-            return Ok(());
+        let mut journal = self.publication.lock().unwrap();
+        {
+            let state = self.state.lock().unwrap();
+            if state.frozen || app_processing_start_us >= state.deadline_us {
+                return Ok(());
+            }
         }
-        // Construct the verified, deduplicated application publication first.
-        // Diagnostic BCS copies, hex strings and JSON are deliberately deferred.
+        // Request identity and signature depend only on immutable inputs. Do
+        // the full check before taking the admission lock. Eligibility and
+        // ordering still linearize together at the timestamp below.
         let validation = profile::now();
-        let mut accepted_batches = vec![];
-        let mut completed = vec![];
-        let mut new_ids = BTreeSet::new();
-        let mut unadmitted = 0_u64;
+        let mut accepted_batches = Vec::with_capacity(section.batches.len());
         for batch in section.batches {
-            let mut transactions = vec![];
+            let mut transactions = Vec::with_capacity(batch.transactions.len());
             for tx in batch.transactions {
-                let identity = identify(&self.config, &self.committee, &tx);
-                let (origin, sequence, request_id, eligible, first_seen, own_credit) =
-                    match identity {
-                        Ok((origin, seq, key)) => {
-                            let index = self.config.finite_workload.counts[..origin as usize]
-                                .iter()
-                                .sum::<u64>() as usize
-                                + seq as usize;
-                            let first = !state.seen.contains(index) && new_ids.insert(index);
-                            let credit = origin == self.id
-                                && first
-                                && state.rows.read(seq as usize)?.admission_event.is_some();
-                            if credit {
-                                completed.push(seq as usize);
-                            } else if origin == self.id && first {
-                                unadmitted += 1;
-                            }
-                            (Some(origin), Some(seq), Some(key), true, first, credit)
-                        }
-                        Err(_) => (None, None, None, false, false, false),
-                    };
+                let identity = identify(&self.config, &self.committee, &tx).ok();
+                let (origin, sequence, request_id) = match identity {
+                    Some((id, seq, key)) => (Some(id), Some(seq), Some(key)),
+                    None => (None, None, None),
+                };
                 transactions.push(AcceptedTransaction {
                     transaction: tx,
                     origin,
                     sequence,
                     request_id,
-                    eligible,
-                    first_seen,
-                    own_credit,
+                    eligible: origin.is_some(),
+                    first_seen: false,
+                    own_credit: false,
                 });
             }
             accepted_batches.push((batch.info, batch.first_occurrence, transactions));
         }
-        // The immutable accepted publication is the linearization point under
-        // the workload lock. Bookkeeping is committed only after its diagnostic
-        // archive succeeds, so an encoding/capacity/write failure never partially
-        // credits a section. Freeze/admission cannot interleave in between.
+        profile::elapsed("publication", "identify", validation);
+        let (mut state, held) = profile::lock(&self.state, "publication");
+        let credit = profile::now();
+        let mut completed = vec![];
+        let mut new_ids = BTreeSet::new();
+        let mut unadmitted = 0_u64;
+        for (_, _, transactions) in &mut accepted_batches {
+            for tx in transactions {
+                let (Some(origin), Some(seq)) = (tx.origin, tx.sequence) else {
+                    continue;
+                };
+                let index = self.config.finite_workload.counts[..origin as usize]
+                    .iter()
+                    .sum::<u64>() as usize
+                    + seq as usize;
+                tx.first_seen = !state.seen.contains(index) && new_ids.insert(index);
+                if origin == self.id && tx.first_seen {
+                    tx.own_credit = state.rows.read(seq as usize)?.admission_event.is_some();
+                    if tx.own_credit {
+                        completed.push(seq as usize);
+                    } else {
+                        unadmitted += 1;
+                    }
+                }
+            }
+        }
         let append_us = now();
+        profile::elapsed("publication", "credit", credit);
+        // Historical aggregate includes identification, lock wait and credit.
         profile::elapsed("publication", "validate_and_credit", validation);
         if append_us >= state.deadline_us {
             return Ok(());
         }
+        // Reserve the event before allowing later admissions. No other output
+        // or freeze can observe tentative credits. A journal failure aborts
+        // publication without mutating the deduplication set or credit rows.
+        let event = state.next_event;
+        state.next_event += 1;
+        let prior_bytes = state.journal_bytes;
+        drop(state);
+        drop(held);
         let diagnostics = profile::now();
         let mut batches = vec![];
         for (info, first_occurrence, accepted) in accepted_batches {
@@ -832,7 +851,6 @@ impl Workload {
             SectionKind::Proofs => json!({"kind":"proofs"}),
             SectionKind::SubBlock(index) => json!({"kind":"sub_block","index":index}),
         };
-        let event = state.next_event;
         let mut output = json!({"schema":1,"ordinal":section.ordinal,"event":event,"append_us":append_us,"timing_contract":OUTPUT_ENDPOINT,"app_processing_start_us":app_processing_start_us,"journal_constructed_us":0,"block":{"epoch":section.block.epoch,"round":section.block.round,"author":config::hex(&section.block.author),"digest":config::hex(&section.block.digest)},"section":kind,"batches":batches});
         // Bound the cumulative serialized journal separately from unresolved
         // materializer payloads. Failure cannot partially credit this section.
@@ -842,8 +860,7 @@ impl Workload {
         let encoded_bytes = serde_json::to_vec(&output)?.len() as u64;
         let journal_constructed_us = now();
         profile::elapsed("publication", "construct", diagnostics);
-        let journal_bytes = state
-            .journal_bytes
+        let journal_bytes = prior_bytes
             .checked_add(
                 timestamped_row_bytes(encoded_bytes, journal_constructed_us)
                     .context("journal row overflow")?,
@@ -855,12 +872,14 @@ impl Workload {
         );
         // The newline adds one byte and the placeholder removed one byte.
         output["journal_constructed_us"] = journal_constructed_us.into();
-        state.output.push(output)?;
+        let append = profile::now();
+        journal.push(output)?;
+        profile::elapsed("publication", "append", append);
+        let (mut state, _held) = profile::lock(&self.state, "publication_commit");
         state.journal_bytes = journal_bytes;
         for index in new_ids {
             state.seen.insert(index);
         }
-        state.next_event += 1;
         state.unadmitted_first_outputs += unadmitted;
         state.pending_outputs -= completed.len();
         for sequence in completed {
@@ -875,11 +894,12 @@ impl Workload {
         self.state.lock().unwrap().pending_outputs == 0
     }
     pub fn freeze_archive(&self) -> Result<(u64, Frozen, Value)> {
+        let mut journal = self.publication.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.frozen = true;
         let freeze_us = clock();
         let rows = std::mem::replace(&mut state.rows, Rows::Memory(vec![]));
-        let output = std::mem::replace(&mut state.output, Outputs::Memory(vec![]));
+        let output = std::mem::replace(&mut *journal, Outputs::Memory(vec![]));
         let mut counts = json!({"planned":rows.len(),"scheduled":rows.len(),"output_sections":output.len(),
             "unique_eligible_output":state.seen.len(),"unique_recognized_output":state.seen.len(),
             "unadmitted_first_outputs":state.unadmitted_first_outputs,"native_commit_callbacks":state.native_commits,
@@ -1144,6 +1164,37 @@ mod endpoint_tests {
     }
 
     #[test]
+    fn diagnostics_allow_admission_without_reordering_output_or_allowing_freeze() -> Result<()> {
+        let fixture = PublicationFixture::with_count(2)?;
+        fixture.admit()?;
+        let mut times = [20, 21, 25].into_iter();
+        fixture.workload.publish_observed(
+            fixture.section(0)?,
+            || times.next().unwrap(),
+            |tx| {
+                assert!(fixture.workload.publication.try_lock().is_err());
+                let mut state = fixture
+                    .workload
+                    .state
+                    .try_lock()
+                    .expect("admission blocked");
+                assert_eq!(state.pending_outputs, 1);
+                assert_eq!(state.seen.len(), 0);
+                let mut times = [22, 23].into_iter();
+                admit(&mut state, 2, 1, || Ok(()), || times.next().unwrap())?;
+                shared_crypto_aptos::encode(tx)
+            },
+        )?;
+        let (_, rows, output, _) = fixture.workload.freeze();
+        assert_eq!(output[0]["event"], 2);
+        assert_eq!(rows[0].first_materialized_event, Some(2));
+        assert_eq!(rows[1].admission_event, Some(3));
+        assert_eq!(rows[1].admitted_us, Some(23));
+        assert!(rows[1].first_materialized_us.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn expired_publication_does_not_encode_or_credit() -> Result<()> {
         let fixture = PublicationFixture::new()?;
         fixture.admit()?;
@@ -1243,15 +1294,23 @@ mod endpoint_tests {
         assert!(pool.pull(0, 0, false, &excluded)?.is_empty());
         let batch = pool.pull(2, 0, false, &excluded)?;
         assert_eq!(batch.len(), 2);
-        assert_eq!((batch[0].sequence_number(), batch[1].sequence_number()), (2, 0));
+        assert_eq!(
+            (batch[0].sequence_number(), batch[1].sequence_number()),
+            (2, 0)
+        );
         let last = pool.pull(450, 0, false, &excluded)?;
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].sequence_number(), 1);
         assert!(pool.pull(450, u64::MAX, true, &excluded)?.is_empty());
         assert!(pool.commit(&fixture.workload.transactions.get(2)?));
         assert!(!pool.commit(&fixture.workload.transactions.get(2)?));
-        let Pool::Benchmark(state) = pool else { panic!("expected benchmark FIFO") };
-        assert_eq!((state.ready.len(), state.pulled, state.pending.len()), (0, 3, 2));
+        let Pool::Benchmark(state) = pool else {
+            panic!("expected benchmark FIFO")
+        };
+        assert_eq!(
+            (state.ready.len(), state.pulled, state.pending.len()),
+            (0, 3, 2)
+        );
         Ok(())
     }
 
@@ -1259,11 +1318,15 @@ mod endpoint_tests {
     fn cancelled_pulls_restore_the_default_fifo_without_poisoning_ingress() -> Result<()> {
         fn request(
             limit: u64,
-        ) -> (QuorumStoreRequest, futures::channel::oneshot::Receiver<Result<QuorumStoreResponse>>) {
+        ) -> (
+            QuorumStoreRequest,
+            futures::channel::oneshot::Receiver<Result<QuorumStoreResponse>>,
+        ) {
             let (reply, rx) = futures::channel::oneshot::channel();
-            (QuorumStoreRequest::GetBatchRequest(
-                limit, u64::MAX, true, BTreeMap::new(), reply,
-            ), rx)
+            (
+                QuorumStoreRequest::GetBatchRequest(limit, u64::MAX, true, BTreeMap::new(), reply),
+                rx,
+            )
         }
         let fixture = PublicationFixture::with_count(4)?;
         let workload = &fixture.workload;
@@ -1295,17 +1358,28 @@ mod endpoint_tests {
             let state = workload.state.lock().unwrap();
             assert!(state.error.is_none());
             assert_eq!(state.retained, 4);
-            let Pool::Benchmark(pool) = &state.pool else { unreachable!() };
+            let Pool::Benchmark(pool) = &state.pool else {
+                unreachable!()
+            };
             assert_eq!((pool.pre_epoch_pulls, pool.cancelled_pulls), (2, 2));
-            assert_eq!((pool.returned_transactions, pool.requeued_transactions), (2, 2));
-            assert_eq!((pool.ready.len(), pool.pending.len(), pool.pulled), (3, 1, 1));
+            assert_eq!(
+                (pool.returned_transactions, pool.requeued_transactions),
+                (2, 2)
+            );
+            assert_eq!(
+                (pool.ready.len(), pool.pending.len(), pool.pulled),
+                (3, 1, 1)
+            );
         }
         let (retry, mut rx) = request(450);
         workload.handle_pool_request(retry)?;
         let QuorumStoreResponse::GetBatchResponse(v) = rx.try_recv()?.unwrap()? else {
             panic!("missing FIFO response")
         };
-        assert_eq!(v.iter().map(|tx| tx.sequence_number()).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(
+            v.iter().map(|tx| tx.sequence_number()).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
         Ok(())
     }
 
@@ -1422,7 +1496,6 @@ mod endpoint_tests {
             pool: Pool::Retained(BTreeMap::new()),
             retained: 0,
             frozen: false,
-            output: Outputs::Memory(vec![]),
             journal_bytes: 0,
             seen: Seen::new(1),
             native_commits: 0,

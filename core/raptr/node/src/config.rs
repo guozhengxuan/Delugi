@@ -124,9 +124,18 @@ impl Default for Limits {
         }
     }
 }
+/// Independent controls for local comparisons with the original adapter.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkPipeline {
+    pub split_streams: bool,
+    pub parallel_verification: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_pipeline: Option<NetworkPipeline>,
     #[serde(
         default,
         skip_serializing_if = "shared_network::TransportConfig::is_empty"

@@ -17,6 +17,16 @@ class RaptrMempoolPolicyTests(unittest.TestCase):
         self.assertNotIn('mempool_policy', self.config())
         self.assertNotIn('mempool_policy', self.config({'limits': {'ingress_capacity': 100}}))
 
+    def test_network_controls_are_independent_booleans_and_opt_in(self):
+        self.assertNotIn('network_pipeline', self.config())
+        for split in (False, True):
+            for parallel in (False, True):
+                mode = dict(split_streams=split, parallel_verification=parallel)
+                self.assertEqual(self.config({'network_pipeline':mode})['network_pipeline'], mode)
+        for invalid in (None, 2, {'split_streams':1}, {'parallel_verification':'false'}, {'unknown':True}):
+            with self.assertRaises(ValueError):
+                self.config({'network_pipeline':invalid})
+
     def test_explicit_policy_with_existing_overrides(self):
         for policy in ('benchmark_fifo', 'retained'):
             options = {'mempool_policy': policy, 'limits': {'ingress_capacity': 100},

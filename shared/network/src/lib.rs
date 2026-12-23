@@ -50,6 +50,16 @@ pub trait Authentication: Clone + Send + Sync + 'static {
     type Channel: Channel;
     type Accounting: Accounting<Self::Channel>;
     fn valid_local_identity(&self, id: Id, members: usize) -> bool;
+    /// Independent FIFO connections to each peer. The default is the original
+    /// single FIFO across all layers. Both endpoints must bind the selected
+    /// policy into their authenticated configuration.
+    fn streams_per_peer(&self) -> usize {
+        1
+    }
+    /// Derive a stream from authenticated contents only. Must be deterministic.
+    fn stream_for(&self, _layer: Self::Channel, _payload: &[u8]) -> usize {
+        0
+    }
     fn max_wire_bytes(&self) -> usize;
     fn max_frame_body_bytes(&self) -> usize;
     fn max_ack_bytes(&self) -> usize;
@@ -441,6 +451,7 @@ impl Drop for ByteReservation {
 }
 
 struct QueuedFrame<P: Authentication> {
+    stream: usize,
     auth: FrameMeta<P::Channel>,
     bytes: Vec<u8>,
     payload_offset: usize,
@@ -462,14 +473,14 @@ type Stats<C> = Arc<Mutex<TransportSnapshot<C>>>;
 pub struct Transport<P: Authentication> {
     id: Id,
     policy: P,
-    outgoing: BTreeMap<Id, SyncSender<QueuedFrame<P>>>,
-    sequences: BTreeMap<Id, u64>,
+    outgoing: BTreeMap<(Id, usize), SyncSender<QueuedFrame<P>>>,
+    sequences: BTreeMap<(Id, usize), u64>,
     incoming: Receiver<Received<P::Channel>>,
     stop: Arc<AtomicBool>,
     stats: Stats<P::Channel>,
     outbound_budget: Arc<ByteBudget>,
     peer_outbound_budgets: BTreeMap<Id, Arc<ByteBudget>>,
-    deferred: BTreeMap<Id, VecDeque<QueuedFrame<P>>>,
+    deferred: BTreeMap<(Id, usize), VecDeque<QueuedFrame<P>>>,
     max_deferred_frames_per_peer: usize,
     retry_cursor: usize,
     read_budget: Arc<ByteBudget>,
@@ -507,6 +518,19 @@ impl<P: Authentication> Transport<P> {
     ) -> Result<Self, String> {
         if !policy.valid_local_identity(id, addresses.len()) {
             return Err("transport identity/address list does not match committee".into());
+        }
+        // Partition the per-peer windows. The peer and aggregate byte budgets,
+        // read buffers, listener and inbox remain shared by all connections.
+        let streams = policy.streams_per_peer();
+        if streams == 0
+            || streams > 3
+            || settings.outbox_capacity < streams
+            || settings.max_deferred_frames_per_peer < streams
+            || settings.max_inflight_frames < streams
+            || settings.max_inflight_bytes / streams < policy.max_frame_body_bytes() + 4
+            || (streams > 1 && settings.max_reader_connections < (addresses.len() - 1) * streams)
+        {
+            return Err("invalid transport stream count or insufficient per-stream limits".into());
         }
         if settings.inbox_capacity == 0
             || settings.outbox_capacity == 0
@@ -598,7 +622,29 @@ impl<P: Authentication> Transport<P> {
                 )
             })
             .collect();
-        let max_deferred_frames_per_peer = settings.max_deferred_frames_per_peer;
+        let max_deferred_frames_per_peer = settings.max_deferred_frames_per_peer / streams;
+        let mut writer_settings = settings.clone();
+        writer_settings.outbox_capacity /= streams;
+        writer_settings.max_inflight_frames /= streams;
+        writer_settings.max_inflight_bytes /= streams;
+        if streams > 1 {
+            let mut s = stats.lock().unwrap();
+            for (name, value) in [
+                ("streams_per_peer", streams),
+                ("outbox_frames_per_stream", writer_settings.outbox_capacity),
+                ("deferred_frames_per_stream", max_deferred_frames_per_peer),
+                (
+                    "inflight_frames_per_stream",
+                    writer_settings.max_inflight_frames,
+                ),
+                (
+                    "inflight_bytes_per_stream",
+                    writer_settings.max_inflight_bytes,
+                ),
+            ] {
+                s.limits.insert(name.to_string(), value as u64);
+            }
+        }
         let read_budget = ByteBudget::new(settings.max_read_buffer_bytes);
         let mut outgoing = BTreeMap::new();
         let mut handles = Vec::new();
@@ -607,17 +653,19 @@ impl<P: Authentication> Transport<P> {
             if peer == id {
                 continue;
             }
-            let (tx, rx) = mpsc::sync_channel(settings.outbox_capacity);
-            outgoing.insert(peer, tx);
-            let args = (
-                policy.clone(),
-                settings.clone(),
-                stop.clone(),
-                stats.clone(),
-            );
-            handles.push(thread::spawn(move || {
-                writer(peer, address, rx, args.0, args.1, args.2, args.3)
-            }));
+            for stream in 0..streams {
+                let (tx, rx) = mpsc::sync_channel(writer_settings.outbox_capacity);
+                outgoing.insert((peer, stream), tx);
+                let args = (
+                    policy.clone(),
+                    writer_settings.clone(),
+                    stop.clone(),
+                    stats.clone(),
+                );
+                handles.push(thread::spawn(move || {
+                    writer(peer, address, rx, args.0, args.1, args.2, args.3)
+                }));
+            }
         }
         let args = (
             policy.clone(),
@@ -657,21 +705,24 @@ impl<P: Authentication> Transport<P> {
         if self.stop.load(Ordering::Acquire) {
             return Err("transport is shut down".into());
         }
-        if !self.outgoing.contains_key(&to) {
+        let stream = self.policy.stream_for(layer, &payload);
+        if !self.outgoing.contains_key(&(to, stream)) {
             return Err("invalid/self destination".into());
         }
         accounting.validate(layer, &payload)?;
-        let sequence = self
-            .sequences
-            .get(&to)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("transport sequence exhausted")?;
+        // Interleave disjoint signed sequence spaces, e.g. 1,4,7 and
+        // 2,5,8. ACKs remain unambiguous even for identical payloads.
+        let sequence = match self.sequences.get(&(to, stream)) {
+            None => stream as u64 + 1,
+            Some(last) => last
+                .checked_add(self.policy.streams_per_peer() as u64)
+                .ok_or("transport sequence exhausted")?,
+        };
         let encoded = self
             .policy
             .encode_frame(self.id, to, sequence, layer, payload)?;
         let mut frame = QueuedFrame {
+            stream,
             auth: encoded.auth,
             bytes: encoded.bytes,
             payload_offset: encoded.payload_offset,
@@ -705,7 +756,7 @@ impl<P: Authentication> Transport<P> {
         // Hold this lock over the enqueue so worker counters cannot precede
         // logical enqueue, including the outstanding decrement on fast peers.
         let mut stats = self.stats.lock().unwrap();
-        match self.outgoing[&to].try_send(frame) {
+        match self.outgoing[&(to, frame.stream)].try_send(frame) {
             Ok(()) => {
                 let peer = stats.peers.get_mut(&to).unwrap();
                 peer.outstanding_frames += 1;
@@ -719,7 +770,8 @@ impl<P: Authentication> Transport<P> {
     }
 
     fn scheduled(&mut self, to: Id, layer: P::Channel, sequence: u64, payload_length: u64) {
-        self.sequences.insert(to, sequence);
+        let stream = (sequence - 1) % self.policy.streams_per_peer() as u64;
+        self.sequences.insert((to, stream as usize), sequence);
         let mut stats = self.stats.lock().unwrap();
         let layer = stats
             .peers
@@ -737,7 +789,7 @@ impl<P: Authentication> Transport<P> {
     pub fn send(&mut self, to: Id, layer: P::Channel, payload: Vec<u8>) -> Result<u64, String> {
         if self
             .deferred
-            .get(&to)
+            .get(&(to, self.policy.stream_for(layer, &payload)))
             .is_some_and(|queue| !queue.is_empty())
         {
             return Err(format!("peer {to} has an earlier deferred FIFO entry"));
@@ -760,7 +812,7 @@ impl<P: Authentication> Transport<P> {
 
     /// Own the exact signed frame until it is queued and acknowledged. A full
     /// writer mailbox is temporary backpressure, not a lost protocol effect.
-    /// FIFO spans every layer; a new frame never overtakes a deferred one.
+    /// FIFO spans every layer assigned to a stream, including deferred entries.
     /// Exhausting the declared finite envelope is an explicit terminal error.
     pub fn send_or_defer(
         &mut self,
@@ -780,7 +832,8 @@ impl<P: Authentication> Transport<P> {
         payload: Vec<u8>,
         accounting: P::Accounting,
     ) -> Result<SendReceipt, String> {
-        let backlog = self.deferred.get(&to).map_or(0, VecDeque::len);
+        let route = (to, self.policy.stream_for(layer, &payload));
+        let backlog = self.deferred.get(&route).map_or(0, VecDeque::len);
         if backlog >= self.max_deferred_frames_per_peer {
             self.stats.lock().unwrap().resource_exhaustions += 1;
             return Err(format!(
@@ -804,7 +857,7 @@ impl<P: Authentication> Transport<P> {
         let deferred = pending.is_some();
         if let Some(frame) = pending {
             let bytes = frame.bytes.len() as u64;
-            self.deferred.entry(to).or_default().push_back(frame);
+            self.deferred.entry(route).or_default().push_back(frame);
             let mut stats = self.stats.lock().unwrap();
             stats.deferred_accepts += 1;
             let peer = stats.peers.get_mut(&to).unwrap();
@@ -817,7 +870,7 @@ impl<P: Authentication> Transport<P> {
         Ok(SendReceipt { sequence, deferred })
     }
 
-    /// One head per peer per call, with a rotating first peer. Never wait on a
+    /// One head per stream per call, with a rotating first stream. Never wait on a
     /// blocked peer and never rebuild/re-sign a retained frame. The event loop
     /// calls this before handling its next input, including during drain.
     pub fn retry_deferred(&mut self) -> Result<usize, String> {
@@ -832,8 +885,9 @@ impl<P: Authentication> Transport<P> {
         self.retry_cursor = (first + 1) % peers.len();
         let mut enqueued = 0;
         for offset in 0..peers.len() {
-            let peer = peers[(first + offset) % peers.len()];
-            let Some(frame) = self.deferred.get_mut(&peer).and_then(VecDeque::pop_front) else {
+            let route = peers[(first + offset) % peers.len()];
+            let peer = route.0;
+            let Some(frame) = self.deferred.get_mut(&route).and_then(VecDeque::pop_front) else {
                 continue;
             };
             let bytes = frame.bytes.len() as u64;
@@ -846,11 +900,11 @@ impl<P: Authentication> Transport<P> {
                     counters.deferred_bytes -= bytes;
                 }
                 Err(TrySendError::Full(frame)) => {
-                    self.deferred.get_mut(&peer).unwrap().push_front(frame);
+                    self.deferred.get_mut(&route).unwrap().push_front(frame);
                     self.stats.lock().unwrap().deferred_retry_blocked += 1;
                 }
                 Err(TrySendError::Disconnected(frame)) => {
-                    self.deferred.get_mut(&peer).unwrap().push_front(frame);
+                    self.deferred.get_mut(&route).unwrap().push_front(frame);
                     return Err(format!(
                         "writer for peer {peer} stopped with a retained frame"
                     ));
@@ -1193,8 +1247,8 @@ fn retire_ack<P: Authentication>(
         .or_default()
         .acknowledged_frames += 1;
     counters.outstanding_frames -= 1;
-    counters.inflight_frames = pending.len() as u64;
-    counters.inflight_bytes = *pending_bytes as u64;
+    counters.inflight_frames -= 1;
+    counters.inflight_bytes -= entry.frame.bytes.len() as u64;
     Ok(())
 }
 
@@ -1376,7 +1430,8 @@ fn writer<P: Authentication>(
                 && frame.bytes.len() <= settings.max_inflight_bytes - pending_bytes
         }) {
             let frame = staged.take().unwrap();
-            pending_bytes += frame.bytes.len();
+            let size = frame.bytes.len();
+            pending_bytes += size;
             pending.push_back(PendingFrame {
                 frame,
                 attempted: false,
@@ -1384,8 +1439,8 @@ fn writer<P: Authentication>(
             });
             let mut stats = stats.lock().unwrap();
             let counters = stats.peers.get_mut(&peer).unwrap();
-            counters.inflight_frames = pending.len() as u64;
-            counters.inflight_bytes = pending_bytes as u64;
+            counters.inflight_frames += 1;
+            counters.inflight_bytes += size as u64;
             counters.maximum_inflight_frames = counters
                 .maximum_inflight_frames
                 .max(counters.inflight_frames);
@@ -1428,7 +1483,7 @@ fn accept_loop<P: Authentication>(
     read_budget: Arc<ByteBudget>,
 ) {
     let active = Arc::new(AtomicUsize::new(0));
-    let received = Arc::new(Mutex::new(BTreeMap::<Id, u64>::new()));
+    let received = Arc::new(Mutex::new(BTreeMap::<(Id, usize), u64>::new()));
     let mut readers = Vec::<JoinHandle<()>>::new();
     while !stop.load(Ordering::Acquire) {
         // Reap finished connections so reconnects cannot grow the handle list.
@@ -1490,12 +1545,13 @@ fn reader<P: Authentication>(
     policy: P,
     stop: Arc<AtomicBool>,
     stats: Stats<P::Channel>,
-    received: Arc<Mutex<BTreeMap<Id, u64>>>,
+    received: Arc<Mutex<BTreeMap<(Id, usize), u64>>>,
     read_budget: Arc<ByteBudget>,
     max_inbox_bytes: usize,
     frame_timeout: Duration,
 ) {
     let mut known_peer = None;
+    let mut known_stream = None;
     while !stop.load(Ordering::Acquire) {
         let (bytes, _reservation) = match read_frame_reserved(
             &mut stream,
@@ -1528,11 +1584,19 @@ fn reader<P: Authentication>(
                 break;
             }
         };
-        if known_peer.is_some_and(|peer| peer != auth.from) {
+        let route = policy.stream_for(auth.layer, &payload);
+        let stride = policy.streams_per_peer() as u64;
+        if known_peer.is_some_and(|peer| peer != auth.from)
+            || known_stream.is_some_and(|s| s != route)
+            || route >= stride as usize
+            || auth.sequence == 0
+            || (auth.sequence - 1) % stride != route as u64
+        {
             stats.lock().unwrap().rejected_frames += 1;
             break;
         }
         known_peer = Some(auth.from);
+        known_stream = Some(route);
         stats
             .lock()
             .unwrap()
@@ -1544,7 +1608,7 @@ fn reader<P: Authentication>(
             // Serialize reconnect races across duplicate readers. This mutex
             // also ensures ACK cannot precede first successful mailbox enqueue.
             let mut received = received.lock().unwrap();
-            let highest = received.entry(auth.from).or_default();
+            let highest = received.entry((auth.from, route)).or_default();
             if auth.sequence <= *highest {
                 stats
                     .lock()
@@ -1556,7 +1620,12 @@ fn reader<P: Authentication>(
             } else {
                 // Replays on old/new sockets may overlap, but a gap must never
                 // advance the high-water mark and discard an earlier frame.
-                if highest.checked_add(1) != Some(auth.sequence) {
+                let next = if *highest == 0 {
+                    Some(route as u64 + 1)
+                } else {
+                    highest.checked_add(stride)
+                };
+                if next != Some(auth.sequence) {
                     let mut stats = stats.lock().unwrap();
                     stats.rejected_frames += 1;
                     stats.peers.get_mut(&auth.from).unwrap().incoming_errors += 1;

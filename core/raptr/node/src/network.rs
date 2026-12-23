@@ -448,15 +448,18 @@ impl NetworkService for ConsensusInbox {
     }
 }
 
-/// One bounded dispatch task retains the raw-frame byte lease while verifying.
+/// All dispatch paths retain the raw-frame lease until native verification.
+/// Split mode preserves FIFO within each class and bounds the additional
+/// mailbox by the configured frame limit and existing shared byte permits.
 /// Native QS keyed queues decide their own policy admission/drop behavior.
 pub fn dispatch(
-    mut incoming: Receiver,
+    incoming: Receiver,
     sender: NativeSender,
     verifier: Arc<Verifier>,
     qs: Inbound,
     capacity: usize,
     task_group: shared_runtime_async::TaskGroup,
+    parallel: bool,
 ) -> Result<(ConsensusInbox, shared_runtime_async::Task<()>)> {
     ensure!(capacity > 0, "zero consensus inbox capacity");
     let (tx, rx) = mpsc::channel(capacity);
@@ -466,125 +469,276 @@ pub fn dispatch(
     };
     let children = task_group.clone();
     let task = task_group.spawn(async move {
-        let mut requests = futures::stream::FuturesUnordered::new();
-        loop {
-            let leased = tokio::select! {
-                received = incoming.recv() => match received { Ok(value) => value, Err(error) => { sender.fail(error); break; } },
-                Some(result) = requests.next(), if !requests.is_empty() => {
-                    if let Err(error) = result { sender.fail(error); break; }
-                    continue;
-                }
-            };
-            let started = profile::now();
-            let from = leased.frame.from as usize;
-            if from >= sender.authors.len() {
-                sender.fail("authenticated sender outside committee");
+        let (forward, worker) = if parallel {
+            let (send, recv) = mpsc::channel(capacity);
+            let worker = children.spawn(dispatch_loop(
+                Input::QuorumStore(recv),
+                sender.clone(),
+                verifier.clone(),
+                qs.clone(),
+                tx.clone(),
+                children.clone(),
+                None,
+            ));
+            (Some(send), Some(AbortOnDrop(worker)))
+        } else {
+            (None, None)
+        };
+        dispatch_loop(
+            Input::Shared(incoming),
+            sender,
+            verifier,
+            qs,
+            tx,
+            children,
+            forward,
+        )
+        .await;
+        drop(worker);
+    });
+    Ok((service, task))
+}
+
+// Aborting the parent also stops the QS consumer. All tasks, including
+// pending RPCs, remain owned and joined by the shared executor at shutdown.
+struct AbortOnDrop(shared_runtime_async::Task<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn abort_full_qs_mailbox_releases_queued_and_pending_leases() {
+    use raptr_shared_transport::{AsyncLimits, Auth, Context, Service};
+    use shared_crypto::{Keypair, PublicKey, SecretKey};
+    use shared_network::{Transport, TransportSettings};
+    use shared_runtime_async::{Executor, Limits};
+
+    let keys: Vec<_> = (1..=2)
+        .map(|i| {
+            let secret = SecretKey::from_bytes(&[i; 32]).unwrap();
+            Arc::new(Keypair {
+                public: PublicKey::from(&secret),
+                secret,
+            })
+        })
+        .collect();
+    let auth = Auth::new(
+        0,
+        Context {
+            instance: [3; 32],
+            configuration: [4; 32],
+        },
+        keys.iter().map(|k| k.public).collect(),
+        keys[0].clone(),
+        128,
+    )
+    .unwrap()
+    .with_split_streams(true);
+    let listeners = [0, 1].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = listeners.iter().map(|s| s.local_addr().unwrap()).collect();
+    drop(listeners);
+    let transport = Transport::bind(0, auth, addresses, TransportSettings::default()).unwrap();
+    let (mut service, tx, mut rx) =
+        Service::start(transport, 0, 128, AsyncLimits::default()).unwrap();
+    for _ in 0..2 {
+        tx.send(
+            0,
+            Channel::QuorumStore,
+            vec![0; 128],
+            ByteAccounting::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let first = rx.recv().await.unwrap();
+    let second = rx.recv().await.unwrap();
+    let executor =
+        Executor::new(tokio::runtime::Handle::current(), Limits::default(), |_| {}).unwrap();
+    let group = executor.group("qs-cancellation").unwrap();
+    let child = group.clone();
+    let (ready, blocked) = oneshot::channel();
+    let parent = group.spawn(async move {
+        let (send, recv) = mpsc::channel(1);
+        let _guard = AbortOnDrop(child.spawn(async move {
+            let _input = Input::QuorumStore(recv);
+            std::future::pending::<()>().await;
+        }));
+        send.try_send(first).unwrap();
+        ready.send(()).unwrap();
+        let _ = send.send(second).await;
+    });
+    blocked.await.unwrap();
+    assert_eq!(tx.snapshot().leased_bytes, 256);
+    parent.abort();
+    assert!(parent.await.unwrap_err().is_cancelled());
+    // The parent guard must stop the consumer even before executor shutdown.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tx.snapshot().leased_bytes != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot = executor.shutdown().await.unwrap();
+    assert_eq!(snapshot.joined_async, 2);
+    assert_eq!(snapshot.retained_async, 0);
+    service.shutdown();
+}
+
+type Leased = ReceivedBytes<Channel>;
+enum Input {
+    Shared(Receiver),
+    QuorumStore(mpsc::Receiver<Leased>),
+}
+impl Input {
+    async fn recv(&mut self) -> Result<Option<Leased>, String> {
+        match self {
+            Input::Shared(receiver) => receiver.recv().await.map(Some),
+            Input::QuorumStore(receiver) => Ok(receiver.recv().await),
+        }
+    }
+}
+
+async fn dispatch_loop(
+    mut incoming: Input,
+    sender: NativeSender,
+    verifier: Arc<Verifier>,
+    qs: Inbound,
+    tx: mpsc::Sender<(Leased, ConsensusMessage, Option<std::time::Instant>)>,
+    children: shared_runtime_async::TaskGroup,
+    forward: Option<mpsc::Sender<Leased>>,
+) {
+    let mut requests = futures::stream::FuturesUnordered::new();
+    loop {
+        let leased = tokio::select! {
+            received = incoming.recv() => match received {
+                Ok(Some(value)) => value,
+                Ok(None) => break,
+                Err(error) => { sender.fail(error); break; }
+            },
+            Some(result) = requests.next(), if !requests.is_empty() => {
+                if let Err(error) = result { sender.fail(error); break; }
+                continue;
+            }
+        };
+        if let (Some(worker), Channel::QuorumStore) = (&forward, leased.frame.layer) {
+            if worker.send(leased).await.is_err() {
+                sender.fail("native QS verification mailbox closed");
                 break;
             }
-            match leased.frame.layer {
-                Channel::Consensus => {
-                    let message =
-                        match raptr::rehost::decode(&leased.frame.payload, sender.maximum_bytes) {
-                            Ok(message) => message,
-                            Err(_) => continue,
-                        };
-                    // Same native boundary as upstream raikou_verify, after
-                    // decoding and before the verified inbox. A FetchResp also
-                    // carries a block, but it is not an incoming Propose.
-                    let proposal_start = if matches!(&message, ConsensusMessage::Propose(_)) {
-                        raptr_qs::latency::role_start()
-                    } else {
-                        None
-                    };
-                    let verified = verifier.verify(from, &message).await;
-                    if let Some(start) = proposal_start {
-                        let label = if verified.is_err() {
-                            "proposal_verify_rejected"
-                        } else if from == sender.own_id {
-                            "proposal_verify_self"
-                        } else {
-                            "proposal_verify"
-                        };
-                        raptr_qs::latency::role_finish(start, label);
-                    }
-                    if verified.is_err() {
-                        continue;
-                    }
-                    profile::dispatch(consensus_kind(&message), false, leased.frame.received_at, started);
-                    if tx.try_send((leased, message, profile::now())).is_err() {
-                        sender.fail("native consensus inbox envelope exhausted or closed");
-                        break;
-                    }
-                }
-                Channel::QuorumStore => {
-                    let message = match shared_crypto_aptos::decode::<QsWire>(&leased.frame.payload)
-                    {
+            continue;
+        }
+        let started = profile::now();
+        let from = leased.frame.from as usize;
+        if from >= sender.authors.len() {
+            sender.fail("authenticated sender outside committee");
+            break;
+        }
+        match leased.frame.layer {
+            Channel::Consensus => {
+                let message =
+                    match raptr::rehost::decode(&leased.frame.payload, sender.maximum_bytes) {
                         Ok(message) => message,
                         Err(_) => continue,
                     };
-                    let author = sender.authors[from];
-                    match message {
-                        QsWire::Message(message) => {
-                            let message = match message {
-                                QsMessage::Batch(batch) => {
-                                    match sender.payload_fault.intercept(author, batch) {
-                                        Ok(Some(batch)) => QsMessage::Batch(batch),
-                                        Ok(None) => continue,
-                                        Err(error) => {
-                                            sender.fail(error);
-                                            break;
-                                        }
+                // Same native boundary as upstream raikou_verify, after
+                // decoding and before the verified inbox. A FetchResp also
+                // carries a block, but it is not an incoming Propose.
+                let proposal_start = if matches!(&message, ConsensusMessage::Propose(_)) {
+                    raptr_qs::latency::role_start()
+                } else {
+                    None
+                };
+                let verified = verifier.verify(from, &message).await;
+                if let Some(start) = proposal_start {
+                    let label = if verified.is_err() {
+                        "proposal_verify_rejected"
+                    } else if from == sender.own_id {
+                        "proposal_verify_self"
+                    } else {
+                        "proposal_verify"
+                    };
+                    raptr_qs::latency::role_finish(start, label);
+                }
+                if verified.is_err() {
+                    continue;
+                }
+                profile::dispatch(consensus_kind(&message), false, leased.frame.received_at, started);
+                if tx.try_send((leased, message, profile::now())).is_err() {
+                    sender.fail("native consensus inbox envelope exhausted or closed");
+                    break;
+                }
+            }
+            Channel::QuorumStore => {
+                let message = match shared_crypto_aptos::decode::<QsWire>(&leased.frame.payload)
+                {
+                    Ok(message) => message,
+                    Err(_) => continue,
+                };
+                let author = sender.authors[from];
+                match message {
+                    QsWire::Message(message) => {
+                        let message = match message {
+                            QsMessage::Batch(batch) => {
+                                match sender.payload_fault.intercept(author, batch) {
+                                    Ok(Some(batch)) => QsMessage::Batch(batch),
+                                    Ok(None) => continue,
+                                    Err(error) => {
+                                        sender.fail(error);
+                                        break;
                                     }
                                 }
-                                other => other,
-                            };
-                            let kind = match &message {
-                                QsMessage::Batch(_) => "batch",
-                                QsMessage::SignedBatchInfo(_) => "ack",
-                                QsMessage::Proof(_) => "proof",
-                            };
-                            let result = if from == sender.own_id {
-                                qs.receive_local(message)
-                            } else {
-                                qs.receive(author, message)
-                            };
-                            // Invalid peer payloads are rejected by the native verifier.
-                            if result.is_err() {
-                                sender.rejected.fetch_add(1, Ordering::Relaxed);
                             }
-                            profile::dispatch(kind, true, leased.frame.received_at, started);
+                            other => other,
+                        };
+                        let kind = match &message {
+                            QsMessage::Batch(_) => "batch",
+                            QsMessage::SignedBatchInfo(_) => "ack",
+                            QsMessage::Proof(_) => "proof",
+                        };
+                        let result = if from == sender.own_id {
+                            qs.receive_local(message)
+                        } else {
+                            qs.receive(author, message)
+                        };
+                        // Invalid peer payloads are rejected by the native verifier.
+                        if result.is_err() {
+                            sender.rejected.fetch_add(1, Ordering::Relaxed);
                         }
-                        QsWire::Request { id, request } => {
-                            if requests.len() >= sender.maximum_rpcs {
-                                sender.fail("inbound native RPC envelope exhausted");
-                                break;
+                        profile::dispatch(kind, true, leased.frame.received_at, started);
+                    }
+                    QsWire::Request { id, request } => {
+                        if requests.len() >= sender.maximum_rpcs {
+                            sender.fail("inbound native RPC envelope exhausted");
+                            break;
+                        }
+                        let qs = qs.clone();
+                        let sender = sender.clone();
+                        requests.push(children.spawn(async move {
+                            // Preserve native request validation and signed NotFound.
+                            if let Ok(response) = qs.request_batch(author, request).await {
+                                sender
+                                    .qs_or_fail(QsWire::Response { id, response }, vec![from])
+                                    .await;
                             }
-                            let qs = qs.clone();
-                            let sender = sender.clone();
-                            requests.push(children.spawn(async move {
-                                // Preserve native request validation and signed NotFound.
-                                if let Ok(response) = qs.request_batch(author, request).await {
-                                    sender
-                                        .qs_or_fail(QsWire::Response { id, response }, vec![from])
-                                        .await;
-                                }
-                                drop(leased);
-                            }));
-                        }
-                        QsWire::Response { id, response } => {
-                            let mut pending = sender.pending.lock().unwrap();
-                            if pending.get(&id).map(|value| value.recipient) == Some(author) {
-                                if let Some(pending) = pending.remove(&id) {
-                                    let _ = pending.response.send(response);
-                                }
+                            drop(leased);
+                        }));
+                    }
+                    QsWire::Response { id, response } => {
+                        let mut pending = sender.pending.lock().unwrap();
+                        if pending.get(&id).map(|value| value.recipient) == Some(author) {
+                            if let Some(pending) = pending.remove(&id) {
+                                let _ = pending.response.send(response);
                             }
                         }
                     }
                 }
             }
         }
-        for request in requests.iter() { request.abort(); }
-        while requests.next().await.is_some() {}
-    });
-    Ok((service, task))
+    }
+    for request in requests.iter() { request.abort(); }
+    while requests.next().await.is_some() {}
 }

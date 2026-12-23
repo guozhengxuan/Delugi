@@ -82,6 +82,7 @@ pub struct Auth {
     keys: Arc<Vec<PublicKey>>,
     key: Arc<Keypair>,
     max_wire: usize,
+    split_streams: bool,
 }
 
 impl Auth {
@@ -116,7 +117,13 @@ impl Auth {
             keys: Arc::new(keys),
             key,
             max_wire,
+            split_streams: false,
         })
+    }
+    /// The caller authenticates the profile as part of Context::configuration.
+    pub fn with_split_streams(mut self, enabled: bool) -> Self {
+        self.split_streams = enabled;
+        self
     }
     fn signing_bytes<T: Serialize>(&self, role: &[u8], signer: Id, body: &T) -> Vec<u8> {
         let encoded = encode(body).expect("fixed transport authentication fits bound");
@@ -177,6 +184,25 @@ impl Authentication for Auth {
     type Accounting = ByteAccounting;
     fn valid_local_identity(&self, id: Id, members: usize) -> bool {
         self.id == id && self.keys.len() == members
+    }
+    fn streams_per_peer(&self) -> usize {
+        if self.split_streams {
+            3
+        } else {
+            1
+        }
+    }
+    fn stream_for(&self, channel: Channel, payload: &[u8]) -> usize {
+        if !self.split_streams {
+            return 0;
+        }
+        match channel {
+            Channel::Consensus => 0,
+            // QsWire::Message(Message::Batch) is the pair of native BCS
+            // discriminants checked by NativeSender::qs on every batch.
+            Channel::QuorumStore if payload.starts_with(&[0, 0]) => 1,
+            Channel::QuorumStore => 2,
+        }
     }
     fn max_wire_bytes(&self) -> usize {
         self.max_wire

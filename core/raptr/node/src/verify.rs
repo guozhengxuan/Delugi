@@ -54,6 +54,71 @@ fn fixed(text: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected32-byte identity"))
 }
 
+fn check_pipeline(
+    requested: Option<config::NetworkPipeline>,
+    profile: &Value,
+    body: &Value,
+) -> Result<()> {
+    let initial = profile["transport"]["limits"].get("streams_per_peer");
+    let final_count = body["transport"]["limits"].get("streams_per_peer");
+    // Historical single-stream archives have none of the new markers.
+    if requested.is_none()
+        && profile.get("network_pipeline").is_none()
+        && initial.is_none()
+        && final_count.is_none()
+    {
+        return Ok(());
+    }
+    let pipeline = requested.unwrap_or_default();
+    // Single-stream transport preserves the original limits map. Both
+    // snapshots must agree, including whether the field is present.
+    let streams_match = match (initial, final_count) {
+        (None, None) => !pipeline.split_streams,
+        (Some(a), Some(b)) => {
+            a == b && a.as_u64() == Some(if pipeline.split_streams { 3 } else { 1 })
+        }
+        _ => false,
+    };
+    ensure!(
+        profile.get("network_pipeline") == Some(&serde_json::to_value(pipeline)?) && streams_match,
+        "Raptr pipeline differs from signed configuration"
+    );
+    Ok(())
+}
+
+#[test]
+fn pipeline_requires_matching_transport_receipts() -> Result<()> {
+    let legacy = json!({});
+    let transport = |count: Value| json!({"transport":{"limits":{"streams_per_peer":count}}});
+    check_pipeline(None, &legacy, &legacy)?;
+    assert!(check_pipeline(None, &legacy, &transport(json!(3))).is_err());
+    for split in [true, false] {
+        let config = config::NetworkPipeline {
+            split_streams: split,
+            parallel_verification: true,
+        };
+        let sparse = json!({"network_pipeline":config});
+        assert_eq!(
+            check_pipeline(Some(config), &sparse, &legacy).is_ok(),
+            !split
+        );
+        let body = transport(json!(if split { 3 } else { 1 }));
+        let mut profile = body.clone();
+        profile["network_pipeline"] = json!(config);
+        check_pipeline(Some(config), &profile, &body)?;
+        assert!(check_pipeline(Some(config), &profile, &legacy).is_err());
+        assert!(check_pipeline(None, &profile, &body).is_err());
+        for count in [json!(null), json!("1"), json!(if split { 1 } else { 3 })] {
+            let wrong = transport(count);
+            assert!(check_pipeline(Some(config), &profile, &wrong).is_err());
+            let mut bad_profile = profile.clone();
+            bad_profile["transport"] = wrong["transport"].clone();
+            assert!(check_pipeline(Some(config), &bad_profile, &body).is_err());
+        }
+    }
+    Ok(())
+}
+
 /// The queue notification is separate from verified application output. A
 /// pull can remain pending after proof expiry and a notification can precede
 /// output, so neither is a substitute for the replayed origin completion.
@@ -597,6 +662,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
         json_file(&relative(root, "effective-profile.json")?, RECEIPT_LIMIT)?;
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
     check_mempool(config.mempool_policy, &profile, &body["counts"])?;
+    check_pipeline(config.network_pipeline, &profile, &body)?;
     if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
         ensure!(
             profile.get("batch_policy") == Some(&serde_json::to_value(&config.batch_policy)?)

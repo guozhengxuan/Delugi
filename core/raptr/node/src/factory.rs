@@ -242,6 +242,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
             .map_err(|_| anyhow!("invalidrunID"))?,
         configuration: shared_crypto::sha256(&[raw, &keys.public_hash], None),
     };
+    let pipeline = config.network_pipeline.unwrap_or_default();
     let auth = Auth::new(
         id,
         context,
@@ -249,8 +250,13 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         keys.transport.clone(),
         limits.max_wire_bytes,
     )
-    .map_err(anyhow::Error::msg)?;
+    .map_err(anyhow::Error::msg)?
+    .with_split_streams(pipeline.split_streams);
     let mut settings = shared_network::TransportSettings::default();
+    if pipeline.split_streams {
+        // Leave room for overlapping reconnects. Explicit limits below win.
+        settings.max_reader_connections = settings.max_reader_connections.max(6 * (config.addresses.len() - 1));
+    }
     settings.inbox_capacity = limits.inbox_frames;
     settings.max_inbox_bytes = limits.inbox_bytes;
     let settings = config
@@ -401,11 +407,12 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         qs.inbound.clone(),
         limits.inbox_frames,
         network_tasks,
+        pipeline.parallel_verification,
     )?;
     let snapshot = sender.shared().snapshot();
     config::write_json_new(
         &directory.join("effective-profile.json"),
-        &json!({"schema":1,"profile":PROFILE,"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
+        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
         false,
     )?;
     config::write_json_new(

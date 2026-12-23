@@ -229,3 +229,113 @@ fn excessive_poll_interval_cannot_hold_shutdown_open() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn three_authenticated_streams_preserve_fifo_and_shared_budgets() {
+    let pairs = addresses();
+    let split = |id| auth(id).with_split_streams(true);
+    let config = TransportSettings::default();
+    let b = Transport::bind(1, split(1), pairs.clone(), config.clone()).unwrap();
+    let mut a = Transport::bind(0, split(0), pairs, config.clone()).unwrap();
+    let frames = [
+        (Channel::Consensus, vec![0, 0]),
+        (Channel::QuorumStore, vec![0, 0]),
+        (Channel::QuorumStore, vec![0, 1]),
+    ];
+    for i in 0..8 {
+        for (stream, (channel, payload)) in frames.iter().enumerate() {
+            let seq = a.send(1, *channel, payload.clone()).unwrap();
+            assert_eq!(seq, 3 * i + stream as u64 + 1);
+        }
+    }
+    let mut next = [1, 2, 3];
+    for _ in 0..24 {
+        let item = b.recv_timeout(Duration::from_secs(3)).unwrap();
+        let stream = split(1).stream_for(item.layer, &item.payload);
+        assert_eq!(item.sequence, next[stream]);
+        next[stream] += 3;
+    }
+    assert_eq!(next, [25, 26, 27]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let stats = a.snapshot();
+        let peer = &stats.peers[&1];
+        if peer.outstanding_frames == 0 && stats.retained_outbound_bytes == 0 {
+            assert_eq!(stats.limits["streams_per_peer"], 3);
+            assert_eq!(peer.established_connections, 3);
+            assert_eq!((peer.inflight_bytes, peer.inflight_frames), (0, 0));
+            assert!(peer.maximum_inflight_bytes <= config.max_inflight_bytes as u64);
+            assert!(peer.maximum_inflight_frames <= config.max_inflight_frames as u64);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn blocked_batch_socket_cannot_hold_the_consensus_or_control_ack() {
+    use std::io::Write;
+    let mut pairs = addresses();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    pairs[1] = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut config = TransportSettings::default();
+    config.max_inflight_frames = 3;
+    config.ack_timeout = Duration::from_secs(10);
+    let peer = auth(1).with_split_streams(true);
+    let mut a = Transport::bind(0, auth(0).with_split_streams(true), pairs, config).unwrap();
+    a.send(1, Channel::QuorumStore, vec![0, 0, 7]).unwrap();
+    a.send(1, Channel::QuorumStore, vec![0, 0, 8]).unwrap();
+    a.send(1, Channel::QuorumStore, vec![0, 1]).unwrap();
+    a.send(1, Channel::Consensus, vec![0, 0, 7]).unwrap();
+    let mut sockets = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while sockets.len() < 3 {
+        assert!(std::time::Instant::now() < deadline);
+        let Ok((mut socket, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut size = [0; 4];
+        socket.read_exact(&mut size).unwrap();
+        let mut raw = vec![0; u32::from_le_bytes(size) as usize];
+        socket.read_exact(&mut raw).unwrap();
+        let (frame, bytes) = peer.decode_frame(1, &raw).unwrap();
+        let stream = peer.stream_for(frame.layer, &bytes);
+        if stream != 1 {
+            socket.write_all(&peer.encode_ack(1, &frame)).unwrap();
+        }
+        sockets.push(socket);
+    }
+    loop {
+        let s = a.snapshot();
+        let p = &s.peers[&1];
+        if p.outstanding_frames == 2 {
+            assert_eq!(p.inflight_frames, 1);
+            assert_eq!(p.layers[&Channel::Consensus].acknowledged_frames, 1);
+            assert_eq!(p.layers[&Channel::QuorumStore].acknowledged_frames, 1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn insufficient_split_windows_are_rejected_before_binding() {
+    let mut settings = TransportSettings::default();
+    settings.max_inflight_frames = 2;
+    assert!(Transport::bind(
+        0,
+        auth(0).with_split_streams(true),
+        addresses(),
+        settings.clone()
+    )
+    .is_err());
+    assert!(Transport::bind(0, auth(0), addresses(), settings).is_ok());
+}

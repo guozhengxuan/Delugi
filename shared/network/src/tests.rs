@@ -188,6 +188,7 @@ fn make_frame(
 ) -> Result<QueuedFrame, String> {
     let f = policy.encode_frame(from, to, sequence, layer, payload)?;
     Ok(QueuedFrame {
+        stream: 0,
         auth: f.auth,
         bytes: f.bytes,
         payload_offset: f.payload_offset,
@@ -256,7 +257,7 @@ fn mailbox_transport(
     let mut receivers = BTreeMap::new();
     for peer in 1..4 {
         let (sender, receiver) = mpsc::sync_channel(1);
-        outgoing.insert(peer, sender);
+        outgoing.insert((peer, 0), sender);
         receivers.insert(peer, receiver);
     }
     let (_, incoming) = mpsc::sync_channel(1);
@@ -305,7 +306,7 @@ fn deferred_retry_keeps_exact_cross_layer_fifo_and_serves_healthy_peer() {
             .unwrap()
             .deferred
     );
-    let exact_second = sender.deferred[&1][0].bytes.clone();
+    let exact_second = sender.deferred[&(1, 0)][0].bytes.clone();
     sender.send_or_defer(2, Layer::Ordering, vec![4]).unwrap();
     sender
         .send_or_defer(2, Layer::Dissemination, vec![5])
@@ -315,12 +316,12 @@ fn deferred_retry_keeps_exact_cross_layer_fifo_and_serves_healthy_peer() {
     let healthy = receivers[&2].recv().unwrap();
     assert_eq!(healthy.auth.sequence, 2);
     assert_eq!(&healthy.bytes[healthy.payload_offset..], &[5]);
-    assert_eq!(sender.deferred[&1][0].bytes, exact_second);
+    assert_eq!(sender.deferred[&(1, 0)][0].bytes, exact_second);
     // Repeated attempts while full retain the same signed bytes and sequence.
     for _ in 0..3 {
         assert_eq!(sender.retry_deferred().unwrap(), 0);
     }
-    assert_eq!(sender.deferred[&1][0].bytes, exact_second);
+    assert_eq!(sender.deferred[&(1, 0)][0].bytes, exact_second);
     let first = receivers[&1].recv().unwrap();
     assert_eq!(first.auth.sequence, 1);
     drop(first);
@@ -402,7 +403,7 @@ fn deferred_frame_exhaustion_is_explicit_and_preserves_accepted_frames() {
         .unwrap_err();
     assert!(error.contains("resource envelope exhausted"));
     assert_eq!(sender.snapshot().retained_outbound_bytes, retained);
-    assert_eq!(sender.sequences[&1], 2);
+    assert_eq!(sender.sequences[&(1, 0)], 2);
     assert_eq!(sender.snapshot().resource_exhaustions, 1);
     drop(receivers[&1].recv().unwrap());
     sender.retry_deferred().unwrap();
@@ -464,13 +465,13 @@ fn stopped_writer_retains_deferred_frame_and_reports_terminal_failure() {
     let (mut sender, mut receivers) = mailbox_transport(8, 8192);
     sender.send_or_defer(1, Layer::Ordering, vec![1]).unwrap();
     sender.send_or_defer(1, Layer::Ordering, vec![2]).unwrap();
-    let exact = sender.deferred[&1][0].bytes.clone();
+    let exact = sender.deferred[&(1, 0)][0].bytes.clone();
     drop(receivers.remove(&1));
     assert!(sender
         .retry_deferred()
         .unwrap_err()
         .contains("stopped with a retained frame"));
-    assert_eq!(sender.deferred[&1][0].bytes, exact);
+    assert_eq!(sender.deferred[&(1, 0)][0].bytes, exact);
     assert_eq!(sender.snapshot().peers[&1].deferred_frames, 1);
 }
 
