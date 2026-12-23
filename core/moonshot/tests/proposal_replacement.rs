@@ -94,8 +94,12 @@ fn run_split_with_budget(late_qc: bool, budget: ProposalBudget) {
             for committed in step.committed {
                 if committed.block.proposer == id {
                     assert_eq!(committed.proposal_us, Some(first_signed[&committed.block.id]));
+                    let selection = committed.selection.unwrap();
+                    assert_eq!(selection.start_us, first_signed[&committed.block.id]);
+                    assert!(selection.pending >= committed.block.transactions.len());
                     assert_eq!(committed.commit_us, Some(now));
                 } else {
+                    assert!(committed.selection.is_none());
                     assert_eq!((committed.proposal_us, committed.commit_us), (None, None));
                 }
                 logs.entry(id).or_default().push(committed.block);

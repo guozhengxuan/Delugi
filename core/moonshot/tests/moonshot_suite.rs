@@ -567,8 +567,11 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
                     if let Some(admission) = own.remove(&rid) {
                         let proposal = row.proposal_us.unwrap();
                         let commit = row.commit_us.unwrap();
-                        assert!(admission <= proposal && proposal <= commit && commit <= row.observed_us);
+                        let selection = row.selection.unwrap();
+                        assert!(admission <= selection.start_us && selection.start_us <= proposal);
+                        assert!(proposal <= commit && commit <= row.observed_us);
                     } else {
+                        assert!(row.selection.is_none());
                         assert_eq!((row.proposal_us, row.commit_us), (None, None));
                     }
                 }
@@ -1197,6 +1200,7 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
                 block_id: hex_encode(&blk.id),
                 request_ids: rids,
                 observed_us: 150 + ord as u64,
+                selection: None,
                 proposal_us: None,
                 commit_us: None,
             };

@@ -5,7 +5,7 @@
 use crate::{
     consensus::{
         CommitProof, CommittedBlockEvent, MoonshotEngine, OutboundEnvelope, OutboundTarget,
-        ProposalBudget, StepOutcome,
+        ProposalBudget, ProposalSelection, StepOutcome,
     },
     provenance::MoonshotProvenance,
     transport::{
@@ -182,6 +182,8 @@ pub struct OutputRow {
     pub block_id: String,
     pub request_ids: Vec<String>,
     pub observed_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ProposalSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,14 +531,11 @@ fn dispatch_outbound(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_committed_events(
     run_id: &str,
     committed: Vec<CommittedBlockEvent>,
-    ordinal: &mut u64,
-    seen_requests: &mut HashSet<Digest>,
     proof_counts: &mut ProofClassCounts,
-    evidence_records: &mut Vec<CommittedEvidenceRecord>,
+    evidence_records: &mut Vec<(Block, CommitProof)>,
     output_writer: &mut BufWriter<File>,
 ) -> Result<(), String> {
     if committed.is_empty() {
@@ -548,37 +547,22 @@ fn record_committed_events(
     let observed_us = monotonic_us();
     for ev in committed {
         proof_counts.record(&ev.proof);
-        let mut req_ids = Vec::with_capacity(ev.block.transactions.len());
-        for tx in &ev.block.transactions {
-            let h = sha256(tx);
-            seen_requests.insert(h);
-            req_ids.push(hex_encode(&h));
-        }
-        let cur_ord = *ordinal;
-        *ordinal += 1;
-        let block_id_hex = hex_encode(&ev.block.id);
         let row = OutputRow {
             run_id: run_id.to_owned(),
-            ordinal: cur_ord,
+            ordinal: evidence_records.len() as u64,
             view: ev.block.view,
-            block_id: block_id_hex.clone(),
-            request_ids: req_ids,
+            block_id: hex_encode(&ev.block.id),
+            request_ids: ev.transaction_ids.iter().map(|h| hex_encode(h)).collect(),
             observed_us,
+            selection: ev.selection,
             proposal_us: ev.proposal_us,
             commit_us: ev.commit_us,
         };
         serde_json::to_writer(&mut *output_writer, &row).map_err(|e| e.to_string())?;
         output_writer.write_all(b"\n").map_err(|e| e.to_string())?;
-        let raw_block_bytes = bincode::serialize(&ev.block).map_err(|e| e.to_string())?;
-        let raw_proof_bytes = ev.proof.encode_bincode()?;
-        evidence_records.push(CommittedEvidenceRecord {
-            ordinal: cur_ord,
-            block_id: block_id_hex,
-            block: ev.block,
-            raw_block_bincode_hex: hex_encode(&raw_block_bytes),
-            proof: ev.proof,
-            raw_proof_bincode_hex: hex_encode(&raw_proof_bytes),
-        });
+        // Keep the same unmodified bodies and proofs. Redundant archive
+        // encodings are only consumed after shutdown and can be large.
+        evidence_records.push((ev.block, ev.proof));
     }
     output_writer.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -641,10 +625,8 @@ pub fn run_replica_with_endpoint(
     let mut output_writer =
         BufWriter::new(File::create(&output_path).map_err(|e| e.to_string())?);
 
-    let mut ordinal = 0u64;
-    let mut seen_requests = HashSet::<Digest>::new();
     let mut proof_counts = ProofClassCounts::default();
-    let mut evidence_records = Vec::<CommittedEvidenceRecord>::new();
+    let mut evidence_records = Vec::new();
     let mut engine = MoonshotEngine::with_budget(id, committee.clone(), keypair.clone(), budget);
     engine.trace_origin_stages(monotonic_us);
 
@@ -670,8 +652,6 @@ pub fn run_replica_with_endpoint(
         record_committed_events(
             &config.run_id,
             init_step.committed,
-            &mut ordinal,
-            &mut seen_requests,
             &mut proof_counts,
             &mut evidence_records,
             &mut output_writer,
@@ -691,7 +671,7 @@ pub fn run_replica_with_endpoint(
             if let Some(ids) = &drain_ids {
                 if now >= next_check {
                     next_check = now + 10_000;
-                    while checked < admitted_us.len() && seen_requests.contains(&ids[checked]) {
+                    while checked < admitted_us.len() && engine.committed_requests().contains(&ids[checked]) {
                         checked += 1;
                     }
                     if !ready && checked == admitted_us.len() {
@@ -715,8 +695,6 @@ pub fn run_replica_with_endpoint(
                 record_committed_events(
                     &config.run_id,
                     tstep.committed,
-                    &mut ordinal,
-                    &mut seen_requests,
                     &mut proof_counts,
                     &mut evidence_records,
                     &mut output_writer,
@@ -762,8 +740,6 @@ pub fn run_replica_with_endpoint(
                             record_committed_events(
                                 &config.run_id,
                                 step.committed,
-                                &mut ordinal,
-                                &mut seen_requests,
                                 &mut proof_counts,
                                 &mut evidence_records,
                                 &mut output_writer,
@@ -787,6 +763,24 @@ pub fn run_replica_with_endpoint(
     let retained_tcs = engine.retained_tcs();
     let tc_summaries = retained_tcs.iter().map(TcSummary::from).collect();
 
+    let unique_requests = engine.committed_requests().len() as u64;
+    let role_timing = is_active.then(|| engine.role_timing());
+    let retained_prepare_qcs = engine.retained_prepare_qcs();
+    let retained_commit_qcs = engine.retained_commit_qcs();
+    let genesis_id = hex_encode(&engine.genesis.id);
+    drop(engine);
+    let blocks = evidence_records.len() as u64;
+    let mut committed_blocks = Vec::with_capacity(evidence_records.len());
+    for (ordinal, (block, proof)) in evidence_records.into_iter().enumerate() {
+        committed_blocks.push(CommittedEvidenceRecord {
+            ordinal: ordinal as u64,
+            block_id: hex_encode(&block.id),
+            raw_block_bincode_hex: hex_encode(&bincode::serialize(&block).map_err(|e| e.to_string())?),
+            raw_proof_bincode_hex: hex_encode(&proof.encode_bincode()?),
+            block,
+            proof,
+        });
+    }
     let evidence_doc = RetainedEvidenceArchive {
         schema: "commit-moonshot-evidence-v1".to_owned(),
         run_id: config.run_id.clone(),
@@ -796,10 +790,10 @@ pub fn run_replica_with_endpoint(
             .iter()
             .map(|pk| hex_encode(pk))
             .collect(),
-        genesis_id: hex_encode(&engine.genesis.id),
-        committed_blocks: evidence_records,
-        retained_prepare_qcs: engine.retained_prepare_qcs(),
-        retained_commit_qcs: engine.retained_commit_qcs(),
+        genesis_id,
+        committed_blocks,
+        retained_prepare_qcs,
+        retained_commit_qcs,
         retained_timeout_certificates: retained_tcs,
     };
     write_atomic_json(&evidence_path, &evidence_doc)?;
@@ -818,15 +812,15 @@ pub fn run_replica_with_endpoint(
         arm_sha256,
         output_sha256: hex_encode(&sha256(&output_bytes)),
         evidence_sha256: hex_encode(&sha256(&evidence_bytes)),
-        blocks: ordinal,
-        unique_requests: seen_requests.len() as u64,
+        blocks,
+        unique_requests,
         proof_counts,
         timeout_certificates: tc_summaries,
         finalized_us: monotonic_us(),
         measurements: Some(Measurements {
             admitted_us,
             traffic_windows,
-            role_timing: is_active.then(|| engine.role_timing()),
+            role_timing,
         }),
     };
     let canonical = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
@@ -1082,8 +1076,18 @@ fn verify_single_observer(
         if row.block_id != bid_hex || ev.block_id != bid_hex || row.view != ev.block.view {
             return Err("output.jsonl vs evidence.json block metadata mismatch".into());
         }
-        if (row.proposal_us.is_some() || row.commit_us.is_some()) && ev.block.proposer != obs_id {
+        if (row.selection.is_some() || row.proposal_us.is_some() || row.commit_us.is_some())
+            && ev.block.proposer != obs_id
+        {
             return Err("origin timestamps on another validator's block".into());
+        }
+        if let Some(selection) = row.selection {
+            if !matches!((row.proposal_us, row.commit_us),
+                (Some(p), Some(c)) if selection.start_us <= p && p <= c && c <= row.observed_us)
+                || selection.pending < row.request_ids.len()
+            {
+                return Err("invalid leader selection counters or clock".into());
+            }
         }
         let derived_reqs: Vec<String> = ev
             .block

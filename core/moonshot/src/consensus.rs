@@ -28,9 +28,19 @@ pub struct OutboundEnvelope {
 pub struct CommittedBlockEvent {
     pub block: Block,
     pub proof: CommitProof,
+    /// Already applied by this step. The evidence verifier hashes the block independently.
+    pub(crate) transaction_ids: Vec<Digest>,
     /// Observer-local diagnostics only. Never included in proposals, votes or proofs.
+    pub selection: Option<ProposalSelection>,
     pub proposal_us: Option<u64>,
     pub commit_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProposalSelection {
+    pub start_us: u64,
+    /// Includes requests reserved on uncommitted ancestors.
+    pub pending: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -289,6 +299,7 @@ pub struct MoonshotEngine {
 
     // Optional process clock. Timing never influences state transitions.
     trace_clock: Option<fn() -> u64>,
+    selections: HashMap<Digest, ProposalSelection>,
     first_signed_us: HashMap<Digest, u64>,
     verification_times: crate::role_timing::Timings,
 }
@@ -359,6 +370,7 @@ impl MoonshotEngine {
             committed_blocks,
             pending_commit_anchors: VecDeque::new(),
             trace_clock: None,
+            selections: HashMap::new(),
             first_signed_us: HashMap::new(),
             verification_times: Default::default(),
         }
@@ -371,6 +383,10 @@ impl MoonshotEngine {
     /// Completed proposal verification calls since enabling the benchmark clock.
     pub fn role_timing(&self) -> BTreeMap<String, Vec<u64>> {
         self.verification_times.snapshot()
+    }
+
+    pub(crate) fn committed_requests(&self) -> &HashSet<Digest> {
+        &self.committed_tx_hashes
     }
 
     fn record_signed_proposal(&mut self, proposal: &Proposal) {
@@ -543,8 +559,17 @@ impl MoonshotEngine {
             .get(&parent_id)
             .expect("parent block must exist locally when building own block")
             .height;
+        // Optimistic and normal proposals can share a block. Record the first
+        // construction only, with a fresh sample if the parent changes.
+        let selection = self.trace_clock.map(|now| ProposalSelection {
+            start_us: now(),
+            pending: self.pending_txs.len(),
+        });
         let txs = self.proposal_payload(view, parent_id);
         let blk = Block::new(view, parent_height + 1, parent_id, self.id, txs);
+        if let Some(selection) = selection {
+            self.selections.insert(blk.id, selection);
+        }
         self.store_block(blk.clone());
         self.own_blocks_by_view_parent
             .insert((view, parent_id), blk.clone());
@@ -1282,8 +1307,7 @@ impl MoonshotEngine {
 
         let anchor_block = chain
             .last()
-            .expect("uncommitted anchor chain is non-empty")
-            .clone();
+            .expect("uncommitted anchor chain is non-empty");
         for (idx, blk) in chain.iter().enumerate() {
             self.committed_blocks.insert(blk.id);
             let (proposal_us, commit_us) = if blk.proposer == self.id {
@@ -1292,8 +1316,10 @@ impl MoonshotEngine {
             } else {
                 (None, None)
             };
+            let mut transaction_ids = Vec::with_capacity(blk.transactions.len());
             for tx in &blk.transactions {
                 let h = crate::types::sha256(tx);
+                transaction_ids.push(h);
                 self.committed_tx_hashes.insert(h);
                 if let Some(position) = self.pending_positions.remove(&h) {
                     self.pending_txs.remove(&position);
@@ -1336,6 +1362,8 @@ impl MoonshotEngine {
             out.committed.push(CommittedBlockEvent {
                 block: blk.clone(),
                 proof,
+                transaction_ids,
+                selection: self.selections.remove(&blk.id),
                 proposal_us,
                 commit_us,
             });

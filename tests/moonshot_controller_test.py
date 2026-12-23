@@ -8,11 +8,66 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from run_moonshot_local import (
-    check_native_proof_counts, controls, native_configuration, reduce_verified_ledgers, scheduled_request, write_ingress,
+    LeaderDiagnostics, check_native_proof_counts, controls, native_configuration, reduce_verified_ledgers,
+    scheduled_request, stage_report, write_ingress,
 )
+from sweep_results import local_result
 
 
 class MoonshotControllerTests(unittest.TestCase):
+    def test_leader_path_uses_local_clock_and_charged_entries(self):
+        # Two 85-byte entries fit. A byte remainder is not another slot.
+        settings = controls(4, 12, 1000, 100, 25, 100, max_block_bytes=171)
+        arm = {"epoch_us": 10, "measurement_end_us": 110}
+        diag = LeaderDiagnostics(0, settings, arm)
+        own = dict(view=1, selection=dict(start_us=30, pending=3), proposal_us=40,
+                   commit_us=50, observed_us=60, request_ids=["a", "b"])
+        diag.block(own)
+        for admission in (15, 25):
+            diag.request(own, admission)
+        diag.block(dict(view=2, observed_us=80, request_ids=["c"]))
+        # At exactly the window end, the next own block is in drain.
+        diag.block(dict(view=5, selection=dict(start_us=110, pending=0), proposal_us=112,
+                        commit_us=130, observed_us=140, request_ids=[]))
+        rows = [(15, 60, 40, 50), (25, 60, 40, 50), (26, None, None, None)]
+        report = stage_report(0, "run", rows, None, diag)
+        path = report["leader_path"]
+        self.assertEqual(path["covered"], 2)
+        self.assertEqual(path["queue_and_rotation_sum_us"], 20)
+        self.assertEqual(path["construction_and_signing_sum_us"], 20)
+        self.assertEqual(report["stages"][0]["sum_us"], 40)
+        self.assertEqual(path["block_build_sign_sum_us"], 12)
+        self.assertEqual((path["entry_bytes"], path["capacity_entries"]), (85, 2))
+        self.assertEqual((path["own_blocks"], path["own_selected_in_window"]), (2, 1))
+        self.assertEqual((path["own_empty"], path["own_full"], path["peak_pending"]), (1, 1, 3))
+        self.assertEqual((path["observer_window_blocks"], path["observer_window_span_us"]), (2, 20))
+        self.assertEqual(report["excluded"], {"unfinished": 1})
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = dict(status="verified", stage_run_id="run", origin_stages=[report],
+                            controls=settings, reduction=dict(cohort=dict(scheduled=3)))
+            (Path(temp) / "manifest.json").write_text(json.dumps(manifest))
+            result = local_result("commit-moonshot", temp)
+            self.assertEqual(result["origin_stages"][0]["leader_path"], path)
+
+    def test_leader_path_rejects_impossible_boundaries_and_keeps_historical_rows(self):
+        settings = self.settings("healthy")
+        arm = {"epoch_us": 10, "measurement_end_us": 110}
+        own = dict(view=1, selection=dict(start_us=30, pending=1), proposal_us=40,
+                   commit_us=50, observed_us=60, request_ids=["x"])
+        for bad in (dict(own, view=2), dict(own, proposal_us=29), dict(own, commit_us=61),
+                    dict(own, selection=dict(start_us=30, pending=0))):
+            with self.assertRaisesRegex(ValueError, "selection"):
+                LeaderDiagnostics(0, settings, arm).block(bad)
+        diag = LeaderDiagnostics(0, settings, arm)
+        with self.assertRaisesRegex(ValueError, "before admission"):
+            diag.request(own, 31)
+        historical = dict(own)
+        del historical["selection"]
+        diag.block(historical)
+        diag.request(historical, 10)
+        rows = [(10, 60, 40, 50)]
+        self.assertEqual(stage_report(0, "run", rows, None, diag), stage_report(0, "run", rows, None))
+
     def settings(self, case, nodes=4):
         return controls(nodes, 37, 2000, 1000, 3, 100, 32, case)
 

@@ -254,12 +254,86 @@ def signed_measurements(directory, replica, arm, receipt, settings):
     return measured["admitted_us"], traffic, measured.get("role_timing")
 
 
-def stage_report(replica, stage_run_id, samples, role_timing):
+class LeaderDiagnostics:
+    """Compact local counters over verified committed blocks, including empty blocks.
+
+    Block fill counts each block at its proposer only. Uncommitted drafts
+    are absent. The transaction sums split the common Await proposal interval
+    on the same deduplicated cohort. No timestamps cross observer clocks.
+    """
+
+    def __init__(self, replica, settings, arm):
+        self.replica = replica
+        self.nodes = settings["nodes"]
+        self.start, self.end = arm["epoch_us"], arm["measurement_end_us"]
+        self.item = settings["workload_payload_bytes"] + moonshot_budget.BINCODE_LENGTH_BYTES
+        self.limit = (settings["max_block_txs"] if "max_block_txs" in settings
+                      else settings["max_block_bytes"] // self.item)
+        self.window_blocks = self.first_output = self.last_output = 0
+        self.blocks = self.window_selections = self.empty = self.full = self.entries = 0
+        self.peak_pending = self.block_build_us = 0
+        self.covered = self.wait_us = self.build_us = 0
+
+    def block(self, row):
+        # Count the complete chain on this observer, separately from the
+        # subset of committed blocks this origin produced.
+        if row["observed_us"] < self.end:
+            if not self.window_blocks:
+                self.first_output = row["observed_us"]
+            self.last_output = row["observed_us"]
+            self.window_blocks += 1
+        selection = row.get("selection")
+        if selection is None:
+            return  # historical signed ledger or another origin
+        start, pending = selection["start_us"], selection["pending"]
+        signed, committed = row.get("proposal_us"), row.get("commit_us")
+        entries = len(row["request_ids"])
+        if (any(type(x) is not int for x in (start, pending, signed, committed))
+                or (row["view"] - 1) % self.nodes != self.replica
+                or not self.start <= start <= signed <= committed <= row["observed_us"]
+                or entries > min(pending, self.limit)):
+            raise ValueError("inconsistent signed Moonshot proposal selection")
+        self.blocks += 1
+        self.window_selections += start < self.end
+        self.full += entries == self.limit
+        self.empty += entries == 0
+        self.entries += entries
+        self.peak_pending = max(self.peak_pending, pending)
+        self.block_build_us += signed - start
+
+    def request(self, row, admitted):
+        if (selection := row.get("selection")) is not None:
+            if admitted is None or not admitted <= selection["start_us"]:
+                raise ValueError("Moonshot selection before admission")
+            self.covered += 1
+            self.wait_us += selection["start_us"] - admitted
+            self.build_us += row["proposal_us"] - selection["start_us"]
+
+    def attach(self, report):
+        if not self.blocks:
+            return
+        if self.covered > report["covered"] or (self.covered == report["covered"] and
+                self.wait_us + self.build_us != report["stages"][0]["sum_us"]):
+            raise ValueError("Moonshot leader timings disagree with Await proposal")
+        report["leader_path"] = dict(
+            schema="moonshot-leader-path-v1",
+            observer_window_blocks=self.window_blocks,
+            observer_window_span_us=self.last_output - self.first_output,
+            own_blocks=self.blocks, own_selected_in_window=self.window_selections,
+            own_empty=self.empty, own_full=self.full, own_entries=self.entries,
+            entry_bytes=self.item, capacity_entries=self.limit, peak_pending=self.peak_pending,
+            block_build_sign_sum_us=self.block_build_us, covered=self.covered,
+            queue_and_rotation_sum_us=self.wait_us, construction_and_signing_sum_us=self.build_us)
+
+
+def stage_report(replica, stage_run_id, samples, role_timing, diagnostics=None):
     """Moonshot inlines origin transactions in proposals, with no separate batch stage."""
     summary = OriginStages(PROFILE, replica, stage_run_id, LEADER)
     for admitted, done, proposal, commit in samples:
         summary.add(admitted, done, [proposal, commit])
     report = summary.report()
+    if diagnostics is not None:
+        diagnostics.attach(report)
     if role_timing is not None:
         report["role_timing"] = role_timing
     return report
@@ -284,6 +358,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     if len(origin) != count or len(admissions) > count:
         raise ValueError("unexpected Moonshot replica admission population")
     # Deduplicate by first verified appearance, even if its timing is incomplete.
+    diagnostics = LeaderDiagnostics(replica, settings, arm)
     outputs = {}
     prefix = []
     previous = arm["epoch_us"]
@@ -300,9 +375,12 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
                 prefix.append(fingerprint([row["view"], row["block_id"], row["request_ids"]]))
             if row["observed_us"] > arm["freeze_us"]:
                 continue
+            diagnostics.block(row)
             for rid in row["request_ids"]:
-                if rid in origin:
-                    outputs.setdefault(origin[rid], (row["observed_us"], row.get("proposal_us"), row.get("commit_us")))
+                seq = origin.get(rid)
+                if seq is not None and seq not in outputs:
+                    diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
+                    outputs[seq] = (row["observed_us"], row.get("proposal_us"), row.get("commit_us"))
     if evidence is not None:
         from replica_evidence import summarize
         if len(prefix) != receipt["blocks"]:
@@ -322,7 +400,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     return stage_report(replica, stage_run_id, (
         (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
         for seq in range(count)
-    ), role_timing)
+    ), role_timing, diagnostics)
 
 
 def cohort_summary(db, path, settings, arms):
@@ -431,6 +509,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             if sequence != count:
                 raise ValueError("incomplete ingress file")
         counts = {}
+        diagnostics = {i: LeaderDiagnostics(i, settings, arms[i]) for i in active} if measured else {}
         for replica in active:
             local_arm = arms[replica]
             receipt = verified[str(replica)]
@@ -456,6 +535,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                     blocks += 1
                     by_freeze_blocks += int(within_freeze)
                     if measured and within_freeze:
+                        diagnostics[replica].block(row)
                         db.execute("INSERT INTO blocks VALUES (?,?,?,?)",
                                    (replica, row["block_id"], len(row["request_ids"]), last_observation))
                     for rid in row["request_ids"]:
@@ -469,6 +549,8 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                             requests += 1
                             by_freeze_requests += int(within_freeze)
                             if within_freeze and planned[0] == replica:
+                                if measured:
+                                    diagnostics[replica].request(row, planned[2])
                                 db.execute("UPDATE expected SET done=?,proposal_us=?,commit_us=? WHERE id=?",
                                            (last_observation, row.get("proposal_us"), row.get("commit_us"), rid))
                                 db.execute("INSERT INTO local_latency VALUES (?,?,?)",
@@ -524,7 +606,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                 stage_report(i, stage_run_id or run_id, db.execute(
                     "SELECT admitted_us,done,proposal_us,commit_us FROM expected WHERE origin=? ORDER BY sequence",
                     (i,),
-                ), role_timings[i]) for i in active
+                ), role_timings[i], diagnostics[i]) for i in active
             ]
         return result
 
