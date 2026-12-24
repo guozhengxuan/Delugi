@@ -242,9 +242,14 @@ def supervise(nonce):
         while child.poll() is None:
             if time.monotonic() >= deadline:
                 raise TimeoutError('finite pilot process deadline expired')
-            size = sum(p.stat().st_size for p in root.rglob('*') if p.is_file() and not p.is_symlink())
-            if size > request.get('disk_bytes', envelope(request)['disk_bytes']):
-                raise ValueError('owned run exceeded sampled disk envelope')
+            disk_limit = request.get('disk_bytes', envelope(request)['disk_bytes'])
+            if request['protocol'] == 'raptr':
+                from run_raptr_shared_local import sampled_run_bytes
+                sampled_run_bytes(root, disk_limit)
+            else:
+                size = sum(p.stat().st_size for p in root.rglob('*') if p.is_file() and not p.is_symlink())
+                if size > disk_limit:
+                    raise ValueError('owned run exceeded sampled disk envelope')
             if any(p.stat().st_size > MAX_LOG for p in (root/'node.stdout', root/'node.stderr')):
                 raise ValueError('owned process log exceeded sampled log envelope')
             time.sleep(.25)
@@ -411,6 +416,18 @@ def export(request):
         if stream is not sys.stdout.buffer:stream.close()
 
 
+@contextmanager
+def _verification_stage(stage):
+    """Tag the failing step for the controller even when SSH returns exit 1."""
+    try:
+        yield
+    except Exception as error:
+        suffix = ''
+        if stage == 'NATIVE' and isinstance(error, subprocess.CalledProcessError):
+            suffix = f':EXIT={error.returncode}'
+        raise RuntimeError(f'RAPTR_VERIFY_{stage}{suffix}') from error
+
+
 def rpc(request):
     action = request['action']
     if action == 'keygen':
@@ -466,22 +483,28 @@ def rpc(request):
         if digest(Path(saved['artifact'])/'node') != saved['binary_sha256']:
             raise ValueError('native verifier executable changed')
         final = root / 'replicas' / f'node-{saved["replica"]}' / 'final.json'
-        result = subprocess.run([str(Path(saved['artifact'])/'node'), '--protocol', 'raptr', '--config', str(root/'config.json'),
-                                 '--verify-workload-ledger', str(final)], capture_output=True, text=True,
-                                 timeout=300 if saved.get('evaluation_profile') == COMPACT else 30)
-        if result.returncode: raise ValueError('native signed-receipt verifier failed')
-        value = json.loads(result.stdout)
-        if read(root/'config.json').get('latency_trace') is not None:
+        with _verification_stage('NATIVE'):
+            result = subprocess.run([str(Path(saved['artifact'])/'node'), '--protocol', 'raptr', '--config', str(root/'config.json'),
+                                     '--verify-workload-ledger', str(final)], capture_output=True, text=True,
+                                     timeout=300 if saved.get('evaluation_profile') == COMPACT else 30)
+            result.check_returncode()
+            value = json.loads(result.stdout)
+            if value.get('verified') is not True or value.get('signer') != saved['replica']:
+                raise ValueError('invalid native certificate')
+        config = read(root/'config.json')
+        if config.get('latency_trace') is not None:
             # Only the authenticated native receipt can authorize a timing pass.
-            sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
-            from raptr_latency_decomposition import analyze
-            i = saved['replica']
-            report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value})
-            value['origin_stages'] = report['origin_stages'][0]
+            with _verification_stage('TRACE'):
+                sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
+                from raptr_latency_decomposition import analyze
+                i = saved['replica']
+                report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value})
+                value['origin_stages'] = report['origin_stages'][0]
         if request.get('local_summary'):
-            sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
-            from replica_evidence import raptr_report
-            value['local_summary'] = raptr_report(root, saved['replica'], value, read(root/'config.json'))
+            with _verification_stage('SUMMARY'):
+                sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
+                from replica_evidence import raptr_report
+                value['local_summary'] = raptr_report(root, saved['replica'], value, config)
         write(root/'verification.json', value)
         return value
     raise ValueError('unsupported lifecycle action')

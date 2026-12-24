@@ -9,7 +9,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import json
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import time
 import uuid
 
@@ -49,6 +51,102 @@ def all_ok(hosts, function, label):
     values,errors=every(hosts,function)
     if errors:raise RuntimeError(f'{label}: {errors}')
     return values
+
+
+def _raptr_verification_failure(replica, error):
+    """Classify the worker traceback without persisting command lines or remote text."""
+    # This is the SSH/RPC status. A worker can exit 1 after a native verifier
+    # failure without revealing the verifier's exit status or underlying cause.
+    code = error.returncode if isinstance(error, subprocess.CalledProcessError) else None
+    if type(code) is not int or not -255 <= code <= 255:
+        code = None
+    tail = getattr(error, 'stderr', None)
+    tail = tail[-8192:] if isinstance(tail, (str, bytes)) else ''
+    if isinstance(tail, bytes):
+        tail = tail.decode('utf-8', errors='replace')
+    last = tail.rstrip().split('\n')[-1]
+    if isinstance(error, (ValueError, RuntimeError)) and error.args and isinstance(error.args[0], str):
+        last = error.args[0][:8192]
+    last = last.removeprefix('ValueError: ').removeprefix('RuntimeError: ')
+
+    stage = 'verify_rpc'
+    tag = re.fullmatch(r'RAPTR_VERIFY_(NATIVE|TRACE|SUMMARY)(?::EXIT=(-?[0-9]{1,3}))?', last)
+    if tag:
+        stage = {'NATIVE': 'native_receipt', 'TRACE': 'latency_trace', 'SUMMARY': 'local_summary'}[tag[1]]
+        if tag[1] == 'NATIVE' and tag[2] and 0 < abs(int(tag[2])) <= 255:
+            return dict(replica=replica, stage=stage, rpc_exit=code,
+                        native_exit=int(tag[2]), reason='native_verifier_failed')
+        # A tagged worker may chain a more specific, known Python error.
+        cause, sep, _ = tail.rpartition('\n\nThe above exception was the direct cause')
+        if sep:
+            last = cause.split('\n')[-1].removeprefix('ValueError: ')
+    elif 'replica_evidence.py"' in tail:
+        stage = 'local_summary'
+    elif 'raptr_latency_decomposition.py"' in tail or 'raptr_trace.py"' in tail:
+        stage = 'latency_trace'
+    elif '--verify-workload-ledger' in tail:
+        stage = 'native_receipt'
+
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)) or last.startswith(
+            ('subprocess.TimeoutExpired:', 'TimeoutError:')):
+        reason = 'timeout'
+    elif isinstance(error, MemoryError) or last == 'MemoryError' or last.startswith('MemoryError:'):
+        reason = 'memory_error'
+    elif '[Errno 28]' in last or 'database or disk is full' in last:
+        reason = 'storage_full'
+    elif code in (-9, 137):
+        reason = 'killed'  # Insufficient evidence to infer an out-of-memory kill.
+    elif code == 255:
+        reason = 'ssh_failure'
+    elif last in ('native signed-receipt verifier failed', 'native verifier executable changed',
+                  'invalid native certificate', 'native receipt verification requires completed owned cleanup'):
+        stage, reason = 'native_receipt', last
+    elif last in ('missing Raptr progress through round four', 'Raptr origin totals differ from signed receipt',
+                  'Raptr signer, configuration or replay mismatch', 'traffic snapshot clock/window mismatch',
+                  'incomplete origin or premature censoring', 'request outside offered window',
+                  'invalid rejection time'):
+        stage, reason = 'local_summary', last
+    elif last in ('invalid or duplicate credited output', 'completed request lacks credited output',
+                  'request and output endpoints disagree', 'incomplete or mismatched latency trace',
+                  'receipt-bound latency source changed or was only partially read'):
+        stage, reason = 'latency_trace', last
+    elif last in ('RPC reply exceeds bound', 'journal is absent, linked or oversized',
+                  'journal is oversized or truncated'):
+        reason = last
+    elif isinstance(error, json.JSONDecodeError):
+        reason = 'invalid_rpc_json'
+    else:
+        reason = 'stage_failed' if tag else 'unclassified'
+    return dict(replica=replica, stage=stage, rpc_exit=code, reason=reason)
+
+
+def _verify_raptr_hosts(hosts, rpc, result, *, local_summary=False):
+    label = 'Raptr local verification' if local_summary else 'typed receipt verification'
+    options = {'local_summary': True} if local_summary else {}
+
+    def verify(host):
+        try:
+            return rpc(host, 'verify', **options), None
+        except Exception as error:
+            return None, _raptr_verification_failure(host['replica'], error)
+
+    replies = all_ok(hosts, verify, label)
+    failures = [failure for _, failure in replies.values() if failure is not None]
+    if failures:
+        result['verification_failures'] = sorted(failures, key=lambda f: f['replica'])
+        raise RuntimeError(f"{label}: {result['verification_failures']}")
+    return {i: reply for i, (reply, _) in replies.items()}
+
+
+def _require_raptr_progress(result, replicas, summaries):
+    """Keep insufficient progress distinct from a failed evidence check."""
+    highest = {str(i): s['highest_round'] for i, s in zip(replicas, summaries, strict=True)}
+    if any(type(r) is not int or r < 0 for r in highest.values()):
+        raise ValueError('invalid Raptr round evidence')
+    stalled = [i for i in replicas if highest[str(i)] < 4]
+    result['raptr_progress'] = dict(highest_round=highest, below_round_four=stalled)
+    if stalled:
+        raise ValueError(f'missing Raptr progress through round four on replicas {stalled}')
 
 
 class DelugiDeployment(RemoteDeployment):
@@ -228,16 +326,17 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
         result['completion']=all_ok(selected,completion,'finite completion')
         if 'adaptive_drain' in result:
             import replica_evidence
-            auth = all_ok(selected, lambda h:rpc(h, 'verify', local_summary=True), 'Raptr local verification')
+            auth = _verify_raptr_hosts(selected, rpc, result, local_summary=True)
             result['authentication'] = auth
             local = [auth[i].pop('local_summary') for i in correct]
-            if any(s['config_sha256'] != config_hash or auth[i]['signer'] != i
+            if any(auth[i].get('verified') is not True or s['config_sha256'] != config_hash or auth[i]['signer'] != i
                    or s['report']['binding'] != auth[i]['receipt_sha256'] for i,s in enumerate(local)):
                 raise ValueError('Raptr local verification binding differs')
             stages = [auth[i]['origin_stages'] for i in correct] if config.get('latency_trace') else None
             cohort = replica_evidence.finish(result, [s['report'] for s in local], 'raptr', config['run_id'],
                 config['finite_workload']['counts'], config['measurement_duration_ms']*1000,
                 config['finite_workload']['useful_bytes'], stages)
+            _require_raptr_progress(result, correct, local)
             totals = {k:sum(s['counts'][k] for s in local) for k in
                       ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
             result['reduction'] = dict(cohort=cohort, populations=totals,
@@ -245,7 +344,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 traffic={str(i):s['traffic'] for i,s in enumerate(local)})
             result['status'] = 'completed'
             return result
-        result['authentication']=all_ok(selected,lambda h:rpc(h,'verify'),'typed receipt verification')
+        result['authentication']=_verify_raptr_hosts(selected, rpc, result)
         if case=='silent-first-leader':
             # Reconfirm exact stopped process identity before waking it for cleanup.
             result['pause_at_end']=rpc(hosts[1],'pause')

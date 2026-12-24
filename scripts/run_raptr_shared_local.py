@@ -677,16 +677,28 @@ def run_command(binary, arguments, directory, name, deadline):
     return bounded_json(stdout)
 
 
-def resource_sample(children, output, rss_limit, disk_limit):
-    rss = sum(child.check(allow_exit=True) for child in children)
+def sampled_run_bytes(output, disk_limit):
+    """Sample live files, including temporary spools while they exist."""
     size = 0
     for path in Path(output).rglob("*"):
-        if path.is_symlink():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # Native finalization removes spools and RocksDB rotates live files.
+            # The frozen archive still requires every signed file to be present.
+            continue
+        if stat.S_ISLNK(info.st_mode):
             raise ValueError("run directory contains an unexpected symlink")
-        if path.is_file():
-            size += path.stat().st_size
+        if stat.S_ISREG(info.st_mode):
+            size += info.st_size
             if size > disk_limit:
                 raise RuntimeError("run exceeded sampled disk envelope")
+    return size
+
+
+def resource_sample(children, output, rss_limit, disk_limit):
+    rss = sum(child.check(allow_exit=True) for child in children)
+    size = sampled_run_bytes(output, disk_limit)
     if rss > rss_limit:
         raise RuntimeError("owned children exceeded sampled aggregate RSS envelope")
     return {"observed_us": clock_us(), "owned_rss_bytes": rss, "run_bytes": size}

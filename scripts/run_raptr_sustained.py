@@ -152,6 +152,27 @@ def traffic_windows(body, config):
             'boundary':'successful replica TCP stream writes including protocol framing, authentication and ACK bytes'}
 
 
+def cohort_request(row, origin, ledger):
+    """Translate a verified sustained journal row without extending observation."""
+    # The pinned observer closes admission at the window end. An outstanding
+    # offer can be cancelled through freeze, even after the output cutoff.
+    # It remains scheduled and unadmitted and never contributes a rejection.
+    end = ledger['window_end_us']
+    cancelled = row.get('cancelled_us')
+    rejected = row['rejected_us']
+    if cancelled is not None and (
+            type(cancelled) is not int or not end <= cancelled <= ledger['collected_us']
+            or any(row.get(k) is not None for k in
+                   ('admitted_us', 'rejected_us', 'own_batch_ready_us', 'first_materialized_us'))):
+        raise ValueError('invalid Raptr cutoff cancellation')
+    if rejected is not None and (type(rejected) is not int or rejected >= end):
+        raise ValueError('Raptr rejection outside input window')
+    return dict(origin=origin, sequence=row['sequence'], request_id=row['request_id'],
+                useful_bytes=row['useful_bytes'], scheduled_us=row['planned_us'],
+                admitted_us=row['admitted_us'], batch_ready_us=row['own_batch_ready_us'],
+                materialized_us=row['first_materialized_us'], rejected_us=rejected)
+
+
 def normalize(config, correct, output, case='healthy', *, replica_directory=None, public_directory=None):
     """Run only after typed offline signature/native-payload verification.
 
@@ -190,11 +211,7 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
     def rows(i, stream):
         if stream=='requests':
             for row in journal(directories[i]/'requests.jsonl',max_line=16384):
-                yield {'origin':i,'sequence':row['sequence'],'request_id':row['request_id'],
-                       'useful_bytes':row['useful_bytes'],'scheduled_us':row['planned_us'],
-                       'admitted_us':row['admitted_us'],'batch_ready_us':row['own_batch_ready_us'],
-                       'materialized_us':row['first_materialized_us'],
-                       'rejected_us':row['rejected_us'] or row.get('cancelled_us')}
+                yield cohort_request(row, i, ledgers[i])
         elif stream=='outputs':
             ordinal = 0
             for section in journal(directories[i]/'output.jsonl',max_rows=900_000,

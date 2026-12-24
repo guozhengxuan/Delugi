@@ -321,17 +321,19 @@ def raptr_report(root, i, verification, config):
                                   max_bytes=config['limits']['max_journal_bytes']):
         highest = max(highest, section['block']['round'])
         prefix.append(fingerprint([section['block'], [b['key'] for b in section['batches']]]))
-    if highest < 4:
-        raise ValueError('missing Raptr progress through round four')
+    # Return authenticated progress separately. The controller applies the
+    # round-four qualification gate after all replica summaries are available.
+    cancelled = 0
     def requests():
+        nonlocal cancelled
         for r in runner.journal(directory/'requests.jsonl', max_line=16384):
-            yield dict(origin=i, sequence=r['sequence'], request_id=r['request_id'], useful_bytes=r['useful_bytes'],
-                       scheduled_us=r['planned_us'], admitted_us=r['admitted_us'], batch_ready_us=r['own_batch_ready_us'],
-                       materialized_us=r['first_materialized_us'], rejected_us=r['rejected_us'] or r.get('cancelled_us'))
+            cancelled += int(r.get('cancelled_us') is not None)
+            yield runner.cohort_request(r, i, ledger)
     workload = config['finite_workload']
     report = summarize('raptr', config['run_id'], i, ledger, requests(), prefix,
                        binding=verification['receipt_sha256'], size=workload['useful_bytes'], count=workload['counts'][i])
-    if any(report[k] != body['counts'][k] for k in ('scheduled','admitted','completed')):
+    if (any(report[k] != body['counts'][k] for k in ('scheduled','admitted','completed','rejected'))
+            or cancelled != body['counts']['cancelled']):
         raise ValueError('Raptr origin totals differ from signed receipt')
     runner.bound_files(config, [i], replica_directory=root/'replicas')
     return dict(report=report, traffic=runner.traffic_windows(body, config), counts=body['counts'],
