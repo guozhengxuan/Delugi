@@ -256,7 +256,9 @@ class Adapters(unittest.TestCase):
         self.config['protocol_options']['raptr']={}
         base=adapters.resolve(self.config,'raptr',4,32000)
         self.assertIn('defaults',base['effective']['batching']['policy'])
-        options={'quorum_store':{'sender_max_num_batches':3,'sender_max_total_txns':1500},
+        options={'quorum_store':{'sender_max_num_batches':3,'sender_max_total_txns':1500,
+                                 'opt_qs_minimum_batch_age_usecs':0},
+                 'scheduling':{'disable_lifo_slot':True,'offload_publication':False},
                  'output_verification':{'parallel':True,'min_batch_txns':64},
                  'network_pipeline':{'split_streams':False,'parallel_verification':True}}
         self.config['protocol_options']['raptr']=options

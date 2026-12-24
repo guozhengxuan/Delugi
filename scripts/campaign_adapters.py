@@ -35,7 +35,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
@@ -149,7 +149,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['batching']={'policy':'native Quorum Store defaults; effective-profile.json is authoritative'}
         effective['timing']['policy']='native Raptr relationships; effective-profile.json is authoritative'
         from evaluation_parameters import raptr_options
-        effective['node_options']=raptr_options({k:options[k] for k in ('limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification') if k in options})
+        effective['node_options']=raptr_options({k:options[k] for k in ('limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling') if k in options})
         if effective['node_options'].get('quorum_store'):
             effective['batching']={
                 'policy':'native Quorum Store with overrides; effective-profile.json is authoritative',

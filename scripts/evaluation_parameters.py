@@ -45,6 +45,7 @@ def load_transport(path):
 # These are fields consumed by the pinned native factory, not invented aliases.
 # Protocol-selection switches and unused Aptos settings are intentionally absent.
 RAPTR_FIELDS = {
+    'scheduling': {'disable_lifo_slot':bool, 'offload_publication':bool},
     'output_verification': {'parallel':bool, 'min_batch_txns':1_000_000},
     'network_pipeline': {'split_streams':bool, 'parallel_verification':bool},
     'latency_trace': {'max_events':1_000_000},
@@ -52,11 +53,11 @@ RAPTR_FIELDS = {
         'maximum_rpcs':100000, 'ingress_capacity':100000, 'output_capacity':100000,
         'max_journal_bytes':12*2**30, 'max_async_tasks':1000000, 'max_blocking_tasks':100000,
         'max_pending_transactions':1000000, 'max_pending_payload_bytes':2**30},
-    'consensus': {k:2**30 for k in ('proof_cache_capacity','max_sending_block_txns',
+    'consensus': {k:2**30 for k in ('intra_consensus_channel_buffer_size','proof_cache_capacity','max_sending_block_txns',
         'max_sending_block_bytes','max_sending_inline_txns','max_sending_inline_bytes',
         'quorum_store_poll_time_ms','mempool_txn_pull_timeout_ms',
         'quorum_store_pull_timeout_ms','wait_for_full_blocks_above_pending_blocks')},
-    'quorum_store': {k:2**30 for k in ('channel_size','proof_timeout_ms',
+    'quorum_store': {k:2**30 for k in ('channel_size','proof_timeout_ms','opt_qs_minimum_batch_age_usecs',
         'batch_generation_poll_interval_ms','batch_generation_min_non_empty_interval_ms',
         'batch_generation_max_interval_ms','sender_max_batch_txns','sender_max_batch_bytes',
         'sender_max_num_batches','sender_max_total_txns','sender_max_total_bytes',
@@ -82,6 +83,7 @@ def raptr_options(value):
                     raise ValueError(f'Raptr {group}.{name} must be a boolean')
                 continue
             high=min(RAPTR_FIELDS[group][name],300000) if name.endswith('_ms') else RAPTR_FIELDS[group][name]
-            if type(v) is not int or not 1<=v<=high:
-                raise ValueError(f'Raptr {group}.{name} must be an integer in 1..{high}')
+            low=0 if name=='opt_qs_minimum_batch_age_usecs' else 1
+            if type(v) is not int or not low<=v<=high:
+                raise ValueError(f'Raptr {group}.{name} must be an integer in {low}..{high}')
     return copy.deepcopy(value)

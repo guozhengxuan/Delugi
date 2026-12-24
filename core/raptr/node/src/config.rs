@@ -149,9 +149,29 @@ impl Default for OutputVerification {
     }
 }
 
+/// Scheduling only. Worker limits, protocol timers and batch eligibility
+/// remain independent of these controls.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scheduling {
+    pub disable_lifo_slot: bool,
+    pub offload_publication: bool,
+}
+
+impl Default for Scheduling {
+    fn default() -> Self {
+        Self {
+            disable_lifo_slot: true,
+            offload_publication: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<Scheduling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_verification: Option<OutputVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +243,18 @@ impl Config {
 
     pub fn parse(bytes: &[u8], id: u32) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
+        if let Some(qs) = &config.quorum_store {
+            ensure!(
+                qs.opt_qs_minimum_batch_age_usecs <= (1 << 30),
+                "invalid optimistic batch minimum age"
+            );
+        }
+        if let Some(consensus) = &config.consensus {
+            ensure!(
+                (1..=(1 << 30)).contains(&consensus.intra_consensus_channel_buffer_size),
+                "invalid proposal request buffer size"
+            );
+        }
         if let Some(policy) = config.output_verification {
             ensure!(
                 (1..=1_000_000).contains(&policy.min_batch_txns),

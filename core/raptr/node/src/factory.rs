@@ -105,7 +105,13 @@ impl ProtocolFactory for RaptrFactory {
     fn run(&self, bytes: &[u8], id: u32) -> Result<(), String> {
         let config = Config::parse(bytes, id).map_err(|e| e.to_string())?;
         shared_runtime_async::initialize_global_rayon(2)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        // Pinned Aptos crates/aptos-runtimes/src/lib.rs disables the LIFO
+        // slot. Preserve our explicit shared-host worker limits.
+        if config.scheduling.unwrap_or_default().disable_lifo_slot {
+            builder.disable_lifo_slot();
+        }
+        let runtime = builder
             .worker_threads(2)
             .max_blocking_threads(32)
             .enable_all()
@@ -314,6 +320,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let qs = Assembly::start(
         AssemblyConfig {
             epoch: config.epoch,
+            intra_consensus_channel_buffer_size: consensus.intra_consensus_channel_buffer_size,
             author: keys.authors[id as usize],
             config: qs_config.clone(),
             num_validators: keys.authors.len() as u64,
@@ -412,7 +419,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let snapshot = sender.shared().snapshot();
     config::write_json_new(
         &directory.join("effective-profile.json"),
-        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"output_verification":config.output_verification.unwrap_or_default(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
+        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"scheduling":config.scheduling.unwrap_or_default(),"output_verification":config.output_verification.unwrap_or_default(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
         false,
     )?;
     config::write_json_new(
@@ -464,13 +471,24 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel::<()>();
     let consumer = workload.clone();
     let consumer_status = sender.clone();
+    let publication_tasks = node_tasks.clone();
     let output_task = node_tasks.spawn(async move {
         loop {
             tokio::select! {
-                _=&mut finish_rx=>{while let Ok(section)=output.try_recv(){consumer.publish(section)?;}return Ok::<(),anyhow::Error>(());},
-                section=output.recv()=>match section {
-                    Some(section)=>if let Err(error)=consumer.publish(section){consumer_status.fail(&error);return Err(error);},
-                    None=>return Ok(()),
+                _ = &mut finish_rx => {
+                    // The workload is already frozen. Drain synchronously
+                    // without scheduling any new blocking work.
+                    while let Ok(section) = output.try_recv() {
+                        consumer.publish(section)?;
+                    }
+                    return Ok::<(),anyhow::Error>(());
+                },
+                section = output.recv() => {
+                    let Some(section) = section else { return Ok(()) };
+                    if let Err(error) = consumer.publish_ordered(section, &publication_tasks).await {
+                        consumer_status.fail(&error);
+                        return Err(error);
+                    }
                 }
             }
         }

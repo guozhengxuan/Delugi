@@ -330,7 +330,7 @@
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
-    "src/assembly.rs": "f9f31d6386ba7c4828d933f91da63529430409c3d19e12590f490b9d1c3831bb",
+    "src/assembly.rs": "1dd754743fe22f71ea08794a3f46a122518652cb2ba45b1a9bf86d1e788d659d",
     "src/network.rs": "357c18680075c275aa766eea43262a0a0bdaf0ff0e35f3ab49a00cf4ea5d96cc",
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",

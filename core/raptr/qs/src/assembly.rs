@@ -1,5 +1,5 @@
 //! Native actor assembly with explicit node-owned transport, custody and mempool
-//! services. Channel styles/capacities and actor deadlines match InnerBuilder.
+//! services. EpochManager sizes proposal requests, InnerBuilder sizes QS actors.
 use crate::{
     mempool::QuorumStoreRequest,
     network::NetworkSender,
@@ -40,10 +40,19 @@ pub struct AssemblyConfig {
     pub epoch: u64,
     pub author: Author,
     pub config: QuorumStoreConfig,
+    pub intra_consensus_channel_buffer_size: usize,
     pub num_validators: u64,
     pub last_committed_timestamp: u64,
     pub is_new_epoch: bool,
     pub broadcast_proofs: bool,
+}
+
+impl AssemblyConfig {
+    // The pinned epoch_manager.rs creates this channel before building QS.
+    // Its buffer is independent of QuorumStoreConfig::channel_size.
+    fn payload_channel<T>(&self) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
+        mpsc::channel(self.intra_consensus_channel_buffer_size)
+    }
 }
 
 /// The native negative retrieval response is a signed ledger proof, not a
@@ -166,10 +175,12 @@ impl Assembly {
         ledger: Arc<dyn LatestLedger>,
         task_group: shared_runtime_async::TaskGroup,
     ) -> Result<Self> {
+        let (payload_requests, payload_rx) = settings.payload_channel::<GetPayloadCommand>();
         let AssemblyConfig {
             epoch,
             author,
             config,
+            intra_consensus_channel_buffer_size: _,
             num_validators,
             last_committed_timestamp,
             is_new_epoch,
@@ -179,7 +190,6 @@ impl Assembly {
             config.channel_size > 0 && config.num_workers_for_remote_batches > 0,
             "native QS requires nonempty channels and remote workers"
         );
-        let (payload_requests, payload_rx) = mpsc::channel(config.channel_size);
         let (coordinator, coordinator_rx) = mpsc::channel(config.channel_size);
         let (generator_tx, generator_rx) = tokio_mpsc::channel(config.channel_size);
         let (proof_tx, proof_rx) = tokio_mpsc::channel(config.channel_size);
@@ -361,5 +371,37 @@ impl Assembly {
         }
         joined?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_config::config::ConsensusConfig;
+
+    #[test]
+    fn proposal_requests_use_the_consensus_buffer_independently_of_qs_actors() {
+        let mut settings = AssemblyConfig {
+            epoch: 1,
+            author: Author::ZERO,
+            config: QuorumStoreConfig::default(),
+            intra_consensus_channel_buffer_size: ConsensusConfig::default()
+                .intra_consensus_channel_buffer_size,
+            num_validators: 4,
+            last_committed_timestamp: 0,
+            is_new_epoch: true,
+            broadcast_proofs: true,
+        };
+        assert_eq!(settings.intra_consensus_channel_buffer_size, 10);
+        for (buffer, actor_capacity) in [(10, 5_000), (2, 1)] {
+            settings.intra_consensus_channel_buffer_size = buffer;
+            settings.config.channel_size = actor_capacity;
+            let (mut tx, _rx) = settings.payload_channel::<()>();
+            // futures mpsc grants one additional reserved slot per sender.
+            for _ in 0..=buffer {
+                tx.try_send(()).unwrap();
+            }
+            assert!(tx.try_send(()).unwrap_err().is_full());
+        }
     }
 }

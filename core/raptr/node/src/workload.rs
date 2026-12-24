@@ -744,6 +744,33 @@ impl Workload {
         });
         Ok((worker, task))
     }
+    /// The single output consumer awaits each section before dequeuing the
+    /// next. The executor owns the blocking job and enforces the existing
+    /// task limit. Queue time includes any delay until the job starts.
+    pub(crate) async fn publish_ordered(
+        &self,
+        section: PublishedSection<SignedTransaction>,
+        tasks: &shared_runtime_async::TaskGroup,
+    ) -> Result<()> {
+        if !self
+            .config
+            .scheduling
+            .unwrap_or_default()
+            .offload_publication
+            || section.batches.is_empty()
+        {
+            return self.publish(section);
+        }
+        let consumer = self.clone();
+        let queued = profile::now();
+        tasks
+            .spawn_blocking(move || {
+                profile::elapsed("publication", "blocking_queue", queued);
+                consumer.publish(section)
+            })
+            .await?
+    }
+
     pub fn publish(&self, section: PublishedSection<SignedTransaction>) -> Result<()> {
         self.publish_observed(section, clock, shared_crypto_aptos::encode)
     }
@@ -1141,6 +1168,83 @@ mod endpoint_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ordered_publication_joins_blocking_work_and_credits_once() -> Result<()> {
+        for offload in [true, false] {
+            let mut fixture = PublicationFixture::new()?;
+            Arc::make_mut(&mut fixture.workload.config).scheduling = Some(config::Scheduling {
+                offload_publication: offload,
+                ..Default::default()
+            });
+            fixture.admit()?;
+            fixture.workload.state.lock().unwrap().deadline_us = u64::MAX;
+            let executor = shared_runtime_async::Executor::new(
+                tokio::runtime::Handle::current(),
+                shared_runtime_async::Limits::default(),
+                |_| {},
+            )?;
+            let group = executor.group("output")?;
+            for ordinal in 0..2 {
+                fixture
+                    .workload
+                    .publish_ordered(fixture.section(ordinal)?, &group)
+                    .await?;
+            }
+            assert_eq!(
+                executor.shutdown().await?.joined_blocking,
+                if offload { 2 } else { 0 }
+            );
+            let (_, rows, output, counts) = fixture.workload.freeze();
+            assert_eq!(output.len(), 2);
+            assert_eq!(counts["origin_completed"], 1);
+            assert_eq!(counts["unique_recognized_output"], 1);
+            assert_eq!(
+                rows[0].first_materialized_us,
+                output[0]["append_us"].as_u64()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_publication_cannot_credit_after_freeze() -> Result<()> {
+        let mut fixture = PublicationFixture::new()?;
+        Arc::make_mut(&mut fixture.workload.config).scheduling = Some(config::Scheduling {
+            offload_publication: true,
+            ..Default::default()
+        });
+        fixture.admit()?;
+        fixture.workload.state.lock().unwrap().deadline_us = u64::MAX;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?;
+        let executor = shared_runtime_async::Executor::new(
+            runtime.handle().clone(),
+            shared_runtime_async::Limits::default(),
+            |_| {},
+        )?;
+        let group = executor.group("output")?;
+        runtime.block_on(async {
+            // Keep the only blocking worker busy until freeze has taken
+            // ownership of the input ledger and journal.
+            let (release, wait) = std::sync::mpsc::channel();
+            let busy = group.spawn_blocking(move || wait.recv());
+            let queued = fixture.workload.publish_ordered(fixture.section(0)?, &group);
+            tokio::pin!(queued);
+            assert!(futures::poll!(&mut queued).is_pending());
+            let (_, rows, output, counts) = fixture.workload.freeze();
+            release.send(())?;
+            queued.await?;
+            busy.await??;
+            assert_eq!(executor.shutdown().await?.joined_blocking, 2);
+            assert!(output.is_empty());
+            assert_eq!(rows[0].first_materialized_us, None);
+            assert_eq!(counts["origin_completed"], 0);
+            assert_eq!(counts["unfinished"], 1);
+            Ok(())
+        })
     }
 
     #[test]

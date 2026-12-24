@@ -50,6 +50,67 @@ The count limit must fit the product of batch size and number of batches.
 The 25-useful-byte four-replica diagnostic does not establish that larger
 payloads or committees benefit from the same settings.
 
+## From dissemination to proposal selection
+
+The [pinned epoch manager](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/epoch_manager.rs#L709-L758)
+uses the consensus buffer for requests from proposers to Quorum Store.
+The adapter now uses that setting (10 by default). The former adapter
+used the Quorum Store actor buffer (5,000 by default) for both. These
+are futures MPSC buffer settings. Each sender also has a reserved slot.
+Buffer size alone does not measure backlog.
+
+[Raptr requests a payload](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/raptr_manager.rs#L992-L1045)
+with pending ordering, zero pending uncommitted blocks and zero recent
+fill. With the upstream defaults the client can immediately return an
+empty or partial payload. The 50 ms maximum polling time therefore does
+not impose a regular 50 ms wait. The [proof manager](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/quorum_store/proof_manager.rs#L96-L156)
+pulls certified batches first. It then uses the remaining budget for
+optimistic batches. The default 30 ms minimum age applies to this second
+pass. It is measured from batch creation, so propagation can consume the
+whole interval. Setting it to zero is a sensitivity experiment that can
+increase the need to fetch missing payloads.
+
+The following settings are the adapter defaults. They can be overridden
+independently under `protocol_options.raptr`.
+
+```json
+{
+  "scheduling": {
+    "disable_lifo_slot": true,
+    "offload_publication": true
+  },
+  "consensus": {"intra_consensus_channel_buffer_size": 10},
+  "quorum_store": {"opt_qs_minimum_batch_age_usecs": 30000}
+}
+```
+
+Disabling Tokio's LIFO slot follows the [Aptos runtime builder](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/crates/aptos-runtimes/src/lib.rs#L36-L54).
+The adapter keeps two Tokio and two Rayon workers per replica. Offloading
+publication moves nonempty sections onto the existing bounded blocking
+executor. This is a benchmark adapter option. The consumer awaits each
+section in order before reading another. Queueing remains inside end-to-end
+latency. The trace records submission to job start in
+`publication.blocking_queue`. Empty sections and the post-freeze drain
+stay inline. A signed profile predating `scheduling` used both switches
+off. Explicit scheduling requests require the matching signed marker.
+All replicas in a verified archive must agree on marker presence.
+
+For a shorter-poll comparison, set
+`quorum_store.batch_generation_poll_interval_ms` to 100 on one arm and
+150 on the control. Hold the 80 ms minimum nonempty interval and all
+sender limits fixed. The generator still checks backpressure and elapsed
+time on each tick. Compare batch sizes, availability work, output time,
+admissions and bytes alongside latency. Polling more often can also
+change the number of transactions pulled per second.
+
+To diagnose a delay, separate storage to broadcast, delivery to the
+executing leader, local insertion, waiting for that leader's pull, selection,
+emission and validation at the origin. Use the executing proposal for the
+endpoint even if an earlier proposal selected the batch. Compare the
+previous leader's queue, proof and age at its own pull. A timing opportunity
+still depends on exclusions, payload limits and prior selections. Only
+subtract monotonic timestamps across processes sharing the same clock.
+
 ## Traffic separation
 
 [Raptr §6.3](https://arxiv.org/pdf/2504.18649#page=8) separates three

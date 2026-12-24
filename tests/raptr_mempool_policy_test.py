@@ -37,6 +37,26 @@ class RaptrMempoolPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 raptr_options({'output_verification': policy})
 
+    def test_independent_scheduling_and_native_age_controls(self):
+        self.assertNotIn('scheduling', self.config())
+        for lifo in (False, True):
+            for offload in (False, True):
+                mode = {'disable_lifo_slot': lifo, 'offload_publication': offload}
+                self.assertEqual(self.config({'scheduling': mode})['scheduling'], mode)
+        for age in (0, 10_000, 30_000):
+            qs = {'opt_qs_minimum_batch_age_usecs': age}
+            cfg = self.config({'consensus': {'intra_consensus_channel_buffer_size': 10},
+                               'quorum_store': qs})
+            self.assertEqual(cfg['quorum_store'], qs)
+            self.assertEqual(cfg['consensus']['intra_consensus_channel_buffer_size'], 10)
+        for bad in ({'scheduling': {'offload_publication': 0}},
+                    {'scheduling': {'disable_lifo_slot': 'true'}},
+                    {'quorum_store': {'opt_qs_minimum_batch_age_usecs': -1}},
+                    {'quorum_store': {'opt_qs_minimum_batch_age_usecs': False}},
+                    {'consensus': {'intra_consensus_channel_buffer_size': 0}}):
+            with self.assertRaises(ValueError):
+                raptr_options(bad)
+
     def test_explicit_policy_with_existing_overrides(self):
         for policy in ('benchmark_fifo', 'retained'):
             options = {'mempool_policy': policy, 'limits': {'ingress_capacity': 100},

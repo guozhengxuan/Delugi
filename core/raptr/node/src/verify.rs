@@ -54,6 +54,44 @@ fn fixed(text: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected32-byte identity"))
 }
 
+fn check_scheduling(requested: Option<config::Scheduling>, profile: &Value) -> Result<bool> {
+    // Archives predating this marker used Tokio's default LIFO slot and
+    // synchronous publication. Explicit controls always require a receipt.
+    let marked = profile.get("scheduling").is_some();
+    if requested.is_some() || marked {
+        ensure!(
+            profile.get("scheduling")
+                == Some(&serde_json::to_value(requested.unwrap_or_default())?),
+            "Raptr scheduling differs from configuration"
+        );
+    }
+    Ok(marked)
+}
+
+#[test]
+fn scheduling_markers_are_bound_without_breaking_legacy_archives() -> Result<()> {
+    assert!(!check_scheduling(None, &json!({}))?);
+    let mode = config::Scheduling::default();
+    assert!(check_scheduling(None, &json!({"scheduling":mode}))?);
+    assert!(check_scheduling(Some(mode), &json!({})).is_err());
+    for changed in [
+        config::Scheduling {
+            disable_lifo_slot: !mode.disable_lifo_slot,
+            ..mode
+        },
+        config::Scheduling {
+            offload_publication: !mode.offload_publication,
+            ..mode
+        },
+    ] {
+        let profile = json!({"scheduling":changed});
+        check_scheduling(Some(changed), &profile)?;
+        assert!(check_scheduling(Some(mode), &profile).is_err());
+        assert!(check_scheduling(None, &profile).is_err());
+    }
+    Ok(())
+}
+
 fn check_output_verification(
     requested: Option<config::OutputVerification>,
     profile: &Value,
@@ -482,6 +520,7 @@ fn journal(
 
 struct Verified {
     signer: u32,
+    scheduling_marker: bool,
     sections: Vec<[u8; 32]>,
     summary: Value,
 }
@@ -700,6 +739,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
     check_mempool(config.mempool_policy, &profile, &body["counts"])?;
     check_pipeline(config.network_pipeline, &profile, &body)?;
+    let scheduling_marker = check_scheduling(config.scheduling, &profile)?;
     check_output_verification(config.output_verification, &profile)?;
     if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
         ensure!(
@@ -774,6 +814,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
         }
         return Ok(Verified {
             signer,
+            scheduling_marker,
             sections: Vec::new(),
             summary: json!({"signer":signer, "receipt_sha256":receipt_hash,
                             "epoch_us":epoch, "counts":body["counts"]}),
@@ -1163,6 +1204,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     );
     Ok(Verified {
         signer,
+        scheduling_marker,
         summary: json!({"schema":1,"verified":true,"signer":signer,"receipt_sha256":receipt_hash,"sections":sections.len(),"raw_transaction_occurrences":raw_txns,"distinct_native_batches":batches.len(),"distinct_native_payload_bytes":exact_bytes,"planned":planned,"admitted":admitted,"origin_completed":completed,"unfinished":admitted-completed,"verification_scope":"signed observer archive, authenticated finite native transactions, exact native batch payloads and canonical section prefix; native QC bytes absent, QC verification not claimed","limits":{"journal_bytes":JOURNAL_LIMIT,"record_bytes":RECORD_LIMIT,"manifest_bytes":MANIFEST_LIMIT,"sections":MAX_SECTIONS}}),
         sections,
     })
@@ -1201,6 +1243,7 @@ fn verify_archive_scope(config_bytes: &[u8], path: &Path, scope: Scope) -> Resul
     let mut signers = BTreeSet::new();
     let mut longest = Vec::<[u8; 32]>::new();
     let mut reports = Vec::new();
+    let mut scheduling_marker = None;
     for name in names {
         let item = verify_inner(
             config_bytes,
@@ -1211,6 +1254,10 @@ fn verify_archive_scope(config_bytes: &[u8], path: &Path, scope: Scope) -> Resul
             scope,
         )?;
         ensure!(signers.insert(item.signer), "duplicate archive signer");
+        ensure!(
+            *scheduling_marker.get_or_insert(item.scheduling_marker) == item.scheduling_marker,
+            "archive mixes legacy and current Raptr scheduling profiles"
+        );
         ensure!(
             longest.iter().zip(&item.sections).all(|(a, b)| a == b),
             "replica native section prefixes diverge"
