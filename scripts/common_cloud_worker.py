@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import remote_worker as resources
@@ -112,6 +113,36 @@ def process_matches(pid, start):
         return resources.pid_start(pid) == start
     except (FileNotFoundError, ProcessLookupError):
         return False
+
+
+def stage_raptr_network(request):
+    """Give calibration a writable, nonce-local directory of regular files."""
+    from run_raptr_shared_local import bounded_json, copy_verified, safe_file
+
+    # The controller has verified this publication against the original archive.
+    # Recheck the selected files as we copy them. Echo state must stay outside
+    # the publication, and the live Raptr disk sampler rejects every symlink.
+    artifact = Path(request['artifact'])
+    manifest = bounded_json(artifact / 'manifest.json')
+    if manifest.get('format') != 'delugi-common-artifact-v1' or 'raptr' not in manifest['protocols']:
+        raise ValueError('expected a common Raptr publication')
+    root = root_for(request['nonce'])
+    with locked(root):
+        active(root)
+        if (root / 'request.json').exists():
+            raise ValueError('cannot stage calibration after prepare')
+        controller = root / 'controller'
+        controller.mkdir(mode=0o700)
+        scripts = controller / 'scripts'
+        scripts.mkdir(mode=0o700)
+        for name in ('remote_worker.py', 'linux_netem.py', 'linux_egress.py'):
+            relative = 'source/scripts/' + name
+            expected = manifest['files'][relative]
+            copied = copy_verified(safe_file(artifact, relative), scripts / name,
+                                   expected['sha256'], limit=expected['bytes'])
+            if copied != expected:
+                raise ValueError('network helper differs from the publication')
+    return {'staged': True}
 
 
 def prepare(request):
@@ -349,7 +380,13 @@ def arm(request):
             return read(root / 'arm.json')  # Lost reply: do not move the epoch.
         value = {'schema': 1, 'run_id': config['run_id'], 'configuration_sha256': saved['configuration_sha256'],
                  'epoch_us': clock_us() + 1_000_000}
-        write(root / 'arm.json', value, exclusive=True)
+        # Raptr polls without the lifecycle lock and parses the first visible
+        # arm file immediately. Publish the complete record without replacing
+        # an existing epoch, even if another file appeared after the read.
+        with tempfile.NamedTemporaryFile(dir=root, prefix='arm-', suffix='.pending') as pending:
+            pending.write((json.dumps(value, sort_keys=True) + '\n').encode())
+            pending.flush()
+            os.link(pending.name, root / 'arm.json')
         return value
 
 
@@ -430,6 +467,8 @@ def _verification_stage(stage):
 
 def rpc(request):
     action = request['action']
+    if action == 'stage-raptr-network':
+        return stage_raptr_network(request)
     if action == 'keygen':
         root = root_for(request['nonce'])
         with locked(root):

@@ -49,6 +49,9 @@ class CommonLifecycle(unittest.TestCase):
                     parent.assertEqual(r['nodes'],n)
                     parent.assertIn(n,remote.worker.envelope(r)['nodes'])
                     return {'files_hex':{'committee.json':'7b7d','genesis-ledger.bcs':'00',**{f'key-{i}.json':'01' for i in range(n)}}}
+                if r['action']=='stage-raptr-network':
+                    parent.assertEqual(r['artifact'],'/publication')
+                    return {'staged':True}
                 if r['action']=='prepare':
                     parent.assertEqual(set(r['keys_hex']),{f'key-{self.i}.json','committee.json','genesis-ledger.bcs'})
                     prepared[self.i]=copy.deepcopy(r);return {'prepared':True}
@@ -73,7 +76,10 @@ class CommonLifecycle(unittest.TestCase):
                 return {'collected':True}
         class Network:
             def __init__(self,*a):self.network_evidence={'test':'no network operations'}
-            def configure_network(self):return self.network_evidence
+            def configure_network(self):
+                parent.assertEqual(sorted(i for i,a in events if a=='stage-raptr-network'),list(range(n)))
+                parent.assertFalse(prepared)
+                return self.network_evidence
             def clear_network(self):self.network_evidence['cleared']=True
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'run'
@@ -116,6 +122,10 @@ class CommonLifecycle(unittest.TestCase):
         self.assertEqual(len(result['arm']),4)
         self.assertEqual(len({r['epoch_us'] for r in result['arm'].values()}),4)
         self.assertTrue(result['network']['cleared'])
+    def test_31_member_raptr_stages_before_calibration(self):
+        result,_=self.run_fixture(n=31)
+        self.assertEqual(result['status'],'completed')
+        self.assertEqual(len(result['ready']),31)
     def test_native_verification_failure_still_aborts_every_owned_host(self):
         result,events=self.run_fixture(fail_verify=True)
         self.assertEqual(result['status'],'failed');self.assertIn('invalid native certificate',result['error'])

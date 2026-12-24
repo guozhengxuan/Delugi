@@ -279,13 +279,9 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 'artifact':a['directory'],'binary_sha256':a['binary_sha256'],'config_text':raw,
                 'configuration_sha256':config_hash,'budget':h['budget'],'timeout_seconds':600,
                 'keys_hex':{name:keys['files_hex'][name] for name in (f'key-{i}.json','committee.json','genesis-ledger.bcs')}}
-        # Upload exactly the source-bound helper runtime from the publication;
-        # NativeNetwork uses its fixed relative location for calibration tools.
-        for h in hosts:
-            c=connections[h['replica']]
-            c.command([c.python(),'-c',
-                'import os,sys;from pathlib import Path;p=Path(sys.argv[1]);p.mkdir(exist_ok=True,mode=0o700);os.symlink(sys.argv[2],p/"controller")',
-                str(root),h['artifact']['directory']+'/source'],capture_output=True)
+        # NativeNetwork runs its helpers and writes echo state under controller/scripts.
+        all_ok(hosts, lambda h: rpc(h, 'stage-raptr-network', artifact=h['artifact']['directory']),
+               'Raptr network helpers')
         endpoints=[{'replica':h['replica'],'peer':[{'ip':h['advertised'].rsplit(':',1)[0],
             'port':int(h['advertised'].rsplit(':',1)[1])}]} for h in hosts]
         # NativeNetwork requires declared binary metadata for inventory validation.
