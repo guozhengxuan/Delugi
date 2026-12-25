@@ -118,6 +118,9 @@ class LogParser:
                 # Reproduce the historical cache schema before adding new columns.
                 try:
                     if sweep and result.get('status') in sweep_results.SUCCESS:
+                        campaign_execute.check_tcp_window(self.plan, self.state, result, row)
+                        if effective.get('tcp_window') != self.plan['config'].get('tcp_window'):
+                            raise ValueError('resolved TCP setting differs from plan')
                         options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
                         sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)

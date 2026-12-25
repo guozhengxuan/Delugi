@@ -65,9 +65,22 @@ def integer(value, low, high, label):
     return value
 
 
+def tcp_window(value):
+    """Linux network namespace control, independent of native transport options."""
+    fields(value, ('retain_after_idle', 'sample_ms'), 'tcp_window')
+    retain, interval = value['retain_after_idle'], value['sample_ms']
+    if retain is not None and type(retain) is not bool:
+        raise ValueError('retain_after_idle must be true, false or null')
+    if integer(interval, 0, 5000, 'TCP sample_ms') and interval < 20:
+        raise ValueError('TCP sample_ms must be 0 or 20..5000')
+    return dict(value)
+
+
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
+    if 'tcp_window' in config:
+        tcp_window(config['tcp_window'])
     from evaluation_parameters import transport
     transport(config.get('shared_transport', {}))
     if config['schema'] != 1 or type(config['schema']) is not int or config['kind'] != KIND:

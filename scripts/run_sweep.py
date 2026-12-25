@@ -28,6 +28,7 @@ def describe(plan):
             'maximum_trials': plan.get('maximum_trial_count', plan['trial_count']),
             'rates': plan['config']['total_honest_input_tps'], 'protocols': plan['config']['protocols'],
             'nodes': plan['config']['committees'], 'refinement': plan['config'].get('refinement'),
+            **{k: plan['config'][k] for k in ('tcp_window',) if k in plan['config']},
             'no_cloud_calls': True}
 
 
@@ -61,8 +62,10 @@ class Local:
             resolved['effective']['total_honest_input_tps'], receipt['path'], output, uniform=self.uniform)
         if value['effective'] != resolved['effective'] or value['allocation'] != resolved['allocation']:
             raise ValueError('local runner controls differ from the declared trial')
-        run_counterpart_local.execute(value, output)
+        tcp = run_counterpart_local.execute(value, output)
         result = sweep_results.local_result(profile, output / 'trial')
+        if 'tcp_window' in resolved['effective']:
+            result['tcp_window'] = tcp
         if self.uniform:
             result['uniform_proxy'] = proxy_evidence(output/'trial/proxy.json', resolved)
         return result

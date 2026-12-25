@@ -81,7 +81,8 @@ def parameters(value):
     b, n = value['bench'], value['node']
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
                         *(['refinement'] if isinstance(b,dict) and 'refinement' in b else [])), 'bench')
-    campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options'), 'node')
+    campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
+                        *(['tcp_window'] if isinstance(n,dict) and 'tcp_window' in n else [])), 'node')
     options=n['protocol_options']
     if not isinstance(options,dict) or set(options)-set(campaign.ALL_PROTOCOLS) or any(not isinstance(v,dict) for v in options.values()):
         raise ValueError('protocol_options must name supported implementations with object values')
@@ -106,6 +107,8 @@ def parameters(value):
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
     if 'refinement' in b:
         config['refinement'] = b['refinement']
+    if 'tcp_window' in n:
+        config['tcp_window'] = n['tcp_window']
     return campaign.validate(copy.deepcopy(config))
 
 

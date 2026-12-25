@@ -336,6 +336,7 @@ def check_progress(plan, state, output):
                 raise ValueError('saved trial result changed')
             saved = json.loads(path.read_bytes())
             if saved.get('status') in sweep_results.SUCCESS:
+                check_tcp_window(plan, state, saved, row)
                 sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
                 raise ValueError('saved trial metrics changed')
@@ -345,7 +346,31 @@ def check_progress(plan, state, output):
         raise ValueError('completed sweep is missing trials')
 
 
+def check_tcp_window(plan, state, result, row):
+    import tcp_window
+    local = state.get('source') in ('uniform-loopback-v1', 'unshaped-loopback-v1')
+    tcp_window.check(result.get('tcp_window'), plan['config'].get('tcp_window'), row['nodes'], local)
+
+
 def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
+    def run():
+        return _run_published(resolved, published, output, catalog, mode, log_sample_hosts=log_sample_hosts)
+
+    if resolved.get('requested', {}).get('tcp_window') != resolved['effective'].get('tcp_window'):
+        raise ValueError('resolved TCP setting differs from plan')
+    if 'tcp_window' not in resolved['effective']:
+        return run()
+    import tcp_window
+    hosts = published.get('inventory', published)['hosts']
+    if len(hosts) != resolved['nodes']:
+        raise ValueError('TCP window policy requires the entire committee')
+    result, report = tcp_window.observe(resolved['effective']['tcp_window'], hosts, run)
+    result['tcp_window'] = report
+    aliyun_bench.save(Path(output) / 'result.json', result)
+    return result
+
+
+def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts):
     p = resolved['protocol']
     logs = {} if log_sample_hosts is None else {'log_sample_hosts': log_sample_hosts}
     if p in ('delugi', 'raptr'):
@@ -584,6 +609,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             result=backend.run(resolved,directory)
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
+                                check_tcp_window(plan, state, result, row)
                                 sweep_results.check_controls(result,row,resolved['effective'])
                                 from stage_summary import trial_summary
                                 trial_summary(result, row['protocol'], n, resolved['effective'])

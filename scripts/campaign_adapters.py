@@ -78,6 +78,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
         'timing':{'Delta_ms':delta},'faulty_identities':[] if faulty is None else [faulty]}
+    if 'tcp_window' in config:
+        effective['tcp_window'] = contract.tcp_window(config['tcp_window'])
     import adaptive_drain
     if adaptive_drain.enabled(protocol, case, config['duration']['drain_s']):
         effective['drain_policy'] = 'all-origins-complete-or-5s'

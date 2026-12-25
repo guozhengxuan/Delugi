@@ -478,6 +478,9 @@ def metrics(result, row):
             if label == 'admission':
                 data[f'{q}_ms'] = value
                 data[f'{q}_status'] = status
+    if 'tcp_window' in result:
+        import tcp_window
+        data.update(tcp_window.metrics(result['tcp_window']))
     return data
 
 

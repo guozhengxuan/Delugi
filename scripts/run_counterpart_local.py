@@ -45,7 +45,14 @@ def execute(resolved, output):
         env.pop(key, None)
     (output/'resolved.json').write_text(json.dumps(resolved,indent=2)+'\n')
     with (output/'controller.log').open('xb') as log:
-        subprocess.run(resolved['command'], stdout=log, stderr=subprocess.STDOUT, check=True, env=env)
+        def run():
+            subprocess.run(resolved['command'], stdout=log, stderr=subprocess.STDOUT, check=True, env=env)
+        if 'tcp_window' not in resolved.get('effective', {}):
+            return run()
+        import tcp_window
+        _, report = tcp_window.observe(resolved['effective']['tcp_window'], None, run)
+        (output/'tcp-window.json').write_text(json.dumps(report) + '\n')
+        return report
 
 
 def run(config, profile, case, nodes, rate, receipt, output):
