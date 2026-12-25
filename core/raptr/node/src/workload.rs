@@ -10,17 +10,18 @@ use anyhow::{anyhow, ensure, Result};
 use aptos_consensus_types::common::{TransactionInProgress, TransactionSummary};
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 use aptos_types::{
+    account_address::AccountAddress,
     chain_id::ChainId,
     transaction::{
         authenticator::{AuthenticationKey, TransactionAuthenticator},
         RawTransaction, Script, SignedTransaction, TransactionPayload,
     },
 };
-use delugi_raptr_core::{PublishedSection, SectionKind};
+use delugi_raptr_core::{PublishedBatch, PublishedSection, SectionKind};
 use futures::StreamExt;
 use raptr_qs::mempool::{QuorumStoreRequest, QuorumStoreResponse};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -41,14 +42,60 @@ struct Request {
 /// Older journals used the same append_us field after JSON construction.
 pub const OUTPUT_ENDPOINT: &str = "verified_contiguous_application_acceptance_v2";
 
+/// Only immutable committee data is reused. Never cache a verification result
+/// by origin, sequence, batch, sender or transaction hash.
+struct Origin {
+    public: Ed25519PublicKey,
+    sender: AccountAddress,
+    offset: usize,
+}
+
+impl Origin {
+    fn new(member: &config::Member, offset: usize) -> Result<Self> {
+        let public =
+            Ed25519PublicKey::try_from(config::unhex(&member.transport_public)?.as_slice())?;
+        let sender = shared_crypto_aptos::native_hashing(|| {
+            AuthenticationKey::ed25519(&public).account_address()
+        });
+        Ok(Self {
+            public,
+            sender,
+            offset,
+        })
+    }
+}
+
+enum CheckedTransaction {
+    Verified(AcceptedTransaction),
+    Ineligible(Box<SignedTransaction>),
+}
+
 struct AcceptedTransaction {
-    transaction: SignedTransaction,
-    origin: Option<u32>,
-    sequence: Option<u64>,
-    request_id: Option<String>,
-    eligible: bool,
+    native_bcs: Vec<u8>,
+    origin: u32,
+    sequence: u64,
+    request_id: String,
     first_seen: bool,
     own_credit: bool,
+}
+
+#[derive(Serialize)]
+struct JournalTransaction {
+    eligible: bool,
+    first_seen: bool,
+    native_transaction_bcs_hex: String,
+    origin: Option<u32>,
+    own_credit: bool,
+    request_id: String,
+    sequence: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct JournalBatch {
+    first_occurrence: bool,
+    key: Value,
+    native_info_bcs_hex: String,
+    transactions: Vec<JournalTransaction>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
@@ -297,14 +344,10 @@ fn admit(
     Ok(())
 }
 
-fn timestamped_row_bytes(placeholder_bytes: u64, timestamp: u64) -> Option<u64> {
-    // Replace the single-digit zero with the timestamp, then append a newline.
-    placeholder_bytes.checked_add(timestamp.to_string().len() as u64)
-}
 #[derive(Clone)]
 pub struct Workload {
     config: Arc<Config>,
-    committee: Arc<Committee>,
+    origins: Arc<Vec<Origin>>,
     id: u32,
     transactions: Arc<Prepared>,
     planned_file: Option<Value>,
@@ -393,14 +436,32 @@ pub fn identify(
     committee: &Committee,
     tx: &SignedTransaction,
 ) -> Result<(u32, u64, String)> {
+    // Independent archive replay reconstructs the signer from the manifest.
+    let body = parse_request(config, tx)?;
+    let member = committee
+        .members
+        .get(body.origin as usize)
+        .context("unknown request origin")?;
+    verify_request(tx, &body, &Origin::new(member, 0)?)?;
+    Ok((
+        body.origin,
+        body.sequence,
+        config::digest(&shared_crypto_aptos::encode(tx)?),
+    ))
+}
+
+fn parse_request(config: &Config, tx: &SignedTransaction) -> Result<Request> {
     let script = match tx.payload() {
         TransactionPayload::Script(script) => script,
         _ => return Err(anyhow!("foreign transaction payload")),
     };
     let body: Request = shared_crypto_aptos::decode(script.code())?;
     ensure!(
-        (body.origin as usize) < committee.members.len()
-            && body.sequence < config.finite_workload.counts[body.origin as usize],
+        config
+            .finite_workload
+            .counts
+            .get(body.origin as usize)
+            .is_some_and(|&count| body.sequence < count),
         "request outside finite manifest"
     );
     ensure!(
@@ -409,18 +470,16 @@ pub fn identify(
             && script.args().is_empty(),
         "foreign/noncanonical request"
     );
-    let public = Ed25519PublicKey::try_from(
-        config::unhex(&committee.members[body.origin as usize].transport_public)?.as_slice(),
-    )?;
+    Ok(body)
+}
+
+fn verify_request(tx: &SignedTransaction, body: &Request, origin: &Origin) -> Result<()> {
     ensure!(
-        matches!(tx.authenticator_ref(),TransactionAuthenticator::Ed25519{public_key,..} if public_key==&public),
+        matches!(tx.authenticator_ref(),TransactionAuthenticator::Ed25519{public_key,..} if public_key==&origin.public),
         "request signer differs from assigned origin"
     );
     ensure!(
-        tx.sender()
-            == shared_crypto_aptos::native_hashing(
-                || AuthenticationKey::ed25519(&public).account_address()
-            )
+        tx.sender() == origin.sender
             && tx.sequence_number() == body.sequence
             && tx.chain_id() == ChainId::test()
             && tx.max_gas_amount() == 1_000_000
@@ -428,12 +487,7 @@ pub fn identify(
             && tx.expiration_timestamp_secs() == u64::MAX,
         "noncanonical native transaction envelope"
     );
-    shared_crypto_aptos::workload_validation(|| tx.verify_signature())?;
-    Ok((
-        body.origin,
-        body.sequence,
-        config::digest(&shared_crypto_aptos::encode(tx)?),
-    ))
+    shared_crypto_aptos::workload_validation(|| tx.verify_signature())
 }
 
 impl Workload {
@@ -444,6 +498,18 @@ impl Workload {
         key: &shared_crypto::Keypair,
     ) -> Result<Self> {
         config.validate_pool_limits()?;
+        ensure!(
+            committee.members.len() == config.finite_workload.counts.len(),
+            "workload and committee sizes differ"
+        );
+        let mut population = 0usize;
+        let mut origins = Vec::with_capacity(committee.members.len());
+        for (member, &count) in committee.members.iter().zip(&config.finite_workload.counts) {
+            origins.push(Origin::new(member, population)?);
+            population = population
+                .checked_add(usize::try_from(count)?)
+                .context("request count overflow")?;
+        }
         let private = Ed25519PrivateKey::try_from(key.secret.to_bytes().as_slice())?;
         let public = Ed25519PublicKey::from(&private);
         let sender = shared_crypto_aptos::native_hashing(|| {
@@ -544,10 +610,9 @@ impl Workload {
         };
         let sustained = config.schema == 2;
         let pool = Pool::new(&config);
-        let population = config.finite_workload.counts.iter().sum::<u64>() as usize;
         Ok(Self {
             config,
-            committee,
+            origins: Arc::new(origins),
             id,
             transactions: Arc::new(transactions),
             planned_file,
@@ -771,14 +836,43 @@ impl Workload {
             .await?
     }
 
+    fn check_output(&self, tx: SignedTransaction) -> Result<CheckedTransaction> {
+        // Validate every occurrence before any deduplication. An invalid
+        // transaction still occupies its original place in the evidence.
+        let identity = parse_request(&self.config, &tx).and_then(|body| {
+            let origin = self
+                .origins
+                .get(body.origin as usize)
+                .context("unknown request origin")?;
+            verify_request(&tx, &body, origin)?;
+            Ok((body.origin, body.sequence))
+        });
+        let Ok((origin, sequence)) = identity else {
+            // An ineligible transaction needs encoding only for the journal.
+            // Keep that work after the application acceptance timestamp.
+            return Ok(CheckedTransaction::Ineligible(Box::new(tx)));
+        };
+        // Keep the exact bytes hashed for the request ID until the diagnostic
+        // hex conversion after acceptance. Drop the larger native transaction.
+        let native_bcs = shared_crypto_aptos::encode(&tx)?;
+        Ok(CheckedTransaction::Verified(AcceptedTransaction {
+            request_id: config::digest(&native_bcs),
+            native_bcs,
+            origin,
+            sequence,
+            first_seen: false,
+            own_credit: false,
+        }))
+    }
+
     pub fn publish(&self, section: PublishedSection<SignedTransaction>) -> Result<()> {
-        self.publish_observed(section, clock, shared_crypto_aptos::encode)
+        self.publish_observed(section, clock, |bytes| Ok(config::hex(bytes)))
     }
     fn publish_observed(
         &self,
         section: PublishedSection<SignedTransaction>,
         mut now: impl FnMut() -> u64,
-        mut diagnostic_encode: impl FnMut(&SignedTransaction) -> Result<Vec<u8>>,
+        mut diagnostic_hex: impl FnMut(&[u8]) -> Result<String>,
     ) -> Result<()> {
         let app_processing_start_us = now();
         let mut journal = self.publication.lock().unwrap();
@@ -793,41 +887,54 @@ impl Workload {
         // ordering still linearize together at the timestamp below.
         let validation = profile::now();
         let policy = self.config.output_verification.unwrap_or_default();
-        let mut accepted_batches = Vec::with_capacity(section.batches.len());
-        for batch in section.batches {
-            let check = |tx: SignedTransaction| {
-                let identity = identify(&self.config, &self.committee, &tx).ok();
-                let (origin, sequence, request_id) = match identity {
-                    Some((id, seq, key)) => (Some(id), Some(seq), Some(key)),
-                    None => (None, None, None),
-                };
-                AcceptedTransaction {
-                    transaction: tx,
-                    origin,
-                    sequence,
-                    request_id,
-                    eligible: origin.is_some(),
-                    first_seen: false,
-                    own_credit: false,
-                }
-            };
+        let check_batch = |batch: PublishedBatch<SignedTransaction>| -> Result<_> {
             let started = profile::now();
-            // Indexed collection retains the wire order, including invalid
-            // and repeated transactions. No worker reads admission state.
-            // Join before timestamping or making any first-seen decision.
-            let transactions: Vec<_> = if policy.parallel
-                && batch.transactions.len() >= policy.min_batch_txns
-            {
-                let checked = batch.transactions.into_par_iter().map(check).collect();
-                profile::elapsed("publication", "parallel_batch", started);
-                checked
-            } else {
-                let checked = batch.transactions.into_iter().map(check).collect();
-                profile::elapsed("publication", "serial_batch", started);
-                checked
-            };
-            accepted_batches.push((batch.info, batch.first_occurrence, transactions));
-        }
+            let transactions: Vec<_> =
+                if policy.parallel && batch.transactions.len() >= policy.min_batch_txns {
+                    // As in the pinned execution pipeline, split contiguous
+                    // transactions into chunks, not one Rayon job per signature.
+                    let checked = batch
+                        .transactions
+                        .into_par_iter()
+                        .with_min_len(32)
+                        .map(|tx| self.check_output(tx))
+                        .collect::<Result<_>>()?;
+                    profile::elapsed("publication", "parallel_batch", started);
+                    checked
+                } else {
+                    let checked = batch
+                        .transactions
+                        .into_iter()
+                        .map(|tx| self.check_output(tx))
+                        .collect::<Result<_>>()?;
+                    profile::elapsed("publication", "serial_batch", started);
+                    checked
+                };
+            Ok((batch.info, batch.first_occurrence, transactions))
+        };
+        // Use one indexed join for the whole section when multiple batches
+        // qualify. All work shares the existing bounded Rayon pool. The
+        // sequential credit pass below always sees native wire order.
+        let parallel_section = policy.parallel
+            && section
+                .batches
+                .iter()
+                .filter(|batch| batch.transactions.len() >= policy.min_batch_txns)
+                .nth(1)
+                .is_some();
+        let mut accepted_batches: Vec<_> = if parallel_section {
+            section
+                .batches
+                .into_par_iter()
+                .map(check_batch)
+                .collect::<Result<_>>()?
+        } else {
+            section
+                .batches
+                .into_iter()
+                .map(check_batch)
+                .collect::<Result<_>>()?
+        };
         profile::elapsed("publication", "identify", validation);
         let (mut state, held) = profile::lock(&self.state, "publication");
         let credit = profile::now();
@@ -835,14 +942,12 @@ impl Workload {
         let mut new_ids = BTreeSet::new();
         let mut unadmitted = 0_u64;
         for (_, _, transactions) in &mut accepted_batches {
-            for tx in transactions {
-                let (Some(origin), Some(seq)) = (tx.origin, tx.sequence) else {
+            for checked in transactions {
+                let CheckedTransaction::Verified(tx) = checked else {
                     continue;
                 };
-                let index = self.config.finite_workload.counts[..origin as usize]
-                    .iter()
-                    .sum::<u64>() as usize
-                    + seq as usize;
+                let (origin, seq) = (tx.origin, tx.sequence);
+                let index = self.origins[origin as usize].offset + seq as usize;
                 tx.first_seen = !state.seen.contains(index) && new_ids.insert(index);
                 if origin == self.id && tx.first_seen {
                     tx.own_credit = state.rows.read(seq as usize)?.admission_event.is_some();
@@ -870,53 +975,76 @@ impl Workload {
         drop(state);
         drop(held);
         let diagnostics = profile::now();
-        let mut batches = vec![];
+        let mut batches = Vec::with_capacity(accepted_batches.len());
         for (info, first_occurrence, accepted) in accepted_batches {
-            let mut transactions = vec![];
-            for accepted in accepted {
-                let native_bcs = diagnostic_encode(&accepted.transaction)?;
-                let AcceptedTransaction {
-                    origin,
-                    sequence,
-                    request_id,
-                    eligible,
-                    first_seen,
-                    own_credit,
-                    ..
-                } = accepted;
-                let request_id = request_id.unwrap_or_else(|| config::digest(&native_bcs));
-                transactions.push(json!({"native_transaction_bcs_hex":config::hex(&native_bcs),"request_id":request_id,"origin":origin,"sequence":sequence,"eligible":eligible,"first_seen":first_seen,"own_credit":own_credit}));
+            let mut transactions = Vec::with_capacity(accepted.len());
+            for checked in accepted {
+                transactions.push(match checked {
+                    CheckedTransaction::Verified(tx) => JournalTransaction {
+                        native_transaction_bcs_hex: diagnostic_hex(&tx.native_bcs)?,
+                        request_id: tx.request_id,
+                        origin: Some(tx.origin),
+                        sequence: Some(tx.sequence),
+                        eligible: true,
+                        first_seen: tx.first_seen,
+                        own_credit: tx.own_credit,
+                    },
+                    CheckedTransaction::Ineligible(tx) => {
+                        let bytes = shared_crypto_aptos::encode(tx.as_ref())?;
+                        JournalTransaction {
+                            native_transaction_bcs_hex: diagnostic_hex(&bytes)?,
+                            request_id: config::digest(&bytes),
+                            origin: None,
+                            sequence: None,
+                            eligible: false,
+                            first_seen: false,
+                            own_credit: false,
+                        }
+                    }
+                });
             }
             let key = &info.key;
-            batches.push(json!({"key":{"epoch":key.epoch,"author":config::hex(&key.author),"nonce":key.nonce,"id":key.id,"digest":config::hex(&key.digest)},"native_info_bcs_hex":config::hex(&info.to_native_bcs()),"first_occurrence":first_occurrence,"transactions":transactions}));
+            batches.push(JournalBatch {
+                key: json!({"epoch":key.epoch,"author":config::hex(&key.author),"nonce":key.nonce,
+                            "id":key.id,"digest":config::hex(&key.digest)}),
+                native_info_bcs_hex: config::hex(&info.to_native_bcs()),
+                first_occurrence,
+                transactions,
+            });
         }
         let kind = match section.kind {
             SectionKind::Proofs => json!({"kind":"proofs"}),
             SectionKind::SubBlock(index) => json!({"kind":"sub_block","index":index}),
         };
-        let mut output = json!({"schema":1,"ordinal":section.ordinal,"event":event,"append_us":append_us,"timing_contract":OUTPUT_ENDPOINT,"app_processing_start_us":app_processing_start_us,"journal_constructed_us":0,"block":{"epoch":section.block.epoch,"round":section.block.round,"author":config::hex(&section.block.author),"digest":config::hex(&section.block.digest)},"section":kind,"batches":batches});
-        // Bound the cumulative serialized journal separately from unresolved
-        // materializer payloads. Failure cannot partially credit this section.
-        // Construction timing includes diagnostic encoding and size serialization,
-        // but not the subsequent archive insertion/write. It can cross the output
-        // deadline without changing a publication already accepted before it.
-        let encoded_bytes = serde_json::to_vec(&output)?.len() as u64;
-        let journal_constructed_us = now();
+        // Serialize each transaction once. Stamp the row after its payload
+        // has been constructed and before I/O. Charge the actual encoded
+        // length plus one newline, including every timestamp digit.
+        let mut bytes = Vec::new();
+        let mut writer = serde_json::Serializer::new(&mut bytes);
+        let mut output = writer.serialize_map(Some(10))?;
+        output.serialize_entry("schema", &1)?;
+        output.serialize_entry("ordinal", &section.ordinal)?;
+        output.serialize_entry("event", &event)?;
+        output.serialize_entry("append_us", &append_us)?;
+        output.serialize_entry("timing_contract", OUTPUT_ENDPOINT)?;
+        output.serialize_entry("app_processing_start_us", &app_processing_start_us)?;
+        output.serialize_entry("block", &json!({"epoch":section.block.epoch,"round":section.block.round,
+            "author":config::hex(&section.block.author),"digest":config::hex(&section.block.digest)}))?;
+        output.serialize_entry("section", &kind)?;
+        output.serialize_entry("batches", &batches)?;
+        output.serialize_entry("journal_constructed_us", &now())?;
+        output.end()?;
         profile::elapsed("publication", "construct", diagnostics);
         let journal_bytes = prior_bytes
-            .checked_add(
-                timestamped_row_bytes(encoded_bytes, journal_constructed_us)
-                    .context("journal row overflow")?,
-            )
+            .checked_add(bytes.len() as u64)
+            .and_then(|n| n.checked_add(1))
             .context("journal byte overflow")?;
         ensure!(
             journal_bytes <= self.config.limits.max_journal_bytes,
             "cumulative application journal byte envelope exhausted"
         );
-        // The newline adds one byte and the placeholder removed one byte.
-        output["journal_constructed_us"] = journal_constructed_us.into();
         let append = profile::now();
-        journal.push(output)?;
+        journal.push_encoded(bytes)?;
         profile::elapsed("publication", "append", append);
         let (mut state, _held) = profile::lock(&self.state, "publication_commit");
         state.journal_bytes = journal_bytes;
@@ -1231,7 +1359,9 @@ mod endpoint_tests {
             // ownership of the input ledger and journal.
             let (release, wait) = std::sync::mpsc::channel();
             let busy = group.spawn_blocking(move || wait.recv());
-            let queued = fixture.workload.publish_ordered(fixture.section(0)?, &group);
+            let queued = fixture
+                .workload
+                .publish_ordered(fixture.section(0)?, &group);
             tokio::pin!(queued);
             assert!(futures::poll!(&mut queued).is_pending());
             let (_, rows, output, counts) = fixture.workload.freeze();
@@ -1294,7 +1424,7 @@ mod endpoint_tests {
             });
             let workload = Workload::prepare(
                 Arc::new(config),
-                fixture.workload.committee.clone(),
+                Arc::new(keys.committee.clone()),
                 0,
                 &keys.transport,
             )?;
@@ -1310,16 +1440,24 @@ mod endpoint_tests {
                 txs.push(prepared.get(i)?);
             }
             txs.push(prepared.get(0)?);
+            // Two large batches exercise both levels of indexed parallel
+            // verification. Repeat credentials across the small batch too.
+            let mut repeats = (0..128)
+                .rev()
+                .map(|i| prepared.get(i))
+                .collect::<Result<Vec<_>>>()?;
+            repeats.push(invalid.clone());
             let mut section = fixture.section(0)?;
             section.batches = vec![
                 make_batch(1, txs)?,
                 make_batch(2, vec![prepared.get(127)?, invalid.clone()])?,
+                make_batch(3, repeats)?,
             ];
             let mut stamps = [20, 21, 25].into_iter();
             workload.publish_observed(
                 section,
                 || stamps.next().unwrap(),
-                shared_crypto_aptos::encode,
+                |bytes| Ok(config::hex(bytes)),
             )?;
             assert!(workload.drained());
             let (_, rows, output, counts) = workload.freeze();
@@ -1328,11 +1466,24 @@ mod endpoint_tests {
             assert_eq!(first[0]["eligible"], false);
             assert_eq!(first[0]["request_id"], config::digest(&invalid_bytes));
             assert_eq!(first[1]["own_credit"], true);
+            assert_eq!(
+                first[1]["request_id"],
+                identify(&workload.config, &keys.committee, &prepared.get(0)?)?.2
+            );
             assert_eq!(first[129]["first_seen"], false);
             assert_eq!(
                 output[0]["batches"][1]["transactions"][0]["own_credit"],
                 false
             );
+            let repeated = output[0]["batches"][2]["transactions"].as_array().unwrap();
+            assert_eq!(repeated.len(), 129);
+            for (i, tx) in repeated[..128].iter().enumerate() {
+                assert_eq!(tx["sequence"], 127 - i);
+                assert_eq!(tx["eligible"], true);
+                assert_eq!(tx["first_seen"], false);
+                assert_eq!(tx["own_credit"], false);
+            }
+            assert_eq!(repeated[128], first[0]);
             assert!(rows.iter().all(|r| r.first_materialized_us == Some(21)));
             Ok(serde_json::to_vec(&(rows, output, counts))?)
         };
@@ -1362,7 +1513,7 @@ mod endpoint_tests {
                     2,
                     "diagnostic encoding must follow acceptance timestamp"
                 );
-                shared_crypto_aptos::encode(tx)
+                Ok(config::hex(tx))
             },
         )?;
         let (_, rows, output, counts) = fixture.workload.freeze();
@@ -1397,7 +1548,7 @@ mod endpoint_tests {
                 assert_eq!(state.seen.len(), 0);
                 let mut times = [22, 23].into_iter();
                 admit(&mut state, 2, 1, || Ok(()), || times.next().unwrap())?;
-                shared_crypto_aptos::encode(tx)
+                Ok(config::hex(tx))
             },
         )?;
         let (_, rows, output, _) = fixture.workload.freeze();
@@ -1419,6 +1570,29 @@ mod endpoint_tests {
             || stamps.next().unwrap(),
             |_| panic!("expired application output must not construct diagnostics"),
         )?;
+        let (_, rows, output, counts) = fixture.workload.freeze();
+        assert!(output.is_empty());
+        assert!(rows[0].first_materialized_us.is_none());
+        assert_eq!(counts["unique_recognized_output"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_limit_rejects_a_whole_section_before_credit() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        fixture.admit()?;
+        fixture.workload.state.lock().unwrap().journal_bytes =
+            fixture.workload.config.limits.max_journal_bytes;
+        let mut times = [20, 21, 22].into_iter();
+        let result = fixture.workload.publish_observed(
+            fixture.section(0)?,
+            || times.next().unwrap(),
+            |bytes| Ok(config::hex(bytes)),
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("journal byte envelope"));
         let (_, rows, output, counts) = fixture.workload.freeze();
         assert!(output.is_empty());
         assert!(rows[0].first_materialized_us.is_none());
@@ -1454,7 +1628,7 @@ mod endpoint_tests {
         fixture.workload.publish_observed(
             fixture.section(0)?,
             || stamps.next().unwrap(),
-            shared_crypto_aptos::encode,
+            |bytes| Ok(config::hex(bytes)),
         )?;
         let mut admission = [24, 25].into_iter();
         admit(
@@ -1468,7 +1642,7 @@ mod endpoint_tests {
         fixture.workload.publish_observed(
             fixture.section(1)?,
             || stamps.next().unwrap(),
-            shared_crypto_aptos::encode,
+            |bytes| Ok(config::hex(bytes)),
         )?;
         let (_, rows, output, counts) = fixture.workload.freeze();
         assert_eq!(rows[0].admitted_us, Some(25));
@@ -1839,16 +2013,20 @@ mod endpoint_tests {
         Ok(())
     }
     #[test]
-    fn publication_journal_bound_matches_actual_serialized_row_at_digit_boundaries() {
-        let mut row = json!({"append_us":0,"transactions":["payload",7],"ordinal":2});
-        let placeholder = serde_json::to_vec(&row).unwrap().len() as u64;
+    fn publication_journal_bound_matches_actual_serialized_row_at_digit_boundaries() -> Result<()> {
         for timestamp in [0, 9, 10, 99, 100, u64::MAX] {
-            row["append_us"] = timestamp.into();
-            assert_eq!(
-                timestamped_row_bytes(placeholder, timestamp),
-                Some(serde_json::to_vec(&row).unwrap().len() as u64 + 1)
-            );
+            let fixture = PublicationFixture::new()?;
+            let mut stamps = [0, 0, timestamp].into_iter();
+            fixture.workload.publish_observed(
+                fixture.section(0)?,
+                || stamps.next().unwrap(),
+                |bytes| Ok(config::hex(bytes)),
+            )?;
+            let bytes = fixture.workload.state.lock().unwrap().journal_bytes;
+            let (_, _, output, _) = fixture.workload.freeze();
+            assert_eq!(output[0]["journal_constructed_us"], timestamp);
+            assert_eq!(bytes, serde_json::to_vec(&output[0])?.len() as u64 + 1);
         }
-        assert_eq!(timestamped_row_bytes(u64::MAX, 1), None);
+        Ok(())
     }
 }

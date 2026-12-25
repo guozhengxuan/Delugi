@@ -158,7 +158,9 @@ impl Journal {
         })
     }
     pub fn append(&mut self, value: &impl Serialize) -> Result<()> {
-        let mut bytes = serde_json::to_vec(value)?;
+        self.append_encoded(serde_json::to_vec(value)?)
+    }
+    fn append_encoded(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         bytes.push(b'\n');
         ensure!(!self.poisoned, "journal write previously failed");
         ensure!(
@@ -204,13 +206,15 @@ impl Outputs {
             Self::Disk(j) => j.len(),
         }
     }
-    pub fn push(&mut self, v: Value) -> Result<()> {
+    /// The output consumer has already encoded this row for exact byte
+    /// accounting. Hash and store that same buffer, adding one newline.
+    pub fn push_encoded(&mut self, bytes: Vec<u8>) -> Result<()> {
         match self {
             Self::Memory(rows) => {
-                rows.push(v);
+                rows.push(serde_json::from_slice(&bytes)?);
                 Ok(())
             }
-            Self::Disk(j) => j.append(&v),
+            Self::Disk(j) => j.append_encoded(bytes),
         }
     }
     pub fn finish(self, path: &Path, limit: u64) -> Result<Value> {
@@ -260,6 +264,25 @@ mod tests {
         s.remove().unwrap();
         std::fs::remove_dir(d).unwrap();
     }
+    #[test]
+    fn encoded_outputs_bind_exact_bytes_including_the_newline() -> Result<()> {
+        let d = directory();
+        let p = d.join("encoded.jsonl");
+        let row = br#"{"z":0,"a":1}"#.to_vec();
+        let limit = row.len() as u64 + 1;
+        let mut outputs = Outputs::Disk(Journal::create(&p, limit)?);
+        outputs.push_encoded(row.clone())?;
+        assert!(outputs.push_encoded(row.clone()).is_err());
+        let receipt = outputs.finish(&p, limit)?;
+        let bytes = std::fs::read(&p)?;
+        assert_eq!(bytes, [row.as_slice(), b"\n"].concat());
+        assert_eq!(receipt["sha256"], crate::config::digest(&bytes));
+        assert_eq!(receipt["rows"], 1);
+        assert_eq!(receipt["bytes"], limit);
+        std::fs::remove_dir_all(d)?;
+        Ok(())
+    }
+
     #[test]
     fn journal_hash_and_count_bind_exact_stream_and_limit_failure_does_not_credit() {
         let d = directory();
