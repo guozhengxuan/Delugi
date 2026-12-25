@@ -26,3 +26,7 @@ path = "src/bin/moonshot_node.rs"
 [[bin]]
 name = "moonshot-replay"
 path = "src/bin/moonshot_replay.rs"
+
+# Only the local lane builder projects this feature into the native workspace.
+[lints.rust]
+unexpected_cfgs = {level = "warn", check-cfg = ['cfg(feature, values("simpleit-lanes"))']}

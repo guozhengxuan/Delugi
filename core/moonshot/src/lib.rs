@@ -13,3 +13,12 @@ pub mod transport;
 pub mod types;
 
 pub use factory::{MoonshotAliasFactory, MoonshotFactory};
+
+#[cfg(feature = "simpleit-lanes")]
+pub mod lane;
+#[cfg(feature = "simpleit-lanes")]
+mod lane_auth;
+#[cfg(feature = "simpleit-lanes")]
+mod lane_network;
+#[cfg(feature = "simpleit-lanes")]
+mod lane_evidence;

@@ -18,6 +18,8 @@ pub enum Dissemination {
     #[default]
     Local,
     Shared,
+    #[cfg(feature = "simpleit-lanes")]
+    Simpleit,
 }
 
 impl Dissemination {
@@ -87,7 +89,7 @@ impl Layout {
 
     // Fixed-width encoding prevents untrusted lengths from directing allocation.
     // The Ed25519 frame establishes the sender, independently of the payload.
-    fn validate(&self, from: NodeId, tx: &[u8]) -> Option<u64> {
+    pub(crate) fn validate(&self, from: NodeId, tx: &[u8]) -> Option<u64> {
         if tx.len() != self.width
             || &tx[..8] != b"DLG-MS01"
             || tx[8..40] != self.run

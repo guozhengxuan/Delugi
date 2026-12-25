@@ -81,7 +81,7 @@ fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> 
 
 // Hash exactly the durable bytes, including delimiters and trailing newlines.
 // All validators can enter finalization at once on a single host.
-fn file_sha256(path: &Path) -> Result<String, String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     let mut reader = BufReader::with_capacity(128 * 1024, File::open(path).map_err(|e| e.to_string())?);
     let mut hash = Sha256::new();
     loop {
@@ -136,6 +136,9 @@ pub struct MoonshotConfig {
     pub dissemination: Dissemination,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_interval_ms: Option<u64>,
+    #[cfg(feature = "simpleit-lanes")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<crate::lane::LaneConfig>,
     #[serde(default = "default_useful_bytes")]
     pub useful_bytes: usize,
     #[serde(default = "default_duration_us")]
@@ -334,6 +337,9 @@ pub struct FinalReceiptBody {
     pub finalized_us: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurements: Option<Measurements>,
+    #[cfg(feature = "simpleit-lanes")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_metrics: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -388,6 +394,8 @@ impl MoonshotConfig {
     pub fn build_committee(&self) -> Result<Committee, String> {
         self.proposal_budget()?;
         Layout::from_config(self)?;
+        #[cfg(feature = "simpleit-lanes")]
+        crate::lane::validate_config(self)?;
         let mut pks = Vec::with_capacity(self.nodes.len());
         for (idx, n) in self.nodes.iter().enumerate() {
             if n.id as usize != idx {
@@ -432,6 +440,11 @@ pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?;
         }
         public_keys.push(pk_hex);
+    }
+    #[cfg(feature = "simpleit-lanes")]
+    if std::env::var("MOONSHOT_SIMPLEIT_DEALER").as_deref() == Ok("1") {
+        let members = public_keys.iter().map(|k| hex_decode_32(k)).collect::<Result<Vec<_>,_>>()?;
+        crate::lane_auth::generate(directory, &members)?;
     }
     Ok(json!({ "public_keys": public_keys }))
 }
@@ -496,6 +509,7 @@ fn admit_due(
     arm: &ArmFile,
     admitted_us: &mut Vec<u64>,
     now: u64,
+    #[cfg(feature = "simpleit-lanes")] lanes: &mut Option<crate::lane::Pool>,
     mut forwarding: Option<&mut Forwarder>,
     ep: &mut MoonshotEndpoint,
 ) -> Result<(), String> {
@@ -508,6 +522,16 @@ fn admit_due(
         }
         // Retain the original bytes only until successful local admission.
         // Never expose an upcoming or expired request to another leader.
+        #[cfg(feature = "simpleit-lanes")]
+        if let Some(pool) = lanes {
+            let accepted = monotonic_us();
+            if accepted >= arm.measurement_end_us {
+                break;
+            }
+            pool.queue.push_back((accepted, std::mem::take(bytes)));
+            admitted_us.push(accepted);
+            continue;
+        }
         let tx = if forwarding.is_some() { bytes.clone() } else { std::mem::take(bytes) };
         let admitted = engine.enqueue_if(tx, || {
             let accepted = monotonic_us();
@@ -595,8 +619,14 @@ fn record_committed_events(
     committed: Vec<CommittedBlockEvent>,
     proof_counts: &mut ProofClassCounts,
     evidence_records: &mut Vec<(Block, CommitProof)>,
+    #[cfg(feature = "simpleit-lanes")] lanes: &mut Option<crate::lane::Pool>,
     output_writer: &mut BufWriter<File>,
 ) -> Result<(), String> {
+    #[cfg(feature = "simpleit-lanes")]
+    let committed = match lanes {
+        Some(pool) => pool.expand(committed)?,
+        None => committed,
+    };
     if committed.is_empty() {
         return Ok(());
     }
@@ -649,7 +679,18 @@ pub fn run_replica_with_endpoint(
     } else {
         Vec::new()
     };
-    let mut forwarding = if is_active {
+    #[cfg(feature = "simpleit-lanes")]
+    let mut lanes = if config.dissemination == Dissemination::Simpleit {
+        crate::lane::initialize(config, Some(id))?;
+        let layout = Layout::from_config(config)?.ok_or("missing lane schedule")?;
+        layout.validate_schedule(id, &ingress_schedule)?;
+        let mut pool = crate::lane::Pool::new(config, &committee, id, Some(keypair.clone()))?;
+        pool.start_verifiers()?;
+        Some(pool)
+    } else {
+        None
+    };
+    let mut forwarding = if is_active && config.dissemination == Dissemination::Shared {
         Layout::from_config(config)?.map(|layout| {
             layout.validate_schedule(id, &ingress_schedule)?;
             Ok::<_, String>(Forwarder::new(layout, id, committee.n))
@@ -697,7 +738,11 @@ pub fn run_replica_with_endpoint(
     let mut evidence_records = Vec::new();
     let mut engine = MoonshotEngine::with_budget(id, committee.clone(), keypair.clone(), budget);
     engine.trace_origin_stages(monotonic_us);
-    if forwarding.is_some() {
+    #[cfg(feature = "simpleit-lanes")]
+    if let Some(pool) = &lanes {
+        engine.lane_cut = Some(pool.latest.clone());
+    }
+    if !config.dissemination.is_local() {
         engine.trace_remote_proposals();
     }
 
@@ -713,6 +758,7 @@ pub fn run_replica_with_endpoint(
         sample_traffic(&mut traffic_windows, ep, "before", arm.epoch_us);
         let mut sampled_end = false;
         admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, monotonic_us(),
+                  #[cfg(feature = "simpleit-lanes")] &mut lanes,
                   forwarding.as_mut(), ep)?;
 
         let view_timeout_us = config.view_timeout_us();
@@ -726,6 +772,7 @@ pub fn run_replica_with_endpoint(
             init_step.committed,
             &mut proof_counts,
             &mut evidence_records,
+            #[cfg(feature = "simpleit-lanes")] &mut lanes,
             &mut output_writer,
         )?;
         dispatch_outbound(id, committee.n, ep, &init_step.outbound)?;
@@ -753,7 +800,10 @@ pub fn run_replica_with_endpoint(
             if let Some(ids) = &drain_ids {
                 if now >= next_check {
                     next_check = now + 10_000;
-                    while checked < admitted_us.len() && engine.committed_requests().contains(&ids[checked]) {
+                    let delivered = engine.committed_requests();
+                    #[cfg(feature = "simpleit-lanes")]
+                    let delivered = lanes.as_ref().map_or(delivered, |pool| &pool.delivered);
+                    while checked < admitted_us.len() && delivered.contains(&ids[checked]) {
                         checked += 1;
                     }
                     if !ready && checked == admitted_us.len() {
@@ -768,7 +818,27 @@ pub fn run_replica_with_endpoint(
                 }
             }
             admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, now,
+                      #[cfg(feature = "simpleit-lanes")] &mut lanes,
                       forwarding.as_mut(), ep)?;
+            #[cfg(feature = "simpleit-lanes")]
+            if let Some(pool) = &mut lanes {
+                pool.tick(now, arm.measurement_end_us, ep)?;
+                engine.lane_cut.as_mut().unwrap().clone_from(&pool.latest);
+                let mut step = StepOutcome::default();
+                while let Some((peer, msg)) = pool.ready() {
+                    if let Ok(next) = engine.on_message(peer, msg) {
+                        if next.reset_view_timer_for.is_some() {
+                            view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
+                        }
+                        step.committed.extend(next.committed);
+                        step.outbound.extend(next.outbound);
+                    }
+                }
+                // Also retry any previously committed cut blocked on a body.
+                record_committed_events(&config.run_id, step.committed, &mut proof_counts,
+                    &mut evidence_records, &mut lanes, &mut output_writer)?;
+                dispatch_outbound(id, committee.n, ep, &step.outbound)?;
+            }
             ep.retry_deferred()?;
 
             let now = monotonic_us();
@@ -784,6 +854,7 @@ pub fn run_replica_with_endpoint(
                     tstep.committed,
                     &mut proof_counts,
                     &mut evidence_records,
+                    #[cfg(feature = "simpleit-lanes")] &mut lanes,
                     &mut output_writer,
                 )?;
                 dispatch_outbound(id, committee.n, ep, &tstep.outbound)?;
@@ -825,6 +896,10 @@ pub fn run_replica_with_endpoint(
                         break;
                     }
                     if received.layer == MoonshotChannel::Dissemination {
+                        #[cfg(feature = "simpleit-lanes")]
+                        if let Some(pool) = &mut lanes {
+                            pool.receive(received.from, &received.payload, ep)?;
+                        }
                         if let Some(pool) = &mut forwarding {
                             pool.receive(received.from, &received.payload, &mut engine);
                         }
@@ -834,6 +909,16 @@ pub fn run_replica_with_endpoint(
                         if received.layer != MoonshotChannel::for_message(&wire_msg) {
                             continue;
                         }
+                        #[cfg(feature = "simpleit-lanes")]
+                        let wire_msg = if let Some(pool) = &mut lanes {
+                            let Some(msg) = pool.gate(received.from, wire_msg, &engine.genesis.id) else {
+                                continue;
+                            };
+                            engine.lane_cut.as_mut().unwrap().clone_from(&pool.latest);
+                            msg
+                        } else {
+                            wire_msg
+                        };
                         if let Ok(step) = engine.on_message(received.from, wire_msg) {
                             if step.reset_view_timer_for.is_some() {
                                 view_deadline_us =
@@ -844,6 +929,7 @@ pub fn run_replica_with_endpoint(
                                 step.committed,
                                 &mut proof_counts,
                                 &mut evidence_records,
+                                #[cfg(feature = "simpleit-lanes")] &mut lanes,
                                 &mut output_writer,
                             )?;
                             dispatch_outbound(id, committee.n, ep, &step.outbound)?;
@@ -854,6 +940,10 @@ pub fn run_replica_with_endpoint(
         }
         if !sampled_end {
             sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
+        }
+        #[cfg(feature = "simpleit-lanes")]
+        if let Some(pool) = &mut lanes {
+            pool.stop_verifiers()?;
         }
         ep.shutdown();
         sample_traffic(&mut traffic_windows, ep, "after_shutdown", cutoff);
@@ -866,6 +956,8 @@ pub fn run_replica_with_endpoint(
     let tc_summaries = retained_tcs.iter().map(TcSummary::from).collect();
 
     let unique_requests = engine.committed_requests().len() as u64;
+    #[cfg(feature = "simpleit-lanes")]
+    let unique_requests = lanes.as_ref().map_or(unique_requests, |p| p.delivered.len() as u64);
     let role_timing = is_active.then(|| engine.role_timing());
     let retained_prepare_qcs = engine.retained_prepare_qcs();
     let retained_commit_qcs = engine.retained_commit_qcs();
@@ -907,6 +999,8 @@ pub fn run_replica_with_endpoint(
         proof_counts,
         timeout_certificates: tc_summaries,
         finalized_us: monotonic_us(),
+        #[cfg(feature = "simpleit-lanes")]
+        lane_metrics: lanes.as_ref().map(|p| p.save(&node_entry.observer_dir)).transpose()?,
         measurements: Some(Measurements {
             admitted_us,
             traffic_windows,
@@ -975,6 +1069,10 @@ pub fn run_in_memory_cluster(config_bytes: &[u8]) -> Result<Vec<SignedFinalRecei
     let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
     let config_sha256 = hex_encode(&sha256(config_bytes));
     let committee = Arc::new(config.build_committee()?);
+    #[cfg(feature = "simpleit-lanes")]
+    if config.lanes.is_some() {
+        return Err("Simple-IT lane signers require independent processes".into());
+    }
     let mut keypairs = Vec::with_capacity(committee.n);
     for n in &config.nodes {
         keypairs.push(load_keypair(n)?);
@@ -1131,7 +1229,11 @@ fn verify_single_observer(
     let mut unique_req_ordered = Vec::new();
     let mut unique_req_set = HashSet::new();
     let budget = config.proposal_budget()?;
-    let shared = Layout::from_config(config)?;
+    let shared = Layout::from_config(config)?.filter(|_| config.dissemination == Dissemination::Shared);
+    #[cfg(feature = "simpleit-lanes")]
+    let mut replay = crate::lane::Pool::replay(
+        config, committee, obs_id, signed.body.lane_metrics.as_ref(),
+    )?;
     let forwarding = signed.body.measurements.as_ref().and_then(|m| m.forwarding.as_ref());
     if forwarding.is_some() != (shared.is_some() && signed.body.active) {
         return Err("signed forwarding mode differs from Moonshot configuration".into());
@@ -1176,40 +1278,61 @@ fn verify_single_observer(
         }
         let own = ev.block.proposer == obs_id;
         if !own && (row.selection.is_some() || row.proposal_us.is_some()
-            || (shared.is_none() && row.commit_us.is_some())) {
+            || (config.dissemination.is_local() && row.commit_us.is_some())) {
             return Err("leader timestamps on another validator's block".into());
         }
         if let Some(layout) = &shared {
             if !ev.block.transactions.iter().all(|tx| layout.valid_inline(tx)) {
                 return Err("noncanonical shared Moonshot block payload".into());
             }
-            if !matches!(row.commit_us, Some(c) if c <= row.observed_us) {
-                return Err("missing or invalid shared Moonshot commit clock".into());
-            }
+        }
+        if !config.dissemination.is_local() && !matches!(row.commit_us, Some(c) if c <= row.observed_us) {
+            return Err("missing or invalid shared Moonshot commit clock".into());
         }
         if let Some(verified) = row.validated_proposal_us {
-            if own || shared.is_none() || !matches!(row.commit_us, Some(c) if verified <= c) {
+            if own || config.dissemination.is_local() || !matches!(row.commit_us, Some(c) if verified <= c) {
                 return Err("invalid Moonshot remote proposal clock".into());
             }
         }
         if let Some(selection) = row.selection {
             if !matches!((row.proposal_us, row.commit_us),
                 (Some(p), Some(c)) if selection.start_us <= p && p <= c && c <= row.observed_us)
-                || selection.pending < row.request_ids.len()
+                || selection.pending < ev.block.transactions.len()
             {
                 return Err("invalid leader selection counters or clock".into());
             }
         }
-        if row.request_ids.len() != ev.block.transactions.len() {
-            return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
-        }
-        for (tx, rid) in ev.block.transactions.iter().zip(&row.request_ids) {
-            let hash = sha256(tx);
-            if hex_encode(&hash) != *rid {
+        // Certified cuts can expand one proposal entry into many requests. Replay
+        // the authenticated batches instead of hashing the cut descriptors.
+        #[cfg(feature = "simpleit-lanes")]
+        let materialized = match replay.as_mut() {
+            Some(pool) => Some(pool.apply(&ev.block)?.ok_or("missing certified Moonshot batch")?),
+            None => None,
+        };
+        #[cfg(not(feature = "simpleit-lanes"))]
+        let materialized: Option<Vec<Digest>> = None;
+        if let Some(ids) = materialized {
+            if ids.len() != row.request_ids.len() {
+                return Err("Moonshot lane output count differs from replay".into());
+            }
+            for (hash, rid) in ids.into_iter().zip(&row.request_ids) {
+                if hex_encode(&hash) != *rid || !unique_req_set.insert(hash) {
+                    return Err("incorrect or duplicate Moonshot lane output".into());
+                }
+                unique_req_ordered.push(hash);
+            }
+        } else {
+            if row.request_ids.len() != ev.block.transactions.len() {
                 return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
             }
-            if unique_req_set.insert(hash) {
-                unique_req_ordered.push(hash);
+            for (tx, rid) in ev.block.transactions.iter().zip(&row.request_ids) {
+                let hash = sha256(tx);
+                if hex_encode(&hash) != *rid {
+                    return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
+                }
+                if unique_req_set.insert(hash) {
+                    unique_req_ordered.push(hash);
+                }
             }
         }
         known_blocks.insert(ev.block.id, &ev.block);
@@ -1296,6 +1419,10 @@ fn verify_single_observer(
         }
     }
 
+    #[cfg(feature = "simpleit-lanes")]
+    if let Some(pool) = replay {
+        pool.finish(signed.body.blocks)?;
+    }
     if unique_req_set.len() as u64 != signed.body.unique_requests {
         return Err("unique_requests count mismatch in final.json".into());
     }
@@ -1475,6 +1602,8 @@ pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result
     let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
     let actual_config_sha = hex_encode(&sha256(config_bytes));
     let committee = config.build_committee()?;
+    #[cfg(feature = "simpleit-lanes")]
+    crate::lane::initialize(&config, None)?;
 
     let raw_idx = fs::read(index_path).map_err(|e| e.to_string())?;
     let index: ArchiveVerifyIndex = serde_json::from_slice(&raw_idx).map_err(|e| e.to_string())?;
@@ -1527,6 +1656,8 @@ pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result
 pub fn verify_workload_ledger(config_bytes: &[u8], final_path: &Path) -> Result<Value, String> {
     let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
     let committee = config.build_committee()?;
+    #[cfg(feature = "simpleit-lanes")]
+    crate::lane::initialize(&config, None)?;
     let raw = fs::read(final_path).map_err(|e| e.to_string())?;
     let signed: SignedFinalReceipt = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let (summary, _, _) =

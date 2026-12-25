@@ -260,6 +260,9 @@ pub struct MoonshotEngine {
     pending_txs: BTreeMap<u64, (Digest, Vec<u8>)>,
     pending_positions: HashMap<Digest, u64>,
     committed_tx_hashes: HashSet<Digest>,
+    // Select the full certified cut at construction, including optimistic views.
+    #[cfg(feature = "simpleit-lanes")]
+    pub(crate) lane_cut: Option<Vec<crate::lane::Tip>>,
 
     /// Blocks proposed by `self` per `(view, parent_id)` so optimistic + normal proposals reuse the same block.
     own_blocks_by_view_parent: HashMap<(View, Digest), Block>,
@@ -350,6 +353,8 @@ impl MoonshotEngine {
             pending_txs: BTreeMap::new(),
             pending_positions: HashMap::new(),
             committed_tx_hashes: HashSet::new(),
+            #[cfg(feature = "simpleit-lanes")]
+            lane_cut: None,
             own_blocks_by_view_parent: HashMap::new(),
             own_optimistic_blocks: HashMap::new(),
             sent_norm_or_fb_proposal_views: HashSet::new(),
@@ -518,6 +523,10 @@ impl MoonshotEngine {
     /// A draft reserves requests only on its own branch. A later leader turn
     /// can retry them if that branch was abandoned, even after a view jump.
     fn proposal_payload(&self, view: View, mut parent_id: Digest) -> Vec<Vec<u8>> {
+        #[cfg(feature = "simpleit-lanes")]
+        if let Some(cut) = &self.lane_cut {
+            return crate::lane::encode(cut);
+        }
         if self.pending_txs.is_empty() {
             return Vec::new();
         }
@@ -569,9 +578,12 @@ impl MoonshotEngine {
             .height;
         // Optimistic and normal proposals can share a block. Record the first
         // construction only, with a fresh sample if the parent changes.
+        let pending = self.pending_txs.len();
+        #[cfg(feature = "simpleit-lanes")]
+        let pending = self.lane_cut.as_ref().map_or(pending, Vec::len);
         let selection = self.trace_clock.map(|now| ProposalSelection {
             start_us: now(),
-            pending: self.pending_txs.len(),
+            pending,
         });
         let txs = self.proposal_payload(view, parent_id);
         let blk = Block::new(view, parent_height + 1, parent_id, self.id, txs);
@@ -1333,7 +1345,12 @@ impl MoonshotEngine {
             } else { None };
             let proposal = self.first_proposal_us.remove(&blk.id);
             let mut transaction_ids = Vec::with_capacity(blk.transactions.len());
-            for tx in &blk.transactions {
+            let payload = blk.transactions.as_slice();
+            // A cut commits references. Only the ordered materializer may
+            // mark the corresponding requests delivered.
+            #[cfg(feature = "simpleit-lanes")]
+            let payload = if self.lane_cut.is_some() { &[] } else { payload };
+            for tx in payload {
                 let h = crate::types::sha256(tx);
                 transaction_ids.push(h);
                 self.committed_tx_hashes.insert(h);

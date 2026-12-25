@@ -529,6 +529,8 @@ fn live_four_node_healthy_and_silent_first_leader_clusters_verify_end_to_end() {
             view_timeout_multiplier: 3,
             max_block_txs: Some(16),
             dissemination: Default::default(),
+            #[cfg(feature = "simpleit-lanes")]
+            lanes: None,
             forward_interval_ms: None,
             max_block_bytes: None,
             useful_bytes: 32,
@@ -695,6 +697,8 @@ fn fifty_validator_in_memory_workers_and_signed_public_replay() {
         view_timeout_multiplier: 3,
         max_block_txs: None,
         dissemination: Default::default(),
+        #[cfg(feature = "simpleit-lanes")]
+        lanes: None,
         forward_interval_ms: None,
         max_block_bytes: Some(1024 * 1024),
         useful_bytes: USEFUL,
@@ -1050,6 +1054,8 @@ fn real_tcp_transport_frames_acks_and_clusters_healthy_and_silent_l1() {
             view_timeout_multiplier: 3,
             max_block_txs: None,
             dissemination: Default::default(),
+            #[cfg(feature = "simpleit-lanes")]
+            lanes: None,
             forward_interval_ms: None,
             max_block_bytes: Some(1024 * 1024),
             useful_bytes: 32,
@@ -1166,6 +1172,8 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
         view_timeout_multiplier: 3,
         max_block_txs: Some(16),
         dissemination: Default::default(),
+        #[cfg(feature = "simpleit-lanes")]
+        lanes: None,
         forward_interval_ms: None,
         max_block_bytes: None,
         useful_bytes: 32,
@@ -1271,6 +1279,8 @@ fn archive_verifier_rejects_valid_adjacent_qcs_for_unrelated_blocks_and_tampered
             },
             timeout_certificates: Vec::new(),
             finalized_us: 250,
+            #[cfg(feature = "simpleit-lanes")]
+            lane_metrics: None,
             measurements: None,
         };
         let canonical = serde_json::to_vec(&body).unwrap();

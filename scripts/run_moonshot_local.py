@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import struct
 import sqlite3
 import subprocess
@@ -28,11 +29,14 @@ from stage_summary import LEADER, OriginStages
 
 PROFILE = "commit-moonshot"
 CASES = ("healthy", "silent-first-leader")
+LANE_SCHEMA = "simpleit-mempool-threshold-v1"
+DEFAULT_LANE_BYTES = 65536
 
 
 def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs=None, case="healthy",
              view_timeout_multiplier=3, transport=None, max_wire_bytes=moonshot_budget.DEFAULT_WIRE_BYTES,
-             *, max_block_bytes=None, dissemination="local", forward_interval_ms=None):
+             *, max_block_bytes=None, dissemination="local", forward_interval_ms=None,
+             lane_batch_bytes=None, lane_delay_ms=None, lane_verification_workers=None):
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
@@ -47,9 +51,32 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
     limits = {k: v for k, v in (("max_block_bytes", max_block_bytes), ("max_block_txs", max_block_txs))
               if v is not None}
     budget, transport = moonshot_budget.resolve(nodes, useful_bytes, limits, max_wire_bytes, transport)
-    forwarding = {"dissemination": dissemination}
-    if forward_interval_ms is not None:
-        forwarding["forward_interval_ms"] = forward_interval_ms
+    if dissemination == "simpleit":
+        # Local experiment only. Consensus still orders Moonshot proposals,
+        # whose byte budget applies to the encoded certified lane tips.
+        if nodes > 31 or case != "healthy" or drain_ms != 5000:
+            raise ValueError("Simple-IT lanes require healthy n=3f+1 up to 31 nodes and 5 s adaptive drain")
+        if max_block_txs is not None or forward_interval_ms is not None:
+            raise ValueError("Simple-IT lanes do not use max_block_txs or forward_interval_ms")
+        lanes = dict(
+            batch_bytes=integer(DEFAULT_LANE_BYTES if lane_batch_bytes is None else lane_batch_bytes,
+                                useful_bytes + moonshot_budget.REQUEST_IDENTITY_BYTES, 1024**2, "lane_batch_bytes"),
+            delay_ms=integer(0 if lane_delay_ms is None else lane_delay_ms, 0, 1000, "lane_delay_ms"))
+        if lane_verification_workers is not None:
+            lanes["verification_workers"] = integer(lane_verification_workers, 0, 3, "lane_verification_workers")
+        item = useful_bytes + moonshot_budget.REQUEST_IDENTITY_BYTES
+        if budget["max_block_bytes"] < nodes * 52:
+            raise ValueError("Moonshot proposal budget cannot fit the full lane cut")
+        if (lanes["batch_bytes"] // item) * (item + 8) + 256 > max_wire_bytes:
+            raise ValueError("Moonshot lane header exceeds max_wire_bytes")
+        forwarding = {"dissemination": dissemination, "lanes": lanes}
+    else:
+        if any(x is not None for x in (lane_batch_bytes, lane_delay_ms, lane_verification_workers)):
+            raise ValueError("lane options require Simple-IT lanes")
+        forwarding = {"dissemination": dissemination}
+        if forward_interval_ms is not None:
+            forwarding["forward_interval_ms"] = forward_interval_ms
+        forwarding = moonshot_budget.dissemination(forwarding)
     active = list(range(nodes)) if case == "healthy" else list(range(1, nodes))
     return {
         "profile": PROFILE,
@@ -63,7 +90,7 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
         "view_timeout_multiplier": view_timeout_multiplier,
         "view_timeout_ms": delta_ms * view_timeout_multiplier,
         **moonshot_budget.native_limit(budget),
-        **moonshot_budget.dissemination(forwarding),
+        **forwarding,
         "transport": transport,
         "max_wire_bytes": max_wire_bytes,
         "useful_bytes": useful_bytes,
@@ -143,17 +170,46 @@ def wait_for_files(files, processes, deadline, *, allow_clean_exit=False):
         time.sleep(0.025)
 
 
-def run_json_cli(arguments, directory, name, timeout):
+def run_json_cli(arguments, directory, name, timeout, *, env=None):
     stdout = directory / f"{name}.stdout"
     stderr = directory / f"{name}.stderr"
     with stdout.open("xb") as out, stderr.open("xb") as err:
-        subprocess.run(arguments, stdout=out, stderr=err, check=True, timeout=timeout, cwd=directory)
+        subprocess.run(arguments, stdout=out, stderr=err, check=True, timeout=timeout, cwd=directory, env=env)
     return json.loads(stdout.read_bytes())
+
+
+def bind_lane_keys(keys, members, settings):
+    """Check the fresh local dealer output without copying secrets into the run record."""
+    def read(path):
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+            raise ValueError(f"expected a 0600 threshold key file at {path.name}")
+        return path.read_bytes()
+
+    raw = read(keys / "threshold-public.json")
+    public = json.loads(raw)
+    if public.get("schema") != LANE_SCHEMA or public.get("members") != sorted(members):
+        raise ValueError("Simple-IT threshold public committee mismatch")
+    fingerprint = hashlib.sha256(raw).hexdigest()
+    for member in members:
+        secret = json.loads(read(keys / f"threshold-{member}.json"))
+        if (secret.get("schema") != LANE_SCHEMA or secret.get("signer") != member
+                or secret.get("public_sha256") != fingerprint):
+            raise ValueError("Simple-IT threshold share identity mismatch")
+    return dict(settings, lanes=dict(settings["lanes"], public_sha256=fingerprint))
 
 
 def native_configuration(settings, directory, run_id, members, addresses, ingress, *, relative_paths=False):
     # Remote validators all use their own private working directory. Relative
     # names let an offline verifier replay a collected directory without edits.
+    if settings.get("dissemination") == "simpleit":
+        if relative_paths:
+            raise ValueError("Moonshot Simple-IT lanes are local only")
+        if settings["lanes"].get("public_sha256") != digest(directory / "keys" / "threshold-public.json"):
+            raise ValueError("Simple-IT public key changed after generation")
+        forwarding = {"dissemination": "simpleit", "lanes": settings["lanes"]}
+    else:
+        forwarding = moonshot_budget.dissemination(settings)
     directory = Path(".") if relative_paths else directory
     nodes = []
     for i, (key, address, source) in enumerate(zip(members, addresses, ingress, strict=True)):
@@ -179,7 +235,7 @@ def native_configuration(settings, directory, run_id, members, addresses, ingres
         "delta_ms": settings["delta_ms"],
         "view_timeout_multiplier": settings["view_timeout_multiplier"],
         **{key: settings[key] for key in ("max_block_bytes", "max_block_txs") if key in settings},
-        **moonshot_budget.dissemination(settings),
+        **forwarding,
         "transport": settings["transport"],
         "max_wire_bytes": settings["max_wire_bytes"],
         "useful_bytes": settings["useful_bytes"],
@@ -248,6 +304,31 @@ def check_forwarding(stats, admitted, width):
         raise ValueError("inconsistent Moonshot forwarding batch counts")
 
 
+def check_lane_metrics(metrics, signer, lanes):
+    """A stalled trial can legitimately have no completed certificates or outputs."""
+    if not isinstance(metrics, dict):
+        raise ValueError("missing signed Moonshot lane metrics")
+    crypto = metrics.get("crypto")
+    if (not isinstance(crypto, dict) or crypto.get("schema") != "autobahn-threshold-v1"
+            or not signer or crypto.get("signer") != signer
+            or crypto.get("public_sha256") != lanes["public_sha256"]):
+        raise ValueError("Moonshot lane metrics disagree with signer or public keys")
+    if ("verification_workers" in lanes and
+            metrics.get("verification_workers") != lanes["verification_workers"]):
+        raise ValueError("Moonshot verification workers differ from configuration")
+    if metrics.get("limit_drops", 0) != 0:
+        raise ValueError("Moonshot lane verification or lookahead capacity exceeded")
+    phases = crypto.get("phases")
+    counters = [metrics.get(name) for name in ("headers", "votes", "cuts", "expanded", "repairs")]
+    for phase in ("availability", "prepare"):
+        if not isinstance(phases, dict) or not isinstance(phases.get(phase), dict):
+            raise ValueError("missing Moonshot lane threshold phase")
+        counters.extend(phases[phase].get(name)
+                        for name in ("sign", "verify_share", "combine", "verify_certificate"))
+    if any(type(count) is not int or count < 0 for count in counters):
+        raise ValueError("invalid Moonshot lane counters")
+
+
 def signed_measurements(directory, replica, arm, receipt, settings):
     path = directory / f"observer-{replica}" / "final.json"
     if digest(path) != receipt["final_sha256"]:
@@ -273,8 +354,13 @@ def signed_measurements(directory, replica, arm, receipt, settings):
     # Older binaries ignore unknown config keys. Require positive evidence of
     # which adapter ran, even on an observer with no scheduled transactions.
     stats = measured.get("forwarding")
-    if (stats is not None) != (settings.get("dissemination") == "shared"):
+    lane_metrics = body.get("lane_metrics")
+    if ((stats is not None) != (settings.get("dissemination") == "shared")
+            or (lane_metrics is not None) != (settings.get("dissemination") == "simpleit")):
         raise ValueError("signed Moonshot dissemination mode mismatch")
+    if lane_metrics is not None:
+        check_lane_metrics(lane_metrics, body["public_key"], settings["lanes"])
+        traffic["lane_metrics"] = lane_metrics
     if stats is not None:
         check_forwarding(stats, len(measured["admitted_us"]), settings["workload_payload_bytes"])
         peers = measured["traffic_windows"]["after_shutdown"]["counters"]["peers"]
@@ -311,7 +397,8 @@ class LeaderDiagnostics:
         self.blocks = self.window_selections = self.empty = self.full = self.entries = 0
         self.peak_pending = self.block_build_us = 0
         self.covered = self.wait_us = self.build_us = 0
-        self.shared = settings.get("dissemination") == "shared"
+        self.lanes = settings.get("dissemination") == "simpleit"
+        self.shared = self.lanes or settings.get("dissemination") == "shared"
         self.forwarding = (traffic or {}).get("forwarding")
         self.own_inclusions = self.remote_inclusions = self.remote_validated = 0
 
@@ -332,11 +419,13 @@ class LeaderDiagnostics:
         if (any(type(x) is not int for x in (start, pending, signed, committed))
                 or (row["view"] - 1) % self.nodes != self.replica
                 or not self.start <= start <= signed <= committed <= row["observed_us"]
-                or entries > min(pending, self.limit)):
+                or (self.lanes and not 0 <= pending <= self.nodes)
+                or (not self.lanes and entries > min(pending, self.limit))):
             raise ValueError("inconsistent signed Moonshot proposal selection")
         self.blocks += 1
         self.window_selections += start < self.end
-        self.full += entries == self.limit
+        # A lane tip can expand to many requests through its certified ancestors.
+        self.full += not self.lanes and entries == self.limit
         self.empty += entries == 0
         self.entries += entries
         self.peak_pending = max(self.peak_pending, pending)
@@ -369,27 +458,39 @@ class LeaderDiagnostics:
         if self.shared:
             if self.own_inclusions + self.remote_inclusions != report["completed"]:
                 raise ValueError("Moonshot inclusion counts differ from origin completions")
-            report["shared_dissemination"] = dict(
+            inclusions = dict(
                 own_proposer=self.own_inclusions, other_proposer=self.remote_inclusions,
-                other_proposer_validated=self.remote_validated, forwarding=self.forwarding)
+                other_proposer_validated=self.remote_validated)
+            if self.lanes:
+                report["simpleit_dissemination"] = inclusions
+            else:
+                report["shared_dissemination"] = dict(inclusions, forwarding=self.forwarding)
         if not self.blocks:
             return
         if self.covered > report["covered"] or (self.covered == report["covered"] and
                 self.wait_us + self.build_us != report["stages"][0]["sum_us"]):
             raise ValueError("Moonshot leader timings disagree with Await proposal")
+        occupancy = (dict(schema="moonshot-lane-leader-path-v1", own_expanded_requests=self.entries,
+                          own_without_requests=self.empty, peak_pending_tips=self.peak_pending)
+                     if self.lanes else
+                     dict(schema="moonshot-leader-path-v1", own_empty=self.empty, own_full=self.full,
+                          own_entries=self.entries, entry_bytes=self.item, capacity_entries=self.limit,
+                          peak_pending=self.peak_pending))
         report["leader_path"] = dict(
-            schema="moonshot-leader-path-v1",
+            **occupancy,
             observer_window_blocks=self.window_blocks,
             observer_window_span_us=self.last_output - self.first_output,
             own_blocks=self.blocks, own_selected_in_window=self.window_selections,
-            own_empty=self.empty, own_full=self.full, own_entries=self.entries,
-            entry_bytes=self.item, capacity_entries=self.limit, peak_pending=self.peak_pending,
             block_build_sign_sum_us=self.block_build_us, covered=self.covered,
             queue_and_rotation_sum_us=self.wait_us, construction_and_signing_sum_us=self.build_us)
 
 
 def stage_report(replica, stage_run_id, samples, role_timing, diagnostics=None):
-    """Moonshot inlines origin transactions in proposals, with no separate batch stage."""
+    """Await proposal includes any dissemination up to local signing or remote validation.
+
+    A missing boundary excludes only the stage breakdown. The common origin
+    completion clock still measures verified materialization after admission.
+    """
     summary = OriginStages(PROFILE, replica, stage_run_id, LEADER)
     for admitted, done, proposal, commit in samples:
         summary.add(admitted, done, [proposal, commit])
@@ -748,6 +849,9 @@ def reduce_local_replicas(directory, run_id, settings, arm, ingress, verified):
 
 def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_mbps=None,
         replica_summary=False):
+    lanes = settings.get("dissemination") == "simpleit"
+    if lanes and not replica_summary:
+        raise ValueError("Moonshot Simple-IT lanes require --replica-summary")
     if replica_summary and (settings["case"] != "healthy" or settings["drain_ms"] != 5000):
         raise ValueError("Moonshot replica summaries require healthy input with 5 s adaptive drain")
     replay = None
@@ -774,8 +878,12 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
     try:
         prefix = [str(cli), "--protocol", PROFILE]
         keys = directory / "keys"
+        dealer_env = os.environ.copy()
+        dealer_env.pop("MOONSHOT_SIMPLEIT_DEALER", None)
+        if lanes:
+            dealer_env["MOONSHOT_SIMPLEIT_DEALER"] = "1"
         public = run_json_cli([*prefix, "--keygen", str(keys), "--nodes", str(settings["nodes"])],
-                              directory, "keygen-public", 90)
+                              directory, "keygen-public", 90, env=dealer_env)
         members = public["public_keys"]
         if (not isinstance(members, list) or len(members) != settings["nodes"]
                 or len(set(members)) != len(members) or any(len(bytes.fromhex(key)) != 32 for key in members)):
@@ -784,6 +892,9 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
             secret = keys / f"node-{i}.json"
             if not secret.is_file() or secret.stat().st_mode & 0o077:
                 raise ValueError(f"missing or non-private native key for validator {i}")
+        if lanes:
+            settings = bind_lane_keys(keys, members, settings)
+            manifest["controls"] = settings
         ingress = write_ingress(directory, run_id, settings)
         manifest["ingress"] = ingress
         cfg = native_configuration(settings, directory, run_id, members, unused_addresses(len(members)), ingress)
@@ -1005,12 +1116,19 @@ def main():
     parser.add_argument("--delta-ms", required=True, type=int)
     limits = parser.add_mutually_exclusive_group()
     limits.add_argument("--max-block-bytes", type=int,
-                        help="Serialized transaction entries per block, in bytes (default 1 MiB)")
+                        help="Serialized transaction entries or Simple-IT lane tips per block, in bytes (default 1 MiB)")
     limits.add_argument("--max-block-txs", type=int, help="Legacy transaction count per block")
-    parser.add_argument("--dissemination", choices=("local", "shared"), default="local",
-                        help="Select leader-local queues (default) or forward admitted requests to peers")
+    parser.add_argument("--dissemination", choices=("local", "shared", "simpleit"), default="local",
+                        help="Leader-local queues (default), shared forwarding, or experimental Simple-IT "
+                             "threshold lanes with Moonshot ordering (local --replica-summary only)")
     parser.add_argument("--forward-interval-ms", type=int,
                         help=f"Shared dissemination only, 1–1000 ms (default {moonshot_budget.DEFAULT_FORWARD_INTERVAL_MS})")
+    parser.add_argument("--lane-batch-bytes", type=int,
+                        help=f"Simple-IT lane batch budget in request bytes (default {DEFAULT_LANE_BYTES})")
+    parser.add_argument("--lane-delay-ms", type=int,
+                        help="Simple-IT lane dwell time in ms, 0–1000 (default 0, no extra wait)")
+    parser.add_argument("--lane-verification-workers", type=int,
+                        help="Per-replica lane workers, 0 for inline or 1–3 (default Simple-IT CPU rule)")
     parser.add_argument("--view-timeout-multiplier", default=3, type=int)
     parser.add_argument("--transport-json", type=json.loads, default={})
     parser.add_argument("--max-wire-bytes", type=int, default=moonshot_budget.DEFAULT_WIRE_BYTES)
@@ -1021,7 +1139,9 @@ def main():
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
                         args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes,
-                        dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms)
+                        dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms,
+                        lane_batch_bytes=args.lane_batch_bytes, lane_delay_ms=args.lane_delay_ms,
+                        lane_verification_workers=args.lane_verification_workers)
     run(args.source_build_receipt, args.output, settings,
         uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps,
         replica_summary=args.replica_summary)
