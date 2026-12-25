@@ -18,8 +18,9 @@ use crate::{
         PrepareQC, Sig64, TimeoutCertificate, ValidatorKeypair, View, WireMessage,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeSeq, Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use shared_network::{TransportConfig, TransportSettings};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -76,6 +77,22 @@ fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> 
     f.flush().map_err(|e| e.to_string())?;
     f.get_ref().sync_all().map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+// Hash exactly the durable bytes, including delimiters and trailing newlines.
+// All validators can enter finalization at once on a single host.
+fn file_sha256(path: &Path) -> Result<String, String> {
+    let mut reader = BufReader::with_capacity(128 * 1024, File::open(path).map_err(|e| e.to_string())?);
+    let mut hash = Sha256::new();
+    loop {
+        let bytes = reader.fill_buf().map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(hex_encode(&hash.finalize()));
+        }
+        hash.update(bytes);
+        let count = bytes.len();
+        reader.consume(count);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,26 +215,48 @@ pub struct OutputRow {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommittedEvidenceRecord {
+pub struct CommittedEvidenceRecord<B = Block, P = CommitProof> {
     pub ordinal: u64,
     pub block_id: String,
-    pub block: Block,
+    pub block: B,
     pub raw_block_bincode_hex: String,
-    pub proof: CommitProof,
+    pub proof: P,
     pub raw_proof_bincode_hex: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RetainedEvidenceArchive {
+pub struct RetainedEvidenceArchive<Records = Vec<CommittedEvidenceRecord>> {
     pub schema: String,
     pub run_id: String,
     pub observer: NodeId,
     pub committee_public_keys: Vec<String>,
     pub genesis_id: String,
-    pub committed_blocks: Vec<CommittedEvidenceRecord>,
+    pub committed_blocks: Records,
     pub retained_prepare_qcs: Vec<PrepareQC>,
     pub retained_commit_qcs: Vec<CommitQC>,
     pub retained_timeout_certificates: Vec<TimeoutCertificate>,
+}
+
+// Same v1 schema as the owned replay structures. Generate the redundant raw
+// encodings only while serializing their record, after the timed interval.
+struct EvidenceRecords<'a>(&'a [(Block, CommitProof)]);
+
+impl Serialize for EvidenceRecords<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let mut records = serializer.serialize_seq(Some(self.0.len()))?;
+        for (ordinal, (block, proof)) in self.0.iter().enumerate() {
+            records.serialize_element(&CommittedEvidenceRecord {
+                ordinal: ordinal as u64,
+                block_id: hex_encode(&block.id),
+                raw_block_bincode_hex: hex_encode(&bincode::serialize(block).map_err(S::Error::custom)?),
+                raw_proof_bincode_hex: hex_encode(&proof.encode_bincode().map_err(S::Error::custom)?),
+                block,
+                proof,
+            })?;
+        }
+        records.end()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,17 +872,6 @@ pub fn run_replica_with_endpoint(
     let genesis_id = hex_encode(&engine.genesis.id);
     drop(engine);
     let blocks = evidence_records.len() as u64;
-    let mut committed_blocks = Vec::with_capacity(evidence_records.len());
-    for (ordinal, (block, proof)) in evidence_records.into_iter().enumerate() {
-        committed_blocks.push(CommittedEvidenceRecord {
-            ordinal: ordinal as u64,
-            block_id: hex_encode(&block.id),
-            raw_block_bincode_hex: hex_encode(&bincode::serialize(&block).map_err(|e| e.to_string())?),
-            raw_proof_bincode_hex: hex_encode(&proof.encode_bincode()?),
-            block,
-            proof,
-        });
-    }
     let evidence_doc = RetainedEvidenceArchive {
         schema: "commit-moonshot-evidence-v1".to_owned(),
         run_id: config.run_id.clone(),
@@ -854,16 +882,15 @@ pub fn run_replica_with_endpoint(
             .map(|pk| hex_encode(pk))
             .collect(),
         genesis_id,
-        committed_blocks,
+        committed_blocks: EvidenceRecords(&evidence_records),
         retained_prepare_qcs,
         retained_commit_qcs,
         retained_timeout_certificates: retained_tcs,
     };
     write_atomic_json(&evidence_path, &evidence_doc)?;
     drop(evidence_doc);
+    drop(evidence_records);
 
-    let output_bytes = fs::read(&output_path).map_err(|e| e.to_string())?;
-    let evidence_bytes = fs::read(&evidence_path).map_err(|e| e.to_string())?;
     let body = FinalReceiptBody {
         schema: "commit-moonshot-final-v1".to_owned(),
         provenance: MoonshotProvenance::default(),
@@ -873,8 +900,8 @@ pub fn run_replica_with_endpoint(
         public_key: hex_encode(&keypair.public_bytes()),
         config_sha256: config_sha256.to_owned(),
         arm_sha256,
-        output_sha256: hex_encode(&sha256(&output_bytes)),
-        evidence_sha256: hex_encode(&sha256(&evidence_bytes)),
+        output_sha256: file_sha256(&output_path)?,
+        evidence_sha256: file_sha256(&evidence_path)?,
         blocks,
         unique_requests,
         proof_counts,
@@ -980,7 +1007,7 @@ fn verify_single_observer(
     expected_config_sha256: &str,
     expected_arm_sha256: Option<&str>,
     obs_id: NodeId,
-) -> Result<(Value, Vec<String>, Vec<String>), String> {
+) -> Result<(Value, Vec<Digest>, Vec<Digest>), String> {
     let node_entry = config
         .nodes
         .get(obs_id as usize)
@@ -1032,6 +1059,7 @@ fn verify_single_observer(
     }
     let evidence: RetainedEvidenceArchive =
         serde_json::from_slice(&evidence_raw).map_err(|e| e.to_string())?;
+    drop(evidence_raw);
     if evidence.schema != "commit-moonshot-evidence-v1"
         || evidence.run_id != config.run_id || evidence.observer != obs_id
     {
@@ -1088,14 +1116,15 @@ fn verify_single_observer(
             output_rows.push(row);
         }
     }
+    drop(output_raw);
     if output_rows.len() != evidence.committed_blocks.len()
         || output_rows.len() as u64 != signed.body.blocks
     {
         return Err("output.jsonl block count differs from evidence.json / final.json".into());
     }
 
-    let mut known_blocks: BTreeMap<Digest, Block> = BTreeMap::new();
-    known_blocks.insert(genesis.id, genesis.clone());
+    let mut known_blocks: BTreeMap<Digest, &Block> = BTreeMap::new();
+    known_blocks.insert(genesis.id, &genesis);
     let mut prev_block_id = genesis.id;
     let mut prev_height = 0u64;
     let mut block_ids_ordered = Vec::with_capacity(output_rows.len());
@@ -1171,24 +1200,22 @@ fn verify_single_observer(
                 return Err("invalid leader selection counters or clock".into());
             }
         }
-        let derived_reqs: Vec<String> = ev
-            .block
-            .transactions
-            .iter()
-            .map(|tx| hex_encode(&sha256(tx)))
-            .collect();
-        if row.request_ids != derived_reqs {
+        if row.request_ids.len() != ev.block.transactions.len() {
             return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
         }
-        for rid in &derived_reqs {
-            if unique_req_set.insert(rid.clone()) {
-                unique_req_ordered.push(rid.clone());
+        for (tx, rid) in ev.block.transactions.iter().zip(&row.request_ids) {
+            let hash = sha256(tx);
+            if hex_encode(&hash) != *rid {
+                return Err("output.jsonl request_ids != SHA256(block.transactions)".into());
+            }
+            if unique_req_set.insert(hash) {
+                unique_req_ordered.push(hash);
             }
         }
-        known_blocks.insert(ev.block.id, ev.block.clone());
+        known_blocks.insert(ev.block.id, &ev.block);
         prev_block_id = ev.block.id;
         prev_height = ev.block.height;
-        block_ids_ordered.push(bid_hex);
+        block_ids_ordered.push(ev.block.id);
     }
 
     // Second pass over proofs: verify every retained child & anchor block body, recomputed IDs,
@@ -1346,7 +1373,7 @@ fn verify_anchor_chain(
     anchor_block_id: &Digest,
     anchor_block: &Block,
     anchor_chain: &[Block],
-    known_blocks: &BTreeMap<Digest, Block>,
+    known_blocks: &BTreeMap<Digest, &Block>,
 ) -> Result<(), String> {
     if anchor_chain.is_empty() {
         return Err("ancestor commit proof has empty anchor_chain".into());
@@ -1375,7 +1402,7 @@ fn verify_anchor_chain(
             return Err("anchor_chain broken height + 1 progression".into());
         }
         if let Some(committed_copy) = known_blocks.get(&step_blk.id) {
-            if committed_copy != step_blk {
+            if *committed_copy != step_blk {
                 return Err("anchor_chain block differs from committed ledger block".into());
             }
         } else {
@@ -1426,6 +1453,24 @@ fn verify_chained_pair(
     Ok(())
 }
 
+// Prefix agreement is transitive. A longer compatible trace subsumes all
+// previously checked observers. Keep exact ordered digests in both comparisons.
+fn check_prefix(
+    longest: &mut Vec<Digest>,
+    candidate: Vec<Digest>,
+    id: NodeId,
+    error: &str,
+) -> Result<(), String> {
+    let common = longest.len().min(candidate.len());
+    if longest[..common] != candidate[..common] {
+        return Err(format!("Commit Moonshot safety violation: observer {id} {error}"));
+    }
+    if candidate.len() > longest.len() {
+        *longest = candidate;
+    }
+    Ok(())
+}
+
 pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result<Value, String> {
     let config: MoonshotConfig = serde_json::from_slice(config_bytes).map_err(|e| e.to_string())?;
     let actual_config_sha = hex_encode(&sha256(config_bytes));
@@ -1450,8 +1495,8 @@ pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result
     }
 
     let mut observers_map = serde_json::Map::new();
-    let mut block_prefixes: Vec<(NodeId, Vec<String>)> = Vec::new();
-    let mut req_prefixes: Vec<(NodeId, Vec<String>)> = Vec::new();
+    let mut longest_blocks = Vec::new();
+    let mut longest_requests = Vec::new();
 
     for &obs_id in &index.observers {
         let (summary, blks, reqs) = verify_single_observer(
@@ -1466,30 +1511,10 @@ pub fn verify_workload_archive(config_bytes: &[u8], index_path: &Path) -> Result
             obs_id,
         )?;
         if config.active.contains(&obs_id) {
-            block_prefixes.push((obs_id, blks));
-            req_prefixes.push((obs_id, reqs));
+            check_prefix(&mut longest_blocks, blks, obs_id, "committed diverging block chain")?;
+            check_prefix(&mut longest_requests, reqs, obs_id, "emitted diverging request prefix")?;
         }
         observers_map.insert(obs_id.to_string(), summary);
-    }
-
-    // Cross-observer safety check: every active observer's block & request sequence must be a prefix of the longest!
-    if let Some((_, longest_blks)) = block_prefixes.iter().max_by_key(|(_, b)| b.len()) {
-        for (obs_id, blks) in &block_prefixes {
-            if &longest_blks[..blks.len()] != blks.as_slice() {
-                return Err(format!(
-                    "Commit Moonshot safety violation: observer {obs_id} committed diverging block chain"
-                ));
-            }
-        }
-    }
-    if let Some((_, longest_reqs)) = req_prefixes.iter().max_by_key(|(_, r)| r.len()) {
-        for (obs_id, reqs) in &req_prefixes {
-            if &longest_reqs[..reqs.len()] != reqs.as_slice() {
-                return Err(format!(
-                    "Commit Moonshot safety violation: observer {obs_id} emitted diverging request prefix"
-                ));
-            }
-        }
     }
 
     Ok(json!({
@@ -1507,4 +1532,54 @@ pub fn verify_workload_ledger(config_bytes: &[u8], final_path: &Path) -> Result<
     let (summary, _, _) =
         verify_single_observer(&config, &committee, "", None, signed.body.observer)?;
     Ok(summary)
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_records_preserve_exact_owned_json_and_canonical_bodies() {
+        let mut rows = Vec::new();
+        let mut owned = Vec::new();
+        for ordinal in 0..2 {
+            let block = Block::new(ordinal + 1, ordinal + 1, [0; 32], 0, vec![vec![255; 65536]]);
+            let proof = CommitProof::Explicit {
+                commit_qc: CommitQC {
+                    view: block.view,
+                    block_id: block.id,
+                    votes: vec![(0, Sig64::default())],
+                },
+            };
+            owned.push(CommittedEvidenceRecord {
+                ordinal,
+                block_id: hex_encode(&block.id),
+                raw_block_bincode_hex: hex_encode(&bincode::serialize(&block).unwrap()),
+                raw_proof_bincode_hex: hex_encode(&proof.encode_bincode().unwrap()),
+                block: block.clone(),
+                proof: proof.clone(),
+            });
+            rows.push((block, proof));
+        }
+        for count in 0..=rows.len() {
+            let bytes = serde_json::to_vec(&EvidenceRecords(&rows[..count])).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&owned[..count]).unwrap());
+            let decoded: Vec<CommittedEvidenceRecord> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.len(), count);
+        }
+    }
+
+    #[test]
+    fn prefix_check_compares_every_extension_and_shorter_observer() {
+        let mut longest = Vec::new();
+        let ordered = [[1; 32], [2; 32], [3; 32]];
+        for n in [0, 1, 3, 2, 3] {
+            check_prefix(&mut longest, ordered[..n].to_vec(), 0, "divergence").unwrap();
+        }
+        assert_eq!(longest, ordered);
+        for bad in [vec![[0; 32]], vec![[1; 32], [2; 32], [4; 32], [5; 32]]] {
+            assert!(check_prefix(&mut longest, bad, 1, "divergence").is_err());
+        }
+        assert_eq!(longest, ordered);
+    }
 }

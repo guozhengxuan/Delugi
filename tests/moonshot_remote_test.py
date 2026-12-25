@@ -108,6 +108,51 @@ def fake_output(root, cfg, i, fault):
 
 
 class MoonshotRemoteTest(unittest.TestCase):
+    def test_local_replica_summary_matches_sql_with_a_censored_tail(self):
+        # A single machine permits checking every remote output against the
+        # submitting replica's admission. Never do this across host clocks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = local.controls(4, 8, 1000, 5000, 4, 100)
+            run_id = "09" * 32
+            ingress = local.write_ingress(root, run_id, settings)
+            arm = dict(epoch_us=1000, measurement_end_us=1001000, freeze_us=6001000, run_id=run_id)
+            write(root / "arm.json", arm)
+            verified = {}
+            for i in range(4):
+                (root / f"observer-{i}").mkdir()
+                verified[str(i)] = fake_output(root, dict(settings, run_id=run_id), i, None)
+            args = root, run_id, settings, arm, ingress, verified
+            sql = local.reduce_verified_ledgers(*args, require_measurements=True)
+            compact = local.reduce_local_replicas(*args)
+            self.assertEqual(compact["origin_stages"], sql["origin_stages"])
+            for key in ("traffic", "observed_cutoffs_us"):
+                self.assertEqual(compact["reduction"][key], sql[key])
+            left = compact["reduction"]["cohort"]
+            right = sql["cohort"]
+            self.assertEqual((left["scheduled"], left["admitted"], left["completed"]), (8, 7, 6))
+            for key in ("unadmitted", "admitted_unfinished", "admission_to_output", "scheduled_to_output"):
+                self.assertEqual(left[key], right[key])
+            for key in ("completion_count", "stability", "admission_tps", "unique_completion_tps"):
+                self.assertEqual(left["window"][key], right["window"][key])
+
+            # A remote observer reports a transaction before the origin
+            # accepted it. Its own requests would still have valid times.
+            path = root / "observer-1/output.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0]["observed_us"] = arm["epoch_us"] + 505000
+            rows[0].update(proposal_us=arm["epoch_us"] + 440000, commit_us=arm["epoch_us"] + 499000)
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            verified["1"]["output_sha256"] = prep.sha(path)
+            with self.assertRaisesRegex(ValueError, "prematurely delivered"):
+                local.reduce_local_replicas(*args)
+
+    def test_replica_summary_does_not_accept_wrong_modes_or_partial_committees(self):
+        for case, drain in (("silent-first-leader", 5000), ("healthy", 0), ("healthy", 5000)):
+            controls = local.controls(4, 8, 1000, drain, 4, 100, case=case)
+            with self.assertRaisesRegex(ValueError, "complete healthy"):
+                local.reduce_local_replicas(None, None, controls, {}, [], {})
+
     def test_signed_forwarding_requires_every_peer_even_with_zero_drain(self):
         arm = dict(epoch_us=1, measurement_end_us=1001, freeze_us=1001, run_id="test")
         settings = local.controls(4, 8000, 1, 0, 4, 100, dissemination="shared")

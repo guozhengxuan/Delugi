@@ -401,7 +401,8 @@ def stage_report(replica, stage_run_id, samples, role_timing, diagnostics=None):
     return report
 
 
-def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256, *, evidence=None):
+def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ingress_sha256, *,
+                   evidence=None, local_checks=None):
     """After native replay, stream this validator's signed output and retain only its own workload."""
     admissions, traffic, role_timing = signed_measurements(directory, replica, arm, receipt, settings)
     ingress = directory / "ingress" / f"{replica}.jsonl"
@@ -417,6 +418,8 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
                     or row["offset_us"] != arrival_offset_us(settings["allocation"], replica, sequence)):
                 raise ValueError("incorrect Moonshot origin schedule")
             origin[row["request_id"]] = sequence
+            if local_checks is not None and sequence < len(admissions):
+                local_checks.admit(row["request_id"], admissions[sequence])
     if len(origin) != count or len(admissions) > count:
         raise ValueError("unexpected Moonshot replica admission population")
     # Deduplicate by first verified appearance, even if its timing is incomplete.
@@ -435,6 +438,8 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
                     raise ValueError("regressing Moonshot output clock")
                 previous = row["observed_us"]
                 prefix.append(fingerprint([row["view"], row["block_id"], row["request_ids"]]))
+                if local_checks is not None:
+                    local_checks.observe(ordinal, row["observed_us"])
             if row["observed_us"] > arm["freeze_us"]:
                 continue
             diagnostics.block(row)
@@ -672,7 +677,79 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
         return result
 
 
-def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_mbps=None):
+class LocalOutputChecks:
+    """Use one shared-clock admission map and the earliest observation of each block.
+
+    The native verifier compares every block and request prefix. After the
+    replica summaries also agree on block fingerprints we need to check the
+    requests in the longest ledger only, against the earliest time at each
+    ordinal. This includes signed tails beyond the measurement cutoff.
+    """
+    def __init__(self):
+        self.admitted = {}
+        self.earliest = []
+
+    def admit(self, key, stamp):
+        if key in self.admitted:
+            raise ValueError("duplicate Moonshot admission")
+        self.admitted[key] = stamp
+
+    def observe(self, ordinal, stamp):
+        if ordinal == len(self.earliest):
+            self.earliest.append(stamp)
+        else:
+            self.earliest[ordinal] = min(self.earliest[ordinal], stamp)
+
+    def check(self, ledger, prefix):
+        from replica_evidence import fingerprint
+        if len(prefix) != len(self.earliest):
+            raise ValueError("incomplete Moonshot measurement prefix")
+        with ledger.open("rb") as stream:
+            for line, stamp, expected in zip(stream, self.earliest, prefix, strict=True):
+                row = json.loads(line)
+                if fingerprint([row["view"], row["block_id"], row["request_ids"]]) != expected:
+                    raise ValueError("Moonshot reference ledger changed after replay")
+                for rid in row["request_ids"]:
+                    if rid not in self.admitted or self.admitted[rid] > stamp:
+                        raise ValueError("unexpected or prematurely delivered workload request")
+
+
+def reduce_local_replicas(directory, run_id, settings, arm, ingress, verified):
+    """Pool exact healthy origin evidence without a replica × request SQLite table."""
+    from replica_evidence import finish
+    checks = LocalOutputChecks()
+    reports, stages, traffic = [], [], {}
+    allocation = settings["allocation"]
+    ids = list(range(settings["nodes"]))
+    if (settings["case"] != "healthy" or settings["drain_ms"] != 5000
+            or settings["active"] != ids or set(verified) != {str(i) for i in ids}
+            or [entry["origin"] for entry in ingress] != ids):
+        raise ValueError("Moonshot replica reduction requires a complete healthy adaptive trial")
+    for i in ids:
+        receipt = verified[str(i)]
+        evidence = {}
+        stages.append(replica_stages(directory, i, run_id, arm, receipt, settings, ingress[i]["sha256"],
+                                     evidence=evidence, local_checks=checks))
+        report = evidence["report"]
+        if report["binding"] != receipt["final_sha256"]:
+            raise ValueError("unbound Moonshot origin evidence")
+        reports.append(report)
+        traffic[str(i)] = evidence["traffic"]
+    result = {}
+    cohort = finish(result, reports, PROFILE, run_id, allocation["counts"], allocation["duration_us"],
+                    settings["useful_bytes"], stages)
+    longest = max(reports, key=lambda r: len(r["prefix"]))
+    checks.check(directory / f"observer-{longest['origin']}" / "output.jsonl", longest["prefix"])
+    cohort["evidence_scope"] = "local signed committee replay and exact replica-local reduction"
+    result["reduction"] = dict(cohort=cohort, traffic=traffic,
+        observed_cutoffs_us={i: arm["measurement_end_us"] + reports[i]["drain_us"] for i in ids})
+    return result
+
+
+def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_mbps=None,
+        replica_summary=False):
+    if replica_summary and (settings["case"] != "healthy" or settings["drain_ms"] != 5000):
+        raise ValueError("Moonshot replica summaries require healthy input with 5 s adaptive drain")
     replay = None
     if uniform_delay_ms is not None or uniform_egress_mbps is not None:
         import uniform_signed_routes
@@ -734,7 +811,9 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
         manifest["arm"] = arm
         manifest["status"] = "running"
         atomic_json(status_file, manifest)
-        deadline = time.monotonic() + (arm["freeze_us"] - clock_us()) / 1_000_000 + 45
+        # Wall time for writing signed evidence after freeze. Neither of
+        # these watchdogs changes the admission, protocol or output clocks.
+        deadline = time.monotonic() + (arm["freeze_us"] - clock_us()) / 1_000_000 + 180
         if settings["case"] == "healthy" and settings["drain_ms"] == 5000:
             import adaptive_drain
             manifest["drain_release"] = adaptive_drain.local(observers, (arm["freeze_us"]-clock_us())/1e6)
@@ -744,16 +823,19 @@ def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_m
         archive_path = directory / "public-archive-index.json"
         atomic_json(archive_path, archive)
         native = run_json_cli([*prefix, "--config", str(cfg_path), "--verify-workload-archive", str(archive_path)],
-                              directory, "verified-native-archive", 300)
+                              directory, "verified-native-archive", 900)
         if sorted(native["verified_observers"]) != active or native["run_id"] != run_id:
             raise ValueError("verified native archive does not bind the expected observer set and run")
         manifest["view_one_timeout_observers"] = check_native_proof_counts(
             directory, run_id, settings, native["observers"]
         )
-        manifest["reduction"] = reduce_verified_ledgers(
-            directory, run_id, settings, arm, ingress, native["observers"], require_measurements=True
-        )
-        manifest["origin_stages"] = manifest["reduction"].pop("origin_stages")
+        if replica_summary:
+            manifest.update(reduce_local_replicas(directory, run_id, settings, arm, ingress, native["observers"]))
+        else:
+            manifest["reduction"] = reduce_verified_ledgers(
+                directory, run_id, settings, arm, ingress, native["observers"], require_measurements=True
+            )
+            manifest["origin_stages"] = manifest["reduction"].pop("origin_stages")
         manifest["stage_run_id"] = run_id
         manifest["archive_sha256"] = digest(archive_path)
         manifest["verified_native_output_sha256"] = digest(directory / "verified-native-archive.stdout")
@@ -933,13 +1015,16 @@ def main():
     parser.add_argument("--transport-json", type=json.loads, default={})
     parser.add_argument("--max-wire-bytes", type=int, default=moonshot_budget.DEFAULT_WIRE_BYTES)
     parser.add_argument("--case", required=True, choices=CASES)
+    parser.add_argument("--replica-summary", action="store_true",
+                        help="Use replica-local aggregation after signed replay (healthy, 5 s adaptive drain)")
     args = parser.parse_args()
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
                         args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes,
                         dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms)
     run(args.source_build_receipt, args.output, settings,
-        uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps)
+        uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps,
+        replica_summary=args.replica_summary)
 
 
 if __name__ == "__main__":
