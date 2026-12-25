@@ -14,7 +14,7 @@ import time
 import uuid
 
 from alibaba_bandwidth_quotas import METER
-from alibaba_deployment import N50_POLICY, SHARED_RATES_MBPS, save
+from alibaba_deployment import pooled_policy, SHARED_RATES_MBPS, save
 
 
 CAP_FIELD = 'CommonBandwidthPackageIpBandwidth'
@@ -356,7 +356,7 @@ class Network:
         # the remaining packages' propagation waits, advance other packages
         # one step. Keep one RPC in flight, the same lease lock and the live
         # monitor context. An exception stops all further allocations.
-        if self.plan.get('monitored_budget') == N50_POLICY:
+        if pooled_policy(self.plan.get('monitored_budget')):
             batches = (self.groups[:1], self.groups[1:])
         else:
             batches = ([group] for group in self.groups)

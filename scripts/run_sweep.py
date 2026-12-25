@@ -28,7 +28,7 @@ def describe(plan):
             'maximum_trials': plan.get('maximum_trial_count', plan['trial_count']),
             'rates': plan['config']['total_honest_input_tps'], 'protocols': plan['config']['protocols'],
             'nodes': plan['config']['committees'], 'refinement': plan['config'].get('refinement'),
-            **{k: plan['config'][k] for k in ('tcp_window',) if k in plan['config']},
+            **{k: plan['config'][k] for k in ('tcp_window','schedule') if k in plan['config']},
             'no_cloud_calls': True}
 
 

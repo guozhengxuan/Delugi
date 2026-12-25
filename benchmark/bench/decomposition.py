@@ -24,6 +24,9 @@ CONTRACT = ('Each bar is a transaction-weighted arithmetic mean from admission t
 def _records(parser):
     for source in parser.rows:
         row = {k: source.get(k) for k in FIELDS}
+        if 'tcp_window' in source:
+            row['tcp_treatment'] = sweep_results.tcp_label(source)
+            row['tcp_configured_sample_ms'] = source['tcp_window']['sample_ms']
         stages = parser.stages.get(row['trial_id'])
         if stages:
             row.update(stages)
@@ -42,7 +45,9 @@ def _draw(rows, title, stem):
     protocols = list(dict.fromkeys(r['protocol'] for r in rows))
     order = sorted(rows, key=lambda r: (protocols.index(r['protocol']), r['rate'] or 0))
     x = [i + .6 * protocols.index(r['protocol']) for i, r in enumerate(order)]
-    fig, ax = plt.subplots(figsize=(max(9, 1.05 * (x[-1]+2)), 5.5))
+    # At 50k tx/s each coverage count can be seven digits long.
+    spacing = 1.55 if any(r.get('tcp_treatment') for r in rows) else 1.05
+    fig, ax = plt.subplots(figsize=(max(9, spacing * (x[-1]+2)), 5.5))
     fig.subplots_adjust(top=.73, bottom=.24, left=.085, right=.975)
     fig.text(.04, .927, 'Admission to verified origin output', fontsize=16, weight='bold', color='#192F47')
     fig.text(.04, .867, title, fontsize=10, color='#364F68')
@@ -65,7 +70,8 @@ def _draw(rows, title, stem):
         rate = f"{row['rate']:,}" if row['rate'] is not None else '–'
         output = f"{row['goodput_tps']:,.0f}" if row['goodput_tps'] is not None else '–'
         coverage = (f"{row['covered']:,}/{row['scheduled']:,}" if 'covered' in row else row['coverage'])
-        labels.append(f"{rate}\n{output}\n{coverage}")
+        treatment = row['tcp_treatment'] + '\n' if row.get('tcp_treatment') else ''
+        labels.append(f"{treatment}{rate}\n{output}\n{coverage}")
     for p in protocols:
         group = [pos for pos, row in zip(x, order) if row['protocol'] == p]
         name = campaign_plot.PROFILES.get(p, (p,))[0]
@@ -115,11 +121,11 @@ def render(parser, directory):
                                      campaign_status=parser.state['status'], trials=rows),
                                  indent=2, allow_nan=False)+'\n')
     with table.open('w', newline='') as stream:
-        writer = csv.DictWriter(stream, [*FIELDS, 'coverage', 'covered', 'total_us', 'mean_ms',
-                                        'excluded', 'stage', 'stage_sum_us', 'stage_mean_ms'])
+        fields = (*FIELDS, *role_plot.tcp_fields(rows), 'coverage', 'covered', 'total_us', 'mean_ms')
+        writer = csv.DictWriter(stream, [*fields, 'excluded', 'stage', 'stage_sum_us', 'stage_mean_ms'])
         writer.writeheader()
         for row in rows:
-            base = {k: row.get(k) for k in (*FIELDS, 'coverage', 'covered', 'total_us', 'mean_ms')}
+            base = {k: row.get(k) for k in fields}
             base['excluded'] = json.dumps(row.get('excluded'), sort_keys=True)
             for stage in row.get('stages') or [{}]:
                 writer.writerow(dict(base, stage=stage.get('stage'), stage_sum_us=stage.get('sum_us'),

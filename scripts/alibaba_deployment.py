@@ -32,9 +32,20 @@ budget_monitor = ContextVar('budget_monitor', default=None)
 POOLED_LAYOUTS = {31: (6, 6, 6, 6, 7), 50: (10,) * 5}
 SHARED_RATES_MBPS = (500, 1000)
 N50_POLICY = {'stop_fen': 33_500, 'stop_seconds': 2400}
+# Separate opt-in so saved 40-minute authorizations retain their exact clock.
+N31_EXTENDED_POLICY = dict(N50_POLICY, stop_seconds=3300)
 N50_CEILING_FEN = 35_000
 REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
                         'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}
+
+
+def pooled_policy(policy, nodes=None):
+    """Check a regional policy, or its eligibility for a complete fleet."""
+    if not isinstance(policy, dict) or any(type(v) is not int for v in policy.values()):
+        return False
+    if policy == N31_EXTENDED_POLICY:
+        return nodes in (None, 31)
+    return policy == N50_POLICY and (nodes is None or nodes in POOLED_LAYOUTS)
 
 
 def require_monitor(plan):
@@ -119,10 +130,11 @@ def _shared_budget(plan):
         if (not isinstance(policy, dict) or any(type(v) is not int for v in policy.values())
                 or plan['lifetime_hours'] != 1 or options['cny_per_gb'] > 0.80):
             raise ValueError('invalid one-hour monitored traffic policy')
-        if policy == N50_POLICY:
+        if pooled_policy(policy):
             # Five equal 7,000-fen shares. Each rate is a ceiling checked
             # against the live hourly ECS + disk quote before launch.
-            if (not any(plan['maximum_instances'] in sizes for sizes in POOLED_LAYOUTS.values())
+            if (not any(pooled_policy(policy, n) and plan['maximum_instances'] in sizes
+                        for n, sizes in POOLED_LAYOUTS.items())
                     or options['eips_per_package'] != 2
                     or plan.get('instance_type') != 'ecs.g9i.xlarge' or plan.get('system_disk_gib') != 200
                     or plan['budget_cny'] != 19 or options['traffic_budget_cny'] != 51

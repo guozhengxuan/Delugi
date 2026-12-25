@@ -149,6 +149,10 @@ The pilot uses five healthy trials at 2,000 aggregate tx/s, 25 useful bytes,
 and ordering. Autobahn uses threshold signatures with its fast path off.
 Budget-aware refinement is available only on the 50-host pooled profile.
 
+The [eight-trial 31-host continuation](ALIYUN_EIGHT.md) has its own
+55-minute policy and reconciled carry-in. Both require a fresh binding.
+The original 31-host pilot and the 50-host profile retain their 40-minute clocks.
+
 This is a **soft ¥350 campaign budget**. It requires explicit authorization
 for one fresh five-region fleet. Ordinary launches retain the full-rate
 reservation. Use the [diagnostic workload](parameters.monitored-n50.example.json)
@@ -210,7 +214,7 @@ and time again before each extra rate. The meter assumes no CDT credit.
 
 After each region authenticates, the supervisor requires a sample from all
 hosts acquired so far before proceeding. All sessions must provide a
-verified sample within 900 s. This setup window is part of the 40-minute
+verified sample within 900 s. This setup window is part of the total
 campaign limit. The 600 s remaining-lease guard applies separately. A late
 authentication response after cancellation cannot open another enrollment
 gate. On this fresh Ubuntu fleet, network setup also asks apt to bring the
@@ -251,7 +255,8 @@ boundaries. This includes private traffic that may be free. Read
 `spend.json` for the combined estimate and `traffic.jsonl` for physical
 counters. The latter also contains a separate legacy RX-plus-TX estimate.
 
-At ¥335 estimated cost or 40 minutes total elapsed, whichever comes first,
+At ¥335 estimated cost or the bound deadline (40 minutes by default,
+55 for the extended 31-host policy), whichever comes first,
 the supervisor cancels work and requests teardown. Stale or invalid telemetry,
 lost supervision and interruptions also stop work. It never replaces a fleet.
 Check `stop.json` on early termination, `end.json` and the regional lease

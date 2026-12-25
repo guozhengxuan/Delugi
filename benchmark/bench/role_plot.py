@@ -36,16 +36,22 @@ def upper_label(milliseconds):
     return str(value.quantize(Decimal(1).scaleb(value.adjusted()-2), rounding=ROUND_CEILING))
 
 
+def tcp_fields(rows):
+    """Keep historical table schemas when there are no per-trial TCP overrides."""
+    return ('tcp_treatment', 'tcp_configured_sample_ms') if any('tcp_treatment' in r for r in rows) else ()
+
+
 def table(rows, output):
     """Include nested subcalls separately. Replica values remain in decomposition.json."""
-    fields = (*IDENTITY, 'operation', 'status', 'replicas', 'detail_stride', 'detail_width',
+    identifiers = (*IDENTITY, *tcp_fields(rows))
+    fields = (*identifiers, 'operation', 'status', 'replicas', 'detail_stride', 'detail_width',
               'max_snapshot_lag_us', *METRICS)
     with Path(output).open('w', newline='') as stream:
         writer = csv.DictWriter(stream, fields)
         writer.writeheader()
         for row in rows:
             timing = row.get('role_timing') or {}
-            identity = {k: row.get(k) for k in IDENTITY}
+            identity = {k: row.get(k) for k in identifiers}
             lags = [w['deadline']-w['observed'] for w in timing.get('windows_us', {}).values()]
             for op in sorted({PROPOSER, VOTER, *timing.get('operations', {})}):
                 status, stats = measurement(row, op)
@@ -90,8 +96,11 @@ def draw(rows, title, stem):
         protocol = row['protocol']
         if extra:
             label(.037, y, 'Advance / support', 9, muted)
-        elif not i or rows[i-1][0]['protocol'] != protocol or rows[i-1][1]:
-            label(.025, y, campaign_plot.PROFILES.get(protocol, (protocol,))[0], 9, ink, True)
+        elif row.get('tcp_treatment') or not i or rows[i-1][0]['protocol'] != protocol or rows[i-1][1]:
+            name = campaign_plot.PROFILES.get(protocol, (protocol,))[0]
+            if row.get('tcp_treatment'):
+                name += '\n' + row['tcp_treatment']
+            label(.025, y, name, 9, ink, True)
         rate = row.get('rate')
         label(.219, y, f'{rate:,}' if rate is not None else '–', align='right')
     for j, (op, name, description, color) in enumerate(PANELS):

@@ -256,9 +256,13 @@ def table(rows,path):
     fields=['trial_id','protocol','nodes','case','rate','status','scheduled','admitted','completed','unfinished',
         'admission_fraction','completion_fraction','goodput_tps','pending_at_end','p50_ms','p95_ms','p99_ms','p95_status',
         'traffic_measurement_written_bytes','traffic_sampled_total_written_bytes','traffic_window_quality','traffic_boundary','error']
+    if any('tcp_window' in row for row in rows):
+        fields.extend(['requested_tcp_retain_after_idle', 'requested_tcp_sample_ms'])
     with Path(path).open('w',newline='') as out:
         writer=csv.DictWriter(out,fieldnames=fields,extrasaction='ignore');writer.writeheader()
-        for row in rows:writer.writerow({**row,**(row.get('metrics') or {})})
+        for row in rows:
+            requested = {'requested_tcp_'+k:v for k,v in row.get('tcp_window',{}).items()}
+            writer.writerow({**row,**(row.get('metrics') or {}),**requested})
 
 
 def retain_unrun(state, plan):
@@ -271,10 +275,16 @@ def retain_unrun(state, plan):
 
 
 def trial_row(trial, plan):
-    return {'trial_id':trial['id'], 'nodes':trial['nodes'], 'case':trial['case'],
-            'protocol':trial['protocol'], 'rate':trial['total_honest_input_tps'],
-            'repeat':trial['repeat'], 'duration_s':plan['config']['duration']['measure_s'],
-            'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
+    config = plan['config']
+    row = {'trial_id':trial['id'], 'nodes':trial['nodes'], 'case':trial['case'],
+           'protocol':trial['protocol'], 'rate':trial['total_honest_input_tps'],
+           'repeat':trial['repeat'], 'duration_s':config['duration']['measure_s'],
+           'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
+    if 'schedule' in config:
+        policy = trial.get('tcp_window', config.get('tcp_window'))
+        if policy is not None:
+            row['tcp_window'] = dict(policy)
+    return row
 
 
 def dispatch_order(plan, state, n, state_path):
@@ -326,9 +336,12 @@ def check_progress(plan, state, output):
     import sweep_results
     bandwidth_evidence(plan, state, output)
     expected = {t['id']: trial_row(t, plan) for t in load_refinement.trials(plan, state)}
+    if 'schedule' in plan['config'] and [r['trial_id'] for r in state['rows']] != list(expected)[:len(state['rows'])]:
+        raise ValueError('persisted trials differ from schedule order')
     for row in state['rows']:
         target = expected.pop(row['trial_id'], None)
-        if target is None or any(row.get(k)!=v for k,v in target.items() if v is not None):
+        if (target is None or row.get('tcp_window') != target.get('tcp_window')
+                or any(row.get(k)!=v for k,v in target.items() if v is not None)):
             raise ValueError('unexpected or duplicate persisted trial')
         if row.get('result'):
             path = output/'trials'/row['trial_id']/'result.json'
@@ -337,6 +350,11 @@ def check_progress(plan, state, output):
             saved = json.loads(path.read_bytes())
             if saved.get('status') in sweep_results.SUCCESS:
                 check_tcp_window(plan, state, saved, row)
+                if 'schedule' in plan['config']:
+                    controls = output/'resolved'/(row['trial_id'] + '.json')
+                    if (controls.is_symlink() or not controls.is_file()
+                            or json.loads(controls.read_bytes())['effective'].get('tcp_window') != target.get('tcp_window')):
+                        raise ValueError('resolved TCP setting differs from plan')
                 sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
                 raise ValueError('saved trial metrics changed')
@@ -349,7 +367,11 @@ def check_progress(plan, state, output):
 def check_tcp_window(plan, state, result, row):
     import tcp_window
     local = state.get('source') in ('uniform-loopback-v1', 'unshaped-loopback-v1')
-    tcp_window.check(result.get('tcp_window'), plan['config'].get('tcp_window'), row['nodes'], local)
+    policy = plan['config'].get('tcp_window')
+    if 'schedule' in plan['config']:
+        trial = next(t for t in plan['trials'] if t['id'] == row['trial_id'])
+        policy = contract.trial_config(plan['config'], trial).get('tcp_window')
+    tcp_window.check(result.get('tcp_window'), policy, row['nodes'], local)
 
 
 def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
@@ -594,7 +616,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             row.update(status='not_run',error='no shared accepted healthy input rate; fault cell retained')
                         else:
                             contract.validate_plan(plan)
-                            resolved=adapters.resolve(plan['config'],trial['protocol'],n,rate,trial['case'])
+                            controls=contract.trial_config(plan['config'],trial)
+                            resolved=adapters.resolve(controls,trial['protocol'],n,rate,trial['case'])
                             if hasattr(backend, 'local_network'):
                                 resolved['effective']['network']=backend.local_network(plan['config'])
                             elif getattr(backend,'unshaped_loopback',False):

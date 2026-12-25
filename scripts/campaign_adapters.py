@@ -223,7 +223,7 @@ def resolve_plan(plan):
     result=[]
     for cell in plan['trials']:
         rate=cell['total_honest_input_tps'] or plan['config']['total_honest_input_tps'][0]
-        row=resolve(plan['config'],cell['protocol'],cell['nodes'],rate,cell['case'])
+        row=resolve(contract.trial_config(plan['config'],cell),cell['protocol'],cell['nodes'],rate,cell['case'])
         if cell['total_honest_input_tps'] is None:row['fault_rate_provisional']=True
         row['trial_id']=cell['id'];result.append(row)
     return result

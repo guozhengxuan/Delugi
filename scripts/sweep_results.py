@@ -500,6 +500,11 @@ def trial_rows(state, plan=None):
             row['result_sha256'] = raw['result'].get('sha256')
         if row['repeat'] is None:
             row['repeat'] = cell.get('repeat')
+        policy = cell.get('tcp_window', config.get('tcp_window') if 'schedule' in config else None)
+        if policy is not None:
+            if 'tcp_window' in row and row['tcp_window'] != policy:
+                raise ValueError('trial TCP window differs from plan')
+            row['tcp_window'] = policy
         if not row['phase']:
             row['phase'] = cell.get('phase') or ('coarse' if row['case'] == 'healthy' else 'fault')
         if not row['duration_s']:
@@ -517,6 +522,18 @@ def trial_rows(state, plan=None):
     return rows
 
 
+def tcp_label(row):
+    """Describe a scheduled treatment even if no socket evidence was collected."""
+    if 'tcp_window' not in row:
+        return ''
+    return {False: 'TCP decay', True: 'TCP retain', None: 'TCP inherit'}[row['tcp_window']['retain_after_idle']]
+
+
+def series_key(row):
+    """Separate explicit treatments. Legacy campaigns have a single series per protocol."""
+    return row['protocol'], tcp_label(row), row.get('tcp_window', {}).get('sample_ms')
+
+
 def grouped(rows):
     """Median and range of repeat-level metrics, with strict latency coverage.
 
@@ -527,12 +544,19 @@ def grouped(rows):
     groups = defaultdict(list)
     dimensions = ('nodes', 'case', 'protocol', 'rate')
     for row in rows:
-        groups[tuple(row[k] for k in dimensions)].append(row)
+        groups[row['nodes'], row['case'], series_key(row), row['rate']].append(row)
     output = []
     for key in sorted(groups, key=lambda k: (*k[:3], k[3] or 0)):
         attempts = groups[key]
         measured = [r for r in attempts if r['status'] in SUCCESS and r.get('goodput_tps') is not None]
-        item = dict(zip(dimensions, key))
+        item = {k: attempts[0][k] for k in dimensions}
+        if 'tcp_window' in attempts[0]:
+            item['tcp_window'] = policy = attempts[0]['tcp_window']
+            retain = policy['retain_after_idle']
+            for r in measured:
+                if ((retain is not None and r.get('tcp_retain_after_idle', retain) != retain)
+                        or r.get('tcp_sample_ms', policy['sample_ms']) != policy['sample_ms']):
+                    raise ValueError('measured TCP settings differ from trial policy')
         modes = {r.get('signature_mode', 'ed25519') for r in measured}
         if len(modes) > 1:
             raise ValueError('cannot pool trials with different signature modes')

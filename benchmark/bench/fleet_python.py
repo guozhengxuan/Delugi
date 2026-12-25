@@ -36,10 +36,12 @@ def requires_alignment(nodes, plans):
     """Use the same policy when installing the overlay and checking the WAN."""
     if nodes not in cloud.POOLED_LAYOUTS:
         return False
-    monitored = [p.get('monitored_budget') == cloud.N50_POLICY for p in plans]
-    if any(monitored) and not all(monitored):
+    policies = [p.get('monitored_budget') for p in plans]
+    if not any(policy is not None for policy in policies):
+        return False
+    if any(not cloud.pooled_policy(policy, nodes) or policy != policies[0] for policy in policies):
         raise ValueError('inconsistent monitored Python policy across regions')
-    return any(monitored)
+    return True
 
 
 def verify(hosts, directory, nonce, *, nodes, recheck=False):

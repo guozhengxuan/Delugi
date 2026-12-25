@@ -60,16 +60,32 @@ def validate(bench, authorization):
         if nodes != 50 and 'refinement' in bench.plan['config']:
             raise ValueError('pooled refinement requires the 50-host monitor')
         policy = authorization.get('monitored_budget')
+        if not cloud.pooled_policy(policy, nodes):
+            raise ValueError('invalid pooled monitored budget for this committee')
+        if policy == cloud.N31_EXTENDED_POLICY:
+            guard = cfg.get('timeouts', {}).get('minimum_remaining_s')
+            if type(guard) is not int or guard < 600:
+                raise ValueError('55-minute monitor requires a lease guard of at least 600 seconds')
         fields = {'budget_fen', 'plan_sha256', 'monitored_budget'}
+        if nodes == 31 and 'schedule' in bench.plan['config']:
+            # The scheduled continuation replaces a prior meter with posted
+            # charges. Bind both the evidence and the exact upward-rounded carry.
+            import aliyun_reconcile
+            if policy != cloud.N31_EXTENDED_POLICY or 'reconciliation' not in authorization:
+                raise ValueError('scheduled 31-host continuation requires a 55-minute policy and reconciliation')
+            fields.add('reconciliation')
+            record = aliyun_reconcile.verify(authorization['reconciliation'])
+            if (authorization.get('prior_setup_fen') != record['opening_fen']
+                    or authorization.get('prior_teardown_sha256') != record['prior_teardown_sha256']):
+                raise ValueError('reconciliation amount or prior cleanup differs from authorization')
         if 'prior_setup_fen' in authorization:
             fields.update(('prior_setup_fen', 'prior_teardown_sha256', 'replacement_authorization'))
             amount = campaign_budget.money(authorization['prior_setup_fen'])
             campaign_budget.identity(authorization.get('prior_teardown_sha256'))
             if (authorization.get('replacement_authorization') is not True or amount <= 0
-                    or FleetCost(plans, amount).status(0)['estimated_fen'] >= cloud.N50_POLICY['stop_fen']):
+                    or FleetCost(plans, amount).status(0)['estimated_fen'] >= policy['stop_fen']):
                 raise ValueError('replacement requires explicit authorization and remaining setup budget')
         if (set(authorization) != fields
-                or policy != cloud.N50_POLICY or any(type(v) is not int for v in policy.values())
                 or len(plans) != 5 or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
                 or tuple(sorted(p['maximum_instances'] for p in plans)) != cloud.POOLED_LAYOUTS[nodes]
                 or (bed.get('overlay') or {}).get('nodes') != nodes
@@ -365,6 +381,8 @@ def supervise(settings, params, authorization, *, on_sample=None):
     setup_complete = False
     cloud.save(root/'start.json', dict(unix=start[1], attempt_unix=now, hourly_cny=hourly, policy=policy,
                                        prior_setup_fen=authorization.get('prior_setup_fen', 0),
+                                       **({'reconciliation_sha256':authorization['reconciliation']['sha256']}
+                                          if 'reconciliation' in authorization else {}),
                                        budget_fen=authorization['budget_fen'], nodes=nodes))
     worker.start()
     try:

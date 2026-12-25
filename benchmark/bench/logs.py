@@ -45,6 +45,8 @@ class LogParser:
             raise ParseError('duplicate or unplanned trial in logs')
         if self.state['status'].startswith('completed') and set(ids) != expected.keys():
             raise ParseError('completed campaign has missing trials')
+        if 'schedule' in self.plan['config'] and ids != list(expected)[:len(ids)]:
+            raise ParseError('trial order differs from schedule')
         self.rows = []
         self.stages = {}
         self.network_modes = set()
@@ -58,6 +60,10 @@ class LogParser:
             if rate is not None and rate != record.get('rate'):
                 raise ParseError('trial input rate differs from plan')
             row = {k: record.get(k) for k in ('trial_id', 'protocol', 'nodes', 'case', 'rate', 'status', 'error')}
+            if record.get('tcp_window') != target.get('tcp_window'):
+                raise ParseError('trial TCP setting differs from plan')
+            if 'tcp_window' in target:
+                row['tcp_window'] = target['tcp_window']
             if 'meter' in record:
                 row['meter'] = record['meter']
             row['repeat'] = record.get('repeat', cell.get('repeat'))
@@ -119,7 +125,8 @@ class LogParser:
                 try:
                     if sweep and result.get('status') in sweep_results.SUCCESS:
                         campaign_execute.check_tcp_window(self.plan, self.state, result, row)
-                        if effective.get('tcp_window') != self.plan['config'].get('tcp_window'):
+                        controls = compact_campaign.trial_config(self.plan['config'], cell)
+                        if effective.get('tcp_window') != controls.get('tcp_window'):
                             raise ValueError('resolved TCP setting differs from plan')
                         options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
                         sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
@@ -160,7 +167,9 @@ class LogParser:
 
         for r in self.rows:
             label = r['protocol']
-            if label == 'delugi' and r.get('proposal_compression', 'off') != 'off':
+            if mode := sweep_results.tcp_label(r):
+                label += f" ({mode})"
+            if r['protocol'] == 'delugi' and r.get('proposal_compression', 'off') != 'off':
                 label += f" ({r['proposal_compression']}, experimental)"
             if r['protocol'] == 'delugi' and r.get('compact_vote'):
                 label += " (compact VOTE, experimental)"

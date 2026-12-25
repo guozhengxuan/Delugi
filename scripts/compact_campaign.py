@@ -76,8 +76,67 @@ def tcp_window(value):
     return dict(value)
 
 
+def _validate_schedule(config):
+    """An explicit schedule replaces the load grid and exhausts the trial budget."""
+    schedule = config['schedule']
+    if not isinstance(schedule, list) or not schedule:
+        raise ValueError('schedule requires a nonempty ordered list of trials')
+    if (len(config['committees']) != 1 or config['repeats'] != 1 or config['fault_cases']
+            or config.get('fault_input_tps') is not None or 'refinement' in config
+            or config['supplemental_points_or_reruns_per_curve']):
+        raise ValueError('schedule requires one committee, healthy only, one run and no extra trials')
+    seen = {}
+    for entry in schedule:
+        if not isinstance(entry, dict) or set(entry) not in (
+                {'protocol', 'rate'}, {'protocol', 'rate', 'tcp_window'}):
+            raise ValueError('each schedule entry requires protocol, rate and optional tcp_window')
+        protocol, rate = entry['protocol'], entry['rate']
+        if (protocol not in config['protocols'] or type(rate) is not int
+                or rate not in config['total_honest_input_tps']):
+            raise ValueError('schedule protocol or rate outside the requested selection')
+        policy = tcp_window(entry['tcp_window']) if 'tcp_window' in entry else {}
+        pair = protocol, rate
+        if pair in seen:
+            # Only a matched off/on comparison can occupy the same cell twice.
+            previous = seen[pair]
+            if (not previous or {previous.get('retain_after_idle'), policy.get('retain_after_idle')}
+                    != {False, True} or previous['sample_ms'] != policy['sample_ms']):
+                raise ValueError('repeated schedule cell requires explicit TCP off/on with equal sample_ms')
+            seen[pair] = None
+        else:
+            seen[pair] = policy
+    if ({p for p, _ in seen} != set(config['protocols'])
+            or {r for _, r in seen} != set(config['total_honest_input_tps'])):
+        raise ValueError('schedule must cover every selected protocol and rate')
+
+
+def _scheduled_trial(entry, nodes):
+    trial = {'protocol': entry['protocol'], 'nodes': nodes, 'case': 'healthy',
+             'total_honest_input_tps': entry['rate'], 'repeat': 0}
+    if 'tcp_window' in entry:
+        trial['tcp_window'] = tcp_window(entry['tcp_window'])
+    return trial
+
+
+def _identify_trial(trial, ordinal):
+    ordered = dict(trial, ordinal=ordinal)
+    return dict(ordered, id=digest(ordered)[:24])
+
+
+def trial_config(config, trial):
+    """Resolve an ordered trial's TCP policy without changing later trials."""
+    if 'schedule' not in config:
+        return config
+    schedule = config['schedule']
+    ordinal = integer(trial.get('ordinal'), 0, len(schedule) - 1, 'schedule ordinal')
+    expected = _identify_trial(_scheduled_trial(schedule[ordinal], config['committees'][0]), ordinal)
+    if digest(trial) != digest(expected):
+        raise ValueError('trial differs from the explicit schedule')
+    return dict(config, tcp_window=expected['tcp_window']) if 'tcp_window' in expected else config
+
+
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
     if 'tcp_window' in config:
         tcp_window(config['tcp_window'])
@@ -158,6 +217,8 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
             set(config['protocol_options']) != set(protocols) or
             any(not isinstance(v, dict) for v in config['protocol_options'].values())):
         raise ValueError('protocol options must match the selected adapters')
+    if 'schedule' in config:
+        _validate_schedule(config)
     return config
 
 
@@ -245,6 +306,9 @@ def create_plan(config, *, root=spec_provenance.ROOT):
     # Interleave protocols at each common load; all use a fresh store and one
     # complete window. Fault load selection awaits accepted healthy results.
     for n in config['committees']:
+        if 'schedule' in config:
+            trials.extend(_scheduled_trial(entry, n) for entry in config['schedule'])
+            continue
         for rate in config['total_honest_input_tps']:
             protocols = list(config['protocols']); rng.shuffle(protocols)
             for protocol in protocols:
@@ -257,9 +321,7 @@ def create_plan(config, *, root=spec_provenance.ROOT):
                                'total_honest_input_tps': config.get('fault_input_tps'), 'repeat': 0,
                                'load_selection': 'fixed explicit verification load' if config.get('fault_input_tps') else 'common accepted rate below all selected healthy frontiers'})
     trials=[dict(trial,repeat=repeat) for trial in trials for repeat in range(config['repeats'])]
-    for ordinal, trial in enumerate(trials):
-        trial['ordinal'] = ordinal
-        trial['id'] = digest(trial)[:24]
+    trials = [_identify_trial(trial, ordinal) for ordinal, trial in enumerate(trials)]
     result = {'schema': 1, 'kind': KIND, 'status': 'planned', 'config': config,
               'specification': {'manifest_sha256': hashlib.sha256(raw).hexdigest(),
                                 'review_status': manifest.get('review_status'),

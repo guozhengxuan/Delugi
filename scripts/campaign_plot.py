@@ -22,8 +22,17 @@ PROFILES = {
 }
 
 
-def _profile(protocol):
-    return PROFILES.get(protocol, (protocol, protocol[:4], '#444444', 'o'))
+def _profile(series):
+    protocol, tcp, sample = series
+    label, short, color, marker = PROFILES.get(protocol, (protocol, protocol[:4], '#444444', 'o'))
+    if tcp:
+        label += f' ({tcp}, {sample} ms)' if sample else f' ({tcp}, unsampled)'
+        short += {'TCP decay': '−', 'TCP retain': '+', 'TCP inherit': '='}[tcp]
+        if tcp == 'TCP retain':
+            from matplotlib.colors import to_rgb
+            color = tuple(.62 * channel for channel in to_rgb(color))
+            marker = '*'
+    return label, short, color, marker
 
 
 def _signature_label(protocol, rows):
@@ -75,7 +84,7 @@ def _traces(ax, groups, field, protocols, single, multiplier, *, achieved=False)
     available = False
     for position, protocol in enumerate(protocols):
         _, _, color, marker = _profile(protocol)
-        series = sorted((g for g in groups if g['protocol'] == protocol), key=lambda g: g['rate'])
+        series = sorted((g for g in groups if results.series_key(g) == protocol), key=lambda g: g['rate'])
         if not series:
             continue
         x = [position if single else g['rate'] for g in series]
@@ -98,8 +107,10 @@ def _traces(ax, groups, field, protocols, single, multiplier, *, achieved=False)
                 ax.errorbar(a, b, yerr=[[b - lo], [hi - b]], fmt='none',
                             color=color, lw=.85, capsize=2, alpha=.85)
             hollow = group['partial_cohorts'] or group['measured_trials'] < group['trials']
-            ax.plot(a, b, color=color, marker=marker, ms=5, markeredgewidth=1,
-                    markerfacecolor='white' if hollow else color, zorder=4)
+            # The two treatments often tie at full admission or completion.
+            # Draw the larger star behind the other mark so both remain visible.
+            ax.plot(a, b, color=color, marker=marker, ms=10 if marker == '*' else 5, markeredgewidth=1,
+                    markerfacecolor='white' if hollow else color, zorder=3 if marker == '*' else 4)
     return available
 
 
@@ -188,8 +199,8 @@ def _caption(rows):
 
 def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
     from matplotlib.lines import Line2D
-    protocols = sorted({g['protocol'] for g in groups},
-                       key=lambda p: list(PROFILES).index(p) if p in PROFILES else len(PROFILES))
+    protocols = sorted({results.series_key(g) for g in groups},
+                       key=lambda p: (list(PROFILES).index(p[0]) if p[0] in PROFILES else len(PROFILES), p))
     cases = sorted({g['case'] for g in groups}, key=lambda case: (case != 'healthy', case))
     height = 2.65 * len(cases) + 2.25
     fig, axes = plt.subplots(len(cases), len(panels), figsize=(13.2, height), squeeze=False)
@@ -200,8 +211,8 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
                  for case in cases)
     for p in protocols:
         label, short, color, marker = _profile(p)
-        label += _signature_label(p, rows)
-        handles.append(Line2D([], [], color=color, marker=marker, ms=5, lw=1.3,
+        label += _signature_label(p[0], [r for r in rows if results.series_key(r) == p])
+        handles.append(Line2D([], [], color=color, marker=marker, ms=10 if marker == '*' else 5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),
                ncol=len(protocols), frameon=False, handlelength=1.45, columnspacing=1.25, fontsize=8.6)

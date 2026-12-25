@@ -80,7 +80,7 @@ def parameters(value):
     campaign.fields(value, ('bench', 'node', 'specification'), 'benchmark parameters')
     b, n = value['bench'], value['node']
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
-                        *(['refinement'] if isinstance(b,dict) and 'refinement' in b else [])), 'bench')
+                        *(key for key in ('refinement', 'schedule') if isinstance(b, dict) and key in b)), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
                         *(['tcp_window'] if isinstance(n,dict) and 'tcp_window' in n else [])), 'node')
     options=n['protocol_options']
@@ -105,8 +105,9 @@ def parameters(value):
         'timing':{'Delta_ms':n['Delta_ms'],'mapping':'native_reviewed'},'shared_transport':n['transport'],
         'batching':n['batching'],'proposal_budget':n['proposal_budget'],
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
-    if 'refinement' in b:
-        config['refinement'] = b['refinement']
+    for key in ('refinement', 'schedule'):
+        if key in b:
+            config[key] = b[key]
     if 'tcp_window' in n:
         config['tcp_window'] = n['tcp_window']
     return campaign.validate(copy.deepcopy(config))
@@ -251,6 +252,8 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
     if shared:
         if n == 50 or (monitored and n in cloud.POOLED_LAYOUTS):
             name = f'parameters.monitored-n{n}.example.json' if monitored else 'parameters.shared-1gbps.example.json'
+            if n == 31 and leases[0].get('monitored_budget') == cloud.N31_EXTENDED_POLICY:
+                name = 'parameters.monitored-n31-eight.example.json'
             params=read(ROOT/'benchmark'/name)
         params['node'].update(egress_mbps=leases[0]['internet_max_bandwidth_out'],delay_ms=0)
         params['node']['protocol_options']['delugi']['proposal_compression']='off'
