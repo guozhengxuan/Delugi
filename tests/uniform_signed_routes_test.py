@@ -114,7 +114,8 @@ class SignedRoutesTests(unittest.TestCase):
         trial = self.directory / "trial"
         settings = moonshot.controls(4, 10, 100, 100, 8, 100, 16, "silent-first-leader")
 
-        def keygen(*_):
+        def keygen(*_, env):
+            self.assertNotIn("MOONSHOT_SIMPLEIT_DEALER", env)
             (trial / "keys").mkdir()
             for i in range(4):
                 (trial / f"keys/node-{i}.json").touch(mode=0o600)
