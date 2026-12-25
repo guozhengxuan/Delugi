@@ -1,42 +1,7 @@
 //! Identity conversion is only evaluated when the node enables observations.
 use aptos_consensus_types::proof_of_store::BatchInfo;
 use raptr::latency::EventKind;
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, OnceLock},
-    time::Instant,
-};
-
-// QS and consensus dispatch run on the same node. Use one bounded recorder
-// across the two crates, active only from arm through the observer freeze.
-#[path = "../../../../shared/metrics/src/role_timing.rs"]
-mod role_timing;
-
-static ROLES: OnceLock<Mutex<Option<role_timing::Timings>>> = OnceLock::new();
-
-pub fn start_roles() {
-    assert!(ROLES.set(Mutex::new(Some(Default::default()))).is_ok());
-}
-
-pub fn freeze_roles() -> Option<BTreeMap<String, Vec<u64>>> {
-    let timings = ROLES.get()?.lock().expect("role timing lock").take()?;
-    Some(timings.snapshot())
-}
-
-pub fn role_start() -> Option<Instant> {
-    ROLES.get().map(|_| Instant::now())
-}
-
-pub fn role_finish(start: Instant, label: &'static str) {
-    // Freeze and other workers may contend on the diagnostic lock. Exclude
-    // that time and discard late completions rather than changing the snapshot.
-    let elapsed = start.elapsed();
-    if let Some(roles) = ROLES.get() {
-        if let Some(timings) = roles.lock().expect("role timing lock").as_mut() {
-            timings.record(label, elapsed);
-        }
-    }
-}
+pub use delugi_raptr_core::roles::{freeze_roles, role_finish, role_start, start_roles};
 
 pub fn key(info: &BatchInfo) -> delugi_raptr_core::BatchKey {
     let id = info.batch_id();

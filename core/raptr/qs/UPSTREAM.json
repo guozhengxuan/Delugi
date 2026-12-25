@@ -60,12 +60,13 @@
       "upstream_sha256": "b3ee35a158ca51d2739b2010853a92b8420ecfe1dce092c0895735207297e00a",
       "local": "src/quorum_store/batch_store.rs",
       "substitutions": [],
-      "local_sha256": "03eec37bbc400e263897d23708de771401967ce7db47944f99943bcf3d573a0e",
+      "local_sha256": "3c84a47ac91d610ed4aec3982f196d5c52872f252dbe9841c91610836f04be63",
       "byte_identical": false,
       "reviewed_adaptations": [
         "Wrap identical native SignedBatchInfo construction in enclosing shared signing accounting; persist-before-sign unchanged.",
         "Inject shared TaskGroup for prior-epoch GC, cache bootstrap GC, certified-time GC and shared fetch future spawn. Native quotas, get/fetch, persist-before-sign, cache and epoch policies unchanged.",
-        "Optional bounded monotonic BatchStored observation after successful own-payload persistence and custody signing; no protocol or storage predicate reads the recorder."
+        "Optional bounded monotonic BatchStored observation after successful own-payload persistence and custody signing; no protocol or storage predicate reads the recorder.",
+        "Time successful and failed SignedBatchInfo::new calls in the bounded Raptr role recorder while preserving the native signing call and all persistence checks."
       ]
     },
     {
@@ -326,17 +327,17 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "fff426c17d5f083317976b44510daf3decd1e9aeb8b3713fa87d8c61c9590dc1",
+    "sha256": "c8b16f3f170828eb2e24b0679b1155085beda5d4f0ff839b69a7ca4a65d1b88c",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
-    "src/assembly.rs": "1dd754743fe22f71ea08794a3f46a122518652cb2ba45b1a9bf86d1e788d659d",
+    "src/assembly.rs": "3eee202ab47643e822e35255a511433e3764fe7117d9e21df8e477bfde3d238e",
     "src/network.rs": "357c18680075c275aa766eea43262a0a0bdaf0ff0e35f3ab49a00cf4ea5d96cc",
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
     "src/quorum_store/quorum_store_db.rs": "7e81fe2f8930a8d8b42ef7a2df0576160fd51e4302d5f7693f9d8a8abc564e34",
     "src/quorum_store/tests/policy_test.rs": "1d53d75158b12bc40d36a5d2e6715522db073435b68892a60a06bc0e612d449f",
-    "src/latency.rs": "bcf1cc37e18ada6b144fe21a71b7f2d9aecad4ee85dc0f6d877d9758e1b11591"
+    "src/latency.rs": "7e9aa6dc0b2b1e047451a0f754f04a002cc469e98f2df0f21e332e02a4183494"
   },
   "additional_tests": [
     {
@@ -363,5 +364,10 @@
     "ignored": 0,
     "four_replica_run": false,
     "evidence": "results/local/shared-core-20261021/raptr-qs-check-1/result.json"
+  },
+  "role_timing_reference": {
+    "source": "consensus/consensus-types/src/proof_of_store.rs",
+    "sha256": "4f2fd7b25b13f56cce7f092f4dad189c714d8e371a726a61a7aca4ff4781ff88",
+    "boundary": "SignedBatchInfoMsg::verify and SignedBatchInfo::verify. Traced envelopes retain both native size guards and call the native item verifier once per acknowledgment in wire order. The native aggregate_and_verify and invalid-signature fallback remain unchanged."
   }
 }

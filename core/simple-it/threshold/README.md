@@ -190,6 +190,26 @@ Do not add these means to transaction latency. Older reports contain only
 the queue and verification histograms. A high mean wait alone gives no
 information about the growth of the queue over time.
 
+### BLS operation timing
+
+The shared threshold backend reports one histogram per phase and primitive.
+For the lane-only profile, `availability_*` covers block support and
+`prepare_*` covers lane advancement. At 31 members, the advancement proof
+also serves as the selection proof. A distinct selection proof uses
+`fast_*` when required by the committee size. The lane-only profile never
+performs ordering BLS work. In the separate fully authenticated variant,
+`prepare_*` can also include cut work and `confirm_*` measures DECIDE.
+
+The suffixes are `sign`, `verify_share`, `combine` (interpolation only)
+and `verify_certificate`. Certificate checks include verification of
+locally combined proofs. Backend failures have a separate `_rejected`
+suffix. Cached shares and malformed inputs rejected before a primitive
+call contribute no pairing samples. Successful calls ending in the armed
+interval, including warmup and drain up to the local snapshot, form the
+main histograms. They measure elapsed wall time and can overlap with
+`lane_vote_verify`, generation and other workers. The separately persisted
+power-of-two counters are cumulative lower bounds over a different window.
+
 ### Local qualification
 
 After preparing the unified workspace with `scripts/build_unified_native.py`,

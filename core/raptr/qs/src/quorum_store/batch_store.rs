@@ -393,7 +393,9 @@ impl BatchStore {
             ))
         });
         shared_crypto_aptos::native_signing(|| {
-            SignedBatchInfo::new(batch_info, &self.validator_signer)
+            delugi_raptr_core::roles::operation("qs_bls_sign", "qs_bls_sign_rejected", || {
+                SignedBatchInfo::new(batch_info, &self.validator_signer)
+            })
         })
     }
 

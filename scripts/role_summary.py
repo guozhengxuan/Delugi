@@ -20,7 +20,19 @@ ALLOWED = {
                                   'lane_vote_verify', 'lane_vote_resume', *AC},
     'autobahn': COMMON | {PROPOSER, *AC},
 }
+for phase in ('availability', 'prepare', 'fast', 'confirm'):
+    for operation in ('sign', 'verify_share', 'combine', 'verify_certificate'):
+        name = f'{phase}_{operation}'
+        for protocol in ('autobahn', 'simpleit-mempool'):
+            ALLOWED[protocol].add(name)
+            if operation != 'sign':
+                ALLOWED[protocol].add(name + '_rejected')
 ALLOWED['autobahn-blips'] = ALLOWED['autobahn']
+for name in ('qs_bls_sign', 'qs_bls_verify_share', 'consensus_bls_sign',
+             'consensus_bls_verify_share', 'consensus_bls_aggregate', 'consensus_bls_aggregate_keys',
+             'consensus_bls_verify_aggregate', 'qs_ack_envelope', 'qs_proof_envelope'):
+    ALLOWED['raptr'].update((name, name + '_rejected'))
+ALLOWED['raptr'].update(('qs_ack_deferred', 'qs_dispatch_queue', 'consensus_dispatch_queue'))
 
 
 def _uint(n):

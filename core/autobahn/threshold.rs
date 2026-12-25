@@ -362,9 +362,7 @@ impl Context {
             .expect("public-only threshold context cannot sign");
         let start = Instant::now();
         let result = key.sign_g2(self.message(phase, statement));
-        if phase == Phase::Availability {
-            observe_role("availability_sign", start);
-        }
+        Operation::Sign.observe(phase, start, true);
         self.success(phase, Operation::Sign);
         result
     }
@@ -386,13 +384,11 @@ impl Context {
         share: &SignatureShareG2,
     ) -> bool {
         let start = Instant::now();
-        if !self.keys[phase.key()].public_shares[index]
-            .verify(share, self.message(phase, statement))
-        {
+        let valid = self.keys[phase.key()].public_shares[index]
+            .verify(share, self.message(phase, statement));
+        Operation::VerifyShare.observe(phase, start, valid);
+        if !valid {
             return false;
-        }
-        if phase == Phase::Availability {
-            observe_role("availability_verify_share", start);
         }
         self.success(phase, Operation::VerifyShare);
         true
@@ -466,15 +462,13 @@ impl Context {
 
     fn check_combined(&self, phase: Phase, statement: &Digest, proof: &SignatureG2) -> bool {
         let start = Instant::now();
-        if !self.keys[phase.key()]
+        let valid = self.keys[phase.key()]
             .set
             .public_key()
-            .verify(proof, self.message(phase, statement))
-        {
+            .verify(proof, self.message(phase, statement));
+        Operation::VerifyCertificate.observe(phase, start, valid);
+        if !valid {
             return false;
-        }
-        if phase == Phase::Availability {
-            observe_role("availability_verify_certificate", start);
         }
         self.success(phase, Operation::VerifyCertificate);
         true
@@ -504,13 +498,9 @@ impl Context {
             })
             .collect::<Result<_, _>>()?;
         let start = Instant::now();
-        let result = self.keys[phase.key()]
-            .set
-            .combine_g2_signatures(shares)
-            .map_err(|_| "threshold interpolation failed")?;
-        if phase == Phase::Availability {
-            observe_role("availability_combine", start);
-        }
+        let result = self.keys[phase.key()].set.combine_g2_signatures(shares);
+        Operation::Combine.observe(phase, start, result.is_ok());
+        let result = result.map_err(|_| "threshold interpolation failed")?;
         if !self.check_combined(phase, statement, &result) {
             return Err("combined threshold signature failed verification".into());
         }
@@ -828,6 +818,37 @@ enum Operation {
     VerifyCertificate,
 }
 
+impl Operation {
+    // Count actual primitive calls only. A cached share or a duplicate
+    // rejected before interpolation performs no new BLS work. Keep the
+    // interpolation interval separate from proof verification.
+    fn observe(self, phase: Phase, start: Instant, ok: bool) {
+        // Resolve names at compile time. The signing path cannot reject.
+        macro_rules! label {
+            ($prefix:literal) => {
+                match (self, ok) {
+                    (Self::Sign, _) => concat!($prefix, "_sign"),
+                    (Self::VerifyShare, true) => concat!($prefix, "_verify_share"),
+                    (Self::VerifyShare, false) => concat!($prefix, "_verify_share_rejected"),
+                    (Self::Combine, true) => concat!($prefix, "_combine"),
+                    (Self::Combine, false) => concat!($prefix, "_combine_rejected"),
+                    (Self::VerifyCertificate, true) => concat!($prefix, "_verify_certificate"),
+                    (Self::VerifyCertificate, false) => {
+                        concat!($prefix, "_verify_certificate_rejected")
+                    }
+                }
+            };
+        }
+        let name = match phase {
+            Phase::Availability => label!("availability"),
+            Phase::Prepare => label!("prepare"),
+            Phase::Fast => label!("fast"),
+            Phase::Confirm => label!("confirm"),
+        };
+        observe_role(name, start);
+    }
+}
+
 impl Context {
     // Publish the first successful call in every category, then at powers of
     // two. Counters are exact in memory, snapshots are cumulative lower bounds.
@@ -895,6 +916,98 @@ mod tests {
     fn primary(public: &Path, members: &[PublicKey], me: PublicKey) -> Context {
         let path = private(public.parent().unwrap(), me);
         Context::load(public, Some(&path), members.to_vec(), Some(me)).unwrap()
+    }
+
+    #[test]
+    fn primitive_histograms_count_executed_operations_once() {
+        // One process-wide observer is shared by a primary's workers. Keep
+        // concurrent dealer and negative tests out of this snapshot.
+        const CHILD: &str = "THRESHOLD_HISTOGRAM_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "threshold::tests::primitive_histograms_count_executed_operations_once",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{:?}", child
+            );
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let members = committee();
+        let public = dealer(dir.path(), &members);
+        let verifier = Context::load(&public, None, members.clone(), None).unwrap();
+        let holders: Vec<_> = members
+            .iter()
+            .map(|m| primary(&public, &members, *m))
+            .collect();
+        let digest = Digest([15; 32]);
+        let wrong = Digest([16; 32]);
+        holders[0].sign(Availability, &digest, false);
+        assert!(role_timing::snapshot().is_empty());
+        let now = Instant::now();
+        arm_roles(now, now + std::time::Duration::from_secs(60));
+
+        for phase in [Availability, Prepare, Confirm] {
+            let fast = phase == Prepare;
+            let mut votes: Vec<_> = holders
+                .iter()
+                .map(|holder| {
+                    (
+                        holder.signer.unwrap(),
+                        Signature {
+                            threshold: Some(holder.sign(phase, &digest, fast)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let index = verifier.members.binary_search(&votes[0].0).unwrap();
+            assert!(verifier
+                .checked_share(index, phase, &wrong, Some(fast), &votes[0].1)
+                .is_none());
+            // Preverify all shares. Reusing markers during combine must not
+            // produce new samples, even on cloned, paired Prepare/Fast votes.
+            for (author, vote) in &votes {
+                let index = verifier.members.binary_search(author).unwrap();
+                assert!(verifier
+                    .checked_share(index, phase, &digest, Some(fast), vote)
+                    .is_some());
+            }
+            assert!(verifier
+                .combine(phase, &digest, &mut votes[..1].to_vec())
+                .is_err());
+            if fast {
+                let mut all = votes.clone();
+                verifier.combine(Fast, &digest, &mut all).unwrap();
+                assert!(verifier.verify_certificate(Fast, &digest, &all));
+                assert!(!verifier.verify_certificate(Fast, &wrong, &all));
+            }
+            verifier.combine(phase, &digest, &mut votes).unwrap();
+            assert!(verifier.verify_certificate(phase, &digest, &votes));
+            assert!(!verifier.verify_certificate(phase, &wrong, &votes));
+        }
+        let hist = role_timing::snapshot();
+        for name in ["availability", "prepare", "fast", "confirm"] {
+            assert_eq!(hist[&format!("{name}_sign")][0], 4);
+            assert_eq!(hist[&format!("{name}_verify_share")][0], 4);
+            if name != "fast" {
+                assert_eq!(hist[&format!("{name}_verify_share_rejected")][0], 1);
+            } else {
+                assert!(!hist.contains_key("fast_verify_share_rejected"));
+            }
+            assert_eq!(hist[&format!("{name}_combine")][0], 1);
+            assert!(!hist.contains_key(&format!("{name}_combine_rejected")));
+            assert_eq!(hist[&format!("{name}_verify_certificate")][0], 2);
+            assert_eq!(hist[&format!("{name}_verify_certificate_rejected")][0], 1);
+        }
     }
 
     #[test]

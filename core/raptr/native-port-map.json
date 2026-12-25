@@ -60,7 +60,7 @@
     },
     {
       "path": "native/src/framework/crypto.rs",
-      "sha256": "086032c724c979c9f9143e1f1f1a25bb4433bc42db6ba8764951f12830c91c43",
+      "sha256": "7acd9e284d2233180f0310c3077eb8717f3a4a305fd4b4164838a7f1108d57ef",
       "pinned_sha256": "de4e24bfb849b74508fb4993f3dfd56906d33efc65e1fec338e140ef858a98f9",
       "unchanged": false
     },

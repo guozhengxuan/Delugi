@@ -241,7 +241,7 @@
     "statements": "The availability proof binds lane author, height and header digest. Prepare, confirmation and fast proofs bind slot, view and the canonical cut. Distinct timeout reports stay individually signed.",
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
-      "threshold.rs": "de3c617c549744954bf3ced73c492a4486bc00fb03450b3ff20f94973189c4a6",
+      "threshold.rs": "badf2a59e1c0d9777d943818778119036c2c676b2bc27573d871748a78b73e31",
       "threshold_votes.rs": "8f2c4f7b3663210b3cd4a79546792fe6c75d5fbc59d6c8df539492f31d0766ab",
       "verify_native.rs": "493e37c05101c88585d48645fe81d408465ae2d03fbab07470f3a60983b9c0a1",
       "src/verify_output.py": "d19251af3a20aa72f38c8e167a230c37d3f70dfdbf7eb525b6b0226d4519816b",
@@ -259,6 +259,7 @@
   },
   "latency_observer": {
     "scope": "Both profiles expose local batch seal, the accepted Prepare for the committed slot, view and full threshold statement, and the first validated Commit. Missing Prepare observations are excluded from the stage means. The cohort observer retains original Store-read availability separately.",
+    "threshold_timing": "Both primary profiles expose per-call elapsed histograms for signing, share verification, interpolation and certificate verification in availability, prepare, fast and confirm phases. A paired vote records both actual signatures. Failed backend calls are separate. Cached checks perform no new pairing. Generation and vote processing can overlap these timings.",
     "clock": "CLOCK_MONOTONIC relative to the local application epoch, in microseconds.",
     "wire_protocol": "Unchanged. Observations never enter votes, certificates or protocol messages.",
     "roles": "For both profiles the primary IO thread publishes 10 ms snapshots. Count local generation of a lane certificate from threshold crossing through assembly and sealing. Stand-alone PREPARE checks cover request authentication and view and ticket validation before dependency lookup or voting. Separate self checks and BLS operations. Use only operations completed between the planned epoch and end of drain."

@@ -30,6 +30,7 @@ use aptos_types::{
     ledger_info::LedgerInfoWithSignatures, validator_signer::ValidatorSigner,
     validator_verifier::ValidatorVerifier,
 };
+use delugi_raptr_core::roles::{operation, role_finish, role_start};
 use futures::{SinkExt, StreamExt};
 use futures_channel::mpsc;
 use shared_runtime_async::time::MissedTickBehavior;
@@ -74,6 +75,55 @@ struct Retrieval {
     response: oneshot::Sender<Result<BatchResponse>>,
 }
 
+// SignedBatchInfoMsg::verify at the pinned revision checks the two size
+// guards then calls SignedBatchInfo::verify in order. With timing disabled,
+// and for invalid cardinalities, use the original envelope directly. For
+// traced traffic move the original vector back intact, without cloning it.
+fn verify_acks(
+    msg: SignedBatchInfoMsg,
+    sender: Author,
+    max: usize,
+    expiry_gap: u64,
+    verifier: &ValidatorVerifier,
+) -> Result<SignedBatchInfoMsg> {
+    use aptos_types::validator_verifier::VerifyError;
+    if role_start().is_none() {
+        msg.verify(sender, max, expiry_gap, verifier)?;
+        return Ok(msg);
+    }
+    operation("qs_ack_envelope", "qs_ack_envelope_rejected", || {
+        let infos = msg.take();
+        if infos.is_empty() || infos.len() > max {
+            let msg = SignedBatchInfoMsg::new(infos);
+            msg.verify(sender, max, expiry_gap, verifier)?;
+            return Ok(msg);
+        }
+        for info in &infos {
+            let status = info.signature_with_status();
+            let checked = status.is_verified();
+            let t = std::time::Instant::now();
+            let result = info.verify(sender, expiry_gap, verifier);
+            // Only the native verifier sets this bit after a real check.
+            // Invalid sender, expiry and membership fail before any pairing.
+            match &result {
+                Ok(()) if !checked && status.is_verified() => role_finish(t, "qs_bls_verify_share"),
+                Ok(()) if !checked => role_finish(t, "qs_ack_deferred"),
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<VerifyError>(),
+                        Some(VerifyError::InvalidMultiSignature)
+                    ) =>
+                {
+                    role_finish(t, "qs_bls_verify_share_rejected")
+                }
+                _ => {}
+            }
+            result?;
+        }
+        Ok(SignedBatchInfoMsg::new(infos))
+    })
+}
+
 #[derive(Clone)]
 pub struct Inbound {
     epoch: u64,
@@ -107,27 +157,34 @@ impl Inbound {
             }
             Message::SignedBatchInfo(msg) => {
                 ensure!(msg.epoch()? == self.epoch, "signed batch epoch mismatch");
-                if !local {
+                let msg = if local {
+                    msg
+                } else {
                     shared_crypto_aptos::native_validation(|| {
-                        msg.verify(
+                        verify_acks(
+                            msg,
                             sender,
                             self.config.receiver_max_num_batches,
                             self.config.batch_expiry_gap_when_init_usecs,
                             &self.verifier,
                         )
-                    })?;
-                }
+                    })?
+                };
                 VerifiedEvent::SignedBatchInfo(Box::new(msg))
             }
             Message::Proof(msg) => {
                 ensure!(msg.epoch()? == self.epoch, "proof epoch mismatch");
                 if !local {
                     shared_crypto_aptos::native_validation(|| {
-                        msg.verify(
-                            self.config.receiver_max_num_batches,
-                            &self.verifier,
-                            &self.proof_cache,
-                        )
+                        // Native proof verification may hit the proof cache.
+                        // This duration is per envelope, not per BLS pairing.
+                        operation("qs_proof_envelope", "qs_proof_envelope_rejected", || {
+                            msg.verify(
+                                self.config.receiver_max_num_batches,
+                                &self.verifier,
+                                &self.proof_cache,
+                            )
+                        })
                     })?;
                 }
                 VerifiedEvent::ProofOfStoreMsg(Box::new(msg))
@@ -378,6 +435,74 @@ impl Assembly {
 mod tests {
     use super::*;
     use aptos_config::config::ConsensusConfig;
+
+    #[test]
+    fn ack_verification_separates_deferred_checks_and_real_invalid_signatures() -> Result<()> {
+        use aptos_consensus_types::proof_of_store::{BatchId, BatchInfo, SignedBatchInfo};
+        use aptos_crypto::HashValue;
+        use aptos_types::ledger_info::SignatureAggregator;
+
+        let signer = ValidatorSigner::random(None);
+        let author = signer.author();
+        let mut verifier = ValidatorVerifier::new_single(author, signer.public_key());
+        let info = BatchInfo::new(
+            author,
+            BatchId::new_for_test(1),
+            1,
+            0,
+            HashValue::zero(),
+            1,
+            1,
+            0,
+        );
+        let ack = || SignedBatchInfo::new(info.clone(), &signer).unwrap();
+        let bad = || {
+            let other = BatchInfo {
+                epoch: 2,
+                ..info.clone()
+            };
+            SignedBatchInfo::new_with_signature(info.clone(), author, signer.sign(&other).unwrap())
+        };
+        let one = |value| SignedBatchInfoMsg::new(vec![value]);
+        crate::latency::start_roles();
+        let checked = verify_acks(
+            SignedBatchInfoMsg::new(vec![ack(), ack()]),
+            author,
+            2,
+            1,
+            &verifier,
+        )?;
+        assert!(checked
+            .take()
+            .iter()
+            .all(|a| a.signature_with_status().is_verified()));
+        assert!(verify_acks(one(bad()), author, 1, 1, &verifier).is_err());
+        for (msg, sender, limit) in [
+            (SignedBatchInfoMsg::new(vec![]), author, 2),
+            (SignedBatchInfoMsg::new(vec![ack(), ack()]), author, 1),
+            (one(ack()), Author::ZERO, 1),
+        ] {
+            let expected = msg.verify(sender, limit, 1, &verifier).unwrap_err();
+            let observed = verify_acks(msg, sender, limit, 1, &verifier).unwrap_err();
+            assert_eq!(expected.to_string(), observed.to_string());
+        }
+        verifier.set_optimistic_sig_verification_flag(true);
+        let deferred = verify_acks(one(bad()), author, 1, 1, &verifier)?.take();
+        let sig = deferred[0].signature_with_status();
+        assert!(!sig.is_verified());
+        let mut aggregate = SignatureAggregator::new(info.clone());
+        aggregate.add_signature(author, sig);
+        assert!(aggregate.aggregate_and_verify(&verifier).is_err());
+        // The original invalid-share fallback marks this signer pessimistic.
+        assert!(verify_acks(one(bad()), author, 1, 1, &verifier).is_err());
+        let h = crate::latency::freeze_roles().unwrap();
+        assert_eq!(h["qs_ack_deferred"][0], 1);
+        assert_eq!(h["qs_bls_verify_share"][0], 2);
+        assert_eq!(h["qs_bls_verify_share_rejected"][0], 2);
+        assert_eq!(h["qs_ack_envelope"][0], 2);
+        assert_eq!(h["qs_ack_envelope_rejected"][0], 5);
+        Ok(())
+    }
 
     #[test]
     fn proposal_requests_use_the_consensus_buffer_independently_of_qs_actors() {

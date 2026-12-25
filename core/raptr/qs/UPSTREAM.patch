@@ -303,18 +303,20 @@
                  Vacant(_) => unreachable!("Expired entry not in cache"),
              };
              // No longer holding the lock on db_cache entry.
-@@ -389,7 +392,9 @@
+@@ -389,7 +392,11 @@
                  aptos_crypto::bls12381::Signature::dummy_signature(),
              ))
          });
 -        SignedBatchInfo::new(batch_info, &self.validator_signer)
 +        shared_crypto_aptos::native_signing(|| {
-+            SignedBatchInfo::new(batch_info, &self.validator_signer)
++            delugi_raptr_core::roles::operation("qs_bls_sign", "qs_bls_sign_rejected", || {
++                SignedBatchInfo::new(batch_info, &self.validator_signer)
++            })
 +        })
      }
  
      fn persist_inner(&self, persist_request: PersistedValue) -> Option<SignedBatchInfo> {
-@@ -404,12 +409,12 @@
+@@ -404,12 +411,12 @@
                          .expect("Could not write to DB");
                  }
                  self.generate_signed_batch_info(batch_info).ok()
@@ -329,7 +331,7 @@
          }
      }
  
-@@ -420,7 +425,7 @@
+@@ -420,7 +427,7 @@
  
          let expired_keys = self.clear_expired_payload(certified_time);
          let db = self.db.clone();
@@ -338,7 +340,7 @@
              if let Err(e) = db.delete_batches(expired_keys) {
                  debug!("Error deleting batches: {:?}", e)
              }
-@@ -439,7 +444,7 @@
+@@ -439,7 +446,7 @@
              Ok(None) | Err(_) => {
                  warn!("Could not get batch from db");
                  Err(ExecutorError::CouldNotGetData)
@@ -347,7 +349,7 @@
          }
      }
  
-@@ -494,6 +499,13 @@
+@@ -494,6 +501,13 @@
          let mut signed_infos = vec![];
          for persist_request in persist_requests.into_iter() {
              if let Some(signed_info) = self.persist_inner(persist_request.clone()) {
@@ -361,7 +363,7 @@
                  self.notify_subscribers(persist_request);
                  signed_infos.push(signed_info);
              }
-@@ -582,7 +594,7 @@
+@@ -582,7 +596,7 @@
                  .boxed()
                  .shared();
  

@@ -631,6 +631,13 @@ async fn dispatch_loop(
             }
             continue;
         }
+        // Measure once after the optional QS forward. The transport records
+        // receipt before mailbox and scheduling delays, including self-send.
+        let queue = match leased.frame.layer {
+            Channel::Consensus => "consensus_dispatch_queue",
+            Channel::QuorumStore => "qs_dispatch_queue",
+        };
+        raptr_qs::latency::role_finish(leased.frame.received_at, queue);
         let started = profile::now();
         let from = leased.frame.from as usize;
         if from >= sender.authors.len() {

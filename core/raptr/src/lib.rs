@@ -8,5 +8,6 @@
 
 mod output;
 pub mod latency;
+pub mod roles;
 
 pub use output::*;

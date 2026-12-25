@@ -14,6 +14,18 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+// Clock only the native provider call, leaving key lookup, structural
+// validation and message queueing outside the cryptographic operation.
+macro_rules! observe_bls {
+    ($name:literal, $call:expr) => {
+        delugi_raptr_core::roles::operation(
+            concat!("consensus_bls_", $name),
+            concat!("consensus_bls_", $name, "_rejected"),
+            || $call,
+        )
+    };
+}
+
 // FIXME: for testing and prototyping only, obviously not safe in prod.
 fn deterministic_tag_private_keys(node_id: usize, n_tags: usize) -> Vec<bls12381::PrivateKey> {
     let mut rng = rand::rngs::StdRng::seed_from_u64(node_id as u64);
@@ -114,7 +126,8 @@ impl SignatureVerifier {
         message: &T,
         signature: &bls12381::Signature,
     ) -> anyhow::Result<()> {
-        shared_crypto_aptos::verify(signature, message, self.public_key(author)?)
+        let key = self.public_key(author)?;
+        observe_bls!("verify_share", shared_crypto_aptos::verify(signature, message, key))
     }
 
     pub fn verify_aggregate_signatures<T: CryptoHash + Serialize>(
@@ -129,7 +142,7 @@ impl SignatureVerifier {
             .collect::<anyhow::Result<_>>()?;
 
         ensure!(messages.len() == public_keys.len(), "native aggregate signer/message count mismatch");
-        shared_crypto_aptos::verify_aggregate(signature, &messages, &public_keys)
+        observe_bls!("verify_aggregate", shared_crypto_aptos::verify_aggregate(signature, &messages, &public_keys))
     }
 
     pub fn verify_multi_signature<T: CryptoHash + Serialize>(
@@ -143,9 +156,9 @@ impl SignatureVerifier {
             .map(|node| self.public_key(node))
             .collect::<anyhow::Result<_>>()?;
 
-        let aggregated_key = shared_crypto_aptos::aggregate_keys(pub_keys)?;
+        let aggregated_key = observe_bls!("aggregate_keys", shared_crypto_aptos::aggregate_keys(pub_keys))?;
 
-        shared_crypto_aptos::verify(multi_sig, message, &aggregated_key)
+        observe_bls!("verify_aggregate", shared_crypto_aptos::verify(multi_sig, message, &aggregated_key))
     }
 
     pub fn verify_tagged<T: CryptoHash + Serialize>(
@@ -155,7 +168,8 @@ impl SignatureVerifier {
         tag: usize,
         signature: &bls12381::Signature,
     ) -> anyhow::Result<()> {
-        shared_crypto_aptos::verify(signature, message, self.tag_public_key(author, tag)?)
+        let key = self.tag_public_key(author, tag)?;
+        observe_bls!("verify_share", shared_crypto_aptos::verify(signature, message, key))
     }
 
     pub fn verify_tagged_multi_signature<T: CryptoHash + Serialize>(
@@ -172,8 +186,8 @@ impl SignatureVerifier {
             .map(|(node, tag)| self.tag_public_key(node, tag))
             .collect::<anyhow::Result<_>>()?;
 
-        let aggregated_key = shared_crypto_aptos::aggregate_keys(pub_keys)?;
-        shared_crypto_aptos::verify(signature, message, &aggregated_key)
+        let aggregated_key = observe_bls!("aggregate_keys", shared_crypto_aptos::aggregate_keys(pub_keys))?;
+        observe_bls!("verify_aggregate", shared_crypto_aptos::verify(signature, message, &aggregated_key))
     }
 
     #[cfg(feature = "wendy")]
@@ -222,8 +236,8 @@ impl SignatureVerifier {
             .flat_map(|(node, tag)| self.get_wendy_public_keys(node, tag))
             .collect();
 
-        let aggregated_key = shared_crypto_aptos::aggregate_keys(pub_keys)?;
-        shared_crypto_aptos::verify(signature, message, &aggregated_key)
+        let aggregated_key = observe_bls!("aggregate_keys", shared_crypto_aptos::aggregate_keys(pub_keys))?;
+        observe_bls!("verify_aggregate", shared_crypto_aptos::verify(signature, message, &aggregated_key))
     }
 
     pub fn aggregate_signatures(
@@ -232,7 +246,7 @@ impl SignatureVerifier {
     ) -> anyhow::Result<bls12381::Signature> {
         let signatures = partial_signatures.into_iter().collect();
 
-        shared_crypto_aptos::aggregate_signatures(signatures)
+        observe_bls!("aggregate", shared_crypto_aptos::aggregate_signatures(signatures))
     }
 
     pub fn aptos_verifier(&self) -> &ValidatorVerifier {
@@ -272,7 +286,7 @@ impl Signer {
         &self,
         message: &T,
     ) -> anyhow::Result<bls12381::Signature> {
-        shared_crypto_aptos::sign_validator(&self.inner.aptos_signer, message)
+        observe_bls!("sign", shared_crypto_aptos::sign_validator(&self.inner.aptos_signer, message))
     }
 
     pub fn sign_tagged<T: Serialize + CryptoHash>(
@@ -280,7 +294,7 @@ impl Signer {
         message: &T,
         tag: usize,
     ) -> anyhow::Result<bls12381::Signature> {
-        shared_crypto_aptos::sign_private(&self.inner.tag_private_keys[tag], message)
+        observe_bls!("sign", shared_crypto_aptos::sign_private(&self.inner.tag_private_keys[tag], message))
     }
 
     #[cfg(feature = "wendy")]
@@ -347,6 +361,33 @@ mod tests {
     // ============================
     // Positive Tests
     // ============================
+
+    #[test]
+    fn consensus_role_timers_track_issued_provider_calls() -> anyhow::Result<()> {
+        use delugi_raptr_core::roles;
+        let vs = ValidatorSigner::random(None);
+        let keys = vec![vs.public_key()];
+        let signer = Signer::new(Arc::new(vs), 0, 1);
+        let verifier = SignatureVerifier::new(keys, Arc::new(ValidatorVerifier::new(vec![])), 1);
+        let msg = TestMessage { value: 1 };
+        let wrong = TestMessage { value: 2 };
+        roles::start_roles();
+        let sig = signer.sign_tagged(&msg, 0)?;
+        verifier.verify_tagged(0, &msg, 0, &sig)?;
+        assert!(verifier.verify_tagged(0, &wrong, 0, &sig).is_err());
+        let agg = verifier.aggregate_signatures([sig])?;
+        verifier.verify_tagged_multi_signature([0], &msg, [0], &agg)?;
+        assert!(verifier.verify_tagged_multi_signature([0], &wrong, [0], &agg).is_err());
+        let h = roles::freeze_roles().unwrap();
+        // Other tests can issue provider calls concurrently in this process.
+        for name in [
+            "sign", "verify_share", "verify_share_rejected", "aggregate",
+            "aggregate_keys", "verify_aggregate", "verify_aggregate_rejected",
+        ] {
+            assert!(h[&format!("consensus_bls_{name}")][0] >= 1);
+        }
+        Ok(())
+    }
 
     /// Verify that a tagged signature (created via `Signer::sign_tagged`)
     /// is correctly verified.
