@@ -46,6 +46,23 @@ class MoonshotSweepTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Moonshot'):
             sweep.check_controls({'controls': {'max_block_txs': True}}, self.row, {'max_block_txs': 1})
 
+    def test_shared_results_keep_forwarding_policy_and_never_replay_as_local(self):
+        options = dict(max_block_bytes=4096, dissemination='shared', forward_interval_ms=25)
+        result = self.local(options)
+        self.assertEqual(result['controls'], options)
+        sweep.check_controls(result, self.row, options)
+        missing = dict(max_block_bytes=4096, dissemination='shared')
+        with self.assertRaisesRegex(ValueError, 'recorded interval'):
+            self.local(missing)
+        with self.assertRaisesRegex(ValueError, 'recorded interval'):
+            sweep.check_controls({'controls': missing}, self.row, missing)
+        for other in (dict(max_block_bytes=4096), dict(options, forward_interval_ms=10)):
+            with self.assertRaisesRegex(ValueError, 'dissemination'):
+                sweep.check_controls(result, self.row, other)
+        with self.assertRaisesRegex(ValueError, 'dissemination'):
+            sweep.check_controls({'local_manifest_sha256': 'a' * 64}, self.row,
+                                 dict(max_block_txs=128, dissemination='shared'))
+
     def test_only_archived_local_count_summaries_can_omit_controls(self):
         historical = {'local_manifest_sha256': 'a' * 64, 'runner_status': 'verified'}
         sweep.check_controls(historical, self.row, {'max_block_txs': 128})

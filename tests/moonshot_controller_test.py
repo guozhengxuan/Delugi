@@ -15,6 +15,26 @@ from sweep_results import local_result
 
 
 class MoonshotControllerTests(unittest.TestCase):
+    def test_remote_inclusion_uses_verified_observer_boundary_and_counts_repair_only(self):
+        settings = controls(4, 12, 1000, 100, 25, 100, dissemination="shared")
+        diag = LeaderDiagnostics(2, settings, {"epoch_us": 10, "measurement_end_us": 110})
+        row = dict(view=1, validated_proposal_us=40, commit_us=50, observed_us=60, request_ids=["a"])
+        repaired = dict(view=2, commit_us=75, observed_us=80, request_ids=["b"])
+        diag.block(row)
+        diag.block(repaired)
+        samples = [(15, 60, diag.request(row, 15), 50), (20, 80, diag.request(repaired, 20), 75)]
+        report = stage_report(2, "run", samples, None, diag)
+        self.assertEqual((report["covered"], report["completed"]), (1, 2))
+        self.assertEqual(report["excluded"], {"missing_boundary": 1})
+        self.assertEqual([s["sum_us"] for s in report["stages"]], [25, 10, 10])
+        self.assertEqual(report["shared_dissemination"]["other_proposer"], 2)
+        self.assertEqual(report["shared_dissemination"]["other_proposer_validated"], 1)
+        self.assertNotIn("leader_path", report)
+        for bad in (dict(row, view=3), dict(row, validated_proposal_us=11),
+                    dict(row, proposal_us=37), dict(row, validated_proposal_us=55)):
+            with self.assertRaisesRegex(ValueError, "remote proposal"):
+                diag.request(bad, 15)
+
     def test_leader_path_uses_local_clock_and_charged_entries(self):
         # Two 85-byte entries fit. A byte remainder is not another slot.
         settings = controls(4, 12, 1000, 100, 25, 100, max_block_bytes=171)
@@ -97,6 +117,38 @@ class MoonshotControllerTests(unittest.TestCase):
                 controls(*args, max_wire_bytes=too_small_or_large)
         with self.assertRaises(ValueError):
             controls(*args, transport={"unsupported": 66})
+
+    def test_shared_forwarding_is_opt_in_and_keeps_local_configuration_unchanged(self):
+        args = (4, 8, 1000, 1000, 25, 100)
+        run = "ab" * 32
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            original = controls(*args)
+            ingress = write_ingress(directory, run, original)
+
+            def config(settings):
+                return native_configuration(settings, directory, run, list("abcd"), list("wxyz"),
+                                            ingress, relative_paths=True)
+
+            legacy = config(original)
+            self.assertEqual(controls(*args, dissemination="local"), original)
+            for record in (original, legacy):
+                self.assertNotIn("dissemination", record)
+                self.assertNotIn("forward_interval_ms", record)
+            for interval in (None, 1, 1000):
+                settings = controls(*args, dissemination="shared", forward_interval_ms=interval)
+                fields = dict(dissemination="shared", forward_interval_ms=interval or 10)
+                self.assertEqual(settings, dict(original, **fields))
+                self.assertEqual(config(settings), dict(legacy, **fields))
+
+    def test_forwarding_requires_shared_mode_and_an_integer_interval(self):
+        invalid = [{"dissemination": None}, {"dissemination": "gossip"},
+                   {"forward_interval_ms": 10}, {"dissemination": "local", "forward_interval_ms": 1}]
+        invalid.extend(dict(dissemination="shared", forward_interval_ms=x)
+                       for x in (True, "10", 2.5, 0, -1, 1001))
+        for options in invalid:
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Moonshot"):
+                controls(4, 8, 1000, 1000, 25, 100, **options)
 
     def test_byte_limit_survives_native_configuration_without_a_count_ceiling(self):
         with tempfile.TemporaryDirectory() as temp:

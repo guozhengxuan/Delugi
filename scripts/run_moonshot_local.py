@@ -32,7 +32,7 @@ CASES = ("healthy", "silent-first-leader")
 
 def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs=None, case="healthy",
              view_timeout_multiplier=3, transport=None, max_wire_bytes=moonshot_budget.DEFAULT_WIRE_BYTES,
-             *, max_block_bytes=None):
+             *, max_block_bytes=None, dissemination="local", forward_interval_ms=None):
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
@@ -47,6 +47,9 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
     limits = {k: v for k, v in (("max_block_bytes", max_block_bytes), ("max_block_txs", max_block_txs))
               if v is not None}
     budget, transport = moonshot_budget.resolve(nodes, useful_bytes, limits, max_wire_bytes, transport)
+    forwarding = {"dissemination": dissemination}
+    if forward_interval_ms is not None:
+        forwarding["forward_interval_ms"] = forward_interval_ms
     active = list(range(nodes)) if case == "healthy" else list(range(1, nodes))
     return {
         "profile": PROFILE,
@@ -60,6 +63,7 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
         "view_timeout_multiplier": view_timeout_multiplier,
         "view_timeout_ms": delta_ms * view_timeout_multiplier,
         **moonshot_budget.native_limit(budget),
+        **moonshot_budget.dissemination(forwarding),
         "transport": transport,
         "max_wire_bytes": max_wire_bytes,
         "useful_bytes": useful_bytes,
@@ -175,6 +179,7 @@ def native_configuration(settings, directory, run_id, members, addresses, ingres
         "delta_ms": settings["delta_ms"],
         "view_timeout_multiplier": settings["view_timeout_multiplier"],
         **{key: settings[key] for key in ("max_block_bytes", "max_block_txs") if key in settings},
+        **moonshot_budget.dissemination(settings),
         "transport": settings["transport"],
         "max_wire_bytes": settings["max_wire_bytes"],
         "useful_bytes": settings["useful_bytes"],
@@ -229,6 +234,20 @@ def check_native_proof_counts(directory, run_id, settings, verified):
     return witness
 
 
+def check_forwarding(stats, admitted, width):
+    """Check signed fanout counts, including a possible partial batch at freeze."""
+    fields = ("sent_batches", "sent_requests", "received_batches",
+              "inserted_requests", "already_known", "rejected_batches")
+    if not isinstance(stats, dict) or any(type(stats.get(k)) is not int or stats[k] < 0 for k in fields):
+        raise ValueError("invalid Moonshot forwarding counters")
+    cap = 65536 // width
+    received = stats["inserted_requests"] + stats["already_known"]
+    if not (0 <= admitted - stats["sent_requests"] < cap
+            and stats["sent_batches"] <= stats["sent_requests"] <= stats["sent_batches"] * cap
+            and stats["received_batches"] <= received <= stats["received_batches"] * cap):
+        raise ValueError("inconsistent Moonshot forwarding batch counts")
+
+
 def signed_measurements(directory, replica, arm, receipt, settings):
     path = directory / f"observer-{replica}" / "final.json"
     if digest(path) != receipt["final_sha256"]:
@@ -251,6 +270,25 @@ def signed_measurements(directory, replica, arm, receipt, settings):
          "traffic_windows": measured["traffic_windows"]},
         {"measurement_duration_ms": settings["allocation"]["duration_us"] // 1000},
     )
+    # Older binaries ignore unknown config keys. Require positive evidence of
+    # which adapter ran, even on an observer with no scheduled transactions.
+    stats = measured.get("forwarding")
+    if (stats is not None) != (settings.get("dissemination") == "shared"):
+        raise ValueError("signed Moonshot dissemination mode mismatch")
+    if stats is not None:
+        check_forwarding(stats, len(measured["admitted_us"]), settings["workload_payload_bytes"])
+        peers = measured["traffic_windows"]["after_shutdown"]["counters"]["peers"]
+        layers = [peer["layers"].get("Dissemination", {}) for peer in peers.values()]
+        scheduled = sum(layer.get("scheduled_payload_bytes", 0) for layer in layers)
+        expected_bytes = stats["sent_requests"] * settings["workload_payload_bytes"]
+        if (set(peers) != {str(i) for i in range(settings["nodes"]) if i != replica}
+                or any(layer.get("scheduled_payload_bytes", 0) != expected_bytes or
+                       layer.get("scheduled_frames", 0) != stats["sent_batches"] for layer in layers)):
+            raise ValueError("signed Moonshot forwarding counters disagree with transport")
+        traffic["forwarding"] = dict(stats,
+            unsent_at_freeze=len(measured["admitted_us"]) - stats["sent_requests"],
+            scheduled_payload_bytes=scheduled,
+            frame_bytes_written=sum(layer.get("data_bytes_written", 0) for layer in layers))
     return measured["admitted_us"], traffic, measured.get("role_timing")
 
 
@@ -262,7 +300,7 @@ class LeaderDiagnostics:
     on the same deduplicated cohort. No timestamps cross observer clocks.
     """
 
-    def __init__(self, replica, settings, arm):
+    def __init__(self, replica, settings, arm, traffic=None):
         self.replica = replica
         self.nodes = settings["nodes"]
         self.start, self.end = arm["epoch_us"], arm["measurement_end_us"]
@@ -273,6 +311,9 @@ class LeaderDiagnostics:
         self.blocks = self.window_selections = self.empty = self.full = self.entries = 0
         self.peak_pending = self.block_build_us = 0
         self.covered = self.wait_us = self.build_us = 0
+        self.shared = settings.get("dissemination") == "shared"
+        self.forwarding = (traffic or {}).get("forwarding")
+        self.own_inclusions = self.remote_inclusions = self.remote_validated = 0
 
     def block(self, row):
         # Count the complete chain on this observer, separately from the
@@ -302,14 +343,35 @@ class LeaderDiagnostics:
         self.block_build_us += signed - start
 
     def request(self, row, admitted):
+        own = (row["view"] - 1) % self.nodes == self.replica
+        if own:
+            self.own_inclusions += 1
+        else:
+            self.remote_inclusions += 1
+        validated = row.get("validated_proposal_us")
+        if validated is not None:
+            if (not self.shared or own or row.get("proposal_us") is not None or admitted is None
+                    or type(validated) is not int or type(row.get("commit_us")) is not int
+                    or not admitted <= validated <= row["commit_us"] <= row["observed_us"]):
+                raise ValueError("invalid Moonshot remote proposal boundary")
+            self.remote_validated += 1
         if (selection := row.get("selection")) is not None:
             if admitted is None or not admitted <= selection["start_us"]:
                 raise ValueError("Moonshot selection before admission")
             self.covered += 1
             self.wait_us += selection["start_us"] - admitted
             self.build_us += row["proposal_us"] - selection["start_us"]
+        # Both values are measured at this observer. An ancestor recovered
+        # from BlockData alone has no proposal boundary and stays uncovered.
+        return validated if self.shared and not own else row.get("proposal_us")
 
     def attach(self, report):
+        if self.shared:
+            if self.own_inclusions + self.remote_inclusions != report["completed"]:
+                raise ValueError("Moonshot inclusion counts differ from origin completions")
+            report["shared_dissemination"] = dict(
+                own_proposer=self.own_inclusions, other_proposer=self.remote_inclusions,
+                other_proposer_validated=self.remote_validated, forwarding=self.forwarding)
         if not self.blocks:
             return
         if self.covered > report["covered"] or (self.covered == report["covered"] and
@@ -358,7 +420,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     if len(origin) != count or len(admissions) > count:
         raise ValueError("unexpected Moonshot replica admission population")
     # Deduplicate by first verified appearance, even if its timing is incomplete.
-    diagnostics = LeaderDiagnostics(replica, settings, arm)
+    diagnostics = LeaderDiagnostics(replica, settings, arm, traffic)
     outputs = {}
     prefix = []
     previous = arm["epoch_us"]
@@ -379,8 +441,8 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
             for rid in row["request_ids"]:
                 seq = origin.get(rid)
                 if seq is not None and seq not in outputs:
-                    diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
-                    outputs[seq] = (row["observed_us"], row.get("proposal_us"), row.get("commit_us"))
+                    proposal = diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
+                    outputs[seq] = (row["observed_us"], proposal, row.get("commit_us"))
     if evidence is not None:
         from replica_evidence import summarize
         if len(prefix) != receipt["blocks"]:
@@ -509,7 +571,7 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
             if sequence != count:
                 raise ValueError("incomplete ingress file")
         counts = {}
-        diagnostics = {i: LeaderDiagnostics(i, settings, arms[i]) for i in active} if measured else {}
+        diagnostics = {i: LeaderDiagnostics(i, settings, arms[i], traffic[str(i)]) for i in active} if measured else {}
         for replica in active:
             local_arm = arms[replica]
             receipt = verified[str(replica)]
@@ -549,10 +611,9 @@ def reduce_verified_ledgers(directory, run_id, settings, arm, ingress, verified,
                             requests += 1
                             by_freeze_requests += int(within_freeze)
                             if within_freeze and planned[0] == replica:
-                                if measured:
-                                    diagnostics[replica].request(row, planned[2])
+                                proposal = diagnostics[replica].request(row, planned[2]) if measured else None
                                 db.execute("UPDATE expected SET done=?,proposal_us=?,commit_us=? WHERE id=?",
-                                           (last_observation, row.get("proposal_us"), row.get("commit_us"), rid))
+                                           (last_observation, proposal, row.get("commit_us"), rid))
                                 db.execute("INSERT INTO local_latency VALUES (?,?,?)",
                                            (replica, last_observation - planned[1],
                                             int(last_observation < local_arm["measurement_end_us"])))
@@ -758,6 +819,7 @@ def finalize(directory):
         config["useful_bytes"], config["delta_ms"], config.get("max_block_txs"), record["controls"]["case"],
         config["view_timeout_multiplier"], config["transport"], config["max_wire_bytes"],
         max_block_bytes=config.get("max_block_bytes"),
+        **moonshot_budget.recorded_dissemination(config),
     )
     if (settings != record["controls"] or config["active"] != settings["active"]
             or arm["epoch_us"] + config["duration_us"] != arm["measurement_end_us"]
@@ -863,6 +925,10 @@ def main():
     limits.add_argument("--max-block-bytes", type=int,
                         help="Serialized transaction entries per block, in bytes (default 1 MiB)")
     limits.add_argument("--max-block-txs", type=int, help="Legacy transaction count per block")
+    parser.add_argument("--dissemination", choices=("local", "shared"), default="local",
+                        help="Select leader-local queues (default) or forward admitted requests to peers")
+    parser.add_argument("--forward-interval-ms", type=int,
+                        help=f"Shared dissemination only, 1–1000 ms (default {moonshot_budget.DEFAULT_FORWARD_INTERVAL_MS})")
     parser.add_argument("--view-timeout-multiplier", default=3, type=int)
     parser.add_argument("--transport-json", type=json.loads, default={})
     parser.add_argument("--max-wire-bytes", type=int, default=moonshot_budget.DEFAULT_WIRE_BYTES)
@@ -870,7 +936,8 @@ def main():
     args = parser.parse_args()
     settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
-                        args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes)
+                        args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes,
+                        dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms)
     run(args.source_build_receipt, args.output, settings,
         uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps)
 

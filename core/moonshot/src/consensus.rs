@@ -33,6 +33,7 @@ pub struct CommittedBlockEvent {
     /// Observer-local diagnostics only. Never included in proposals, votes or proofs.
     pub selection: Option<ProposalSelection>,
     pub proposal_us: Option<u64>,
+    pub validated_proposal_us: Option<u64>,
     pub commit_us: Option<u64>,
 }
 
@@ -254,7 +255,7 @@ pub struct MoonshotEngine {
 
     pub blocks: HashMap<Digest, Block>,
     children_index: HashMap<Digest, HashSet<Digest>>,
-    // Keep local requests in admission order until a block actually commits.
+    // Keep eligible local and forwarded requests in arrival order until commit.
     // The reverse index permits out-of-order removal without scanning the backlog.
     pending_txs: BTreeMap<u64, (Digest, Vec<u8>)>,
     pending_positions: HashMap<Digest, u64>,
@@ -300,7 +301,9 @@ pub struct MoonshotEngine {
     // Optional process clock. Timing never influences state transitions.
     trace_clock: Option<fn() -> u64>,
     selections: HashMap<Digest, ProposalSelection>,
-    first_signed_us: HashMap<Digest, u64>,
+    // Exact block ID -> first local signing or first successful remote verification.
+    first_proposal_us: HashMap<Digest, u64>,
+    trace_remote_proposals: bool,
     verification_times: crate::role_timing::Timings,
 }
 
@@ -371,13 +374,18 @@ impl MoonshotEngine {
             pending_commit_anchors: VecDeque::new(),
             trace_clock: None,
             selections: HashMap::new(),
-            first_signed_us: HashMap::new(),
+            first_proposal_us: HashMap::new(),
+            trace_remote_proposals: false,
             verification_times: Default::default(),
         }
     }
 
     pub fn trace_origin_stages(&mut self, clock_us: fn() -> u64) {
         self.trace_clock = Some(clock_us);
+    }
+
+    pub(crate) fn trace_remote_proposals(&mut self) {
+        self.trace_remote_proposals = true;
     }
 
     /// Completed proposal verification calls since enabling the benchmark clock.
@@ -393,7 +401,7 @@ impl MoonshotEngine {
         if let Some(now) = self.trace_clock {
             // An optimistic draft and its normal proposal can share a block.
             // A replacement on a different parent must get its own timestamp.
-            self.first_signed_us.entry(proposal.block().id).or_insert_with(now);
+            self.first_proposal_us.entry(proposal.block().id).or_insert_with(now);
         }
     }
 
@@ -661,6 +669,15 @@ impl MoonshotEngine {
                     self.verification_times.record(label, elapsed);
                 }
                 verified?;
+                // Rechecking after ancestor retrieval must not move this boundary.
+                // BlockData alone is not proof of receiving a signed proposal.
+                if self.trace_remote_proposals && prop.block().proposer != self.id
+                    && !self.committed_blocks.contains(&prop.block().id)
+                {
+                    if let Some(now) = self.trace_clock {
+                        self.first_proposal_us.entry(prop.block().id).or_insert_with(now);
+                    }
+                }
                 let blk = prop.block().clone();
                 let parent_id = blk.parent_id;
                 self.store_block(blk);
@@ -1310,12 +1327,11 @@ impl MoonshotEngine {
             .expect("uncommitted anchor chain is non-empty");
         for (idx, blk) in chain.iter().enumerate() {
             self.committed_blocks.insert(blk.id);
-            let (proposal_us, commit_us) = if blk.proposer == self.id {
-                let commit = self.trace_clock.map(|now| now());
-                (self.first_signed_us.remove(&blk.id), commit)
-            } else {
-                (None, None)
-            };
+            let own = blk.proposer == self.id;
+            let commit_us = if own || self.trace_remote_proposals {
+                self.trace_clock.map(|now| now())
+            } else { None };
+            let proposal = self.first_proposal_us.remove(&blk.id);
             let mut transaction_ids = Vec::with_capacity(blk.transactions.len());
             for tx in &blk.transactions {
                 let h = crate::types::sha256(tx);
@@ -1364,7 +1380,8 @@ impl MoonshotEngine {
                 proof,
                 transaction_ids,
                 selection: self.selections.remove(&blk.id),
-                proposal_us,
+                proposal_us: proposal.filter(|_| own),
+                validated_proposal_us: proposal.filter(|_| !own),
                 commit_us,
             });
         }

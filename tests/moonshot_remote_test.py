@@ -108,6 +108,104 @@ def fake_output(root, cfg, i, fault):
 
 
 class MoonshotRemoteTest(unittest.TestCase):
+    def test_signed_forwarding_requires_every_peer_even_with_zero_drain(self):
+        arm = dict(epoch_us=1, measurement_end_us=1001, freeze_us=1001, run_id="test")
+        settings = local.controls(4, 8000, 1, 0, 4, 100, dissemination="shared")
+        measured = {"admitted_us": [4, 505], "traffic_windows": traffic(arm)}
+        measured["traffic_windows"]["after_shutdown"].update(sample_start_us=1004, sample_end_us=1007)
+        body = dict(observer=0, active=True, run_id="test", finalized_us=2000, measurements=measured)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "observer-0").mkdir()
+            def read():
+                final = write(root / "observer-0/final.json", {"body": body})
+                return local.signed_measurements(root, 0, arm, dict(final_sha256=final, admitted=2), settings)
+            with self.assertRaisesRegex(ValueError, "mode mismatch"):
+                read()  # a stale binary cannot silently run local queues
+            measured["forwarding"] = dict(sent_batches=1, sent_requests=1, received_batches=0,
+                                          inserted_requests=0, already_known=0, rejected_batches=0)
+            peers = measured["traffic_windows"]["after_shutdown"]["counters"]["peers"]
+            peers.clear()
+            for i in ("1", "2", "3"):
+                peers[i] = dict(layers={"Dissemination": dict(scheduled_frames=1,
+                    scheduled_payload_bytes=56, data_bytes_written=150)}, ack_bytes_read=210, ack_bytes_written=210)
+            self.assertEqual(read()[1]["forwarding"]["unsent_at_freeze"], 1)
+            peers["1"]["layers"]["Dissemination"]["scheduled_payload_bytes"] = 112
+            peers["2"]["layers"]["Dissemination"]["scheduled_payload_bytes"] = 0
+            with self.assertRaisesRegex(ValueError, "counters disagree"):
+                read()
+
+    def test_forwarding_accounting_and_replica_summary(self):
+        config = local.controls(4, 8000, 1, 0, 4, 100, dissemination="shared")
+        stats = dict(sent_batches=1, sent_requests=2, received_batches=1, inserted_requests=1,
+                     already_known=1, rejected_batches=0, unsent_at_freeze=0,
+                     scheduled_payload_bytes=2 * 56 * 3, frame_bytes_written=700)
+        split = dict(own_proposer=1, other_proposer=1, other_proposer_validated=1, forwarding=stats)
+        report = dict(admitted=2, completed=2, covered=2, leader_path=dict(covered=1))
+        def check(detail):
+            remote.check_distribution_summary(config, dict(report, shared_dissemination=detail),
+                                              dict(forwarding=stats))
+        check(split)
+        for detail in (None, dict(split, forwarding={}), dict(split, own_proposer=0),
+                       dict(split, other_proposer_validated=2), dict(split, other_proposer_validated=0)):
+            with self.assertRaisesRegex(ValueError, "dissemination evidence"):
+                check(detail)
+        for bad in (dict(stats, sent_batches=0), dict(stats, sent_requests=3),
+                    dict(stats, received_batches=3), dict(stats, already_known=1200)):
+            with self.assertRaisesRegex(ValueError, "batch counts"):
+                local.check_forwarding(bad, 2, 56)
+        cap = 65536 // 56
+        local.check_forwarding(stats, 2 + cap - 1, 56)
+        with self.assertRaisesRegex(ValueError, "batch counts"):
+            local.check_forwarding(stats, 2 + cap, 56)
+
+    def test_dissemination_reaches_both_local_cli_and_remote_plan(self):
+        receipt = {"source_build_receipt": "/bundle/build-receipt.json"}
+        for options, interval in [({}, None), ({"dissemination": "local"}, None),
+                                  ({"dissemination": "shared"}, 10),
+                                  ({"dissemination": "shared", "forward_interval_ms": 37}, 37)]:
+            with self.subTest(options=options):
+                trial = campaign(n=31, useful=25, options=options)
+                effective = trial["effective"]
+                effective["network"]["added_one_way_delay_ms"] = 0
+                cmd = campaign_adapters.local_command(trial, receipt, "/unused", seconds=1, drain=1)
+                with patch.object(sys, "argv", cmd[1:]), patch.object(local, "run") as launch:
+                    local.main()
+                local_settings = launch.call_args.args[2]
+                with patch.object(remote.unified_publication, "bound_hosts", return_value=hosts(31)):
+                    remote_settings = remote.plan(trial, PUBLICATION, "observed-wan-v1")["settings"]
+                for record in (effective, local_settings, remote_settings):
+                    if interval is None:
+                        self.assertNotIn("dissemination", record)
+                        self.assertNotIn("forward_interval_ms", record)
+                    else:
+                        self.assertEqual(record["dissemination"], "shared")
+                        self.assertEqual(record["forward_interval_ms"], interval)
+                self.assertEqual(local_settings, dict(remote_settings, network=local_settings["network"]))
+
+    def test_bad_forwarding_controls_fail_before_build_or_provisioning(self):
+        for options in ({"dissemination": "other"}, {"dissemination": None}, {"forward_interval_ms": 5},
+                        {"dissemination": "shared", "forward_interval_ms": None},
+                        {"dissemination": "shared", "forward_interval_ms": 1001},
+                        {"dissemination": "shared", "forward_interval_ms": False}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Moonshot"):
+                campaign(options=options)
+
+    def test_local_and_remote_dispatch_reject_dropped_or_changed_forwarding(self):
+        for change in ("omit", "interval", "enable"):
+            trial = campaign(options={} if change == "enable" else {"dissemination": "shared"})
+            effective = trial["effective"]
+            if change == "omit":
+                del effective["dissemination"], effective["forward_interval_ms"]
+            elif change == "interval":
+                effective["forward_interval_ms"] += 1
+            else:
+                effective.update(dissemination="shared", forward_interval_ms=10)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Moonshot dissemination"):
+                campaign_adapters.local_command(trial, {"source_build_receipt": "/unused"}, "/unused")
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Moonshot dissemination"):
+                remote.plan(trial, PUBLICATION, "observed-wan-v1")
+
     def test_local_and_wan_plans_use_the_same_serialized_budget_for_each_tx_size(self):
         receipt = {"source_build_receipt": "/bundle/build-receipt.json"}
         for useful, options, limit in ((25, {}, 1048576), (256, {}, 1048576),

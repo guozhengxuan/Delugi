@@ -7,6 +7,7 @@ use crate::{
         CommitProof, CommittedBlockEvent, MoonshotEngine, OutboundEnvelope, OutboundTarget,
         ProposalBudget, ProposalSelection, StepOutcome,
     },
+    dissemination::{Dissemination, Forwarder, ForwardingStats, Layout},
     provenance::MoonshotProvenance,
     transport::{
         InMemoryAuthenticatedEndpoint, MoonshotChannel, MoonshotEndpoint, MoonshotWireAuth,
@@ -114,6 +115,10 @@ pub struct MoonshotConfig {
     pub max_block_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_block_txs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Dissemination::is_local")]
+    pub dissemination: Dissemination,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_interval_ms: Option<u64>,
     #[serde(default = "default_useful_bytes")]
     pub useful_bytes: usize,
     #[serde(default = "default_duration_us")]
@@ -186,6 +191,8 @@ pub struct OutputRow {
     pub selection: Option<ProposalSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_proposal_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_us: Option<u64>,
 }
@@ -265,6 +272,8 @@ pub struct Measurements {
     // Keep the exact signed representation of older receipts when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_timing: Option<BTreeMap<String, Vec<u64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding: Option<ForwardingStats>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -339,6 +348,7 @@ impl MoonshotConfig {
 
     pub fn build_committee(&self) -> Result<Committee, String> {
         self.proposal_budget()?;
+        Layout::from_config(self)?;
         let mut pks = Vec::with_capacity(self.nodes.len());
         for (idx, n) in self.nodes.iter().enumerate() {
             if n.id as usize != idx {
@@ -447,6 +457,8 @@ fn admit_due(
     arm: &ArmFile,
     admitted_us: &mut Vec<u64>,
     now: u64,
+    mut forwarding: Option<&mut Forwarder>,
+    ep: &mut MoonshotEndpoint,
 ) -> Result<(), String> {
     if now >= arm.measurement_end_us {
         return Ok(());
@@ -455,12 +467,20 @@ fn admit_due(
         if arm.epoch_us.saturating_add(*offset) > now {
             break;
         }
-        let admitted = engine.enqueue_if(std::mem::take(bytes), || {
+        // Retain the original bytes only until successful local admission.
+        // Never expose an upcoming or expired request to another leader.
+        let tx = if forwarding.is_some() { bytes.clone() } else { std::mem::take(bytes) };
+        let admitted = engine.enqueue_if(tx, || {
             let accepted = monotonic_us();
             (accepted < arm.measurement_end_us).then_some(accepted)
         });
         match admitted {
-            Some(at) => admitted_us.push(at),
+            Some(at) => {
+                admitted_us.push(at);
+                if let Some(sender) = forwarding.as_deref_mut() {
+                    sender.admitted(&std::mem::take(bytes), at, ep)?;
+                }
+            }
             None if monotonic_us() >= arm.measurement_end_us => break,
             None => return Err("duplicate Moonshot workload request".into()),
         }
@@ -556,6 +576,7 @@ fn record_committed_events(
             observed_us,
             selection: ev.selection,
             proposal_us: ev.proposal_us,
+            validated_proposal_us: ev.validated_proposal_us,
             commit_us: ev.commit_us,
         };
         serde_json::to_writer(&mut *output_writer, &row).map_err(|e| e.to_string())?;
@@ -588,6 +609,14 @@ pub fn run_replica_with_endpoint(
         load_ingress(node_entry)?
     } else {
         Vec::new()
+    };
+    let mut forwarding = if is_active {
+        Layout::from_config(config)?.map(|layout| {
+            layout.validate_schedule(id, &ingress_schedule)?;
+            Ok::<_, String>(Forwarder::new(layout, id, committee.n))
+        }).transpose()?
+    } else {
+        None
     };
     // Hand-written ingress can differ from the campaign's declared item size.
     // Even the legacy count limit must leave room for the largest entries.
@@ -629,6 +658,9 @@ pub fn run_replica_with_endpoint(
     let mut evidence_records = Vec::new();
     let mut engine = MoonshotEngine::with_budget(id, committee.clone(), keypair.clone(), budget);
     engine.trace_origin_stages(monotonic_us);
+    if forwarding.is_some() {
+        engine.trace_remote_proposals();
+    }
 
     if !is_active {
         // Inactive / silent node never proposes, votes, or signs protocol messages.
@@ -641,7 +673,8 @@ pub fn run_replica_with_endpoint(
 
         sample_traffic(&mut traffic_windows, ep, "before", arm.epoch_us);
         let mut sampled_end = false;
-        admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, monotonic_us())?;
+        admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, monotonic_us(),
+                  forwarding.as_mut(), ep)?;
 
         let view_timeout_us = config.view_timeout_us();
         let mut view_deadline_us = monotonic_us().saturating_add(view_timeout_us);
@@ -662,11 +695,21 @@ pub fn run_replica_with_endpoint(
         let mut next_check = arm.measurement_end_us;
         let mut checked = 0;
         let mut ready = false;
-        while monotonic_us() < arm.freeze_us {
+        loop {
             let now = monotonic_us();
+            if now >= arm.freeze_us {
+                break;
+            }
             if !sampled_end && now >= arm.measurement_end_us {
                 sample_traffic(&mut traffic_windows, ep, "after", arm.measurement_end_us);
                 sampled_end = true;
+            }
+            // Close the previous batch before adding new arrivals. A zero-drain
+            // cutoff can leave a partial batch, visible as admitted minus sent.
+            if let Some(sender) = &mut forwarding {
+                if (sampled_end || now >= sender.deadline()) && monotonic_us() < arm.freeze_us {
+                    sender.flush(ep)?;
+                }
             }
             if let Some(ids) = &drain_ids {
                 if now >= next_check {
@@ -685,9 +728,14 @@ pub fn run_replica_with_endpoint(
                     }
                 }
             }
-            admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, now)?;
+            admit_due(&mut engine, &mut ingress_schedule, &arm, &mut admitted_us, now,
+                      forwarding.as_mut(), ep)?;
             ep.retry_deferred()?;
 
+            let now = monotonic_us();
+            if now >= arm.freeze_us {
+                break;
+            }
             if now >= view_deadline_us {
                 let expired_view = engine.current_view;
                 let tstep = engine.on_view_timeout(expired_view);
@@ -715,8 +763,14 @@ pub fn run_replica_with_endpoint(
                 .freeze_us
                 .min(view_deadline_us)
                 .min(next_ingress_us)
+                .min(forwarding.as_ref().map_or(u64::MAX, Forwarder::deadline))
                 .min(now.saturating_add(5_000));
-            let wait_dur = Duration::from_micros(wake_us.saturating_sub(now).max(100));
+            // Poll queued consensus work even with due forwarding timers.
+            let wait_dur = if wake_us <= now {
+                Duration::ZERO
+            } else {
+                Duration::from_micros((wake_us - now).max(100))
+            };
 
             if let Ok(frame) = ep.recv_timeout(wait_dur) {
                 let mut frames = vec![frame];
@@ -731,7 +785,16 @@ pub fn run_replica_with_endpoint(
                     if monotonic_us() >= arm.freeze_us {
                         break;
                     }
+                    if received.layer == MoonshotChannel::Dissemination {
+                        if let Some(pool) = &mut forwarding {
+                            pool.receive(received.from, &received.payload, &mut engine);
+                        }
+                        continue;
+                    }
                     if let Ok(wire_msg) = bincode::deserialize::<WireMessage>(&received.payload) {
+                        if received.layer != MoonshotChannel::for_message(&wire_msg) {
+                            continue;
+                        }
                         if let Ok(step) = engine.on_message(received.from, wire_msg) {
                             if step.reset_view_timer_for.is_some() {
                                 view_deadline_us =
@@ -821,6 +884,7 @@ pub fn run_replica_with_endpoint(
             admitted_us,
             traffic_windows,
             role_timing,
+            forwarding: forwarding.map(|sender| sender.stats),
         }),
     };
     let canonical = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
@@ -1038,6 +1102,11 @@ fn verify_single_observer(
     let mut unique_req_ordered = Vec::new();
     let mut unique_req_set = HashSet::new();
     let budget = config.proposal_budget()?;
+    let shared = Layout::from_config(config)?;
+    let forwarding = signed.body.measurements.as_ref().and_then(|m| m.forwarding.as_ref());
+    if forwarding.is_some() != (shared.is_some() && signed.body.active) {
+        return Err("signed forwarding mode differs from Moonshot configuration".into());
+    }
 
     for (idx, (row, ev)) in output_rows
         .iter()
@@ -1076,10 +1145,23 @@ fn verify_single_observer(
         if row.block_id != bid_hex || ev.block_id != bid_hex || row.view != ev.block.view {
             return Err("output.jsonl vs evidence.json block metadata mismatch".into());
         }
-        if (row.selection.is_some() || row.proposal_us.is_some() || row.commit_us.is_some())
-            && ev.block.proposer != obs_id
-        {
-            return Err("origin timestamps on another validator's block".into());
+        let own = ev.block.proposer == obs_id;
+        if !own && (row.selection.is_some() || row.proposal_us.is_some()
+            || (shared.is_none() && row.commit_us.is_some())) {
+            return Err("leader timestamps on another validator's block".into());
+        }
+        if let Some(layout) = &shared {
+            if !ev.block.transactions.iter().all(|tx| layout.valid_inline(tx)) {
+                return Err("noncanonical shared Moonshot block payload".into());
+            }
+            if !matches!(row.commit_us, Some(c) if c <= row.observed_us) {
+                return Err("missing or invalid shared Moonshot commit clock".into());
+            }
+        }
+        if let Some(verified) = row.validated_proposal_us {
+            if own || shared.is_none() || !matches!(row.commit_us, Some(c) if verified <= c) {
+                return Err("invalid Moonshot remote proposal clock".into());
+            }
         }
         if let Some(selection) = row.selection {
             if !matches!((row.proposal_us, row.commit_us),
@@ -1206,6 +1288,13 @@ fn verify_single_observer(
     });
     if let Some(measurements) = &signed.body.measurements {
         let samples = &measurements.admitted_us;
+        if let Some(stats) = &measurements.forwarding {
+            if stats.sent_requests > samples.len() as u64 || stats.sent_batches > stats.sent_requests
+                || (stats.sent_batches == 0) != (stats.sent_requests == 0)
+            {
+                return Err("inconsistent signed Moonshot forwarding counts".into());
+            }
+        }
         if samples.windows(2).any(|w| w[1] < w[0]) || (!signed.body.active && !samples.is_empty()) {
             return Err("invalid observer admission sequence".into());
         }

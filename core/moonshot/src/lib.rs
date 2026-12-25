@@ -1,6 +1,7 @@
 //! Paper-derived Commit Moonshot (Doidge et al., DSN 2024) package for Delugi.
 
 pub mod consensus;
+pub mod dissemination;
 pub mod factory;
 pub mod process;
 pub mod provenance;

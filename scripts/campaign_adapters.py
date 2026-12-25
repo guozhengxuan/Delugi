@@ -39,7 +39,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if protocol=='commit-moonshot':
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
-        allowed={'max_block_txs','max_block_bytes','view_timeout_multiplier','max_wire_bytes','transport'}
+        allowed={'max_block_txs','max_block_bytes','view_timeout_multiplier','max_wire_bytes','transport',
+                 'dissemination','forward_interval_ms'}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
     if protocol=='simpleit-mempool':
@@ -199,6 +200,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['storage']='fresh in-memory consensus state; local signed observer files'
         effective['max_wire_bytes']=options.get('max_wire_bytes',moonshot_budget.DEFAULT_WIRE_BYTES)
         effective['batching']={'policy':'transactions included directly in leader block'}
+        effective.update(moonshot_budget.dissemination(options))
         effective['proposal_budget'],effective['transport']=moonshot_budget.resolve(
             nodes,useful,options,effective['max_wire_bytes'],selected_transport)
         multiplier=contract.integer(options.get('view_timeout_multiplier',3),1,60_000,'Moonshot view timer multiplier')
@@ -288,6 +290,10 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         if n not in capabilities(p)['committee_sizes']:
             raise ValueError('unsupported committee size for the paper-derived profile')
         (limit,value),=moonshot_budget.native_limit(e['proposal_budget']).items()
+        forwarding=moonshot_budget.checked_dissemination(resolved)
+        if forwarding:
+            base+=['--dissemination',forwarding['dissemination'],
+                   '--forward-interval-ms',str(forwarding['forward_interval_ms'])]
         return base+['--source-build-receipt',artifacts['source_build_receipt'],'--output',out,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--delta-ms',str(d),'--'+limit.replace('_','-'),str(value),

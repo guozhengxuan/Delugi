@@ -53,6 +53,7 @@ def plan(resolved, published, network_mode):
         case=resolved["case"], view_timeout_multiplier=e["timing"]["view_timeout_multiplier"],
         transport=e.get("transport"), max_wire_bytes=e["max_wire_bytes"],
         **moonshot_budget.native_limit(e["proposal_budget"]),
+        **moonshot_budget.checked_dissemination(resolved),
     )
     if e.get("committee") != {k: settings[k] for k in ("nodes", "f", "quorum")}:
         raise ValueError("Moonshot quorum differs from the resolved committee")
@@ -247,6 +248,28 @@ def install(connection, root, request, upload, runtime_sha):
     native.install_runtime(connection, python, root, upload, runtime_sha, timeout=90)
 
 
+def check_distribution_summary(settings, stages, traffic):
+    """Reconcile replica-local forwarding evidence before pooling the cohort."""
+    if settings.get("dissemination") != "shared":
+        if "shared_dissemination" in stages or "forwarding" in traffic:
+            raise ValueError("unexpected Moonshot dissemination evidence")
+        return
+    detail = stages.get("shared_dissemination")
+    stats = traffic.get("forwarding")
+    local.check_forwarding(stats, stages["admitted"], settings["workload_payload_bytes"])
+    fields = ("own_proposer", "other_proposer", "other_proposer_validated")
+    if (not isinstance(detail, dict) or detail.get("forwarding") != stats
+            or any(type(detail.get(k)) is not int or detail[k] < 0 for k in fields)
+            or detail["own_proposer"] + detail["other_proposer"] != stages["completed"]
+            or detail["other_proposer_validated"] > detail["other_proposer"]
+            or stages["covered"] != stages.get("leader_path", {}).get("covered", 0)
+                                    + detail["other_proposer_validated"]
+            or stats.get("unsent_at_freeze") != stages["admitted"] - stats["sent_requests"]
+            or stats.get("scheduled_payload_bytes") != stats["sent_requests"]
+                * settings["workload_payload_bytes"] * (settings["nodes"] - 1)):
+        raise ValueError("inconsistent Moonshot dissemination evidence")
+
+
 def run(resolved, published, output, *, network_mode="controlled", connection_factory=None):
     from common_sustained_remote import all_ok, every
     if connection_factory is None:
@@ -389,6 +412,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                 if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
                         or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
                     raise ValueError("Moonshot report differs from signed replay")
+                check_distribution_summary(settings, stages[i], auth[i]["traffic"])
             cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
                 settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages)
             result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})

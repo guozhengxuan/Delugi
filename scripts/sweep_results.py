@@ -92,7 +92,9 @@ def local_result(protocol, trial_directory):
             if key in trial:
                 result[key] = trial[key]
     elif protocol == 'commit-moonshot' and 'controls' in trial:
-        result['controls'] = _moonshot_limits(trial['controls'])
+        import moonshot_budget
+        result['controls'] = {**_moonshot_limits(trial['controls']),
+                              **moonshot_budget.recorded_dissemination(trial['controls'])}
     elif protocol == 'simpleit-mempool':
         run = trial.get('run', {})
         for key in ('signature_mode','threshold_lanes_only','threshold_public_sha256','ordering_rbc','use_fast_path'):
@@ -189,6 +191,10 @@ def check_controls(result, row, options, *, recorded_mode=None):
             raise ValueError('inconsistent Delugi proposal compression evidence')
     elif p == 'commit-moonshot':
         import moonshot_budget
+        controls = result.get('controls', {})
+        if (not isinstance(controls, dict) or
+                moonshot_budget.recorded_dissemination(controls) != moonshot_budget.dissemination(options)):
+            raise ValueError('Moonshot dissemination differs from resolved controls')
         if 'proposal_budget' in options:
             # Live dispatch supplies the effective budget, including a derived count in byte mode.
             expected = _moonshot_limits(moonshot_budget.native_limit(options['proposal_budget']))

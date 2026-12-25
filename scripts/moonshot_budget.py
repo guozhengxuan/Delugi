@@ -1,10 +1,42 @@
-"""Moonshot proposal limits shared by the planner and local/remote runners."""
+"""Moonshot proposal and dissemination controls shared by the planner and runners."""
 from compact_campaign import integer
 
 DEFAULT_BLOCK_BYTES = 1024**2
 DEFAULT_WIRE_BYTES = 4 * 1024**2
+DEFAULT_FORWARD_INTERVAL_MS = 10
 REQUEST_IDENTITY_BYTES = 52
 BINCODE_LENGTH_BYTES = 8
+
+
+def dissemination(options):
+    """Omit the local default so existing plans and signed configurations stay unchanged."""
+    mode = options.get("dissemination", "local")
+    if mode == "local":
+        if "forward_interval_ms" in options:
+            raise ValueError("Moonshot forward_interval_ms requires shared dissemination")
+        return {}
+    if mode != "shared":
+        raise ValueError("Moonshot dissemination must be local or shared")
+    interval = integer(options.get("forward_interval_ms", DEFAULT_FORWARD_INTERVAL_MS),
+                       1, 1000, "Moonshot forward_interval_ms")
+    return {"dissemination": mode, "forward_interval_ms": interval}
+
+
+def recorded_dissemination(controls):
+    """Apply timer defaults only when planning, never when reading evidence."""
+    if controls.get("dissemination") == "shared" and "forward_interval_ms" not in controls:
+        raise ValueError("Moonshot shared dissemination lacks its recorded interval")
+    return dissemination(controls)
+
+
+def checked_dissemination(resolved):
+    """Reject a change in the requested distribution policy before either runner starts."""
+    requested = dissemination(resolved["requested"]["protocol_options"]["commit-moonshot"])
+    effective = resolved["effective"]
+    actual = {key: effective[key] for key in ("dissemination", "forward_interval_ms") if key in effective}
+    if dissemination(actual) != requested or actual != requested:
+        raise ValueError("Moonshot dissemination differs from the requested configuration")
+    return requested
 
 
 def resolve(nodes, useful_bytes, options, wire, transport):

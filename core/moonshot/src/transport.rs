@@ -22,6 +22,8 @@ pub enum MoonshotChannel {
     ProposalPayload,
     ConsensusControl,
     BlockRepair,
+    /// Direct signed origin batches. The channel is part of the frame signature.
+    Dissemination,
 }
 
 impl MoonshotChannel {
@@ -38,6 +40,7 @@ impl MoonshotChannel {
             Self::ProposalPayload => 1,
             Self::ConsensusControl => 2,
             Self::BlockRepair => 3,
+            Self::Dissemination => 4,
         }
     }
 
@@ -46,6 +49,7 @@ impl MoonshotChannel {
             1 => Ok(Self::ProposalPayload),
             2 => Ok(Self::ConsensusControl),
             3 => Ok(Self::BlockRepair),
+            4 => Ok(Self::Dissemination),
             _ => Err(format!("unknown MoonshotChannel byte {b}")),
         }
     }

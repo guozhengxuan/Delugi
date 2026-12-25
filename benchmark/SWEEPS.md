@@ -87,7 +87,7 @@ Each column ends the preceding interval.
 | Raptr | Quorum Store batch stored | Executing proposal validated | Matching section committed |
 | Simple-IT Mempool | Local queue pulled into a batch | Applied cut accepted | DECIDE applies the cut or a descendant |
 | Autobahn and BLIP | Worker seals the batch | Matching slot, view and cut accepted | Matching Commit accepted |
-| Commit Moonshot | No separate batch | First signed proposal of the committed block | Proof and ancestry checked at commit |
+| Commit Moonshot | Included in Await proposal | First local signing or verified remote proposal for the committed block | Proof and ancestry checked at commit |
 
 Moonshot reports one admission-to-proposal interval. All protocols include
 the remaining work through verified materialization as output processing.
@@ -335,6 +335,46 @@ the traffic, so use transport totals for the overall bandwidth cost. Check
 `whole_run` after drain. In a sustained run, `measurement_window` may
 include writes for proposals queued before that window or exclude later
 writes for proposals queued within it.
+
+### Commit Moonshot transaction distribution
+
+The default `local` setting keeps requests in the submitting validator's
+FIFO. To let the next leader select transactions from other replicas,
+set these fields in the Fabric parameters file under
+`node.protocol_options.commit-moonshot` for either local or remote runs.
+
+```json
+{
+  "dissemination": "shared",
+  "forward_interval_ms": 10,
+  "max_block_bytes": 1048576
+}
+```
+
+The standalone runner accepts `--dissemination shared --forward-interval-ms 10`.
+The timer starts with the first request in each batch and accepts 1–1,000 ms
+(default 10). Each origin sends only requests admitted at that origin, to
+all other validators via authenticated TCP. The adapter closes a batch when
+the next fixed-width entry would exceed 64 KiB, the timer expires, or the
+input window closes with time left for drain. CPU contention and backpressure
+can delay transmission. Unsent requests at freeze remain in admission counts.
+
+Leaders keep full transaction bodies in proposals. They skip transactions on
+the proposed parent chain and retain pending copies until commit. Voting does
+not require a prior forwarding frame. The observer measures admission through
+verified output at the submitting replica, including forwarding. A block
+recovered without a signed proposal contributes to end-to-end timing but
+lacks a proposal boundary for the decomposition. Inspect
+`origin_stages[].shared_dissemination` for local and remote proposer counts,
+actual forwarding frame bytes and unsent requests. Total TCP measurements
+already include these frames and transport acknowledgements.
+
+Both distribution settings are benchmark adaptations. The
+[paper](https://arxiv.org/pdf/2401.01791v2#page=3) leaves distribution open.
+The [DSN experiment](https://dsn2024uq.github.io/Proceedings/pdfs/DSN2024-6rvE3SSpzFYmysif75Dkid/410500a470/410500a470.pdf#page=9)
+generated payloads during proposal creation. Record the selected setting
+and timer alongside results. Direct frame authentication does not provide
+an availability certificate or a transferable client signature.
 
 ### Commit Moonshot proposal size
 
