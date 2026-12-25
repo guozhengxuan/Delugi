@@ -82,7 +82,7 @@ def parameters(value):
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
                         *(key for key in ('refinement', 'schedule') if isinstance(b, dict) and key in b)), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
-                        *(['tcp_window'] if isinstance(n,dict) and 'tcp_window' in n else [])), 'node')
+                        *(k for k in ('tcp_window','host_vcpus') if isinstance(n,dict) and k in n)), 'node')
     options=n['protocol_options']
     if not isinstance(options,dict) or set(options)-set(campaign.ALL_PROTOCOLS) or any(not isinstance(v,dict) for v in options.values()):
         raise ValueError('protocol_options must name supported implementations with object values')
@@ -108,6 +108,8 @@ def parameters(value):
     for key in ('refinement', 'schedule'):
         if key in b:
             config[key] = b[key]
+    if 'host_vcpus' in n:
+        config['host_vcpus'] = n['host_vcpus']
     if 'tcp_window' in n:
         config['tcp_window'] = n['tcp_window']
     return campaign.validate(copy.deepcopy(config))
@@ -159,14 +161,22 @@ class Settings:
     def plan(self, params):
         plan=campaign.create_plan(parameters(params))
         resolved=adapters.resolve_plan(plan)
+        if plan['config'].get('host_vcpus') == 8:
+            if self.data['resources'] != dict(cpus=list(range(8)), memory_bytes=32*2**30):
+                raise ValueError('8-vCPU profile requires a dedicated 8-vCPU / 32 GiB Aliyun testbed')
         for n in plan['config']['committees']:
             if str(n) not in self.data['testbeds']:raise ValueError(f'no saved testbed for {n} nodes')
             t=self.data['testbeds'][str(n)]
             if t['network_mode']=='observed-wan-v1' and plan['config']['network']['added_one_way_delay_ms']:
                 raise ValueError('observed WAN cannot silently ignore a requested added delay')
+            if plan['config'].get('host_vcpus') == 8 and not t['lease_plans']:
+                raise ValueError('8-vCPU profile requires owned leases with a verified instance type')
             if t['lease_plans']:
                 import alibaba_deployment as cloud
                 leases=[cloud.validate_plan(read(p)) for p in t['lease_plans']]
+                if plan['config'].get('host_vcpus') == 8 and any(
+                        p['instance_type'] != 'ecs.g9i.2xlarge' for p in leases):
+                    raise ValueError('8-vCPU profile requires matching ecs.g9i.2xlarge leases')
                 if sum(p['maximum_instances'] for p in leases)!=n:raise ValueError('saved regional leases must cover the exact committee')
                 if len({p['region'] for p in leases})>1 and t['overlay'] is None:
                     raise ValueError('cross-region leases require the saved overlay configuration')
@@ -281,6 +291,12 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         'ports':{'consensus':port,'control':port+1},'resources':{'cpus':[0,1,2,3],'memory_bytes':16*2**30},
         'timeouts':{'provision_s':600,'poll_s':5,'install_s':900,'minimum_remaining_s':1800},'keep_alive':True}
     if shared:
+        if monitored and n == 31 and any(p['instance_type']=='ecs.g9i.2xlarge' for p in leases):
+            if any(p['instance_type']!='ecs.g9i.2xlarge' for p in leases):
+                raise ValueError('mixed CPU pilot machine types')
+            data['resources'] = dict(cpus=list(range(8)), memory_bytes=32*2**30)
+            from plan_cpu_pilot import default_profile
+            params = default_profile()
         testbed=data['testbeds'][str(n)]
         shared_fleet(leases,testbed)
         testbed['bandwidth_test']=wan_bandwidth.settings()

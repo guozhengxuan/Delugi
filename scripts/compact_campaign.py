@@ -85,17 +85,42 @@ def _validate_schedule(config):
             or config.get('fault_input_tps') is not None or 'refinement' in config
             or config['supplemental_points_or_reruns_per_curve']):
         raise ValueError('schedule requires one committee, healthy only, one run and no extra trials')
+    paired = any(isinstance(e, dict) and 'trial_vcpus' in e for e in schedule)
+    if paired:
+        if (config.get('host_vcpus') != 8 or config['committees'] != [31]
+                or len(schedule) % 2 or config['duration']['drain_s'] != 5):
+            raise ValueError('CPU pairs require dedicated 8-vCPU hosts, 31 replicas and 5s adaptive drain')
+        for i in range(0, len(schedule), 2):
+            a, b = schedule[i:i+2]
+            for arm in (a, b):
+                fields(arm, ('protocol', 'rate', 'trial_vcpus'), 'CPU arm')
+                if type(arm['trial_vcpus']) is not int or arm['trial_vcpus'] not in (4, 8):
+                    raise ValueError('trial_vcpus must be 4 or 8')
+            if (a['protocol'] != b['protocol'] or a['rate'] != b['rate']
+                    or a['trial_vcpus'] == b['trial_vcpus']):
+                raise ValueError('expected adjacent 4 and 8 vCPU arms with the same protocol and rate')
+        for protocol in config['protocols']:
+            opts = config['protocol_options'][protocol]
+            if protocol == 'raptr':
+                if not opts.get('latency_trace'):
+                    raise ValueError('CPU pilot requires Raptr role tracing')
+            elif protocol in ('simpleit-mempool','autobahn'):
+                if (opts.get('threshold_signatures') is not True or opts.get('use_fast_path') is not False
+                        or (protocol == 'simpleit-mempool' and opts.get('threshold_lanes_only') is not True)):
+                    raise ValueError('CPU pilot requires threshold lanes and fast path disabled')
+            else:
+                raise ValueError('protocol has no CPU pilot instrumentation')
     seen = {}
     for entry in schedule:
         if not isinstance(entry, dict) or set(entry) not in (
-                {'protocol', 'rate'}, {'protocol', 'rate', 'tcp_window'}):
+                {'protocol', 'rate'}, {'protocol', 'rate', 'tcp_window'}, {'protocol', 'rate', 'trial_vcpus'}):
             raise ValueError('each schedule entry requires protocol, rate and optional tcp_window')
         protocol, rate = entry['protocol'], entry['rate']
         if (protocol not in config['protocols'] or type(rate) is not int
                 or rate not in config['total_honest_input_tps']):
             raise ValueError('schedule protocol or rate outside the requested selection')
         policy = tcp_window(entry['tcp_window']) if 'tcp_window' in entry else {}
-        pair = protocol, rate
+        pair = protocol, rate, entry.get('trial_vcpus')
         if pair in seen:
             # Only a matched off/on comparison can occupy the same cell twice.
             previous = seen[pair]
@@ -105,14 +130,16 @@ def _validate_schedule(config):
             seen[pair] = None
         else:
             seen[pair] = policy
-    if ({p for p, _ in seen} != set(config['protocols'])
-            or {r for _, r in seen} != set(config['total_honest_input_tps'])):
+    if ({p for p, _, _ in seen} != set(config['protocols'])
+            or {r for _, r, _ in seen} != set(config['total_honest_input_tps'])):
         raise ValueError('schedule must cover every selected protocol and rate')
 
 
 def _scheduled_trial(entry, nodes):
     trial = {'protocol': entry['protocol'], 'nodes': nodes, 'case': 'healthy',
              'total_honest_input_tps': entry['rate'], 'repeat': 0}
+    if 'trial_vcpus' in entry:
+        trial['trial_vcpus'] = entry['trial_vcpus']
     if 'tcp_window' in entry:
         trial['tcp_window'] = tcp_window(entry['tcp_window'])
     return trial
@@ -124,7 +151,7 @@ def _identify_trial(trial, ordinal):
 
 
 def trial_config(config, trial):
-    """Resolve an ordered trial's TCP policy without changing later trials."""
+    """Resolve an ordered trial's network or CPU policy without changing later trials."""
     if 'schedule' not in config:
         return config
     schedule = config['schedule']
@@ -132,12 +159,19 @@ def trial_config(config, trial):
     expected = _identify_trial(_scheduled_trial(schedule[ordinal], config['committees'][0]), ordinal)
     if digest(trial) != digest(expected):
         raise ValueError('trial differs from the explicit schedule')
+    if 'trial_vcpus' in expected:
+        return dict(config, affinity_trial=expected)
     return dict(config, tcp_window=expected['tcp_window']) if 'tcp_window' in expected else config
 
 
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
+    if 'host_vcpus' in config:
+        integer(config['host_vcpus'], 8, 8, 'dedicated host vCPUs')
+        if not isinstance(config.get('schedule'), list) or not any(
+                isinstance(e,dict) and 'trial_vcpus' in e for e in config['schedule']):
+            raise ValueError('8-vCPU treatment requires paired schedule')
     if 'tcp_window' in config:
         tcp_window(config['tcp_window'])
     from evaluation_parameters import transport

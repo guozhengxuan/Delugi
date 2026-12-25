@@ -38,7 +38,10 @@ def upper_label(milliseconds):
 
 def tcp_fields(rows):
     """Keep historical table schemas when there are no per-trial TCP overrides."""
-    return ('tcp_treatment', 'tcp_configured_sample_ms') if any('tcp_treatment' in r for r in rows) else ()
+    fields = ('trial_vcpus',) if any('trial_vcpus' in r for r in rows) else ()
+    if any('tcp_treatment' in r for r in rows):
+        fields += ('tcp_treatment', 'tcp_configured_sample_ms')
+    return fields
 
 
 def table(rows, output):

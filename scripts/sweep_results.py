@@ -484,6 +484,9 @@ def metrics(result, row):
             if label == 'admission':
                 data[f'{q}_ms'] = value
                 data[f'{q}_status'] = status
+    if 'trial_vcpus' in row and result.get('status') in SUCCESS:
+        import cpu_pilot
+        data.update(cpu_pilot.metrics(result))
     if 'tcp_window' in result:
         import tcp_window
         data.update(tcp_window.metrics(result['tcp_window']))
@@ -506,6 +509,8 @@ def trial_rows(state, plan=None):
             row['result_sha256'] = raw['result'].get('sha256')
         if row['repeat'] is None:
             row['repeat'] = cell.get('repeat')
+        if cell and cell.get('trial_vcpus') != row.get('trial_vcpus'):
+            raise ValueError('trial CPU allocation differs from plan')
         policy = cell.get('tcp_window', config.get('tcp_window') if 'schedule' in config else None)
         if policy is not None:
             if 'tcp_window' in row and row['tcp_window'] != policy:
@@ -535,9 +540,15 @@ def tcp_label(row):
     return {False: 'TCP decay', True: 'TCP retain', None: 'TCP inherit'}[row['tcp_window']['retain_after_idle']]
 
 
+def treatment_label(row):
+    cpu = f"{row['trial_vcpus']} vCPU" if 'trial_vcpus' in row else ''
+    return ' / '.join(x for x in (cpu, tcp_label(row)) if x)
+
+
 def series_key(row):
     """Separate explicit treatments. Legacy campaigns have a single series per protocol."""
-    return row['protocol'], tcp_label(row), row.get('tcp_window', {}).get('sample_ms')
+    key = row['protocol'], tcp_label(row), row.get('tcp_window', {}).get('sample_ms')
+    return (*key, row['trial_vcpus']) if 'trial_vcpus' in row else key
 
 
 def grouped(rows):
@@ -556,6 +567,8 @@ def grouped(rows):
         attempts = groups[key]
         measured = [r for r in attempts if r['status'] in SUCCESS and r.get('goodput_tps') is not None]
         item = {k: attempts[0][k] for k in dimensions}
+        if 'trial_vcpus' in attempts[0]:
+            item['trial_vcpus'] = attempts[0]['trial_vcpus']
         if 'tcp_window' in attempts[0]:
             item['tcp_window'] = policy = attempts[0]['tcp_window']
             retain = policy['retain_after_idle']

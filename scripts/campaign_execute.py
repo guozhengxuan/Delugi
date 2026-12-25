@@ -176,6 +176,8 @@ def validate_artifacts(config,catalog):
 
 
 def validate_authorization(plan,authorization):
+    if plan['config'].get('host_vcpus') == 8:
+        raise ValueError('use the monitored multi-region controller for CPU trials')
     contract.fields(authorization,('schema','kind','plan_sha256','catalog','fleets'),'execution authorization')
     if authorization['schema']!=1 or authorization['kind']!=KIND or authorization['plan_sha256']!=plan['plan_sha256']:
         raise ValueError('execution authorization must bind this exact campaign plan')
@@ -256,6 +258,8 @@ def table(rows,path):
     fields=['trial_id','protocol','nodes','case','rate','status','scheduled','admitted','completed','unfinished',
         'admission_fraction','completion_fraction','goodput_tps','pending_at_end','p50_ms','p95_ms','p99_ms','p95_status',
         'traffic_measurement_written_bytes','traffic_sampled_total_written_bytes','traffic_window_quality','traffic_boundary','error']
+    if any('trial_vcpus' in row for row in rows):
+        fields.extend(['trial_vcpus', 'supervised_cpu_seconds', 'cpu_min_samples', 'largest_child_peak_rss_bytes'])
     if any('tcp_window' in row for row in rows):
         fields.extend(['requested_tcp_retain_after_idle', 'requested_tcp_sample_ms'])
     with Path(path).open('w',newline='') as out:
@@ -280,6 +284,8 @@ def trial_row(trial, plan):
            'protocol':trial['protocol'], 'rate':trial['total_honest_input_tps'],
            'repeat':trial['repeat'], 'duration_s':config['duration']['measure_s'],
            'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
+    if 'trial_vcpus' in trial:
+        row['trial_vcpus'] = trial['trial_vcpus']
     if 'schedule' in config:
         policy = trial.get('tcp_window', config.get('tcp_window'))
         if policy is not None:
@@ -361,6 +367,7 @@ def check_progress(plan, state, output):
     for row in state['rows']:
         target = expected.pop(row['trial_id'], None)
         if (target is None or row.get('tcp_window') != target.get('tcp_window')
+                or row.get('trial_vcpus') != target.get('trial_vcpus')
                 or any(row.get(k)!=v for k,v in target.items() if v is not None)):
             raise ValueError('unexpected or duplicate persisted trial')
         if row.get('result'):
@@ -371,12 +378,14 @@ def check_progress(plan, state, output):
             if saved.get('status') == 'failed' and not isolated_replica_failure(saved, row['nodes']):
                 raise ValueError('missing confirmed isolation of replica failure')
             if saved.get('status') in (*sweep_results.SUCCESS, 'failed'):
-                check_tcp_window(plan, state, saved, row)
+                check_trial_environment(plan, state, saved, row)
                 if 'schedule' in plan['config']:
                     controls = output/'resolved'/(row['trial_id'] + '.json')
                     if (controls.is_symlink() or not controls.is_file()
                             or json.loads(controls.read_bytes())['effective'].get('tcp_window') != target.get('tcp_window')):
                         raise ValueError('resolved TCP setting differs from plan')
+                    if 'trial_vcpus' in row:
+                        check_cpu_controls(plan, row, json.loads(controls.read_bytes()))
                 if saved.get('status') in sweep_results.SUCCESS:
                     sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
@@ -390,7 +399,20 @@ def check_progress(plan, state, output):
         raise ValueError('completed sweep failure count differs from saved rows')
 
 
-def check_tcp_window(plan, state, result, row):
+def check_cpu_controls(plan, row, resolved):
+    if 'trial_vcpus' not in row:
+        return
+    trial = next(t for t in plan['trials'] if t['id'] == row['trial_id'])
+    expected = adapters.resolve(contract.trial_config(plan['config'], trial),
+                                row['protocol'], row['nodes'], row['rate'], row['case'])
+    if contract.digest(resolved) != contract.digest(expected):
+        raise ValueError('resolved CPU settings differ from plan')
+
+
+def check_trial_environment(plan, state, result, row):
+    import cpu_pilot
+    if result.get('status') in ('passed','completed'):
+        cpu_pilot.check(plan, row, result)
     import tcp_window
     local = state.get('source') in ('uniform-loopback-v1', 'unshaped-loopback-v1')
     policy = plan['config'].get('tcp_window')
@@ -401,6 +423,8 @@ def check_tcp_window(plan, state, result, row):
 
 
 def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
+    import cpu_pilot
+    published = cpu_pilot.placement(resolved, published)
     def run():
         return _run_published(resolved, published, output, catalog, mode, log_sample_hosts=log_sample_hosts)
 
@@ -658,7 +682,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             result=backend.run(resolved,directory)
                             path=directory/'result.json'
                             if result['status'] in ('completed','passed'):
-                                check_tcp_window(plan, state, result, row)
+                                check_trial_environment(plan, state, result, row)
                                 sweep_results.check_controls(result,row,resolved['effective'])
                                 from stage_summary import trial_summary
                                 trial_summary(result, row['protocol'], n, resolved['effective'])
@@ -687,7 +711,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                                     or saved['process_failures'] != {str(i): c for i, c in result['process_failures'].items()}
                                     or saved.get('tcp_window') != result.get('tcp_window')):
                                 raise RuntimeError('failed trial evidence differs from the observed exit')
-                            check_tcp_window(plan, state, saved, row)
+                            check_trial_environment(plan, state, saved, row)
                         elif row['status'] not in ('completed', 'passed', 'not_run'):
                             raise RuntimeError('unexpected trial status')
                 finally:

@@ -872,6 +872,10 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 except Exception as error:failures[i]=type(error).__name__
             result["dispatch"]={"controller_started_ns":started,"controller_finished_ns":time.monotonic_ns(),"failures":failures}
             if startup_error is not None:raise startup_error
+        if not failures and any("affinity" in h["budget"] for h in selected["hosts"]):
+            from cpu_pilot import supervisor
+            result["cpu_resources"] = {
+                i: supervisor(output/f"supervisor-{i}.log", selected["nonce"]) for i in connections}
         if in_tree and "adaptive_drain" in result and can_sample_logs(cfg):
             if failures:
                 # A failed supervisor cannot supply the complete authenticated

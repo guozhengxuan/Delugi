@@ -152,6 +152,12 @@ class Reconcile(unittest.TestCase):
             bills.verify(binding)
 
     def test_fabric_import_check_only_and_live_carry_on_synthetic_lease(self):
+        self.preview(cpu=False)
+
+    def test_fabric_cpu_pair_uses_reconciled_five_region_controller(self):
+        self.preview(cpu=True)
+
+    def preview(self, *, cpu):
         fixture = deployment.SharedController()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -159,7 +165,8 @@ class Reconcile(unittest.TestCase):
         loom['instances']['regions'] = list(self.regions)
         cloud.save(fixture.loom, loom)
         data = self.record()
-        params = config.read(ROOT/'benchmark/parameters.monitored-n31-eight.example.json')
+        from plan_cpu_pilot import default_profile
+        params = default_profile() if cpu else config.read(ROOT/'benchmark/parameters.monitored-n31-eight.example.json')
         spec = dict(wire_profile=spec_provenance.RECOVERY_WIRE_PROFILE, files=[])
         self.enterContext(patch.object(spec_provenance, 'validate_spec', return_value=(None, b'test', spec, None, [])))
         auth = dict(budget_fen=35000, monitored_budget=cloud.N31_EXTENDED_POLICY,
@@ -177,6 +184,9 @@ class Reconcile(unittest.TestCase):
                                               traffic_budget_cny=51),
                         campaign_budget=dict(path=str(book.path), authorization_sha256=digest),
                         monitored_budget=cloud.N31_EXTENDED_POLICY)
+            if cpu:
+                plan.update(instance_type='ecs.g9i.2xlarge', hourly_quote_cny=3.5, budget_cny=39)
+                plan['shared_bandwidth']['traffic_budget_cny'] = 31
             paths.append(self.root/(region+'.json'))
             cloud.save(paths[-1], plan)
         files = config.initialize(self.root/'campaign', fixture.loom, paths, state_directory=self.root/'private')
@@ -200,6 +210,6 @@ class Reconcile(unittest.TestCase):
         cost = monitored.FleetCost([config.read(p) for p in paths], data['opening_fen'])
         self.assertEqual(cost.status(0)['prior_setup_fen'], 1335)
         # The existing two-minute minimum starts at dispatch on top of the carry.
-        self.assertEqual(cost.status(0)['estimated_fen'], 1335 + 186)
+        self.assertEqual(cost.status(0)['estimated_fen'], 1335 + (362 if cpu else 186))
         with self.assertRaisesRegex(RuntimeError, 'combined'):
             monitored.check(cloud.N31_EXTENDED_POLICY, 0, dict(estimated_fen=1335+32165))

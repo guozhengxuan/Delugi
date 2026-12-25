@@ -85,12 +85,15 @@ def validate(bench, authorization):
             if (authorization.get('replacement_authorization') is not True or amount <= 0
                     or FleetCost(plans, amount).status(0)['estimated_fen'] >= policy['stop_fen']):
                 raise ValueError('replacement requires explicit authorization and remaining setup budget')
+        vcpus = bench.plan['config'].get('host_vcpus', 4)
+        sku = 'ecs.g9i.2xlarge' if vcpus == 8 else 'ecs.g9i.xlarge'
         if (set(authorization) != fields
                 or len(plans) != 5 or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
                 or tuple(sorted(p['maximum_instances'] for p in plans)) != cloud.POOLED_LAYOUTS[nodes]
                 or (bed.get('overlay') or {}).get('nodes') != nodes
                 or bed['network_mode'] != 'observed-wan-v1'
-                or cfg['resources'] != dict(cpus=[0, 1, 2, 3], memory_bytes=16 * 2**30)):
+                or any(p.get('instance_type') != sku for p in plans)
+                or cfg['resources'] != dict(cpus=list(range(vcpus)), memory_bytes=vcpus * 4 * 2**30)):
             raise ValueError(f'{nodes}-host monitor requires five balanced regions and a single authorization')
         ceiling = cloud.N50_CEILING_FEN
     else:

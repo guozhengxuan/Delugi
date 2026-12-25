@@ -27,6 +27,13 @@ def capabilities(protocol):
 
 
 def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
+    arm = config.get('affinity_trial')
+    if arm is not None:
+        base = {k: v for k, v in config.items() if k != 'affinity_trial'}
+        if (contract.trial_config(base, arm) != config
+                or (protocol,nodes,rate,case) != (arm['protocol'],arm['nodes'],arm['total_honest_input_tps'],arm['case'])):
+            raise ValueError('CPU assignment differs from the scheduled trial')
+        config = base
     contract.validate(config,
                       local_only_cases=('pause-first-leader','finite-missing-data') if local_ports else ())
     if protocol not in config['protocols'] or type(nodes) is not int or nodes not in (4,*config['committees']):
@@ -79,6 +86,9 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
         'timing':{'Delta_ms':delta},'faulty_identities':[] if faulty is None else [faulty]}
+    if arm is not None:
+        effective['affinity'] = dict(trial_id=arm['id'], trial_vcpus=arm['trial_vcpus'],
+                                     config_sha256=contract.digest(config))
     if 'tcp_window' in config:
         effective['tcp_window'] = contract.tcp_window(config['tcp_window'])
     import adaptive_drain
@@ -234,6 +244,8 @@ def resolve_plan(plan):
 def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rate=None,uniform=False):
     """Fixed real runner commands. Overrides are diagnostic and recorded by caller."""
     import sys,json
+    if 'affinity' in resolved['effective']:
+        raise ValueError('per-replica CPU masks require a dedicated Linux supervisor on each host')
     p=resolved['protocol'];e=resolved['effective'];n=resolved['nodes'] if nodes is None else nodes
     contract.integer(seconds,1,60,'diagnostic seconds');contract.integer(drain,0,15,'diagnostic drain')
     r=rate or e['total_honest_input_tps'];u=e['useful_transaction_bytes'];d=e['timing']['Delta_ms']

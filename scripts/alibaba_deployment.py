@@ -133,12 +133,14 @@ def _shared_budget(plan):
         if pooled_policy(policy):
             # Five equal 7,000-fen shares. Each rate is a ceiling checked
             # against the live hourly ECS + disk quote before launch.
+            allocation = {'ecs.g9i.xlarge': (19, 51, 1.85),
+                          'ecs.g9i.2xlarge': (39, 31, 3.85)}.get(plan.get('instance_type'))
             if (not any(pooled_policy(policy, n) and plan['maximum_instances'] in sizes
                         for n, sizes in POOLED_LAYOUTS.items())
                     or options['eips_per_package'] != 2
-                    or plan.get('instance_type') != 'ecs.g9i.xlarge' or plan.get('system_disk_gib') != 200
-                    or plan['budget_cny'] != 19 or options['traffic_budget_cny'] != 51
-                    or plan['cost_margin_cny'] < 0.50 or plan['hourly_quote_cny'] > 1.85):
+                    or allocation is None or plan.get('system_disk_gib') != 200
+                    or (plan['budget_cny'], options['traffic_budget_cny']) != allocation[:2]
+                    or plan['cost_margin_cny'] < 0.50 or plan['hourly_quote_cny'] > allocation[2]):
                 raise ValueError('invalid pooled monitored regional allocation')
             return
         # Four reservations of at least 825 fen cover 30 GB at 80 fen/GB

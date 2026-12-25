@@ -60,6 +60,10 @@ class LogParser:
             if rate is not None and rate != record.get('rate'):
                 raise ParseError('trial input rate differs from plan')
             row = {k: record.get(k) for k in ('trial_id', 'protocol', 'nodes', 'case', 'rate', 'status', 'error')}
+            if record.get('trial_vcpus') != target.get('trial_vcpus'):
+                raise ParseError('trial CPU allocation differs from plan')
+            if 'trial_vcpus' in target:
+                row['trial_vcpus'] = target['trial_vcpus']
             if record.get('tcp_window') != target.get('tcp_window'):
                 raise ParseError('trial TCP setting differs from plan')
             if 'tcp_window' in target:
@@ -124,7 +128,9 @@ class LogParser:
                 # Reproduce the historical cache schema before adding new columns.
                 try:
                     if sweep and result.get('status') in sweep_results.SUCCESS:
-                        campaign_execute.check_tcp_window(self.plan, self.state, result, row)
+                        campaign_execute.check_trial_environment(self.plan, self.state, result, row)
+                        if 'trial_vcpus' in row:
+                            campaign_execute.check_cpu_controls(self.plan, row, read(resolved_path))
                         controls = compact_campaign.trial_config(self.plan['config'], cell)
                         if effective.get('tcp_window') != controls.get('tcp_window'):
                             raise ValueError('resolved TCP setting differs from plan')
@@ -167,7 +173,7 @@ class LogParser:
 
         for r in self.rows:
             label = r['protocol']
-            if mode := sweep_results.tcp_label(r):
+            if mode := sweep_results.treatment_label(r):
                 label += f" ({mode})"
             if r['protocol'] == 'delugi' and r.get('proposal_compression', 'off') != 'off':
                 label += f" ({r['proposal_compression']}, experimental)"
@@ -212,6 +218,9 @@ class LogParser:
         if self.network_modes == {'loopback'}:
             data['parameters'].update(egress_mbps=None, added_delay_ms=0)
         reports = sweep_results.export_reports(data, output, plan=self.plan)
+        if any('trial_vcpus' in r for r in self.rows):
+            from . import bls_report
+            reports.update(bls_report.export(self.rows, self.stages, output))
         return {'directory': str(output), 'text': self.result(), **reports}
 
     def download(self, destination=None):

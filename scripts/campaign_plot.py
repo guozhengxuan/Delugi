@@ -23,8 +23,15 @@ PROFILES = {
 
 
 def _profile(series):
-    protocol, tcp, sample = series
+    protocol, tcp, sample = series[:3]
     label, short, color, marker = PROFILES.get(protocol, (protocol, protocol[:4], '#444444', 'o'))
+    if len(series) == 4:
+        cpus = series[3]
+        if cpus == 8:
+            from matplotlib.colors import to_rgb
+            color = tuple(.65 * channel for channel in to_rgb(color))
+            marker = '*'
+        return f'{label} ({cpus} vCPU)', f'{short}-{cpus}', color, marker
     if tcp:
         label += f' ({tcp}, {sample} ms)' if sample else f' ({tcp}, unsampled)'
         short += {'TCP decay': '−', 'TCP retain': '+', 'TCP inherit': '='}[tcp]
@@ -215,7 +222,7 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
         handles.append(Line2D([], [], color=color, marker=marker, ms=10 if marker == '*' else 5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),
-               ncol=len(protocols), frameon=False, handlelength=1.45, columnspacing=1.25, fontsize=8.6)
+               ncol=min(3, len(protocols)) if any(len(p)==4 for p in protocols) else len(protocols), frameon=False, handlelength=1.45, columnspacing=1.25, fontsize=8.6)
     for axs, case in zip(axes, cases):
         selected = [g for g in groups if g['case'] == case and g['rate'] is not None]
         label = case.replace('-', '\n').capitalize()

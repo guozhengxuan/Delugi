@@ -245,16 +245,18 @@ def supervise(nonce):
         with locked(root):
             active(root)
             request = read(root / 'request.json')
-            budget = request['budget']
+            budget, audit = resources.trial_budget(request['budget'], os.sched_getaffinity(0))
             effective = resources.validate_resource_budget(budget, os.sched_getaffinity(0),
                 os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES'), resources.host_swap_bytes())
             summary['effective_budget'] = effective
+            if audit is not None:
+                effective['affinity'] = audit
             cgroup = resources.make_cgroup(budget, nonce)
             binary = Path(request['artifact']) / 'node'
             if digest(binary) != request['binary_sha256'] or digest(root / 'config.json') != request['configuration_sha256']:
                 raise ValueError('artifact/configuration changed before launch')
             def limits():
-                os.sched_setaffinity(0, set(budget['cpus']))
+                resources.apply_affinity(budget['cpus'])
                 # This limit covers every regular file, including RocksDB SSTs.
                 # Keep the file bound above the core's maximum journal size.
                 maximum = envelope(request)['file_bytes']
@@ -271,7 +273,11 @@ def supervise(nonce):
             write(root / 'process.json', {'pid': child.pid, 'pid_start': resources.pid_start(child.pid),
                   'nonce': nonce, 'configuration_sha256': request['configuration_sha256'], 'started_us': clock_us()}, exclusive=True)
         deadline = time.monotonic() + request['timeout_seconds']
+        next_sample = 0
         while child.poll() is None:
+            if audit is not None and time.monotonic() >= next_sample:
+                resources.sample_affinity(audit, child.pid)
+                next_sample = time.monotonic() + 0.5
             if time.monotonic() >= deadline:
                 raise TimeoutError('finite pilot process deadline expired')
             disk_limit = request.get('disk_bytes', envelope(request)['disk_bytes'])

@@ -173,6 +173,83 @@ def finish_owned_group(child, term_seconds=5, kill_seconds=5):
     return report
 
 
+def sibling_pairs(cpus, root=Path("/sys/devices/system/cpu")):
+    """Require Linux to expose four reciprocal two-thread cores on the guest."""
+    siblings = {}
+    for cpu in cpus:
+        path = root / f"cpu{cpu}/topology/thread_siblings_list"
+        members = []
+        for part in path.read_text().strip().split(","):
+            first, sep, last = part.partition("-")
+            lo, hi = int(first), int(last) if sep else int(first)
+            if hi < lo or hi > lo + 1:
+                raise ValueError("unsupported CPU sibling range")
+            members.extend(range(lo, hi + 1))
+        siblings[cpu] = tuple(sorted(members))
+    pairs = sorted(set(siblings.values()))
+    if (len(pairs) != 4 or any(len(pair) != 2 for pair in pairs)
+            or sorted(i for pair in pairs for i in pair) != sorted(cpus)
+            or any(siblings[i] != pair for pair in pairs for i in pair)):
+        raise ValueError("guest does not expose four complete SMT sibling pairs")
+    return [list(pair) for pair in pairs]
+
+
+def trial_budget(budget, available):
+    """Derive the same two complete cores for the short mask on every trial."""
+    if 'affinity' not in budget:
+        return budget, None
+    policy = budget['affinity']
+    count = policy['trial_vcpus']
+    if (type(count) is not int or count not in (4, 8)
+            or budget.get('enforcement') != 'dedicated_host'
+            or budget['cpus'] != list(range(8)) or set(available) != set(budget['cpus'])
+            or budget['memory_bytes'] != 32 * 2**30):
+        raise ValueError('affinity experiment requires the full dedicated eight-vCPU host')
+    pairs = sibling_pairs(budget['cpus'])
+    selected = sorted(cpu for pair in pairs[:count//2] for cpu in pair)
+    audit = dict(policy=policy, sibling_pairs=pairs, mask=selected,
+                 samples=0, tasks_checked=0, max_processes=0, max_threads=0)
+    return dict(budget, cpus=selected), audit
+
+
+def apply_affinity(cpus):
+    requested = set(cpus)
+    os.sched_setaffinity(0, requested)
+    if os.sched_getaffinity(0) != requested:
+        raise RuntimeError("kernel did not apply complete CPU mask")
+
+
+def sample_affinity(audit, pgid):
+    """Sample every live thread in the owned process group, including native workers."""
+    expected = set(audit['mask'])
+    tasks = processes = 0
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if os.getpgid(int(proc.name)) != pgid:
+                continue
+            observed = 0
+            for task in (proc/'task').iterdir():
+                try:
+                    actual = os.sched_getaffinity(int(task.name))
+                except ProcessLookupError:
+                    continue
+                if actual != expected:
+                    raise RuntimeError(f"CPU affinity drift in task {task.name}")
+                observed += 1
+            if observed:
+                processes += 1
+                tasks += observed
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # A short-lived worker exited during the sample.
+    if tasks:
+        audit['samples'] += 1
+        audit['tasks_checked'] += tasks
+        audit['max_processes'] = max(audit['max_processes'], processes)
+        audit['max_threads'] = max(audit['max_threads'], tasks)
+
+
 def process_run(request):
     binary = Path(request["binary"]).resolve()
     if sha(binary) != request["binary_sha256"]:
@@ -183,13 +260,16 @@ def process_run(request):
     budget, nonce = request["budget"], request["nonce"]
     available = os.sched_getaffinity(0)
     physical_memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    budget, audit = trial_budget(budget, available)
     effective_budget = validate_resource_budget(budget, available, physical_memory, host_swap_bytes())
+    if audit is not None:
+        effective_budget['affinity'] = audit
     cgroup = make_cgroup(budget, nonce)
     child = None
     group_finished = False
     usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     def configure_child():
-        os.sched_setaffinity(0, set(budget["cpus"]))
+        apply_affinity(budget["cpus"])
         if cgroup is not None:
             (cgroup / "cgroup.procs").write_text(str(os.getpid()))
     try:
@@ -207,7 +287,19 @@ def process_run(request):
             signal.signal(signum, forward)
         timed_out = False
         try:
-            child.wait(timeout=request["max_runtime_seconds"])
+            if audit is None:
+                child.wait(timeout=request["max_runtime_seconds"])
+            else:
+                deadline = time.monotonic() + request["max_runtime_seconds"]
+                while child.poll() is None:
+                    sample_affinity(audit, child.pid)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(child.args, request["max_runtime_seconds"])
+                    try:
+                        child.wait(timeout=min(0.5, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
         except subprocess.TimeoutExpired:
             timed_out = True
         cleanup = finish_owned_group(child)

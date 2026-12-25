@@ -24,9 +24,11 @@ CONTRACT = ('Each bar is a transaction-weighted arithmetic mean from admission t
 def _records(parser):
     for source in parser.rows:
         row = {k: source.get(k) for k in FIELDS}
-        if 'tcp_window' in source:
-            row['tcp_treatment'] = sweep_results.tcp_label(source)
-            row['tcp_configured_sample_ms'] = source['tcp_window']['sample_ms']
+        if 'trial_vcpus' in source:
+            row['trial_vcpus'] = source['trial_vcpus']
+        if 'tcp_window' in source or 'trial_vcpus' in source:
+            row['tcp_treatment'] = sweep_results.treatment_label(source)
+            row['tcp_configured_sample_ms'] = source.get('tcp_window', {}).get('sample_ms')
         stages = parser.stages.get(row['trial_id'])
         if stages:
             row.update(stages)
