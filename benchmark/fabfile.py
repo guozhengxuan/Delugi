@@ -80,7 +80,8 @@ def remote(ctx, settings='settings.json', params='parameters.json', name=None, p
     """Create/reuse, publish, run, verify and collect the entire selected matrix."""
     selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
     result=Bench(settings,selected).remote(name, log_sample_hosts=log_sample_hosts);show(result)
-    if result['status'] in ('failed','interrupted'):raise RuntimeError('benchmark failed; see retained run directory')
+    if result['status'] in ('failed','interrupted','completed_with_failures'):
+        raise RuntimeError('benchmark contains failures, see retained run directory')
 
 
 @task
@@ -101,8 +102,8 @@ def monitored(ctx, authorization, settings='settings.json', params='parameters.j
         return
     result = supervise(settings, params, approval)
     show(result)
-    if result.get('status') in ('failed', 'interrupted'):
-        raise RuntimeError('monitored campaign failed, see retained run directory')
+    if result.get('status') in ('failed', 'interrupted', 'completed_with_failures'):
+        raise RuntimeError('monitored campaign contains failures, see retained run directory')
 
 
 @task(help=SWEEP.copy())

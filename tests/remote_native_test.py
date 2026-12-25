@@ -314,8 +314,12 @@ class NativePlacement(unittest.TestCase):
             remote.execute(selected,self.root/"changed",connection_factory=factory)
         factory.assert_not_called()
 
-    def fake_lifecycle(self,cleanup=None,supervisor_failure=False,protocol="mysticeti",arm_failure=False,receipt_failure=False,receipt_mismatch=False,wan=False,fail_install=False):
+    def fake_lifecycle(self,cleanup=None,supervisor_failure=False,protocol="mysticeti",arm_failure=False,receipt_failure=False,receipt_mismatch=False,wan=False,fail_install=False,compact=False):
         selected=self.selected(protocol);case=self;calls=[];archives={};states={};armed=set();arm_barrier=threading.Event()
+        if compact:
+            selected.update(build_recipe={"kind":remote.unified.KIND},publication_nonce="d"*32,archive_sha256="f"*64,
+                settings=remote.native.settings({"population_profile":"compact-n10-n50-v1","rate":4,
+                    "duration":1,"drain":5,"warmup":0},4,protocol))
         if wan:
             selected["network"]={"mode":"observed-wan-v1","delay_ms":0,"rate_mbps":100}
             for h in selected["hosts"]:
@@ -378,9 +382,16 @@ class NativePlacement(unittest.TestCase):
                     return states[self.i]
                 if action=="collect":
                     return {"format":remote.runtime_evidence.FORMAT,"metadata":{"nonce":selected["nonce"],"replica":self.i,"plan_sha256":request["plan_sha256"]}}
+                if action=="failure-logs":
+                    source=case.root/f"evidence-{self.i}"
+                    (source/"logs").mkdir(parents=True)
+                    for role in ("primary","worker-0","application"):
+                        (source/"logs"/(role+".log")).write_text(role+" native log\n")
+                    return remote.failure_logs.remote(source,self.i,request["nonce"],request["plan_sha256"])
                 if action=="cleanup":
                     if arm_failure:arm_barrier.set()
                     if isinstance(cleanup,Exception):raise cleanup
+                    if callable(cleanup):return cleanup(self.i)
                     return cleanup or {"state":"finished","exit_code":0}
                 raise AssertionError(action)
         receipt={"planned":4,"admitted":4,"all_correct_completed":4,
@@ -390,13 +401,16 @@ class NativePlacement(unittest.TestCase):
             receipt["origins"][0]["all_correct_completed"]=0
             receipt["origins"][1]["all_correct_completed"]=2
         with (patch.object(remote, "NativeNetwork") if wan else nullcontext()) as network,\
+             (patch.object(remote.unified,"validate_placement") if compact else nullcontext()),\
+             (patch.object(remote.adaptive_drain,"remote",return_value={}) if compact else nullcontext()),\
              patch.object(remote,"pin_for",return_value=selected["pin"]),\
              patch.object(remote.native,"collected_shoal_receipt",return_value={}),\
              patch.object(remote.native.shoal_receipts,"compare",return_value={},side_effect=ValueError("native prefixes disagree") if receipt_failure else None),\
              patch.object(remote.native.shoal_receipts,"summarize",return_value=receipt):
             if wan:
                 network.return_value.configure_network.return_value = {}
-                network.return_value.network_evidence = {}
+                network.return_value.network_evidence = {"backend":"observed-provider-wan-v1",
+                    "synthetic_network_changes":False,"cleanup":{"synthetic_network_changes":False}}
             result=remote.execute(selected,self.root/"result",connection_factory=FakeConnection)
         return result,calls,selected
 
@@ -478,6 +492,24 @@ class NativePlacement(unittest.TestCase):
         result,_,_=self.fake_lifecycle({"state":"owned_termination_requested"})
         self.assertEqual(result["status"],"failed")
         self.assertIn("not confirmed",result["cleanup_acceptance_error"])
+        self.assertNotIn("trial_cleanup",result)
+
+    def test_nonzero_exit_retains_role_log_after_confirmed_group_cleanup(self):
+        result,calls,_=self.fake_lifecycle(wan=True,supervisor_failure=True,protocol="autobahn",compact=True,
+            cleanup=lambda i:{"state":"finished","exit_code":int(i==0),
+                              "native_exit_codes":{"primary":101} if i==0 else {}})
+        self.assertEqual(result["status"],"failed")
+        self.assertEqual(result["process_failures"],{0:101})
+        self.assertEqual(result["supervisor_failures"],{0:1})
+        self.assertNotIn("cleanup_acceptance_error",result)
+        self.assertEqual(result["trial_cleanup"],{"hosts":list(range(4)),
+                                                 "processes_stopped":True,"network_restored":True})
+        self.assertEqual([i for i,action,_ in calls if action=="failure-logs"],[0])
+        self.assertFalse(any(action in ("collect","summary") for _,action,_ in calls))
+        self.assertFalse(list((self.root/"result").glob("evidence-*.stream*")))
+        for role in ("primary","worker-0","application"):
+            path=self.root/"result"/result["failure_logs"][0][role+".log"]["file"]
+            self.assertEqual(path.read_text(),role+" native log\n")
 
     def test_failed_supervisor_cannot_be_overridden_by_completed_native_result(self):
         result,_,_=self.fake_lifecycle(supervisor_failure=True)
@@ -495,6 +527,41 @@ class NativePlacement(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"identity"):
                 remote.rpc({"action":"cleanup","nonce":"a"*32})
             kill.assert_not_called()
+
+    def test_native_crash_is_distinct_from_supervisor_or_verifier_failure(self):
+        from baselines import simpleit_remote
+        real_popen = remote.subprocess.Popen
+
+        def crash(_argv, **kwargs):
+            process = real_popen([sys.executable, "-c",
+                    "import sys; print('validator crashed', file=sys.stderr); sys.exit(101)"], **kwargs)
+            self.assertEqual(process.wait(timeout=5), 101)
+            return process
+
+        for protocol, role in (("autobahn", "primary"), ("simpleit-mempool", "validator")):
+            selected = self.selected("autobahn")
+            root = self.root / protocol
+            (root / "fixture").mkdir(parents=True)
+            prep.json_file(root / "fixture/remote-run.json",
+                           {"tls_configurations":{"0":"unused"}, "native_keys":["unused"]})
+            request = {"nonce": selected["nonce"], "plan_sha256":"a"*64, "protocol":protocol,
+                       "host": selected["hosts"][0], "settings":selected["settings"] | {"tokio_workers":2},
+                       "endpoint":selected["endpoints"][0], "ips":[f"10.0.0.{i+1}" for i in range(4)]}
+            prep.json_file(root / "run.json", request)
+            with patch.object(remote, "checked_root", return_value=root), \
+                 patch.object(remote, "check_artifacts", return_value={}), \
+                 patch.object(simpleit_remote, "check_scope", return_value=("unused",None)), \
+                 patch.object(remote.subprocess, "Popen", side_effect=crash):
+                self.assertEqual(remote.run_host(request), 1)
+                prep.json_file(root / "process.json", {"nonce":request["nonce"], "exit_code":1,
+                               "owned_group_cleanup":{"group_empty":True}})
+                receipt = remote.rpc(request | {"action":"cleanup"})
+                self.assertEqual(receipt["native_exit_codes"][role], 101)
+                logs = remote.rpc(request | {"action":"failure-logs"})
+                self.assertIn("validator crashed", logs["files"][role+".log"]["text"])
+                prep.json_file(root / "result.json", {"replica":0, "status":"failed", "error":"replay rejected"})
+                receipt = remote.rpc(request | {"action":"cleanup"})
+                self.assertEqual(receipt["native_exit_codes"], {})
 
     def test_host_worker_uses_one_local_epoch_and_pauses_only_native_children(self):
         selected=self.selected("autobahn");cfg=selected["settings"]

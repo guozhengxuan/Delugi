@@ -331,6 +331,26 @@ def bandwidth_evidence(plan, state, output):
     return evidence
 
 
+def isolated_replica_failure(result, nodes):
+    """A native exit is local to its trial only after every host has been reclaimed."""
+    if result.get('status') != 'failed' or any(result.get(k) for k in (
+            'cleanup_errors', 'network_cleanup_error', 'network_shaping_cleanup_error',
+            'cleanup_acceptance_error', 'verification_failures', 'supervisor_errors')):
+        return False
+    proof = result.get('trial_cleanup')
+    exits = result.get('process_failures')
+    if (not isinstance(proof, dict) or proof.get('processes_stopped') is not True
+            or proof.get('network_restored') is not True or proof.get('hosts') != list(range(nodes))
+            or any(type(i) is not int for i in proof['hosts'])
+            or not isinstance(exits, dict) or not exits):
+        return False
+    ids = {str(i) for i in range(nodes)}
+    supervisors = result.get('supervisor_failures', {})
+    if not isinstance(supervisors, dict) or not set(map(str, supervisors)) <= set(map(str, exits)):
+        return False
+    return all(str(i) in ids and type(code) is int and code != 0 for i, code in exits.items())
+
+
 def check_progress(plan, state, output):
     """Authenticate persisted inputs before a resume can schedule additional trials."""
     import sweep_results
@@ -348,20 +368,26 @@ def check_progress(plan, state, output):
             if path.is_symlink() or prep.sha(path) != row['result']['sha256']:
                 raise ValueError('saved trial result changed')
             saved = json.loads(path.read_bytes())
-            if saved.get('status') in sweep_results.SUCCESS:
+            if saved.get('status') == 'failed' and not isolated_replica_failure(saved, row['nodes']):
+                raise ValueError('missing confirmed isolation of replica failure')
+            if saved.get('status') in (*sweep_results.SUCCESS, 'failed'):
                 check_tcp_window(plan, state, saved, row)
                 if 'schedule' in plan['config']:
                     controls = output/'resolved'/(row['trial_id'] + '.json')
                     if (controls.is_symlink() or not controls.is_file()
                             or json.loads(controls.read_bytes())['effective'].get('tcp_window') != target.get('tcp_window')):
                         raise ValueError('resolved TCP setting differs from plan')
-                sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
+                if saved.get('status') in sweep_results.SUCCESS:
+                    sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
                 raise ValueError('saved trial metrics changed')
-        elif row['status'] in ('passed','completed'):
+        elif row['status'] in ('passed','completed','failed'):
             raise ValueError('missing saved trial result')
     if expected and state['status'].startswith('completed'):
         raise ValueError('completed sweep is missing trials')
+    if state['status'].startswith('completed') and (
+            any(r['status'] == 'failed' for r in state['rows']) != (state['status'] == 'completed_with_failures')):
+        raise ValueError('completed sweep failure count differs from saved rows')
 
 
 def check_tcp_window(plan, state, result, row):
@@ -650,10 +676,26 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         if measure_cost and row.get('result'):
                             row['meter'] = dict(before=before, after=refinement_budget.sample(refinement_meter(), before))
                         aliyun_bench.save(state_path,state);table(state['rows'],output/'results.csv')
-                        if row['status']=='failed':raise RuntimeError('trial failed; bounded sweep stopped and evidence retained')
+                        if row['status'] == 'failed':
+                            # Keep failures visible in reports, never retry the same cell.
+                            # Only a persisted native exit with complete cleanup evidence
+                            # permits reuse. Lease and meter checks still run per trial.
+                            if not isolated_replica_failure(result, n) or path.is_symlink():
+                                raise RuntimeError('trial failed; bounded sweep stopped and evidence retained')
+                            saved = read(path)
+                            if (not isolated_replica_failure(saved, n)
+                                    or saved['process_failures'] != {str(i): c for i, c in result['process_failures'].items()}
+                                    or saved.get('tcp_window') != result.get('tcp_window')):
+                                raise RuntimeError('failed trial evidence differs from the observed exit')
+                            check_tcp_window(plan, state, saved, row)
+                        elif row['status'] not in ('completed', 'passed', 'not_run'):
+                            raise RuntimeError('unexpected trial status')
                 finally:
                     state['fleets'][str(n)]=backend.release(n);aliyun_bench.save(state_path,state)
-            state['status']='completed' if all(r['status'] in ('passed','completed') for r in state['rows']) else 'completed_with_unrun_cells'
+            if any(r['status'] == 'failed' for r in state['rows']):
+                state['status'] = 'completed_with_failures'
+            else:
+                state['status']='completed' if all(r['status'] in ('passed','completed') for r in state['rows']) else 'completed_with_unrun_cells'
         except BaseException as error:
             state.update(status='failed',error=error_summary(error))
             if state['active_trial'] and not any(row['trial_id']==state['active_trial']['trial_id'] for row in state['rows']):

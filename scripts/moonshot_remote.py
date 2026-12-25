@@ -20,6 +20,7 @@ import time
 import uuid
 
 import deployment_prepare as prep
+import failure_logs
 import moonshot_budget
 import remote_native as native
 import remote_worker
@@ -273,6 +274,8 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
               "run_id": run_id, "controls": settings, "correct_replicas": settings["active"],
               "comparison_eligible": False, "plan_sha256": plan_hash}
     network = None
+    stderr = {}
+    exited_before_abort = None
 
     def control(host, action, **extras):
         i = host["replica"]
@@ -321,11 +324,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         def launch(host):
             i = host["replica"]
             path = output / f"supervisor-{i}.log"
-            with path.open("xb") as log:
-                connections[i].command(
-                    [native.interpreter(host), str(root / "controller/scripts/remote_worker.py"),
-                     "--request", str(root / "supervisor.json")], stdout=log, stderr=subprocess.STDOUT,
-                    timeout=limit + 30)
+            with path.open("xb") as log, tempfile.TemporaryFile(dir=output) as err:
+                try:
+                    connections[i].command(
+                        [native.interpreter(host), str(root / "controller/scripts/remote_worker.py"),
+                         "--request", str(root / "supervisor.json")], stdout=log, stderr=err,
+                        timeout=limit + 30)
+                finally:
+                    stderr[i] = failure_logs.stream_tail(err)
             summary = json.loads(path.read_bytes().splitlines()[-1])
             if (summary["event"] != "deployment_resource_summary" or summary["nonce"] != selected["nonce"]
                     or summary["budget"] != host["budget"] or summary["exit_code"] != 0
@@ -361,7 +367,11 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                         {i: root/f"observer-{i}" for i in settings["active"]}, config["duration_us"]/1e6+10)
                 result["resources"] = all_ok(active, lambda h: futures[h["replica"]].result(), "Moonshot completion")
             except BaseException:
-                every(active, lambda h: control(h, "cleanup"))
+                # An earlier startup or control error can require stopping
+                # perfectly healthy validators. Don't count those as crashes.
+                stopped, _ = every(active, lambda h: control(h, "cleanup"))
+                exited_before_abort = {i for i, row in stopped.items()
+                                       if isinstance(row, dict) and row.get("state") == "finished"}
                 raise
 
         if "adaptive_drain" in result:
@@ -424,15 +434,27 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         result.update(origin_stages=reports, stage_run_id=selected["nonce"])
         result["agreement"] = {"verified_observers": sorted(arms), "boundary": "all signed block and request prefixes"}
         result["status"] = "completed"
-    except BaseException as error:
+    except Exception as error:
         result.update(status="failed", error=f"{type(error).__name__}: {error}")
     finally:
         clean, errors = every(hosts, lambda h: control(h, "cleanup"))
         result["cleanup"] = clean
         for h in hosts:
             i = h["replica"]
-            expected = {"state": "finished", "exit_code": 0} if h in active else {"state": "not_started"}
-            if clean.get(i) != (expected | {"key_removed": True}):
+            code = clean[i].get("exit_code") if isinstance(clean.get(i), dict) else None
+            if h in active:
+                confirmed = (type(code) is int and clean[i] ==
+                             {"state": "finished", "exit_code": code, "key_removed": True})
+                if confirmed and code != 0:
+                    result["status"] = "failed"
+                    # remote_worker reserves 124/125 for supervisor timeout
+                    # and descendants left behind after a zero native exit.
+                    result.setdefault("supervisor_failures", {})[i] = code
+                    if code not in (124, 125) and (exited_before_abort is None or i in exited_before_abort):
+                        result.setdefault("process_failures", {})[i] = code
+            else:
+                confirmed = clean.get(i) == {"state": "not_started", "key_removed": True}
+            if not confirmed:
                 errors.setdefault(i, "Moonshot termination or key removal unconfirmed")
         if errors:
             result.update(status="failed", cleanup_errors=errors)
@@ -442,6 +464,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             except Exception as error:
                 result.update(status="failed", network_cleanup_error=str(error))
             result["network"] = network.network_evidence
+        if result["status"] == "failed" and network is not None:
+            targets = set(result.get("supervisor_failures", {})) | set(errors)
+            failure_logs.collect(output, result, targets or set(settings["active"]),
+                                 local=("node.stderr", stderr.get))
+            if ("error" in result and not errors and set(clean) == set(range(len(hosts)))
+                    and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
+                            and row.get("key_removed") is True for row in clean.values())):
+                failure_logs.confirm_cleanup(result, clean, result.get("network"))
         prep.json_file(output / "result.json", result)
     return result
 

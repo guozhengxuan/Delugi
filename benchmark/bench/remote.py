@@ -253,6 +253,7 @@ class Bench:
             refinement_meter=self.refinement_meter)
         skipped = sum(row['status'] == 'not_run' for row in state['rows'])
         return {'status':state['status'],'output':str(output),'runs':len(state['rows']) - skipped,'not_run':skipped,
+                'failed_trials':[row['trial_id'] for row in state['rows'] if row['status'] == 'failed'],
                 'results':str(output/'results.csv'),'error':state.get('error'),
                 'reports':state.get('reports'),'plots':state.get('plots'),'refinements':state.get('refinements'),
                 'refinement_admissions':state.get('refinement_admissions')}

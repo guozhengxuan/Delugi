@@ -146,6 +146,68 @@ async fn remote_fifo_keeps_byte_lease_through_consumer_and_releases_on_drop() {
 }
 
 #[tokio::test]
+async fn remote_pressure_preserves_local_delivery_and_remote_order() {
+    // Exercise each bound independently, keeping the other nonbinding.
+    for (size, frames, bytes) in [(128, 32, 256), (1, 2, 1024)] {
+        let addresses = addresses();
+        let (mut a, tx, _arx) = start(0, addresses.clone(), AsyncLimits::default());
+        let (mut b, local, mut rx) = start(
+            1,
+            addresses,
+            AsyncLimits {
+                inbox_frames: frames,
+                inbox_bytes: bytes,
+                ..AsyncLimits::default()
+            },
+        );
+        for i in 1..=3 {
+            tx.send(
+                1,
+                Channel::QuorumStore,
+                vec![i; size],
+                ByteAccounting::default(),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = local.snapshot();
+                if snapshot.inbound_frames == 1 && snapshot.pending_bytes == size as u64 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        local
+            .send(
+                1,
+                Channel::Consensus,
+                vec![9; 128],
+                ByteAccounting::default(),
+            )
+            .await
+            .unwrap();
+        for byte in [1, 9, 2, 3] {
+            let item = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(item.frame.payload[0], byte);
+            assert_eq!(item.frame.from, u32::from(byte == 9));
+        }
+        let snapshot = local.snapshot();
+        assert_eq!(snapshot.leased_bytes, 0);
+        assert!(snapshot.maximum_leased_bytes <= bytes as u64);
+        assert_eq!((snapshot.self_frames, snapshot.inbound_frames), (1, 3));
+        a.shutdown();
+        b.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn self_delivery_has_no_tcp_bytes_and_exhaustion_is_explicit() {
     let (mut service, tx, mut rx) = start(
         0,

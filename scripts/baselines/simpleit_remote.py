@@ -277,7 +277,12 @@ def run_host(request,root,preflight):
                 result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],
                     cohort_archive={'path':'cohorts/index.json','sha256':archive.index_sha256,'schema':2},
                     evidence_sha256={path:remote.prep.sha(root/path) for path in evidence_files(root,i)})
-    except BaseException as error:result.update(status='failed',error=f'{type(error).__name__}: {error}')
+    except BaseException as error:
+        result.update(status='failed',error=f'{type(error).__name__}: {error}')
+        # Inspect before our own cleanup signals. A replay failure of a frozen
+        # but live validator must not count as a crashed replica.
+        if process is not None and (code := process.poll()) not in (None, 0):
+            result['native_exit_codes'] = {'validator': code}
     finally:
         if process is not None and process.poll() is None:
             os.kill(process.pid,signal.SIGCONT);process.terminate()

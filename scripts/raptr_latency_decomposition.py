@@ -212,7 +212,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
     per_origin, sources = {}, []
     summaries = []
     for origin in correct_replicas:
-        summary = OriginStages('raptr', origin, config['run_id'])
+        summary = OriginStages('raptr', origin, config['run_id'], output_names=STAGES[3:])
         directory = replica_directory/f'node-{origin}'
         receipt_path = native.safe_file(directory, 'final.json')
         verified = authentication.get(str(origin), authentication.get(origin))
@@ -315,6 +315,16 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
             raise ValueError('credited output outside scheduled cohort')
         per_origin[str(origin)] = dict(counts)
         report = summary.report()
+        # Keep bounded operation totals alongside the transaction-weighted
+        # stages. These wall times overlap and must never be added to latency.
+        profile = trace.get('adapter_profile') or {}
+        publication = profile.get('measurements', {}).get('publication', {})
+        if publication:
+            report['publication_operations'] = {
+                name: {field: native.uint(publication[name][field], field)
+                       for field in ('count', 'sum_ns', 'max_ns')}
+                for name in ('blocking_queue', 'identify', 'parallel_batch', 'serial_batch',
+                             'credit', 'construct', 'append') if name in publication}
         if 'role_timing' in trace:
             # The trace digest is in the authenticated receipt. These count
             # operations per replica, independently of transaction coverage.

@@ -3,6 +3,8 @@ from collections import Counter
 
 COMMON = ('Batch formation', 'Dissemination / inclusion', 'Consensus', 'Output processing')
 LEADER = ('Await proposal', 'Consensus', 'Output processing')
+RAPTR_OUTPUT = ('Payload retrieval / validation', 'Contiguous output wait',
+                'Output consumer wait', 'Application acceptance')
 COUNTS = ('scheduled', 'admitted', 'completed', 'covered')
 SCHEMA = 'origin-stages-v1'
 
@@ -13,12 +15,15 @@ def _uint(n):
 
 class OriginStages:
     """Call add once per scheduled local request, after deduplication and output checks."""
-    def __init__(self, protocol, replica, run_id, names=COMMON):
+    def __init__(self, protocol, replica, run_id, names=COMMON, *, output_names=None):
         if (not _uint(replica) or not all(isinstance(x, str) and x for x in (protocol, run_id))
                 or tuple(names) not in (COMMON, LEADER)):
             raise ValueError('invalid stage identity or boundaries')
         self.protocol, self.replica, self.run_id = protocol, replica, run_id
         self.sums = dict.fromkeys(names, 0)
+        if output_names is not None and (protocol != 'raptr' or tuple(output_names) != RAPTR_OUTPUT):
+            raise ValueError('unexpected detailed output boundaries')
+        self.output = dict.fromkeys(output_names, 0) if output_names is not None else None
         self.count = Counter()
         self.excluded = Counter()
         self.total = 0
@@ -27,6 +32,11 @@ class OriginStages:
         """Project contiguous, finer-grained intervals onto the common four bars."""
         if len(intervals) < 4 or sum(intervals) != output_us-admitted_us or min(intervals) < 0:
             raise ValueError('fine-grained stages differ from covered endpoint')
+        if self.output is not None:
+            if len(intervals) != 3 + len(self.output) or not all(map(_uint, intervals)):
+                raise ValueError('invalid Raptr output boundaries')
+            for name, duration in zip(self.output, intervals[3:]):
+                self.output[name] += duration
         self.add(admitted_us, output_us, [admitted_us+sum(intervals[:i]) for i in range(1, 4)])
 
     def add(self, admitted_us, output_us, boundaries, *, reason=None):
@@ -59,6 +69,7 @@ class OriginStages:
     def report(self):
         return dict(schema=SCHEMA, protocol=self.protocol, replica=self.replica, run_id=self.run_id,
                     **{k: self.count[k] for k in COUNTS}, excluded=dict(self.excluded),
+                    **({'output_sums_us': dict(self.output)} if self.output is not None else {}),
                     stages=[dict(stage=k, sum_us=v) for k, v in self.sums.items()], total_us=self.total)
 
 
@@ -66,6 +77,7 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
     """Require the exact signer population, including origins that scheduled nothing."""
     names = LEADER if 'moonshot' in protocol else COMMON
     counts, excluded, sums = Counter(), Counter(), Counter()
+    output = Counter()
     remaining = set(replicas)
     if (not remaining or len(remaining) != len(replicas) or not all(map(_uint, remaining))
             or not isinstance(run_id, str) or not run_id or not isinstance(reports, list)):
@@ -87,11 +99,19 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
         if (not all(map(_uint, values)) or not _uint(r['total_us']) or sum(values) != r['total_us']
                 or (not c[-1] and r['total_us'])):
             raise ValueError('stage sums differ from covered endpoint')
+        if 'output_sums_us' in r:
+            parts = r['output_sums_us']
+            if (protocol != 'raptr' or not isinstance(parts, dict) or set(parts) != set(RAPTR_OUTPUT)
+                    or not all(map(_uint, parts.values())) or sum(parts.values()) != values[-1]):
+                raise ValueError('Raptr output sums differ from verified output interval')
+            output.update(parts)
         counts.update(dict(zip(COUNTS, c)))
         sums.update(dict(zip(names, values)))
         excluded.update(ex)
     if remaining:
         raise ValueError('missing latency stage origins')
+    if output and any('output_sums_us' not in r for r in reports):
+        raise ValueError('incomplete Raptr output stage coverage')
     if expected is not None and any(counts[k] != expected[k] for k in COUNTS[:3]):
         raise ValueError('stage population differs from verified cohort')
     if expected is not None and 'origins' in expected:
@@ -106,6 +126,8 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
     from role_summary import aggregate
     roles = aggregate(protocol, reports)
     return dict(**counts, excluded=dict(excluded), total_us=sum(sums.values()),
+                **({'output_stages': [dict(stage=k, sum_us=output[k], mean_ms=mean(output[k]))
+                                      for k in RAPTR_OUTPUT]} if output else {}),
                 **({'role_timing': roles} if roles is not None else {}),
                 mean_ms=mean(sum(sums.values())), replicas=len(reports),
                 stages=[dict(stage=k, sum_us=sums[k], mean_ms=mean(sums[k])) for k in names])

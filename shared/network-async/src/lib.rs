@@ -171,6 +171,18 @@ impl<P: Authentication> Sender<P> {
 }
 
 impl<P: Authentication> Inner<P> {
+    /// The bridge is the sole remote producer. A protocol actor may need to
+    /// send to itself before it can drain this same mailbox, so only remote
+    /// admission waits for headroom. Concurrent local sends can use that
+    /// headroom immediately. Both still use the same hard byte and frame caps.
+    fn can_admit_remote(&self, len: usize) -> bool {
+        let reserve = self.max_message_bytes.min(self.limits.inbox_bytes / 2);
+        // Even the smallest valid inbox must fit one full-size remote frame.
+        let needed = (len + reserve).min(self.limits.inbox_bytes);
+        self.bytes.available_permits() >= needed
+            && self.incoming.capacity() > (self.limits.inbox_frames / 2).min(32)
+    }
+
     fn record_leased(&self) {
         let used = self.limits.inbox_bytes - self.bytes.available_permits();
         self.status
@@ -359,6 +371,13 @@ fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
             }
         }
         if let Some(frame) = pending.take() {
+            if !inner.can_admit_remote(frame.payload.len()) {
+                // Keep the same bounded pending frame and retry deferred TCP
+                // writes on every poll. Never drop or reorder a remote frame.
+                pending = Some(frame);
+                thread::park_timeout(inner.limits.poll_interval);
+                continue;
+            }
             match inner
                 .bytes
                 .clone()

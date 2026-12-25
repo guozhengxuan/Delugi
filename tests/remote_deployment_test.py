@@ -23,17 +23,22 @@ def ring_rtts(value):
 class OwnedRemotePlacement(unittest.TestCase):
     def test_remote_child_retains_actual_wrapper_resource_proof_before_provenance(self):
         child=RemoteChild.__new__(RemoteChild);child.id=0;child.errors=[]
+        child.process=Mock()
+        child.process.poll.side_effect=[1, None]
         child.deployment=Mock(machine_metadata={0:{}})
         child.events=[{"event":"startup"},{"event":"deployment_resource_summary","nonce":"owned",
             "effective_budget":{"cpus":[0]},"_controller_received_monotonic_ns":999}]
-        with patch("remote_deployment.Child.finish",return_value={"telemetry_errors":child.errors}):
+        with patch("remote_deployment.Child.finish",return_value={"telemetry_errors":child.errors,"exit_code":1}):
             result=child.finish()
+        self.assertEqual(result["exit_before_cleanup"],1)
         self.assertEqual(result["telemetry_errors"],[])
         self.assertEqual(child.deployment.machine_metadata[0]["resource_summary"]["nonce"],"owned")
         self.assertNotIn("_controller_received_monotonic_ns",child.deployment.machine_metadata[0]["resource_summary"])
         child.events=[]
-        with patch("remote_deployment.Child.finish",return_value={"telemetry_errors":child.errors}):
-            self.assertTrue(child.finish()["telemetry_errors"])
+        with patch("remote_deployment.Child.finish",return_value={"telemetry_errors":child.errors,"exit_code":-15}):
+            result=child.finish()
+            self.assertTrue(result["telemetry_errors"])
+            self.assertIsNone(result["exit_before_cleanup"])
 
     @unittest.skipUnless(hasattr(os, "fork") and hasattr(os, "killpg"), "POSIX owned process groups required")
     def test_stopped_descendant_is_drained_after_its_supervisor_exits(self):

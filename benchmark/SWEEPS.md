@@ -714,6 +714,32 @@ dispatch failures. A later failure during offline reconciliation cannot
 restore omitted logs after teardown. Delugi's live control streams and
 Commit Moonshot's replay archive remain complete.
 
+### Failed replicas in remote sweeps
+
+For a nonzero replica exit the controller collects private diagnostic tails
+in `trials/<id>/failure-logs/` independently of normal log sampling. Each
+file holds up to 64 KiB after redaction. Simple-IT and Autobahn combine
+stdout and stderr in role logs. The result records sizes, hashes and missing
+files. The Raptr error summary is diagnostic, never a verified receipt.
+Failed compact runs skip the full journal download.
+
+The controller can proceed to the next cell on the same fleet after a
+confirmed replica exit, complete process cleanup and network restoration
+on every host, including any TCP idle policy. The failed cell stays failed
+and receives no automatic retry or goodput credit. The normal budget,
+meter, lease and cancellation checks still apply. Uncertain cleanup,
+controller errors and verification failures stop the sweep. A finished
+sweep containing replica failures reports `completed_with_failures` and
+lists `failed_trials`. Fabric reports failure after the sweep closes.
+
+Traced Raptr summaries retain the four intervals from commit to verified
+output for each origin in `output_sums_us`. They cover payload retrieval
+and validation, contiguous prefix wait, consumer wait and application
+acceptance. Their sum must match the common output stage. The additional
+`publication_operations` counters measure overlapping wall times per
+operation, including diagnostics after the endpoint. Do not add them to
+transaction latency.
+
 Every eligible origin still contributes its full workload and signed
 output evidence. `summary.csv` and `summary.json` record `log_sampling`
 on sampled trials. `evidence_archive_bytes` counts evidence stream files

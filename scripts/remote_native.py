@@ -25,6 +25,7 @@ import uuid
 
 import adaptive_drain
 import deployment_prepare as prep
+import failure_logs
 import remote_worker
 import linux_netem
 import linux_egress
@@ -379,6 +380,11 @@ def rpc(request):
     action=request["action"]
     if action=="preflight":return check_artifacts(request)
     root=checked_root(request)
+    if action=="failure-logs":
+        saved=failure_logs.control(root,"run.json")
+        if startup_identity(saved)!=startup_identity(request) or saved["protocol"]!=request["protocol"]:
+            raise ValueError("native diagnostic identity differs")
+        return failure_logs.remote(root, saved["host"]["replica"], saved["nonce"], saved["plan_sha256"])
     if action in ("readiness", "arm"):
         if request["protocol"] != "shoal" and not request['protocol'].startswith('simpleit'):raise ValueError("prepare/arm is unsupported by this native adapter")
         check_startup_abort(root, request)
@@ -459,12 +465,22 @@ def rpc(request):
                 "requested_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC)})
         state_path=root/"process.json"
         if not state_path.exists():return {"state":"not_started"}
-        prior=bounded_json(state_path)
+        prior=failure_logs.control(root,"process.json")
         if prior.get("nonce")!=request["nonce"]:raise ValueError("native process nonce differs")
         if "exit_code" in prior:
             if prior.get("owned_group_cleanup",{}).get("group_empty") is not True:
                 raise RuntimeError("owned native group cleanup was not confirmed")
-            return {"state":"finished","exit_code":prior["exit_code"]}
+            receipt={"state":"finished","exit_code":prior["exit_code"]}
+            # A nonzero Python supervisor may also mean a rejected receipt.
+            # Only classify an exit observed before teardown as a replica crash.
+            if (prior["exit_code"] and not prior.get("timed_out")
+                    and request.get("protocol") in PROTOCOLS and (root/"result.json").is_file()):
+                outcome=failure_logs.control(root,"result.json")
+                if outcome.get("replica")==request["host"]["replica"] and outcome.get("status")=="failed":
+                    codes=outcome.get("native_exit_codes", {})
+                    receipt["native_exit_codes"]={k:v for k,v in codes.items()
+                        if k in ("primary","worker-0","validator") and type(v) is int and v!=0}
+            return receipt
         state=remote_worker.owned_state(state_path,request["nonce"])
         os.killpg(state["pid"],signal.SIGCONT);os.killpg(state["pid"],signal.SIGTERM)
         return {"state":"owned_termination_requested"}
@@ -629,6 +645,8 @@ def run_host(request):
         result.update(status="completed",clock="origin ingress and materialization on this host only")
     except BaseException as error:
         result["error"]=f"{type(error).__name__}: {error}"
+        result["native_exit_codes"]={name:code for (name,_,_),p in zip(entries,processes)
+                                      if (code:=p.poll()) not in (None,0)}
     finally:
         for p in processes:
             if p.poll() is None:os.kill(p.pid,signal.SIGCONT);p.terminate()
@@ -654,6 +672,7 @@ class Connection(prep.Connection):
     def rpc_native(self,root,request):
         limits = {"timeout": min(10, request["settings"]["startup_seconds"])} if request["action"] in ("readiness", "arm") else {}
         if request["action"] == "cleanup":limits = {"timeout": 30}
+        if request["action"] == "failure-logs":limits = {"timeout": 15}
         if request["action"] in ("collect", "summary"):limits = {"timeout": 900}
         return json.loads(self.command([interpreter(self.host),str(root/"controller/scripts/remote_native.py"),"_rpc"],input=json.dumps(request),text=True,capture_output=True,**limits).stdout)
 
@@ -723,7 +742,7 @@ def execute(selected, output, connection_factory=Connection, *, log_sample_hosts
     if selected["endpoints"]!=native.endpoints(selected["protocol"],ips):raise ValueError("native endpoint plan differs")
     if selected.get("evidence_envelope")!=runtime_evidence.envelope():raise ValueError("native evidence envelope differs")
     validate_network(selected)
-    output=Path(output);output.mkdir(parents=True,exist_ok=False)
+    output=Path(output);output.mkdir(mode=0o700,parents=True,exist_ok=False)
     sample = runtime_evidence.log_sample(output.name, len(selected["hosts"]), cfg["case"], log_sample_hosts)
     if selected["runtime_sources"]!={name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES}:raise ValueError("native controller source changed after planning")
     build_recipe=selected["build_recipe"]
@@ -756,6 +775,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
 (p/'owner.json').write_text(json.dumps({'nonce':sys.argv[2],'plan_sha256':sys.argv[3]}))
 """
     result={"status":"failed","comparison_eligible":False,"nonce":selected["nonce"],"hosts":{}};network=None
+    launched=False
     if selected["protocol"].startswith("autobahn"):
         result.update(signature_mode=threshold.mode(cfg.get("threshold_signatures",False)),
                       use_fast_path=cfg["use_fast_path"],native_qc_binds_lane_tip_map=False)
@@ -821,6 +841,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             # Concurrent dispatch bounds start skew; raw host-local epochs and
             # controller send/return bounds are retained, not equated.
             started=time.monotonic_ns();futures={i:pool.submit(launch,i) for i in connections}
+            launched=True
             startup_error=None
             if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):
                 result["startup"]={}
@@ -851,7 +872,12 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 except Exception as error:failures[i]=type(error).__name__
             result["dispatch"]={"controller_started_ns":started,"controller_finished_ns":time.monotonic_ns(),"failures":failures}
             if startup_error is not None:raise startup_error
-        if (in_tree and "adaptive_drain" in result and can_sample_logs(cfg) and not failures):
+        if in_tree and "adaptive_drain" in result and can_sample_logs(cfg):
+            if failures:
+                # A failed supervisor cannot supply the complete authenticated
+                # reduction. Keep the same compact transfer policy and fetch
+                # only the private crash diagnostics in the cleanup path.
+                raise RuntimeError("native supervisor failed; compact reduction unavailable")
             import replica_evidence
             def summary(i):
                 reply = connections[i].rpc_native(root, requests[i] | {"action":"summary"})
@@ -943,7 +969,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             result["observer_finite_output_receipt"]=observed
         if result["dispatch"]["failures"]:
             result.update(status="failed",supervisor_acceptance_error="one or more owned resource supervisors failed after or during native collection; reduced evidence retained")
-    except BaseException as error:result.update(status="failed",error=f"{type(error).__name__}: {error}")
+    except Exception as error:result.update(status="failed",error=f"{type(error).__name__}: {error}")
     finally:
         result["cleanup"]={}
         def cleanup_host(i):
@@ -958,13 +984,30 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             result["cleanup"][i] = cleanup
             if "error" in cleanup:
                 result["status"]="failed";result["cleanup_acceptance_error"]="owned native cleanup failed; timeout guard is not confirmation"
-            elif cleanup.get("state")!="finished" or cleanup.get("exit_code")!=0:
+            elif cleanup.get("state")!="finished" or type(cleanup.get("exit_code")) is not int:
                 result["status"]="failed";result["cleanup_acceptance_error"]="owned native termination was not confirmed successful at every host"
+            elif cleanup["exit_code"]!=0:
+                # A failed measurement can still have a fully reaped process group.
+                result["status"]="failed"
+                result.setdefault("supervisor_failures", {})[i]=cleanup["exit_code"]
+                if cleanup.get("native_exit_codes"):
+                    result.setdefault("process_failures", {})[i]=next(iter(cleanup["native_exit_codes"].values()))
         if network is not None:
             try:network.clear_network()
             except Exception as error:
                 result["network_cleanup_error"]=f"{type(error).__name__}: {error}";result["status"]="failed"
             result["network"]=network.network_evidence
+        if result["status"]=="failed" and launched:
+            targets=set(result.get("supervisor_failures", {})) | set(result.get("dispatch", {}).get("failures", {}))
+            targets.update(i for i, row in result["cleanup"].items() if row.get("state")!="finished")
+            failure_logs.collect(output, result, targets or set(connections),
+                fetch=lambda i: connections[i].rpc_native(root, requests[i] | {"action":"failure-logs"}),
+                binding=plan_hash,
+                local=("supervisor.log", lambda i: failure_logs.tail(output, f"supervisor-{i}.log")))
+            if (set(result["cleanup"])==set(range(len(selected["hosts"])))
+                    and all(row.get("state")=="finished" and type(row.get("exit_code")) is int
+                            for row in result["cleanup"].values())):
+                failure_logs.confirm_cleanup(result, result["cleanup"], result.get("network"))
         result["remote_evidence_policy"]="nonce-owned native stores/configuration/receipts retained; no host-wide deletion"
         prep.json_file(output/"result.json",result)
     return result

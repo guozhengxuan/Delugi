@@ -147,6 +147,13 @@ class RaptrDecomposition(unittest.TestCase):
             from stage_summary import merge
             compact = merge(result['origin_stages'], 'raptr', result['run_id'], [0], expected=result)
             self.assertEqual([s['sum_us'] for s in compact['stages']], [1, 3, 6, 12])
+            self.assertEqual(compact['output_stages'], result['stages'][3:])
+            report = result['origin_stages'][0]
+            report['output_sums_us'][d.STAGES[3]] += 1
+            with self.assertRaisesRegex(ValueError, 'output sums'):
+                merge([report], 'raptr', result['run_id'], [0])
+            del report['output_sums_us']
+            self.assertNotIn('output_stages', merge([report], 'raptr', result['run_id'], [0]))
             self.assertEqual(compact['excluded'], {'unfinished': 1, 'missing_exact_batch_stored': 1})
             self.assertAlmostEqual(result['mean_schedule_to_append_ms'], .023)
             self.assertEqual(result['journal_construction_after_endpoint']['mean_ms'], .007)
@@ -154,6 +161,21 @@ class RaptrDecomposition(unittest.TestCase):
             self.assertEqual(result['serial_quorum_cohort']['covered'], 0)
             self.assertEqual(result['serial_quorum_cohort']['excluded_from_primary_covered'],
                              {'availability_after_execution_proposal': 1})
+
+    def test_publication_totals_do_not_change_the_endpoint_or_the_output_split(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            before = self.analyze_fixture(path, node, auth)
+            trace_path = node/'latency-trace.json'
+            trace = json.loads(trace_path.read_text())
+            operation = dict(count=4, sum_ns=65000, max_ns=24000)
+            trace['adapter_profile'] = {'measurements': {'publication': {
+                'identify': dict(operation, log2_us=[1] * 32), 'other': {}}}}
+            trace_path.write_text(json.dumps(trace))
+            self.refresh(node, auth)
+            after = self.analyze_fixture(path, node, auth)
+            self.assertEqual(after['origin_stages'][0]['publication_operations'], {'identify': operation})
+            self.assertEqual(before['stages'], after['stages'])
 
     def test_role_timings_are_receipt_bound_and_independent_of_transaction_counts(self):
         from role_summary import encode

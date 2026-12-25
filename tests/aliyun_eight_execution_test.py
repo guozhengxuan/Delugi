@@ -59,6 +59,8 @@ class EightTrials(unittest.TestCase):
         self.calls, self.events = [], []
         self.idle_decay = [1] * 31
         self.fail_second = False
+        self.failure = {}
+        self.lease_expires_after = None
         owner = self
 
         class Session:
@@ -95,6 +97,8 @@ class EightTrials(unittest.TestCase):
         self.calls.append((protocol, rate, retained))
         if self.fail_second and len(self.calls) == 2:
             raise RuntimeError('simulated second trial failure')
+        if len(self.calls) in self.failure:
+            return self.failure[len(self.calls)]
         return synthetic_result(protocol, rate)
 
     def execute(self):
@@ -108,7 +112,7 @@ class EightTrials(unittest.TestCase):
                 owner.events.append(('publish', n, protocol))
 
             def remaining(self, n):
-                return 3600
+                return 0 if len(owner.calls) == owner.lease_expires_after else 3600
 
             def run(self, resolved, path):
                 return engine.run_published(resolved, dict(hosts=list(range(31))), path, {})
@@ -142,6 +146,59 @@ class EightTrials(unittest.TestCase):
         self.assertEqual(self.execute()['status'], 'completed')
         self.assertEqual(self.events, events)
         self.assertEqual(self.calls, EXPECTED)
+
+    @staticmethod
+    def replica_exit():
+        return dict(status='failed', error='nonzero replica exit', process_failures={20: 1},
+                    trial_cleanup=dict(hosts=list(range(31)), processes_stopped=True, network_restored=True))
+
+    def test_native_exits_retain_failures_and_finish_remaining_cells_in_one_lease(self):
+        self.failure = {2: self.replica_exit(), 5: self.replica_exit()}
+        state = self.execute()
+        self.assertEqual(state['status'], 'completed_with_failures', state.get('error'))
+        self.assertEqual(self.calls, EXPECTED)
+        self.assertEqual([e for e in self.events if e[0] != 'publish'],
+                         [('acquire', 31), ('release', 31, 8, 31)])
+        self.assertEqual([r['status'] for r in LogParser(self.output).rows],
+                         ['failed' if i in self.failure else 'completed' for i in range(1, 9)])
+        for i in self.failure:
+            self.assertIsNone(state['rows'][i-1]['metrics'])
+        self.assertEqual(self.execute()['status'], 'completed_with_failures')
+        self.assertEqual(self.calls, EXPECTED)
+        path = self.output / 'trials' / state['rows'][4]['trial_id'] / 'result.json'
+        saved = json.loads(path.read_bytes())
+        del saved['trial_cleanup']
+        engine.aliyun_bench.save(path, saved)
+        state['rows'][4]['result'] = engine.file_binding(path)
+        engine.aliyun_bench.save(self.output / 'state.json', state)
+        with self.assertRaisesRegex(ValueError, 'confirmed isolation'):
+            self.execute()
+
+    def test_missing_host_receipt_stops_before_next_cell(self):
+        self.failure = {5: self.replica_exit()}
+        self.failure[5]['trial_cleanup']['hosts'].pop()
+        state = self.execute()
+        self.assertEqual(state['status'], 'failed')
+        self.assertEqual(self.calls, EXPECTED[:5])
+        self.assertEqual(self.events[-1], ('release', 31, 5, 31))
+        self.assertEqual([r['status'] for r in state['rows'][5:]], ['not_run'] * 3)
+
+    def test_lease_guard_is_rechecked_after_a_clean_replica_exit(self):
+        self.failure = {5: self.replica_exit()}
+        self.lease_expires_after = 5
+        state = self.execute()
+        self.assertEqual(state['status'], 'failed')
+        self.assertEqual(self.calls, EXPECTED[:5])
+        self.assertEqual(self.events[-1], ('release', 31, 5, 31))
+        self.assertEqual([r['status'] for r in state['rows'][4:]], ['failed'] + ['not_run'] * 3)
+
+    def test_replica_exit_does_not_override_control_or_evidence_errors(self):
+        for update in (dict(process_failures={}), dict(process_failures={20: 0}),
+                       dict(process_failures={31: 1}), dict(process_failures={20: True}),
+                       dict(supervisor_failures={19: 124, 20: 1}), dict(supervisor_errors=[3]),
+                       dict(cleanup_errors={1: 'missing'}), dict(verification_failures=[{'replica': 1}]),
+                       dict(network_cleanup_error='unsafe'), dict(trial_cleanup=None)):
+            self.assertFalse(engine.isolated_replica_failure({**self.replica_exit(), **update}, 31))
 
     def test_failure_restores_retention_and_stops_without_repeating(self):
         self.fail_second = True

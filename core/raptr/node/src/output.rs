@@ -100,6 +100,7 @@ pub struct DelayTelemetry {
     pub delayed_transactions_finished: u64,
     pub first_delay_start_us: Option<u64>,
     pub first_delay_finish_us: Option<u64>,
+    pub late_reservations_discarded: u64,
     pub late_resolutions_discarded: u64,
     pub late_transactions_discarded: u64,
 }
@@ -119,8 +120,15 @@ impl Materializer {
             receiver,
         )
     }
-    pub fn reserve(&self, slice: CommitSlice) -> Result<Reservation> {
+    pub fn reserve(&self, slice: CommitSlice) -> Result<Option<Reservation>> {
         let mut inner = self.inner.lock().unwrap();
+        // The protocol can still deliver commits between observer freeze and
+        // task shutdown. Linearize with freeze under the contract lock, just
+        // as resolve does. No reservation, trace or credit after the cutoff.
+        if inner.snapshot().frozen {
+            self.delay.lock().unwrap().late_reservations_discarded += 1;
+            return Ok(None);
+        }
         let sections = if output::latency::enabled() {
             Some(
                 slice
@@ -141,7 +149,7 @@ impl Materializer {
                     .insert(reservation.ticket, sections);
             }
         }
-        Ok(reservation)
+        Ok(Some(reservation))
     }
     pub fn resolve(
         &self,
@@ -228,6 +236,50 @@ mod tests {
         transaction::{RawTransaction, Script, TransactionPayload},
     };
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn observer_freeze_excludes_late_commits_and_keeps_live_errors_fatal() {
+        let (materializer, mut rx) = Materializer::new(
+            output::Limits {
+                max_slices: 1,
+                max_sections: 1,
+                max_batch_occurrences: 1,
+                max_pending_transactions: 1,
+                max_pending_payload_bytes: 1024,
+            },
+            1,
+        );
+        let slice = CommitSlice {
+            block: output::BlockId {
+                epoch: 1,
+                round: 1,
+                digest: [1; 32],
+                author: [0; 32],
+            },
+            include_proofs: true,
+            proofs: vec![],
+            sub_blocks: vec![],
+        };
+        let original = materializer.reserve(slice.clone()).unwrap().unwrap();
+        let mut next = slice.clone();
+        next.block.round = 2;
+        next.block.digest = [2; 32];
+        assert!(materializer
+            .reserve(next.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("Capacity"));
+        let cut = materializer.freeze();
+        assert!(materializer.reserve(next).unwrap().is_none());
+        materializer.resolve(original, vec![]).unwrap();
+        let after = materializer.snapshot();
+        assert_eq!(cut.pending_slices, after.pending_slices);
+        assert_eq!(after.published_sections, 0);
+        assert!(rx.try_recv().is_err());
+        let telemetry = materializer.delay_telemetry();
+        assert_eq!(telemetry.late_reservations_discarded, 1);
+        assert_eq!(telemetry.late_resolutions_discarded, 1);
+    }
 
     fn transaction(size: usize) -> SignedTransaction {
         let key = Ed25519PrivateKey::generate(&mut StdRng::seed_from_u64(81));

@@ -143,7 +143,10 @@ class RemoteChild(Child):
         self.reader.start()
 
     def finish(self):
+        exit_before_cleanup = self.process.poll()
         result = super().finish()
+        if result["exit_code"] != 0:
+            result["exit_before_cleanup"] = exit_before_cleanup
         summaries = [event for event in self.events if event.get("event") == "deployment_resource_summary"]
         if len(summaries) != 1:
             self.errors.append("remote whole-worker resource summary is missing or duplicated")

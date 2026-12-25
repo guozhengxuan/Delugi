@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 
+import failure_logs
 import remote_worker as resources
 import runtime_evidence
 from compact_campaign import SHARED_COMMITTEES
@@ -494,6 +495,14 @@ def rpc(request):
     if action == 'arm': return arm(request)
     root = root_for(request['nonce'])
     if action == 'ready': return ready(root)
+    if action == 'failure-logs':
+        saved = failure_logs.control(root, 'request.json')
+        if (saved['nonce'] != request['nonce'] or saved['protocol'] != 'raptr'
+                or not (root / 'aborted.json').is_file()
+                or failure_logs.control(root, 'aborted.json').get('nonce') != request['nonce']):
+            raise ValueError('diagnostics require the closed Raptr run')
+        return failure_logs.remote(root, saved['replica'], saved['nonce'],
+                                   saved['configuration_sha256'], raptr=True)
     if action == 'control':
         with locked(root):
             active(root)
@@ -526,6 +535,13 @@ def rpc(request):
             result = subprocess.run([str(Path(saved['artifact'])/'node'), '--protocol', 'raptr', '--config', str(root/'config.json'),
                                      '--verify-workload-ledger', str(final)], capture_output=True, text=True,
                                      timeout=300 if saved.get('evaluation_profile') == COMPACT else 30)
+            if result.returncode and result.stderr:
+                try:
+                    with os.fdopen(os.open(root/'verifier.stderr', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                           0o600), 'wb') as diagnostic:
+                        diagnostic.write(result.stderr.encode()[-failure_logs.TAIL:])
+                except OSError:
+                    pass  # The verifier exit remains authoritative.
             result.check_returncode()
             value = json.loads(result.stdout)
             if value.get('verified') is not True or value.get('signer') != saved['replica']:

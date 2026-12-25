@@ -244,6 +244,8 @@ class MoonshotRemoteTest(unittest.TestCase):
 
             def clear_network(self):
                 self.network_evidence["cleared"] = True
+                self.network_evidence.update(backend="observed-provider-wan-v1",
+                    synthetic_network_changes=False, cleanup={"synthetic_network_changes": False})
 
         class Connection:
             def __init__(self, host):
@@ -296,7 +298,10 @@ class MoonshotRemoteTest(unittest.TestCase):
                       {"pid": pid, "run_id": cfg["run_id"], "protocol": local.PROFILE, "id": self.i, "active": True})
                 owner.assertTrue(events[self.i].wait(3))
                 summaries[self.i] = fake_output(self.directory, cfg, self.i, fault)
-                state.update(exit_code=0, owned_group_cleanup={"group_empty": True})
+                crashed = fault == "validator-exit" and self.i == 2
+                if crashed:
+                    kwargs["stderr"].write(b"authorization: do-not-leak\nproposal panic\n")
+                state.update(exit_code=int(crashed), owned_group_cleanup={"group_empty": True})
                 write(self.directory / "process.json", state)
                 kwargs["stdout"].write(json.dumps(dict(state, event="deployment_resource_summary",
                                                        budget=self.host["budget"], timed_out=False)).encode())
@@ -315,6 +320,17 @@ class MoonshotRemoteTest(unittest.TestCase):
         self.assertFalse(list(output.rglob("node-*.json")))
         self.assertNotIn("test-secret", (output / "result.json").read_text())
         return result, output
+
+    def test_nonzero_exit_keeps_stderr_and_separates_cleanup_from_trial_success(self):
+        result, output = self.fixture(fault="validator-exit")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["process_failures"], {2: 1})
+        self.assertNotIn("cleanup_errors", result)
+        self.assertEqual(result["trial_cleanup"], {"hosts": list(range(4)), "processes_stopped": True,
+                                                   "network_restored": True})
+        stderr = result["failure_logs"][2]["node.stderr"]
+        self.assertEqual((output / stderr["file"]).read_text(), "[redacted]\nproposal panic\n")
+        self.assertNotIn("proposal panic", (output / "result.json").read_text())
 
     def test_host_local_admission_and_censoring_with_full_signed_prefix_check(self):
         for case, n in [("healthy", 4), ("silent-first-leader", 3)]:

@@ -297,7 +297,7 @@ impl DisseminationLayer for NativeDissemination {
             let reservation = describe(self.epoch, &self.authors, payload)
                 .and_then(|slice| self.materializer.reserve(slice));
             match reservation {
-                Ok(value) => reservations.push(Some(value)),
+                Ok(value) => reservations.push(value),
                 Err(error) => {
                     self.status.fail(error);
                     reservations.push(None);
