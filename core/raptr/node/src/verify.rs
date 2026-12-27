@@ -822,6 +822,20 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
             "Raptr verification lanes differ from the signed configuration"
         );
     }
+    if profile.get("consensus_verification_lanes").is_some()
+        || body.get("consensus_verification_lanes").is_some()
+    {
+        let expected = crate::network::consensus_lanes(
+            config.network_pipeline.unwrap_or_default(),
+            usize::try_from(uint(&profile, "tokio_workers")?)?,
+            config.limits.inbox_frames,
+        ) as u64;
+        ensure!(
+            uint(&profile, "consensus_verification_lanes")? == expected
+                && uint(&body, "consensus_verification_lanes")? == expected,
+            "Raptr consensus verification width differs from the signed configuration"
+        );
+    }
     let scheduling_marker = (
         check_scheduling(config.scheduling, &profile)?,
         profile.get("available_cpus").is_some(),

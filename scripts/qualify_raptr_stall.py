@@ -177,6 +177,7 @@ def summarize(root, cfg, run, proof):
         transport = body['transport']
         if (body['epoch_us'] != epoch or body['deadline_us'] != end + 5_000_000
                 or profile.get('qs_verification_lanes') != 3 or profile['tokio_workers'] != 4
+                or profile.get('consensus_verification_lanes') != 3
                 or cfg['limits']['ingress_capacity'] != INGRESS
                 or any(profile['quorum_store'].get(k) != v for k, v in OPTIONS['quorum_store'].items())
                 or profile['mempool_policy'] != 'benchmark_fifo' or profile['batch_policy'] != 'native'

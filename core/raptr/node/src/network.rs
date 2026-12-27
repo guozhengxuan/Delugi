@@ -685,6 +685,19 @@ pub fn qs_lanes(
         .max(1)
 }
 
+// Keep a QS-only limit or a batch fault from changing consensus capacity.
+pub(crate) fn consensus_lanes(
+    pipeline: crate::config::NetworkPipeline,
+    workers: usize,
+    capacity: usize,
+) -> usize {
+    if pipeline.split_streams && pipeline.parallel_verification {
+        workers.saturating_sub(1).clamp(2, 4).min(capacity).max(1)
+    } else {
+        1
+    }
+}
+
 #[test]
 fn resolved_qs_width() {
     let mut p = crate::config::NetworkPipeline::default();
@@ -694,7 +707,11 @@ fn resolved_qs_width() {
         assert_eq!(qs_lanes(p, workers, 31, 64, false), expected);
     }
     assert_eq!(qs_lanes(p, 4, 31, 64, true), 1);
+    p.split_streams = true;
+    assert_eq!(consensus_lanes(p, 4, 16), 3);
+    assert_eq!(consensus_lanes(p, 4, 1), 1);
     p.max_qs_verification_lanes = Some(1);
+    assert_eq!(consensus_lanes(p, 4, 16), 3);
     assert_eq!(qs_lanes(p, 4, 31, 64, false), 1);
 }
 
@@ -773,13 +790,18 @@ pub fn dispatch(
             }
         }
         if pipeline.split_streams && pipeline.parallel_verification {
+            let checks = consensus_lanes(
+                pipeline,
+                tokio::runtime::Handle::current().metrics().num_workers(),
+                capacity,
+            );
             consensus_pipeline(
                 incoming,
                 sender,
                 verifier,
                 tx,
                 children.tasks.clone(),
-                width,
+                checks,
             )
             .await;
             return;
@@ -1641,16 +1663,14 @@ mod reply_tests {
         .unwrap();
 
         let (tx, mut rx) = mpsc::channel(16);
-        let width = qs_lanes(
+        let width = consensus_lanes(
             crate::config::NetworkPipeline {
                 parallel_verification: true,
                 split_streams: true,
                 ..Default::default()
             },
             4,
-            4,
             16,
-            false,
         );
         assert_eq!(width, 3);
         let consumer = tokio::spawn(consensus_pipeline(

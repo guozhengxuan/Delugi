@@ -1211,6 +1211,20 @@ impl Workload {
         let append = profile::now();
         journal.push_encoded(bytes)?;
         profile::elapsed("publication", "append", append);
+        // The publication mutex serializes output and freeze throughout.
+        // Each row here is already admitted, so admission can only modify
+        // *other* rows. Break up disk seeks for large commits to let ingress
+        // and the native commit callback proceed. Publish completion credit
+        // only after every journal row has succeeded, keeping drained() safe.
+        for chunk in completed.chunks(32) {
+            let (mut state, _held) = profile::lock(&self.state, "publication_rows");
+            for &sequence in chunk {
+                let mut row = state.rows.read(sequence)?;
+                row.first_materialized_us = Some(append_us);
+                row.first_materialized_event = Some(event);
+                state.rows.write(sequence, row)?;
+            }
+        }
         let (mut state, _held) = profile::lock(&self.state, "publication_commit");
         state.journal_bytes = journal_bytes;
         for index in new_ids {
@@ -1218,12 +1232,6 @@ impl Workload {
         }
         state.unadmitted_first_outputs += unadmitted;
         state.pending_outputs -= completed.len();
-        for sequence in completed {
-            let mut row = state.rows.read(sequence)?;
-            row.first_materialized_us = Some(append_us);
-            row.first_materialized_event = Some(event);
-            state.rows.write(sequence, row)?;
-        }
         Ok(())
     }
     pub fn drained(&self) -> bool {
