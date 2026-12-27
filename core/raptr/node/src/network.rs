@@ -733,14 +733,14 @@ pub fn dispatch(
     };
     let task = task_group.spawn(async move {
         let mut workers = Vec::new();
+        let width = qs_lanes(
+            pipeline,
+            tokio::runtime::Handle::current().metrics().num_workers(),
+            sender.authors.len(),
+            capacity,
+            sender.payload_fault_snapshot().is_some(),
+        );
         let mut forward = if pipeline.parallel_verification {
-            let width = qs_lanes(
-                pipeline,
-                tokio::runtime::Handle::current().metrics().num_workers(),
-                sender.authors.len(),
-                capacity,
-                sender.payload_fault_snapshot().is_some(),
-            );
             let (send, receivers) = QsLanes::new(width, capacity);
             for recv in receivers {
                 workers.push(AbortOnDrop(children.tasks.spawn(dispatch_loop(
@@ -771,6 +771,18 @@ pub fn dispatch(
                     lanes,
                 ))));
             }
+        }
+        if pipeline.split_streams && pipeline.parallel_verification {
+            consensus_pipeline(
+                incoming,
+                sender,
+                verifier,
+                tx,
+                children.tasks.clone(),
+                width,
+            )
+            .await;
+            return;
         }
         dispatch_loop(
             Input::Shared(incoming),
@@ -1107,6 +1119,98 @@ impl Input {
     }
 }
 
+type VerifiedConsensus = (Leased, ConsensusMessage, Option<std::time::Instant>);
+
+async fn verify_consensus(
+    leased: Leased,
+    sender: &NativeSender,
+    verifier: &Verifier,
+    started: Option<std::time::Instant>,
+) -> Option<VerifiedConsensus> {
+    let from = leased.frame.from as usize;
+    let message = match raptr::rehost::decode(&leased.frame.payload, sender.maximum_bytes) {
+        Ok(message) => message,
+        Err(_) => return None,
+    };
+    // Same native boundary as upstream raikou_verify, after
+    // decoding and before the verified inbox. A FetchResp also
+    // carries a block, but it is not an incoming Propose.
+    let proposal_start = if matches!(&message, ConsensusMessage::Propose(_)) {
+        raptr_qs::latency::role_start()
+    } else {
+        None
+    };
+    let verified = verifier.verify(from, &message).await;
+    if let Some(start) = proposal_start {
+        let label = if verified.is_err() {
+            "proposal_verify_rejected"
+        } else if from == sender.own_id {
+            "proposal_verify_self"
+        } else {
+            "proposal_verify"
+        };
+        raptr_qs::latency::role_finish(start, label);
+    }
+    if verified.is_err() {
+        return None;
+    }
+    profile::dispatch(
+        consensus_kind(&message),
+        false,
+        leased.frame.received_at,
+        started,
+    );
+    Some((leased, message, profile::now()))
+}
+
+// Upstream raptr_manager schedules message checks concurrently. Keep the
+// signed frame charged until consumption and deliver verified messages in
+// receive order. A full inbox pauses stream 0 alone. The shared executor
+// owns at most width checks, including completed checks waiting for a gap.
+async fn consensus_pipeline(
+    mut incoming: Receiver,
+    sender: NativeSender,
+    verifier: Arc<Verifier>,
+    tx: mpsc::Sender<VerifiedConsensus>,
+    tasks: shared_runtime_async::TaskGroup,
+    width: usize,
+) {
+    let mut checks = futures::stream::FuturesOrdered::<
+        shared_runtime_async::Task<Option<VerifiedConsensus>>,
+    >::new();
+    loop {
+        tokio::select! {
+            received = incoming.recv(), if checks.len() < width => {
+                let leased = match received {
+                    Ok(frame) => frame,
+                    Err(error) => { sender.fail(error); return; }
+                };
+                if leased.frame.layer != Channel::Consensus ||
+                    leased.frame.from as usize >= sender.authors.len() {
+                    sender.fail("unexpected route or sender on consensus stream");
+                    return;
+                }
+                let native = sender.clone();
+                let verifier = verifier.clone();
+                checks.push_back(tasks.spawn(async move {
+                    raptr_qs::latency::role_finish(leased.frame.received_at, "consensus_dispatch_queue");
+                    verify_consensus(leased, &native, &verifier, profile::now()).await
+                }));
+            }
+            Some(checked) = checks.next(), if !checks.is_empty() => {
+                match checked {
+                    Ok(Some(value)) => if tx.send(value).await.is_err() {
+                        sender.fail("native consensus inbox closed");
+                        return;
+                    },
+                    Ok(None) => (),
+                    Err(error) => { sender.fail(error); return; }
+                }
+            }
+        }
+    }
+}
+
 async fn dispatch_loop(
     mut incoming: Input,
     sender: NativeSender,
@@ -1148,40 +1252,11 @@ async fn dispatch_loop(
         let from = leased.frame.from as usize;
         match leased.frame.layer {
             Channel::Consensus => {
-                let message =
-                    match raptr::rehost::decode(&leased.frame.payload, sender.maximum_bytes) {
-                        Ok(message) => message,
-                        Err(_) => continue,
-                    };
-                // Same native boundary as upstream raikou_verify, after
-                // decoding and before the verified inbox. A FetchResp also
-                // carries a block, but it is not an incoming Propose.
-                let proposal_start = if matches!(&message, ConsensusMessage::Propose(_)) {
-                    raptr_qs::latency::role_start()
-                } else {
-                    None
-                };
-                let verified = verifier.verify(from, &message).await;
-                if let Some(start) = proposal_start {
-                    let label = if verified.is_err() {
-                        "proposal_verify_rejected"
-                    } else if from == sender.own_id {
-                        "proposal_verify_self"
-                    } else {
-                        "proposal_verify"
-                    };
-                    raptr_qs::latency::role_finish(start, label);
-                }
-                if verified.is_err() {
+                let Some(value) = verify_consensus(leased, &sender, &verifier, started).await
+                else {
                     continue;
-                }
-                profile::dispatch(
-                    consensus_kind(&message),
-                    false,
-                    leased.frame.received_at,
-                    started,
-                );
-                if tx.try_send((leased, message, profile::now())).is_err() {
+                };
+                if tx.try_send(value).is_err() {
                     sender.fail("native consensus inbox envelope exhausted or closed");
                     break;
                 }
@@ -1396,7 +1471,7 @@ mod reply_tests {
     /// Two members of a four-key committee communicate over real TCP. Leave
     /// the complete remote QS envelope occupied for the whole timed interval,
     /// including while checking all QC votes and correlated repair replies.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn held_native_batches_do_not_block_qc_votes_or_repair_replies() {
         use aptos_bitvec::BitVec;
         use aptos_consensus_types::proof_of_store::ProofCache;
@@ -1565,6 +1640,27 @@ mod reply_tests {
         .await
         .unwrap();
 
+        let (tx, mut rx) = mpsc::channel(16);
+        let width = qs_lanes(
+            crate::config::NetworkPipeline {
+                parallel_verification: true,
+                split_streams: true,
+                ..Default::default()
+            },
+            4,
+            4,
+            16,
+            false,
+        );
+        assert_eq!(width, 3);
+        let consumer = tokio::spawn(consensus_pipeline(
+            consensus,
+            receiver.clone(),
+            Arc::new(verifier),
+            tx,
+            workers.tasks.clone(),
+            width,
+        ));
         let started = std::time::Instant::now();
         timeout(Duration::from_secs(5), async {
             for (i, vote) in votes.into_iter().enumerate() {
@@ -1581,15 +1677,10 @@ mod reply_tests {
             sender.status().unwrap();
             let mut calls = waiting.into_iter();
             for i in 0..100u64 {
-                let item = consensus.recv().await.unwrap();
+                let (item, vote, _) = rx.recv().await.unwrap();
                 assert_eq!(item.frame.from, 0);
                 assert_eq!(item.frame.layer, Channel::Consensus);
                 assert_eq!(item.frame.sequence, 1 + 3 * i);
-                let vote = raptr::rehost::decode(&item.frame.payload, unit).unwrap();
-                verifier
-                    .verify(item.frame.from as usize, &vote)
-                    .await
-                    .unwrap();
                 assert!(
                     matches!(vote, ConsensusMessage::QcVote(round, ..) if round == i as i64 + 1)
                 );
@@ -1640,6 +1731,8 @@ mod reply_tests {
         })
         .await
         .unwrap();
+        consumer.abort();
+        let _ = consumer.await;
         let snapshot = executor.shutdown().await.unwrap();
         assert_eq!(snapshot.joined_blocking, 10);
         assert_eq!(receiver.shared.snapshot().leased_bytes, 0);

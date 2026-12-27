@@ -132,7 +132,10 @@ class ManagedRouting(unittest.TestCase):
         lease.call.assert_not_called()
 
     def test_managed_probe_uses_split_accounting_external_inventory_unchanged(self):
-        backend = SimpleNamespace(_require_live=lambda nodes: remote.Backend._require_live(backend, nodes), settings=self.settings, remaining=lambda n: 500,
+        guard = Mock()
+        backend = SimpleNamespace(managers={50: SimpleNamespace(require_live=guard)},
+            _require_live=lambda nodes: remote.Backend._require_live(backend, nodes),
+            settings=self.settings, remaining=lambda n: 500,
             inventories={50: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))
         with patch.object(remote.wan_bandwidth, 'qualify', return_value=dict(passed=True)) as qualify:
             remote.Backend.qualify_bandwidth(backend, 50, 1000)
@@ -140,6 +143,7 @@ class ManagedRouting(unittest.TestCase):
             self.testbed['lease_plans'] = []
             remote.Backend.qualify_bandwidth(backend, 50, 1000)
             self.assertFalse(qualify.call_args.kwargs['private_intra_region'])
+            self.assertEqual(guard.call_count, 2)
 
     def monitored_interpreters(self):
         for lease in self.leases:
@@ -180,7 +184,9 @@ class ManagedRouting(unittest.TestCase):
 
     def test_monitored_wan_rechecks_python_against_installation(self):
         self.monitored_interpreters()
-        backend = SimpleNamespace(_require_live=lambda nodes: remote.Backend._require_live(backend, nodes), settings=self.settings, remaining=lambda n: 500, managers={50:self.manager},
+        backend = SimpleNamespace(
+            _require_live=lambda nodes: remote.Backend._require_live(backend, nodes),
+            settings=self.settings, remaining=lambda n: 500, managers={50:self.manager},
             inventories={50: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))
         self.manager._overlay(self.hosts, self.leases)
         self.assertEqual({h['python_executable'] for h in self.hosts}, {self.private})
