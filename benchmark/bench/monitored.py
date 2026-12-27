@@ -31,7 +31,10 @@ import aliyun_policy
 # Five serial regions must authenticate and join the NIC meter. The total
 # campaign clock starts before the first region and never resets at this gate.
 SETUP_LIMIT_S = 900
-ACTIVE_GAP_S = 2.5
+# Two seconds normally, plus one bounded wait for a single outstanding
+# reply. Leave room for the poll interval, receipt fsync and monitor callback.
+SINGLE_LATE_S = 2
+ACTIVE_GAP_S = 5
 # Avoid losing an in-flight create response. During acquisition no peer
 # traffic is enabled, and the worker checks liveness before each allocation.
 PROVISION_CANCEL_GRACE_S = 45
@@ -45,7 +48,7 @@ def _heartbeat_limits(nodes, enrolled, joining):
         # Peers and installation are blocked. Allow one delayed reply without
         # retries while leaving room for the next join within its 22 s gate.
         return 5, 6
-    return 2, ACTIVE_GAP_S
+    return 2, ACTIVE_GAP_S if enrolled == nodes else 2.5
 
 
 def direct_controller():
@@ -235,6 +238,7 @@ class FleetCost:
                     traffic_model='regional-host-direction-max-per-interval',
                     estimated_bytes_by_region=self.charged.copy(),
                     total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
+                    delayed_replica=row.get('delayed_replica') if row else None,
                     sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
 
 
@@ -246,7 +250,10 @@ def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
         raise ValueError('invalid trial meter limits')
     policy = limits or (cloud.N31_EXTENDED_POLICY if nodes == 31 else cloud.N50_POLICY)
     requested = time.monotonic_ns()
-    deadline = requested + int(ACTIVE_GAP_S * 1e9)
+    # The in-flight poll may have started before this boundary. A recovered
+    # reading is charged immediately but cannot admit a trial. Wait for a
+    # timely refresh, still subject to the worker's independent pulse guard.
+    deadline = requested + int(2 * ACTIVE_GAP_S * 1e9)
     while live() and time.monotonic_ns() < deadline:
         status = read(root/'spend.json')
         started = status['poll_started_ns']
@@ -255,7 +262,7 @@ def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
                 or status['prior_setup_fen'] != prior_setup_fen
                 or status['estimated_fen'] != prior_setup_fen + status['compute_fen'] + status['traffic_fen']):
             raise RuntimeError(f'invalid {nodes}-host refinement meter')
-        if started >= requested:
+        if started >= requested and status.get('delayed_replica') is None:
             check(policy, status['elapsed_ms'] / 1000, status)
             return {key: status[key] for key in ('sequence', 'elapsed_ms', 'estimated_fen')}
         time.sleep(.04)
@@ -479,6 +486,9 @@ def supervise(settings, params, authorization, *, on_sample=None):
                         # New SSH handshakes run only during setup, while
                         # all peer traffic and installations are blocked.
                         watch.timeout_s, watch.max_gap_s = _heartbeat_limits(nodes, len(hosts), joining)
+                        remaining = policy['stop_seconds'] - elapsed
+                        watch.single_late_s = (SINGLE_LATE_S if setup_complete and remaining > ACTIVE_GAP_S
+                                               else 0)
                     try:
                         row = watch.poll()
                     except Exception:
@@ -508,7 +518,10 @@ def supervise(settings, params, authorization, *, on_sample=None):
                 if joining:
                     metered.set()
                     setup_complete = len(hosts) == nodes
-                teardown.wait(0.25 if cost else 0.8)
+                # Refresh all counters immediately after a delayed response.
+                # No pulse or progress has been granted for a partial poll.
+                if not (cost and status.get('delayed_replica') is not None):
+                    teardown.wait(0.25 if cost else 0.8)
             # The worker's independent deadline may have initiated teardown
             # between polls. Keep that event in the budget record too.
             elapsed = _elapsed(start)
@@ -520,7 +533,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
         cancel.set()
         stop = dict(at=time.time(), reason=type(exc).__name__, elapsed_s=_elapsed(start))
         detail = getattr(watch, 'timeout_detail', None)
-        if nodes == 31 and isinstance(exc, TimeoutError) and isinstance(detail, dict):
+        if isinstance(exc, TimeoutError) and isinstance(detail, dict):
             stop['heartbeat'] = detail
         if cost:
             stop['estimate'] = cost.status(stop['elapsed_s'])

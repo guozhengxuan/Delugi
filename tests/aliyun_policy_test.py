@@ -282,9 +282,9 @@ class SupervisedPolicy(unittest.TestCase):
 
 
 class HeartbeatTimeout(unittest.TestCase):
-    def test_active_timeout_unmodified(self):
+    def test_active_soft_timeout_and_bounded_gap(self):
         for nodes,seen,joining,expected in [(31,13,False,(5,6)),(31,13,True,(2,17)),
-              (31,31,False,(2,2.5)),(50,20,False,(2,2.5)),(50,50,False,(2,2.5))]:
+              (31,31,False,(2,5)),(50,20,False,(2,2.5)),(50,50,False,(2,5))]:
             self.assertEqual(monitored._heartbeat_limits(nodes,seen,joining),expected)
 
     def test_lost_heartbeat_reports_pending_host_and_never_reuses_session(self):

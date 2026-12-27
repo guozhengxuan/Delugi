@@ -131,6 +131,87 @@ class TrafficWatchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'discontinuity'):
                 watch.poll()
 
+    def delayed(self, replica, polls, delay, *, stale=False):
+        # Split a real pipe reply so recovery must retain the partial line.
+        self.scripts[replica] = f"""
+import sys, time
+for poll, line in enumerate(sys.stdin, 1):
+    token = line.strip()
+    if poll in {polls!r}:
+        if {stale!r}:
+            token = 'stale'
+        sys.stdout.write(token[:4])
+        sys.stdout.flush()
+        time.sleep({delay!r})
+        token = token[4:]
+    print(token, '00000000-0000-0000-0000-{replica+1:012d}', 2, 125000000 + poll, 125000000, poll, flush=True)
+"""
+
+    def test_delayed_singapore_reply_finishes_same_31_host_poll_then_refreshes(self):
+        from bench import monitored
+        self.add_hosts(31)
+        self.delayed(13, [2], 2.35)
+        with self.watch() as watch:
+            first = watch.poll()
+            watch.timeout_s, watch.max_gap_s = monitored._heartbeat_limits(31, 31, False)
+            watch.single_late_s = monitored.SINGLE_LATE_S
+            late = watch.poll()
+            self.assertEqual(late['delayed_replica'], 13)
+            self.assertGreater(late['poll_duration_ms'], 2000)
+            self.assertEqual(len(late['hosts']), 31)
+            self.assertEqual(late['total_bytes'], first['total_bytes'] + 1)
+            fresh = watch.poll()
+            self.assertNotIn('delayed_replica', fresh)
+            self.assertEqual(fresh['total_bytes'], late['total_bytes'] + 1)
+            self.assertEqual(len(self.commands), 31)
+            self.assertIsNone(watch.timeout_detail)
+        rows = [json.loads(line) for line in self.receipt.read_text().splitlines()]
+        self.assertEqual(rows, [first, late, fresh])
+        self.assertEqual([r['sequence'] for r in rows], [1, 2, 3])
+
+    def test_consecutive_slow_polls_do_not_renew_grace(self):
+        self.delayed(0, [2, 3], .30)
+        with self.watch(timeout_s=.12) as watch:
+            watch.single_late_s = .60
+            watch.poll()
+            self.assertEqual(watch.poll()['delayed_replica'], 0)
+            with self.assertRaisesRegex(TimeoutError, 'poll 3'):
+                watch.poll()
+            self.assertEqual(watch.timeout_detail['pending_replicas'], [0])
+        self.assertEqual(len(self.receipt.read_text().splitlines()), 2)
+
+    def test_missing_or_multiple_replies_are_fatal(self):
+        for replica in (0, 1):
+            self.delayed(replica, [2], .45)
+        with self.watch(timeout_s=.12) as watch:
+            watch.single_late_s = .75
+            watch.poll()
+            with self.assertRaisesRegex(TimeoutError, 'poll 2'):
+                watch.poll()
+            self.assertEqual(watch.timeout_detail['pending_replicas'], [0, 1])
+        self.assertEqual(len(self.receipt.read_text().splitlines()), 1)
+
+    def test_missing_single_reply_expires_once_and_invalidates_session(self):
+        self.delayed(2, [2], 8)
+        with self.watch(timeout_s=.10, max_gap_s=.5) as watch:
+            watch.single_late_s = 2
+            watch.poll()
+            with self.assertRaisesRegex(TimeoutError, 'poll 2'):
+                watch.poll()
+            self.assertEqual(watch.timeout_detail['pending_replicas'], [2])
+            with self.assertRaisesRegex(RuntimeError, 'inactive'):
+                watch.poll()
+        self.assertEqual(len(self.receipt.read_text().splitlines()), 1)
+
+    def test_late_stale_nonce_is_still_fatal(self):
+        self.delayed(1, [2], .25, stale=True)
+        with self.watch(timeout_s=.10) as watch:
+            watch.single_late_s = .65
+            watch.poll()
+            with self.assertRaisesRegex(RuntimeError, 'invalid traffic heartbeat'):
+                watch.poll()
+        self.assertEqual(len(self.receipt.read_text().splitlines()), 1)
+
     def test_unresponsive_worker(self):
         self.scripts[1] = 'import time; time.sleep(30)'
         with self.watch(startup_s=0.15) as watch, self.assertRaises(TimeoutError):
