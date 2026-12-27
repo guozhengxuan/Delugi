@@ -700,7 +700,12 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["final_backlog"] = [s["load"]["pending"] for s in snapshots.values()]
         result["observer_window_metrics"] = dict(result["comparison"])
         # Both observer modes authenticate the same bounded finite receipts.
-        parallel_archive = deployment is not None and nodes in (31, 50)
+        # Each frozen stream has a distinct control socket, sequence and
+        # destination. Keep the existing live-deployment policy. Locally
+        # overlap only post-quiescence full-observer exports.
+        parallel_archive = ((deployment is not None and nodes in (31, 50))
+                            or (deployment is None and cohort_accounting
+                                and cohort_observer == 'full' and nodes <= 8))
         stage_collection = causal_trace is not None and cohort_accounting and cohort_observer == 'full'
         local_shards = adaptive and hasattr(deployment, 'evidence_shards')
 
