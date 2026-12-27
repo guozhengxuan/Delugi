@@ -169,6 +169,31 @@ for poll, line in enumerate(sys.stdin, 1):
         self.assertEqual(rows, [first, late, fresh])
         self.assertEqual([r['sequence'] for r in rows], [1, 2, 3])
 
+    def test_regional_delay_recovers_once_then_fails_closed(self):
+        from bench import monitored
+        self.add_hosts(31)
+        names = ('eu-central-1', 'eu-west-1', 'ap-southeast-1', 'ap-northeast-1', 'ap-northeast-2')
+        for i, host in enumerate(self.hosts):
+            host['region'] = names[min(i//6, 4)]
+        for i in range(6):
+            self.delayed(i, [2, 4], 2.5)
+            self.scripts[i] = self.scripts[i].replace('time.sleep(2.5)', 'time.sleep(2.5 if poll == 2 else 5.1)')
+        with self.watch(timeout_s=2, max_gap_s=monitored.ACTIVE_GAP_S) as watch:
+            watch.single_late_s = monitored.SINGLE_LATE_S
+            first = watch.poll()
+            late = watch.poll()
+            self.assertEqual(late['delayed_replicas'], list(range(6)))
+            self.assertEqual(late['delayed_region'], 'eu-central-1')
+            self.assertEqual(late['total_bytes'], first['total_bytes'] + 6)
+            self.assertLessEqual(late['poll_duration_ms'], 4000)
+            self.assertTrue(monitored._delayed(late))
+            self.assertFalse(monitored._delayed(watch.poll()))
+            with self.assertRaisesRegex(TimeoutError, 'poll 4'):
+                watch.poll()
+            self.assertEqual(watch.timeout_detail['pending_replicas'], list(range(6)))
+            self.assertEqual(len(self.receipt.read_text().splitlines()), 3)
+            self.assertFalse(watch.active)
+
     def test_consecutive_slow_polls_do_not_renew_grace(self):
         self.delayed(0, [2, 3], .30)
         with self.watch(timeout_s=.12) as watch:
@@ -180,15 +205,15 @@ for poll, line in enumerate(sys.stdin, 1):
             self.assertEqual(watch.timeout_detail['pending_replicas'], [0])
         self.assertEqual(len(self.receipt.read_text().splitlines()), 2)
 
-    def test_missing_or_multiple_replies_are_fatal(self):
-        for replica in (0, 1):
+    def test_multiple_regions_missing_replies_are_fatal(self):
+        for replica in (0, 2):
             self.delayed(replica, [2], .45)
         with self.watch(timeout_s=.12) as watch:
             watch.single_late_s = .75
             watch.poll()
             with self.assertRaisesRegex(TimeoutError, 'poll 2'):
                 watch.poll()
-            self.assertEqual(watch.timeout_detail['pending_replicas'], [0, 1])
+            self.assertEqual(watch.timeout_detail['pending_replicas'], [0, 2])
         self.assertEqual(len(self.receipt.read_text().splitlines()), 1)
 
     def test_missing_single_reply_expires_once_and_invalidates_session(self):

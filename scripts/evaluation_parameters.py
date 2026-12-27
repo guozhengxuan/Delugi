@@ -51,7 +51,7 @@ def load_transport(path):
 RAPTR_FIELDS = {
     'scheduling': {'tokio_workers':256, 'rayon_workers':256, 'disable_lifo_slot':bool, 'offload_publication':bool},
     'output_verification': {'verify_on_ingest':bool, 'prioritize_publication':bool,
-                            'parallel':bool, 'min_batch_txns':1_000_000},
+                            'parallel':bool, 'min_batch_txns':1_000_000, 'ingest_cache_transactions':1_000_000},
     'network_pipeline': {'split_streams':bool, 'parallel_verification':bool, 'max_qs_verification_lanes':256},
     'latency_trace': {'max_events':1_000_000},
     'limits': {'max_wire_bytes':2**20, 'inbox_frames':100000, 'inbox_bytes':128*2**20,

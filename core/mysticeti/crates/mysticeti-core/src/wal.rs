@@ -116,7 +116,16 @@ const MAP_MASK: u64 = !0xfffffff;
 pub const MAP_SIZE: u64 = 0x10_000; // 16 pages
 #[cfg(all(test, feature = "mock-unit-crypto"))]
 const MAP_MASK: u64 = !0xffff;
-const ZERO_MAP: [u8; MAP_SIZE as usize] = [0u8; MAP_SIZE as usize];
+// Bound the embedded constant independently of the 256 MiB mmap size.
+fn write_padding(out: &mut impl Write, mut remaining: usize) -> io::Result<()> {
+    static ZEROES: [u8; 64 * 1024] = [0; 64 * 1024];
+    while remaining != 0 {
+        let n = remaining.min(ZEROES.len());
+        out.write_all(&ZEROES[..n])?;
+        remaining -= n;
+    }
+    Ok(())
+}
 const _: () = assert_constants();
 
 pub const MAX_ENTRY_SIZE: usize = (MAP_SIZE - HEADER_LEN_BYTES) as usize;
@@ -199,8 +208,7 @@ impl WalWriter {
         );
         if offset(self.pos) != offset(self.pos + len - 1) {
             let extra_len = offset(self.pos + len - 1) - self.pos;
-            let extra = &ZERO_MAP[0..(extra_len as usize)];
-            buffs.push(IoSlice::new(extra));
+            write_padding(&mut self.file, extra_len as usize)?;
             start += extra_len;
             debug_assert_eq!(offset(start), start);
             debug_assert_eq!(offset(start), offset(start + len - 1));
@@ -431,6 +439,11 @@ mod tests {
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
+        }
+        for length in [0, 1, 65535, 65536, 65537, 131089] {
+            let mut padding = Short::default();
+            write_padding(&mut padding, length).unwrap();
+            assert_eq!(padding.1, vec![0; length]);
         }
         let mut sink = Short::default();
         let parts = [

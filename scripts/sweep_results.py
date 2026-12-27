@@ -582,6 +582,66 @@ def build_digest(state, protocol):
     return archive['sha256']
 
 
+def _variant(row, options=None):
+    """Resolve a publication label from observed controls, or the planned arm."""
+    p = row.get('protocol', '')
+    planned = options is not None
+    options = options or {}
+    if p == 'simpleit-dispersed':
+        return p, 'Simple-IT Dispersed (native)'
+    if p == 'simpleit-mempool':
+        mode = row.get('signature_mode')
+        if mode is None and planned:
+            from baselines.simpleit_remote import profile
+            mode = profile(options)['signature_mode']
+        if row.get('author_collected') or mode == 'simpleit-mempool-author-v1':
+            if mode not in (None, 'simpleit-mempool-author-v1') or row.get('threshold_lanes_only') is False:
+                raise ValueError('inconsistent author-collected signature scope')
+            return 'simpleit-mempool-author-v1', 'Simple-IT Mempool + author-collected lane BLS'
+        if mode == 'native':
+            return p + '-native', 'Simple-IT Mempool (native)'
+        if mode:
+            lanes = row.get('threshold_lanes_only', options.get('threshold_lanes_only', planned))
+            scope = 'lane' if lanes else 'lane and ordering'
+            return mode + ('-lanes' if lanes else '-full'), f'Simple-IT Mempool + {scope} BLS'
+    elif p == 'commit-moonshot':
+        kind = row.get('dissemination', options.get('dissemination', 'local' if planned else None))
+        if kind:
+            text = {'local': ' (local)', 'shared': ' (shared inline forwarding)',
+                    'simpleit': ' + Simple-IT threshold lanes (hybrid)'}
+            if kind not in text:
+                raise ValueError('unknown Moonshot dissemination')
+            return p + '-' + kind, 'Commit Moonshot' + text[kind]
+    elif p in ('autobahn', 'autobahn-blips'):
+        from baselines import autobahn_threshold as auth
+        mode = row.get('signature_mode')
+        if mode is None and planned:
+            mode = auth.mode(options.get('threshold_signatures', False))
+        fast = row.get('use_fast_path', options.get('use_fast_path', True if planned else None))
+        if mode is not None or fast is not None:
+            name = 'Autobahn' if p == 'autobahn' else 'Autobahn-BLIP'
+            mode = mode or 'unspecified'
+            path = {True: 'on', False: 'off', None: 'unspecified'}[fast]
+            label = 'Ed25519' if mode == 'ed25519' else mode
+            return f'{p}-{mode}-fast-{path}', f'{name} ({label}, fast-path {path})'
+    elif p in ('delugi', 'raptr', 'mysticeti-c'):
+        return p, {'delugi':'Delugi', 'raptr':'Raptr', 'mysticeti-c':'Mysticeti-C'}[p]
+    return p + '-unspecified', p + ' (unspecified)'
+
+
+def profile_fields(row, options=None):
+    ident, label = _variant({**row, **(row.get('metrics') or {})}, options)
+    return {'profile_id': ident, 'profile_label': label}
+
+
+def profile_id(row):
+    return row.get('profile_id') or profile_fields(row)['profile_id']
+
+
+def profile_label(row):
+    return row.get('profile_label') or profile_fields(row)['profile_label']
+
+
 def trial_rows(state, plan=None):
     """Flatten both compact campaign state and previously exported Fabric rows."""
     plan = plan or {}
@@ -594,6 +654,13 @@ def trial_rows(state, plan=None):
         row = {k: raw.get(k) for k in defaults}
         row.update({k: v for k, v in raw.items() if k not in ('result', 'metrics')})
         row.update(raw.get('metrics') or {})
+        selected = config.get('protocol_options', {}).get(row['protocol'])
+        resolved = profile_fields(row, selected)
+        if ('profile_id' in row and selected is not None and
+                (row['profile_id'] != resolved['profile_id'] or row.get('profile_label') != resolved['profile_label'])):
+            raise ValueError('saved profile label differs from the trial controls')
+        if selected is not None or 'profile_id' not in row:
+            row.update(resolved)
         if row.get('host_vcpus') == 8 and row['status'] in SUCCESS:
             if 'identity' in state:
                 digest = build_digest(state, row['protocol'])
@@ -650,7 +717,7 @@ def treatment_label(row):
 def series_key(row):
     """Separate explicit treatments. Legacy campaigns have a single series per protocol."""
     key = row['protocol'], tcp_label(row), row.get('tcp_window', {}).get('sample_ms')
-    return (*key, row['trial_vcpus']) if 'trial_vcpus' in row else key
+    return (*key, row.get('trial_vcpus', 0), profile_id(row), profile_label(row))
 
 
 def grouped(rows):
@@ -664,7 +731,16 @@ def grouped(rows):
     # A multi-rate line is a single treatment even when no rate was repeated.
     controls = {}
     dimensions = ('nodes', 'case', 'protocol', 'rate')
+    unbound = {}
     for row in rows:
+        if 'profile_id' not in row and row['protocol'].startswith('autobahn'):
+            # A legacy table may have no plan to distinguish mixed controls.
+            base = row['nodes'], row['case'], row['protocol'], treatment_label(row)
+            if unbound.setdefault(base, profile_id(row)) != profile_id(row):
+                raise ValueError('cannot pool unbound Autobahn variants')
+        if ('profile_id' in row and row['protocol'] == 'commit-moonshot' and 'dissemination' in row
+                and profile_fields(row)['profile_id'] != row['profile_id']):
+            raise ValueError('saved profile differs from Moonshot dissemination')
         curve = row['nodes'], row['case'], series_key(row)
         if row['status'] in SUCCESS:
             spec = tuple(row.get(k) for k in ('profile_sha256','build_binding_sha256',
@@ -677,6 +753,7 @@ def grouped(rows):
         attempts = groups[key]
         measured = [r for r in attempts if r['status'] in SUCCESS and r.get('goodput_tps') is not None]
         item = {k: attempts[0][k] for k in dimensions}
+        item.update(profile_id=profile_id(attempts[0]), profile_label=profile_label(attempts[0]))
         if 'trial_vcpus' in attempts[0]:
             item['trial_vcpus'] = attempts[0]['trial_vcpus']
         if 'tcp_window' in attempts[0]:

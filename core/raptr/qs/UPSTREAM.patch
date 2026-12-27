@@ -1,35 +1,68 @@
 --- a/consensus/src/quorum_store/batch_coordinator.rs
 +++ b/core/raptr/qs/src/quorum_store/batch_coordinator.rs
-@@ -32,6 +32,7 @@
+@@ -21,7 +21,7 @@
+ use std::sync::Arc;
+ use tokio::sync::{
+     mpsc::{Receiver, Sender},
+-    oneshot,
++    oneshot, Semaphore,
+ };
+ 
+ #[derive(Debug)]
+@@ -32,6 +32,8 @@
  
  /// The `BatchCoordinator` is responsible for coordinating the receipt and persistence of batches.
  pub struct BatchCoordinator {
 +    tasks: shared_runtime_async::TaskGroup,
++    persistence: Arc<Semaphore>,
      my_peer_id: PeerId,
      network_sender: Arc<NetworkSender>,
      sender_to_proof_manager: Arc<Sender<ProofManagerCommand>>,
-@@ -56,8 +57,10 @@
+@@ -56,8 +58,12 @@
          max_total_txns: u64,
          max_total_bytes: u64,
          batch_expiry_gap_when_init_usecs: u64,
 +        tasks: shared_runtime_async::TaskGroup,
++        persistence: Arc<Semaphore>,
      ) -> Self {
          Self {
 +            tasks,
++            persistence,
              my_peer_id,
              network_sender: Arc::new(network_sender),
              sender_to_proof_manager: Arc::new(sender_to_proof_manager),
-@@ -83,7 +86,8 @@
+@@ -71,7 +77,7 @@
+         }
+     }
+ 
+-    fn persist_and_send_digests(
++    async fn persist_and_send_digests(
+         &self,
+         persist_requests: Vec<PersistedValue>,
+         approx_created_ts_usecs: u64,
+@@ -80,10 +86,20 @@
+             return;
+         }
+ 
++        // One budget across all workers. Acquire before spawning so pressure
++        // stays in the bounded coordinator channels, never a detached backlog.
++        let permit = self
++            .persistence
++            .clone()
++            .acquire_owned()
++            .await
++            .expect("QS persistence semaphore is never closed");
          let batch_store = self.batch_store.clone();
          let network_sender = self.network_sender.clone();
          let sender_to_proof_manager = self.sender_to_proof_manager.clone();
 -        tokio::spawn(async move {
 +        let tasks = self.tasks.clone();
 +        self.tasks.spawn(async move {
++            let _permit = permit;
              let peer_id = persist_requests[0].author();
              let batches = persist_requests
                  .iter()
-@@ -94,10 +98,14 @@
+@@ -94,10 +110,14 @@
                      )
                  })
                  .collect();
@@ -48,7 +81,7 @@
              if !signed_batch_infos.is_empty() {
                  if approx_created_ts_usecs > 0 {
                      observe_batch(approx_created_ts_usecs, peer_id, BatchStage::SIGNED);
-@@ -160,6 +168,11 @@
+@@ -160,6 +180,11 @@
              return;
          };
  
@@ -60,7 +93,44 @@
          let approx_created_ts_usecs = batch
              .info()
              .expiration()
-@@ -200,13 +213,13 @@
+@@ -173,15 +198,18 @@
+             );
+         }
+ 
+-        let mut persist_requests = vec![];
++        let mut persist_requests = Vec::with_capacity(batches.len());
+         for batch in batches.into_iter() {
+-            // TODO: maybe don't message batch generator if the persist is unsuccessful?
+-            if let Err(e) = self
+-                .sender_to_batch_generator
+-                .send(BatchGeneratorCommand::RemoteBatch(batch.clone()))
+-                .await
+-            {
+-                warn!("Failed to send batch to batch generator: {}", e);
++            // The pinned generator tracks local batches only. Foreign
++            // payloads still follow the complete persist/sign/proof path.
++            if batch.author() == self.my_peer_id {
++                if let Err(e) = self
++                    .sender_to_batch_generator
++                    .send(BatchGeneratorCommand::RemoteBatch(batch.clone()))
++                    .await
++                {
++                    warn!("Failed to send batch to batch generator: {}", e);
++                }
+             }
+             persist_requests.push(batch.into());
+         }
+@@ -189,7 +217,8 @@
+         if author != self.my_peer_id {
+             counters::RECEIVED_REMOTE_BATCH_COUNT.inc_by(persist_requests.len() as u64);
+         }
+-        self.persist_and_send_digests(persist_requests, approx_created_ts_usecs);
++        self.persist_and_send_digests(persist_requests, approx_created_ts_usecs)
++            .await;
+     }
+ 
+     pub(crate) async fn start(mut self, mut command_rx: Receiver<BatchCoordinatorCommand>) {
+@@ -200,13 +229,13 @@
                          .send(())
                          .expect("Failed to send shutdown ack to QuorumStoreCoordinator");
                      break;
@@ -111,7 +181,69 @@
      epoch: u64,
      my_peer_id: PeerId,
      batch_id: BatchId,
-@@ -83,6 +84,7 @@
+@@ -74,6 +75,61 @@
+     back_pressure: BackPressure,
+ }
+ 
++/// Prefix lengths for the exact native BatchPayload encoding. The digest
++/// covers the author, ULEB128 vector length and each signed transaction.
++/// Use the same splitter before removing a destructive FIFO prefix, since
++/// unlike an Aptos retained pool the benchmark cannot re-pull its tail.
++pub fn batch_layout<'a>(
++    config: &QuorumStoreConfig,
++    txns: impl Iterator<Item = &'a SignedTransaction>,
++) -> Vec<usize> {
++    let count = config
++        .sender_max_batch_txns
++        .min(config.receiver_max_batch_txns);
++    let batch_bytes = config
++        .sender_max_batch_bytes
++        .min(config.receiver_max_batch_bytes);
++    let batches = config
++        .sender_max_num_batches
++        .min(config.receiver_max_num_batches);
++    let mut bytes_left = config
++        .sender_max_total_bytes
++        .min(config.receiver_max_total_bytes);
++    let total = config
++        .sender_max_total_txns
++        .min(config.receiver_max_total_txns);
++    let mut txns = txns.take(total).peekable();
++    let mut layout = Vec::new();
++    while layout.len() < batches && txns.peek().is_some() {
++        let mut n = 0usize;
++        let mut bytes = PeerId::LENGTH;
++        let mut next_prefix = 1usize;
++        while n < count {
++            let Some(txn) = txns.peek() else { break };
++            // The 1st, 128th, 16,384th, ... transaction adds a ULEB byte.
++            let grow = n + 1 == next_prefix;
++            let size = bytes
++                .saturating_add(txn.txn_bytes_len())
++                .saturating_add(grow as usize);
++            if size > batch_bytes.min(bytes_left) {
++                break;
++            }
++            bytes = size;
++            n += 1;
++            if grow {
++                next_prefix = next_prefix.saturating_mul(128);
++            }
++            txns.next();
++        }
++        if n == 0 {
++            break;
++        }
++        layout.push(n);
++        bytes_left -= bytes;
++    }
++    layout
++}
++
+ impl BatchGenerator {
+     pub(crate) fn new(
+         epoch: u64,
+@@ -83,6 +139,7 @@
          batch_writer: Arc<dyn BatchWriter>,
          mempool_tx: Sender<QuorumStoreRequest>,
          mempool_txn_pull_timeout_ms: u64,
@@ -119,7 +251,7 @@
      ) -> Self {
          let batch_id = if let Some(mut id) = db
              .clean_and_get_batch_id(epoch)
-@@ -101,6 +103,7 @@
+@@ -101,6 +158,7 @@
              .expect("Could not save to db");
  
          Self {
@@ -127,7 +259,7 @@
              epoch,
              my_peer_id,
              batch_id,
-@@ -191,14 +194,16 @@
+@@ -191,14 +249,16 @@
          counters::CREATED_BATCHES_COUNT.inc();
          counters::num_txn_per_batch(bucket_start.to_string().as_str(), txns.len());
  
@@ -152,7 +284,47 @@
      }
  
      /// Push num_txns from txns into batches. If num_txns is larger than max size, then multiple
-@@ -315,7 +320,7 @@
+@@ -212,34 +272,14 @@
+         bucket_start: u64,
+         total_batches_remaining: &mut u64,
+     ) {
+-        let mut txns_remaining = num_txns_in_bucket;
+-        while txns_remaining > 0 {
++        let layout = batch_layout(&self.config, txns.iter().take(num_txns_in_bucket));
++        for num_batch_txns in layout {
+             if *total_batches_remaining == 0 {
+                 return;
+             }
+-            let num_take_txns = std::cmp::min(self.config.sender_max_batch_txns, txns_remaining);
+-            let mut batch_bytes_remaining = self.config.sender_max_batch_bytes as u64;
+-            let num_batch_txns = num_take_txns;
+-            // let num_batch_txns = txns
+-            //     .iter()
+-            //     .take(num_take_txns)
+-            //     .take_while(|txn| {
+-            //         let txn_bytes = txn.txn_bytes_len() as u64;
+-            //         if batch_bytes_remaining.checked_sub(txn_bytes).is_some() {
+-            //             batch_bytes_remaining -= txn_bytes;
+-            //             true
+-            //         } else {
+-            //             false
+-            //         }
+-            //     })
+-            //     .count();
+-            if num_batch_txns > 0 {
+-                let batch_txns: Vec<_> = txns.drain(0..num_batch_txns).collect();
+-                let batch = self.create_new_batch(batch_txns, expiry_time, bucket_start);
+-                batches.push(batch);
+-                *total_batches_remaining = total_batches_remaining.saturating_sub(1);
+-                txns_remaining -= num_batch_txns;
+-            }
++            let batch_txns = txns.drain(0..num_batch_txns).collect();
++            batches.push(self.create_new_batch(batch_txns, expiry_time, bucket_start));
++            *total_batches_remaining -= 1;
+         }
+     }
+ 
+@@ -315,7 +355,7 @@
                      }
                  }
                  true
@@ -161,7 +333,10 @@
              None => false,
          }
      }
-@@ -400,3 +405,7 @@
+@@ -397,6 +437,10 @@
+     ) {
+         let start = Instant::now();
+ 
 +        // Bound persist+broadcast tasks before taking transactions out of
 +        // the mempool. A local mailbox stall must not accumulate waiting
 +        // senders or prevent commit, expiry and shutdown commands.
@@ -169,10 +344,13 @@
          let mut last_non_empty_pull = start;
          let back_pressure_decrease_duration =
              Duration::from_millis(self.config.back_pressure.decrease_duration_ms);
-@@ -468,25 +477,35 @@
+@@ -468,25 +512,38 @@
                              dynamic_pull_max_txn,
                              self.config.sender_max_total_txns as u64,
                          );
++                        if network_sender.batch_pull_paused() {
++                            continue;
++                        }
 +                        let Ok(generator) = generators.clone().try_acquire_owned() else {
 +                            continue;
 +                        };

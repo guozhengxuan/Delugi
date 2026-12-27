@@ -456,6 +456,10 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
         false,
         Some(tracker),
     )?;
+    let verification_lanes = network::qs_lanes(
+        pipeline, tokio::runtime::Handle::current().metrics().num_workers(),
+        config.addresses.len(), limits.inbox_frames, sender.payload_fault_snapshot().is_some(),
+    );
     let (inbox, dispatcher) = network::dispatch(
         shared_rx,
         sender.clone(),
@@ -468,7 +472,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
     let snapshot = sender.shared().snapshot();
     config::write_json_new(
         &directory.join("effective-profile.json"),
-        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"scheduling":config.scheduling.unwrap_or_default(),"output_verification":config.output_verification.unwrap_or_default().resolved(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","available_cpus":cpus,"tokio_workers":tokio::runtime::Handle::current().metrics().num_workers(),"maximum_blocking_threads":32,"rayon_workers":rayon::current_num_threads(),"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
+        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"qs_verification_lanes":verification_lanes,"publication_workers":config.output_verification.unwrap_or_default().publication_workers(config.scheduling.unwrap_or_default()),"ingest_cache_transactions":config.output_verification.unwrap_or_default().cache_transactions(),"scheduling":config.scheduling.unwrap_or_default(),"output_verification":config.output_verification.unwrap_or_default().resolved(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","available_cpus":cpus,"tokio_workers":tokio::runtime::Handle::current().metrics().num_workers(),"maximum_blocking_threads":32,"rayon_workers":rayon::current_num_threads(),"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
         false,
     )?;
     config::write_json_new(
@@ -594,7 +598,6 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
     let frozen_roles = raptr_qs::latency::freeze_roles();
     let frozen_profile = crate::profile::freeze();
     let transport = sender.shared().snapshot();
-    let batch_admission = sender.batch_admission_snapshot();
     if let Some(error) = &transport.terminal_error {
         // The shared status also carries native commit and materialization
         // errors. Preserve the originating subsystem in the recorded reason.
@@ -653,7 +656,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
     files.push(file_record(&directory, "workload-manifest.json")?);
     files.push(file_record(&directory, "effective-profile.json")?);
     let mut body = json!({"schema":1,"profile":PROFILE,"run_id":config.run_id,"configuration_sha256":configuration_sha256,"committee_sha256":config::hex(&keys.public_hash),"id":id,"epoch_us":arm.epoch_us,"deadline_us":deadline_us,"freeze_us":freeze_us,"snapshot_completed_us":snapshot_completed_us,"snapshot_copy_us":snapshot_completed_us.saturating_sub(freeze_us),"executor_at_freeze":executor_at_freeze,"executor_at_cleanup":executor_at_cleanup,"deadline_lateness_us":freeze_us.saturating_sub(deadline_us),"status":if result.is_ok(){"completed"}else{"failed"},"error":result.as_ref().err().map(|e|format!("{e:#}")),"files":files,"counts":counts,"transport":transport.transport,"traffic_windows":traffic_windows,"async_transport":{"leased_bytes":transport.leased_bytes,"maximum_leased_bytes":transport.maximum_leased_bytes,"pending_bytes":transport.pending_bytes,"maximum_pending_bytes":transport.maximum_pending_bytes,"maximum_extra_pending_bytes":transport.maximum_extra_pending_bytes,"self_frames":transport.self_frames,"inbound_frames":transport.inbound_frames,"terminal_error":transport.terminal_error},"output_snapshot":output_snapshot(materialized),"materializer":delays,"payload_fault":payload_fault,"metrics":costs,"ingest_verification":ingest});
-    body["batch_admission"] = batch_admission;
+    body["qs_verification_lanes"] = json!(verification_lanes);
     // Write a fail-closed, signed diagnostic before any potentially long
     // spill export. Publishing final.json here could trigger adaptive drain
     // and falsely imply a complete trace. Only a sealed receipt may do that.

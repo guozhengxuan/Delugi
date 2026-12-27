@@ -118,14 +118,14 @@ class EightTrials(unittest.TestCase):
                 return 0 if len(owner.calls) == owner.lease_expires_after else 3600
 
             def run(self, resolved, path):
-                return engine.run_published(resolved, dict(hosts=list(range(31))), path, {})
+                return engine.run_published(resolved, dict(hosts=list(range(31))), path, {}, persist_result=False)
 
             def release(self, n):
                 owner.events.append(('release', n, len(owner.calls), sum(owner.idle_decay)))
                 return {'closed': True}
 
         return engine.execute(self.plan, {}, self.output, backend_factory=lambda *_: Backend(),
-                              validate=lambda *_: {}, minimum_remaining_s=600)
+                              validate=lambda *_: getattr(owner, 'bindings', {}), minimum_remaining_s=600)
 
     def test_one_fleet_eight_distinct_cells_replay_without_relaunch(self):
         state = self.execute()

@@ -39,7 +39,14 @@ class Backend:
         except BaseException:
             self.failed=True;raise
 
+    def _require_live(self, nodes):
+        # Only a supervised manager has a live meter. Never block release.
+        guard = getattr(self.managers.get(nodes), 'require_live', None)
+        if guard:
+            guard()
+
     def publish(self,nodes,protocol):
+        self._require_live(nodes)
         key='common' if protocol in ('delugi','raptr') else protocol
         try:
             if (nodes,key) not in self.publishers:
@@ -57,6 +64,7 @@ class Backend:
 
     def qualify_bandwidth(self, nodes, target):
         """One bounded preflight on the actual inventory before any trials."""
+        self._require_live(nodes)
         testbed = self.settings.data['testbeds'][str(nodes)]
         opts = testbed.get('bandwidth_test')
         if opts is None:
@@ -87,8 +95,9 @@ class Backend:
         n=resolved['nodes'];p=resolved['protocol'];published=self.publish(n,p)
         mode=self.settings.data['testbeds'][str(n)]['network_mode']
         try:
+            self._require_live(n)
             result=execution.run_published(resolved,published,output,self.catalog,mode,
-                log_sample_hosts=self.authorization.get('log_sample_hosts'))
+                log_sample_hosts=self.authorization.get('log_sample_hosts'), persist_result=False)
             if result.get('status')=='failed':self.failed=True
             return result
         except BaseException:

@@ -25,7 +25,9 @@ PROFILES = {
 def _profile(series):
     protocol, tcp, sample = series[:3]
     label, short, color, marker = PROFILES.get(protocol, (protocol, protocol[:4], '#444444', 'o'))
-    if len(series) == 4:
+    if len(series) >= 6:
+        label = series[5]
+    if len(series) >= 4 and series[3]:
         cpus = series[3]
         if cpus == 8:
             from matplotlib.colors import to_rgb
@@ -227,7 +229,8 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
                  for case in cases)
     for p in protocols:
         label, short, color, marker = _profile(p)
-        label += _signature_label(p[0], [r for r in rows if results.series_key(r) == p])
+        if p[0] in ('delugi', 'raptr'):
+            label += _signature_label(p[0], [r for r in rows if results.series_key(r) == p])
         handles.append(Line2D([], [], color=color, marker=marker, ms=10 if marker == '*' else 5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),

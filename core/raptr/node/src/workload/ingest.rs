@@ -1,6 +1,6 @@
 //! Speculative, bounded application checks after native QS persistence.
 //! Neither a failed check nor cache pressure can skip normal publication checks.
-//! All queued work belongs to the same executor as the output consumer.
+//! Ingest uses the shared executor. Publication has its own priority pool.
 use super::{CheckedTransaction, Workload};
 use crate::{config, output::NativeBatchVerifier, profile};
 use anyhow::{anyhow, ensure, Result};
@@ -17,7 +17,10 @@ use tokio::sync::Semaphore;
 // The full fixed-width descriptor includes the author-bound native payload
 // digest. Never index by a transaction ID, BatchId, or claimed digest alone.
 type Key = [u8; 120];
-const MAX_ENTRIES: usize = 8192;
+const MAX_ENTRIES: usize = 16_384;
+// Bytes held by queued + running speculative checks. The checked cache
+// separately obeys the configured transaction and payload limits.
+const MAX_JOB_BYTES: u64 = 64 << 20;
 
 pub(super) fn job_limit(limits: &config::Limits) -> usize {
     (limits.max_blocking_tasks / 4).min(16)
@@ -169,6 +172,7 @@ impl Cache {
         info: BatchInfo,
         checked: Vec<CheckedTransaction>,
         limits: &config::Limits,
+        max_transactions: u64,
     ) {
         // A verification already in flight can finish after the cutoff.
         if self.closed {
@@ -177,13 +181,13 @@ impl Cache {
         self.stats.checked_batches += 1;
         let key = info.to_native_bcs();
         if self.entries.contains_key(&key)
-            || info.num_txns > limits.max_pending_transactions
+            || info.num_txns > max_transactions
             || info.num_bytes > limits.max_pending_payload_bytes
         {
             return;
         }
         while self.order.len() >= MAX_ENTRIES
-            || self.stats.cached_transactions + info.num_txns > limits.max_pending_transactions
+            || self.stats.cached_transactions + info.num_txns > max_transactions
             || self.stats.cached_payload_bytes + info.num_bytes > limits.max_pending_payload_bytes
         {
             let (old, generation) = self.order.pop_front().expect("nonempty bounded cache");
@@ -221,7 +225,7 @@ impl Workload {
         let limits = &self.config.limits;
         let jobs = self.ingest_jobs.clone();
         let bytes = Arc::new(Semaphore::new(
-            limits.max_pending_payload_bytes.min(16 << 20) as usize,
+            limits.max_pending_payload_bytes.min(MAX_JOB_BYTES) as usize,
         ));
         let worker = self.clone();
         db.observe_writes(move |value, size| {
@@ -286,12 +290,15 @@ impl Workload {
             "ingest",
             self.config.output_verification.unwrap_or_default(),
         )?;
-        self.verified
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .insert(info, checked, &self.config.limits);
+        self.verified.as_ref().unwrap().lock().unwrap().insert(
+            info,
+            checked,
+            &self.config.limits,
+            self.config
+                .output_verification
+                .unwrap_or_default()
+                .cache_transactions(),
+        );
         Ok(())
     }
 

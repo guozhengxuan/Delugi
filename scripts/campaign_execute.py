@@ -11,6 +11,8 @@ import copy
 import csv
 import hashlib
 import itertools
+import math
+import tempfile
 import json
 import re
 import subprocess
@@ -93,29 +95,7 @@ def read_trial_result(path, expected_sha256):
     return result
 
 
-def _save_trial_result(path, result):
-    # Large-committee traces dominate even failed results. Store the exact
-    # trace once, under a fixed name (never a path supplied by the reply).
-    path = Path(path)
-    if 'tcp_window_sha256' in result:
-        raise ValueError('unexpected external TCP binding from adapter')
-    trace = result.get('tcp_window')
-    if isinstance(trace, dict) and len(trace.get('hosts', [])) > 8:
-        sidecar = path.with_name('tcp-window.json')
-        if sidecar.is_symlink():
-            raise ValueError('linked TCP evidence')
-        if sidecar.exists():
-            _result_size(sidecar.lstat())
-            digest = prep.sha(sidecar)
-            if _read_result_object(sidecar, digest) != json.loads(json.dumps(trace, allow_nan=False)):
-                raise ValueError('conflicting TCP evidence')
-        else:
-            trial_storage.write(sidecar, trace)
-            _result_size(sidecar.lstat())
-            digest = prep.sha(sidecar)
-        result = dict(result, tcp_window_sha256=digest)
-        del result['tcp_window']
-    trial_storage.write(path, result)
+_save_trial_result = trial_storage.write_result
 
 
 def _store_or_fail(path, result, protocol, nodes):
@@ -137,7 +117,7 @@ def _store_or_fail(path, result, protocol, nodes):
         keep = ('trial_cleanup', 'trial_isolation', 'nonce', 'protocol', 'network',
                 'network_shaping', 'network_shaping_cleanup', 'cleanup', 'deployment_cleanup',
                 'process_failures', 'supervisor_failures', 'failure_logs', 'completion',
-                'cpu_resources', 'tcp_window')
+                'cpu_resources', 'cpu_missing_replicas', 'tcp_window')
         failed = {k:result[k] for k in keep if k in result}
         failed.update(status='failed', failure_kind='controller_postprocess',
                       error='Trial evidence exceeded the controller storage budget')
@@ -337,9 +317,23 @@ def metrics(result, protocol=None):
 
 def accepted(row):
     m=row.get('metrics')
-    if row['status'] not in ('completed','passed') or not m or (m['admission_fraction'] or 0)<.99 or (m['completion_fraction'] or 0)<.99:return False
+    if row['status'] not in ('completed','passed') or not m:
+        return False
+    for key in ('admission_fraction', 'completion_fraction'):
+        fraction = m.get(key)
+        if type(fraction) not in (int, float) or not .99 <= fraction <= 1:
+            return False
+    # Exclude warmup carry-in and drain-only output. Older cohort exports
+    # report measurement goodput without an explicit window count.
+    output = m.get('measurement_completion_count')
+    if output is None:
+        output = m.get('goodput_tps')
+    if type(output) not in (int, float) or not math.isfinite(output) or output <= 0:
+        return False
     samples=(m.get('stability') or {}).get('samples',[])
-    if len(samples)!=11:return False
+    if (len(samples) != 11 or any(type(x.get('pending_admitted')) is not int
+                                 or x['pending_admitted'] < 0 for x in samples)):
+        return False
     # At most 1% of the second-half offered population accumulating during the
     # second half. Fixed startup backlog is not interpreted as sustained growth.
     return samples[-1]['pending_admitted']-samples[5]['pending_admitted']<=row['rate']*row.get('duration_s',60)/2*.01
@@ -356,7 +350,10 @@ def fault_rate(rows,config,nodes):
     return common[-2] if len(common)>1 else common[0]
 
 
-def table(rows,path):
+def table(rows, path):
+    """Expose either the last complete CSV or this entire replacement."""
+    from sweep_results import profile_id, profile_label
+    path = Path(path)
     fields=['trial_id','protocol','nodes','case','rate','status','scheduled','admitted','completed','unfinished',
         'admission_fraction','completion_fraction','goodput_tps','pending_at_end','p50_ms','p95_ms','p99_ms','p95_status',
         'traffic_measurement_written_bytes','traffic_sampled_total_written_bytes','traffic_window_quality','traffic_boundary','error']
@@ -364,11 +361,17 @@ def table(rows,path):
         fields.extend(['trial_vcpus', 'supervised_cpu_seconds', 'cpu_min_samples', 'largest_child_peak_rss_bytes'])
     if any('tcp_window' in row for row in rows):
         fields.extend(['requested_tcp_retain_after_idle', 'requested_tcp_sample_ms'])
-    with Path(path).open('w',newline='') as out:
-        writer=csv.DictWriter(out,fieldnames=fields,extrasaction='ignore');writer.writeheader()
-        for row in rows:
-            requested = {'requested_tcp_'+k:v for k,v in row.get('tcp_window',{}).items()}
-            writer.writerow({**row,**(row.get('metrics') or {}),**requested})
+    fields.extend(['profile_id', 'profile_label'])
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / 'results.csv'
+        with pending.open('w', newline='') as out:
+            writer = csv.DictWriter(out, fieldnames=fields, extrasaction='ignore')
+            writer.writeheader()
+            for row in rows:
+                requested = {'requested_tcp_'+k:v for k,v in row.get('tcp_window',{}).items()}
+                writer.writerow({**row, **(row.get('metrics') or {}), **requested,
+                                 'profile_id':profile_id(row), 'profile_label':profile_label(row)})
+        pending.replace(path)
 
 
 def retain_unrun(state, plan):
@@ -403,6 +406,8 @@ def trial_row(trial, plan):
         policy = trial.get('tcp_window', config.get('tcp_window'))
         if policy is not None:
             row['tcp_window'] = dict(policy)
+    import sweep_results
+    row.update(sweep_results.profile_fields(row, config.get('protocol_options', {}).get(trial['protocol'], {})))
     return row
 
 
@@ -647,7 +652,7 @@ def _analyze_trial(plan, state, result, row, effective, directory):
                     error='trial evidence processing failed (' + type(error).__name__ + ')'), None
 
 
-def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
+def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None, persist_result=True):
     import cpu_pilot
     published = cpu_pilot.placement(resolved, published)
     def run():
@@ -664,7 +669,9 @@ def run_published(resolved, published, output, catalog, mode='controlled', *, lo
         result['tcp_window'] = report
     else:
         result = run()
-    return _store_or_fail(Path(output) / 'result.json', result, resolved['protocol'], resolved['nodes'])
+    if persist_result:
+        return _store_or_fail(Path(output) / 'result.json', result, resolved['protocol'], resolved['nodes'])
+    return result  # The campaign owns persistence after analysis and TCP collection.
 
 
 def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts):
@@ -673,17 +680,17 @@ def _run_published(resolved, published, output, catalog, mode, *, log_sample_hos
     if p in ('delugi', 'raptr'):
         import common_sustained_remote as common
         if p=='delugi':
-            return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode)
-        return common.run_raptr(resolved,published,output,network_mode=mode,**logs)
+            return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode,persist_result=False)
+        return common.run_raptr(resolved,published,output,network_mode=mode,persist_result=False,**logs)
     if p=='commit-moonshot':
         import moonshot_remote
         if resolved['effective'].get('dissemination')=='simpleit':
             published=dict(published,lane_dealer=catalog[p]['lane_dealer'])
-        return moonshot_remote.run(resolved,published,output,network_mode=mode)
+        return moonshot_remote.run(resolved,published,output,network_mode=mode,persist_result=False)
     values = native_settings(resolved)
     if mode!='controlled':
         values['network']['mode']=mode
-    return remote_native.execute(remote_native.plan(published,values),output,**logs)
+    return remote_native.execute(remote_native.plan(published,values),output,persist_result=False,**logs)
 
 
 class Backend:
@@ -775,7 +782,7 @@ class Backend:
 
     def run(self,resolved,output):
         protocol=resolved['protocol'];published=self.publish(resolved['nodes'],protocol)
-        return run_published(resolved,published,output,self.catalog)
+        return run_published(resolved,published,output,self.catalog,persist_result=False)
 
     def release(self,nodes):
         fleet=self.authorization['fleets'][str(nodes)];path=Path(fleet['lease_state']).expanduser().resolve()

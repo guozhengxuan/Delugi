@@ -120,6 +120,9 @@ class CommonLifecycle(unittest.TestCase):
     def test_prepare_all_before_host_local_arm_and_collect_without_rewriting_config(self):
         result,events=self.run_fixture();self.assertEqual(result['status'],'completed')
         self.assertEqual(len(result['arm']),4)
+        self.assertEqual(set(result['arm_rpc_bounds']), set(result['arm']))
+        for times in result['arm_rpc_bounds'].values():
+            self.assertLessEqual(times['controller_send_monotonic_ns'], times['controller_receive_monotonic_ns'])
         self.assertEqual(len({r['epoch_us'] for r in result['arm'].values()}),4)
         self.assertTrue(result['network']['cleared'])
     def test_31_member_raptr_stages_before_calibration(self):

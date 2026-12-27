@@ -374,12 +374,13 @@ def check_distribution_summary(settings, stages, traffic, *, warmup_admitted=0, 
         raise ValueError("inconsistent Moonshot dissemination evidence")
 
 
-def run(resolved, published, output, *, network_mode="controlled", connection_factory=None):
+def run(resolved, published, output, *, network_mode="controlled", connection_factory=None, persist_result=True):
     from common_sustained_remote import all_ok, every
     if connection_factory is None:
         from aliyun_bench import campaign_connections
         with campaign_connections(prep.Connection) as factory:
-            return run(resolved, published, output, network_mode=network_mode, connection_factory=factory)
+            return run(resolved, published, output, network_mode=network_mode, connection_factory=factory,
+                       persist_result=persist_result)
     selected = plan(resolved, published, network_mode)
     hosts, settings, run_id = selected["hosts"], selected["settings"], selected["run_id"]
     lanes = settings.get("dissemination") == "simpleit"
@@ -621,7 +622,9 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                 failure_logs.confirm_cleanup(result, clean, result.get("network"), protocol=PROFILE, phase=phase)
             elif result.get("process_failures"):
                 failure_logs.confirm_cleanup(result, clean, result.get("network"))
-        prep.json_file(output / "result.json", result)
+        if persist_result:
+            import trial_storage
+            trial_storage.write_result(output / "result.json", result)
     return result
 
 

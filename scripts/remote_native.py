@@ -806,11 +806,11 @@ def host_stage(items, operation, workers):
         return list(pool.map(operation, items))
 
 
-def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None):
+def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None, persist_result=True):
     if connection_factory is Connection:
         from aliyun_bench import campaign_connections
         with campaign_connections(Connection) as factory:
-            return execute(selected, output, factory, log_sample_hosts=log_sample_hosts)
+            return execute(selected, output, factory, log_sample_hosts=log_sample_hosts, persist_result=persist_result)
     if selected["protocol"] not in PROTOCOLS:raise ValueError("unsupported native protocol")
     prep.validate_hosts({"schema":1,"hosts":selected["hosts"]})
     for host in selected["hosts"]:interpreter(host)
@@ -952,10 +952,9 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 except Exception as error:failures[i]=type(error).__name__
             result["dispatch"]={"controller_started_ns":started,"controller_finished_ns":time.monotonic_ns(),"failures":failures}
             if startup_error is not None:raise startup_error
-        if not failures and any("affinity" in h["budget"] for h in selected["hosts"]):
-            from cpu_pilot import supervisor
-            result["cpu_resources"] = {
-                i: supervisor(output/f"supervisor-{i}.log", selected["nonce"]) for i in connections}
+        if any("affinity" in h["budget"] for h in selected["hosts"]):
+            import cpu_pilot
+            cpu_pilot.collect(output, result, connections, failures)
         if in_tree and "adaptive_drain" in result and can_sample_logs(cfg):
             if failures:
                 # A failed supervisor cannot supply the complete authenticated
@@ -1100,7 +1099,9 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             else:
                 failure_logs.confirm_cleanup(result, result["cleanup"], result.get("network"))
         result["remote_evidence_policy"]="nonce-owned native stores/configuration/receipts retained; no host-wide deletion"
-        prep.json_file(output/"result.json",result)
+        if persist_result:
+            import trial_storage
+            trial_storage.write_result(output/"result.json", result)
     return result
 
 

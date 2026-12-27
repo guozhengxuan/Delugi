@@ -21,7 +21,7 @@ use aptos_types::PeerId;
 use std::sync::Arc;
 use tokio::sync::{
     mpsc::{Receiver, Sender},
-    oneshot,
+    oneshot, Semaphore,
 };
 
 #[derive(Debug)]
@@ -33,6 +33,7 @@ pub enum BatchCoordinatorCommand {
 /// The `BatchCoordinator` is responsible for coordinating the receipt and persistence of batches.
 pub struct BatchCoordinator {
     tasks: shared_runtime_async::TaskGroup,
+    persistence: Arc<Semaphore>,
     my_peer_id: PeerId,
     network_sender: Arc<NetworkSender>,
     sender_to_proof_manager: Arc<Sender<ProofManagerCommand>>,
@@ -58,9 +59,11 @@ impl BatchCoordinator {
         max_total_bytes: u64,
         batch_expiry_gap_when_init_usecs: u64,
         tasks: shared_runtime_async::TaskGroup,
+        persistence: Arc<Semaphore>,
     ) -> Self {
         Self {
             tasks,
+            persistence,
             my_peer_id,
             network_sender: Arc::new(network_sender),
             sender_to_proof_manager: Arc::new(sender_to_proof_manager),
@@ -74,7 +77,7 @@ impl BatchCoordinator {
         }
     }
 
-    fn persist_and_send_digests(
+    async fn persist_and_send_digests(
         &self,
         persist_requests: Vec<PersistedValue>,
         approx_created_ts_usecs: u64,
@@ -83,11 +86,20 @@ impl BatchCoordinator {
             return;
         }
 
+        // One budget across all workers. Acquire before spawning so pressure
+        // stays in the bounded coordinator channels, never a detached backlog.
+        let permit = self
+            .persistence
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("QS persistence semaphore is never closed");
         let batch_store = self.batch_store.clone();
         let network_sender = self.network_sender.clone();
         let sender_to_proof_manager = self.sender_to_proof_manager.clone();
         let tasks = self.tasks.clone();
         self.tasks.spawn(async move {
+            let _permit = permit;
             let peer_id = persist_requests[0].author();
             let batches = persist_requests
                 .iter()
@@ -186,15 +198,18 @@ impl BatchCoordinator {
             );
         }
 
-        let mut persist_requests = vec![];
+        let mut persist_requests = Vec::with_capacity(batches.len());
         for batch in batches.into_iter() {
-            // TODO: maybe don't message batch generator if the persist is unsuccessful?
-            if let Err(e) = self
-                .sender_to_batch_generator
-                .send(BatchGeneratorCommand::RemoteBatch(batch.clone()))
-                .await
-            {
-                warn!("Failed to send batch to batch generator: {}", e);
+            // The pinned generator tracks local batches only. Foreign
+            // payloads still follow the complete persist/sign/proof path.
+            if batch.author() == self.my_peer_id {
+                if let Err(e) = self
+                    .sender_to_batch_generator
+                    .send(BatchGeneratorCommand::RemoteBatch(batch.clone()))
+                    .await
+                {
+                    warn!("Failed to send batch to batch generator: {}", e);
+                }
             }
             persist_requests.push(batch.into());
         }
@@ -202,7 +217,8 @@ impl BatchCoordinator {
         if author != self.my_peer_id {
             counters::RECEIVED_REMOTE_BATCH_COUNT.inc_by(persist_requests.len() as u64);
         }
-        self.persist_and_send_digests(persist_requests, approx_created_ts_usecs);
+        self.persist_and_send_digests(persist_requests, approx_created_ts_usecs)
+            .await;
     }
 
     pub(crate) async fn start(mut self, mut command_rx: Receiver<BatchCoordinatorCommand>) {

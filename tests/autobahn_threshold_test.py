@@ -384,8 +384,11 @@ class ThresholdPlacement(unittest.TestCase):
         with patch.dict(os.environ, th.verifier_environment(directory, False), clear=True), \
                 self.assertRaisesRegex(ValueError, "verification mode"):
             checker.main(*args)
+        def one_verified_slot(*args, slot_values, **kwargs):
+            slot_values[1] = (0, 'a' * 64)
+            return {"id": 0, "complete_slots": 1}, []
         with patch.dict(os.environ, th.verifier_environment(directory, True), clear=True), \
-                patch.object(checker, "replay", return_value=({"id": 0}, [])), redirect_stdout(io.StringIO()) as output:
+                patch.object(checker, "replay", side_effect=one_verified_slot), redirect_stdout(io.StringIO()) as output:
             checker.main(*args)
             th.check_proof(json.loads(output.getvalue()), th.public_hash(directory))
 

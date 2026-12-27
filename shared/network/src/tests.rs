@@ -277,7 +277,8 @@ fn mailbox_transport(
         policy: committee,
         outgoing,
         sequences: BTreeMap::new(),
-        incoming,
+        incoming: vec![incoming],
+        recv_cursor: std::cell::Cell::new(0),
         stop: Arc::new(AtomicBool::new(false)),
         stats: Arc::new(Mutex::new(TransportSnapshot {
             peers: (1..4).map(|peer| (peer, PeerCounters::default())).collect(),

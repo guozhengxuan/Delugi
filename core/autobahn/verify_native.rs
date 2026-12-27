@@ -41,7 +41,9 @@ fn main() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     }
     let mut slots = BTreeMap::new();
-    for file in fs::read_dir(directory)? {
+    let entries = fs::read_dir(&directory)
+        .context("missing or unreadable native slot proofs at observer freeze")?;
+    for file in entries {
         let file = file?;
         let name = file.file_name();
         let name = name.to_str().context("invalid slot filename")?;

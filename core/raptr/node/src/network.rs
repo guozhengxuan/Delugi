@@ -1,8 +1,8 @@
 //! Native consensus and QS messages over the common authenticated byte service.
 //! RPC correlation is transport metadata; every response retains native types.
-use anyhow::{anyhow, ensure, Result};
 use crate::config::RotatingOmission;
 use crate::profile;
+use anyhow::{anyhow, ensure, Result};
 use aptos_consensus_types::{
     common::Author,
     proof_of_store::{ProofOfStore, ProofOfStoreMsg, SignedBatchInfo, SignedBatchInfoMsg},
@@ -33,8 +33,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
-#[path = "batch_admission.rs"]
-mod batch_admission;
 #[path = "network_fault.rs"]
 mod fault;
 pub use fault::PayloadFaultSnapshot;
@@ -121,18 +119,16 @@ struct RotatingBroadcast {
 // Aptos network/framework/src/constants.rs at a4c98047. These are the
 // inbound transport limits, independent of QS's client retry policy.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-const PEER_RPC_LIMIT: usize = 100;
+const PEER_RPC_LIMIT: usize = raptr_qs::assembly::REPAIR_REQUESTS_PER_PEER;
 
 struct ReplyGate {
     slots: Arc<Semaphore>,
-    lookup: tokio::sync::Mutex<()>,
 }
 
 impl Default for ReplyGate {
     fn default() -> Self {
         Self {
             slots: Arc::new(Semaphore::new(PEER_RPC_LIMIT)),
-            lookup: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -140,7 +136,6 @@ impl Default for ReplyGate {
 #[derive(Clone)]
 pub struct NativeSender {
     shared: Sender,
-    batches: Arc<batch_admission::Admission>,
     authors: Arc<Vec<Author>>,
     own_id: NodeId,
     maximum_bytes: usize,
@@ -177,12 +172,7 @@ impl NativeSender {
                 == authors.len(),
             "duplicate native author"
         );
-        let peer_bytes = shared.snapshot().transport.limits["retained_outbound_bytes_per_peer"];
         Ok(Self {
-            batches: Arc::new(batch_admission::Admission::new(
-                authors.len(),
-                usize::try_from(peer_bytes)?,
-            )),
             shared,
             reply_gates: Arc::new((0..authors.len()).map(|_| ReplyGate::default()).collect()),
             authors: Arc::new(authors),
@@ -250,10 +240,6 @@ impl NativeSender {
             .ok_or_else(|| anyhow!("native recipient is not a committee member"))
     }
 
-    pub fn batch_admission_snapshot(&self) -> serde_json::Value {
-        self.batches.snapshot()
-    }
-
     fn omit(&self, target: usize, channel: Channel, len: usize) -> Result<bool> {
         // Exactly one trial per remote logical message, before sequence allocation.
         Ok(target != self.own_id
@@ -274,7 +260,7 @@ impl NativeSender {
         channel: Channel,
         bytes: Vec<u8>,
         accounting: ByteAccounting,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         ensure!(
             target < self.authors.len(),
             "native target outside committee"
@@ -284,13 +270,14 @@ impl NativeSender {
             "native encoded payload exceeds configured envelope"
         );
         if self.omit(target, channel, bytes.len())? {
-            return Ok(());
+            return Ok(true); // Injected wire loss is invisible to the sender.
         }
-        self.shared
+        let receipt = self
+            .shared
             .send(u32::try_from(target)?, channel, bytes, accounting)
             .await
             .map_err(anyhow::Error::msg)?;
-        Ok(())
+        Ok(!receipt.dropped)
     }
 
     // One full repair frame plus one ordinary frame. Check before retrieval
@@ -300,7 +287,11 @@ impl NativeSender {
         if peer != self.own_id {
             let peer = u32::try_from(peer)?;
             let mut waiting = None;
-            while !self.shared.has_peer_headroom(peer, 2).map_err(anyhow::Error::msg)? {
+            while !self
+                .shared
+                .has_peer_headroom(peer, 2)
+                .map_err(anyhow::Error::msg)?
+            {
                 waiting.get_or_insert_with(std::time::Instant::now);
                 shared_runtime_async::time::sleep(Duration::from_millis(2)).await;
             }
@@ -321,7 +312,6 @@ impl NativeSender {
             return "expired";
         }
         let reply = async {
-            let _gate = self.reply_gates[from].lookup.lock().await;
             self.wait_for_reply_room(from).await?;
             // Retain native validation (including epoch) and signed NotFound.
             let Ok(response) = qs.request_batch(self.authors[from], request).await else {
@@ -331,8 +321,14 @@ impl NativeSender {
             if std::time::Instant::now() >= deadline {
                 return Ok("expired");
             }
-            self.qs(QsWire::Response { id, response }, vec![from]).await?;
-            Ok("sent")
+            if self
+                .qs(QsWire::Response { id, response }, vec![from])
+                .await?
+            {
+                Ok("sent")
+            } else {
+                Ok("peer_stalled")
+            }
         };
         match shared_runtime_async::time::timeout_at(deadline.into(), reply).await {
             Ok(Ok(stage)) => stage,
@@ -344,7 +340,7 @@ impl NativeSender {
         }
     }
 
-    async fn qs(&self, message: QsWire, targets: Vec<usize>) -> Result<()> {
+    async fn qs(&self, message: QsWire, targets: Vec<usize>) -> Result<bool> {
         let bytes = shared_crypto_aptos::encode(&message)?;
         // Native repair replies are separated from initial dissemination. Exact
         // payload subranges are recorded by the native Batch encoding adapter.
@@ -381,42 +377,26 @@ impl NativeSender {
             }
             _ => ByteAccounting::default(),
         };
-        if matches!(message, QsWire::Message(QsMessage::Batch(_))) {
-            ensure!(
-                bytes.len() <= self.maximum_bytes,
-                "native batch exceeds configured envelope"
-            );
-            // Aptos consensus/src/network.rs:398-428 awaits local delivery,
-            // then offers a shared encoding to each remote direct-send FIFO.
-            drop(message);
-            let batch = Arc::new(batch_admission::Batch { bytes, accounting });
-            if targets.contains(&self.own_id) {
-                self.batches
-                    .local(&self.shared, self.own_id, &batch)
-                    .await
-                    .map_err(anyhow::Error::msg)?;
-            }
-            for target in targets {
-                if target != self.own_id
-                    && !self.omit(target, Channel::QuorumStore, batch.bytes.len())?
-                {
-                    self.batches
-                        .remote(&self.shared, target, &batch)
-                        .map_err(anyhow::Error::msg)?;
-                }
-            }
-            return Ok(());
-        }
+        // The signed transport owns the per-peer FIFO and stall accounting.
+        // Keep self-delivery independent of remote ACKs and destination order.
+        drop(message);
+        let targets = targets
+            .iter()
+            .copied()
+            .filter(|p| *p == self.own_id)
+            .chain(targets.iter().copied().filter(|p| *p != self.own_id));
+        let mut accepted = true;
         for target in targets {
-            self.bytes(
-                target,
-                Channel::QuorumStore,
-                bytes.clone(),
-                accounting.clone(),
-            )
-            .await?;
+            accepted &= self
+                .bytes(
+                    target,
+                    Channel::QuorumStore,
+                    bytes.clone(),
+                    accounting.clone(),
+                )
+                .await?;
         }
-        Ok(())
+        Ok(accepted)
     }
 
     async fn qs_or_fail(&self, message: QsWire, targets: Vec<usize>) {
@@ -476,6 +456,10 @@ impl Drop for RpcRemoval {
 
 #[async_trait::async_trait]
 impl NetworkTransport for NativeSender {
+    fn batch_pull_paused(&self) -> bool {
+        self.shared.stalled_peers() > self.authors.len().saturating_sub(1) / 3
+    }
+
     async fn request_batch(
         &self,
         request: BatchRequest,
@@ -511,9 +495,14 @@ impl NetworkTransport for NativeSender {
             .payload_fault
             .request_started(id, request_digest, recipient)?;
         let result = async {
-            if let Err(error) = self.qs(QsWire::Request { id, request }, vec![target]).await {
-                self.fail(&error);
-                return Err(error);
+            match self.qs(QsWire::Request { id, request }, vec![target]).await {
+                Ok(true) => {}
+                // The native requester can immediately try another author.
+                Ok(false) => return Err(anyhow!("batch request peer stalled")),
+                Err(error) => {
+                    self.fail(&error);
+                    return Err(error);
+                }
             }
             let response = shared_runtime_async::time::timeout(timeout, async {
                 receive.await?.decode(id).await
@@ -551,8 +540,10 @@ impl NetworkTransport for NativeSender {
         let restricted_round = self.rotating.as_ref().and_then(|fault| {
             let mut fault = fault.lock().unwrap();
             let round = fault.observed_round;
-            if !batches.is_empty() && fault.schedule.active_creator(round) == Some(self.own_id)
-                && fault.last_restricted != Some(round) {
+            if !batches.is_empty()
+                && fault.schedule.active_creator(round) == Some(self.own_id)
+                && fault.last_restricted != Some(round)
+            {
                 fault.last_restricted = Some(round);
                 Some(round)
             } else {
@@ -568,7 +559,11 @@ impl NetworkTransport for NativeSender {
                 batch: raptr_qs::latency::key(batch.batch_info()),
                 recipients: recipients.clone(),
             });
-            self.qs_or_fail(QsWire::Message(QsMessage::Batch(BatchMsg::new(vec![batch]))), recipients).await;
+            self.qs_or_fail(
+                QsWire::Message(QsMessage::Batch(BatchMsg::new(vec![batch]))),
+                recipients,
+            )
+            .await;
             if batches.is_empty() {
                 return;
             }
@@ -606,7 +601,11 @@ fn consensus_kind(message: &ConsensusMessage) -> &'static str {
 
 pub struct ConsensusInbox {
     sender: NativeSender,
-    incoming: mpsc::Receiver<(ReceivedBytes<Channel>, ConsensusMessage, Option<std::time::Instant>)>,
+    incoming: mpsc::Receiver<(
+        ReceivedBytes<Channel>,
+        ConsensusMessage,
+        Option<std::time::Instant>,
+    )>,
 }
 impl NetworkSender for ConsensusInbox {
     type Message = ConsensusMessage;
@@ -665,11 +664,44 @@ impl<T> QsLanes<T> {
     }
 }
 
-/// Consensus retains its single verified FIFO. With parallel verification
-/// disabled, consensus and QS messages share it. RPC replies are correlated
-/// independently, as in the pinned network service.
+pub fn qs_lanes(
+    pipeline: crate::config::NetworkPipeline,
+    workers: usize,
+    authors: usize,
+    capacity: usize,
+    ordered_fault: bool,
+) -> usize {
+    if !pipeline.parallel_verification || ordered_fault {
+        return 1;
+    }
+    pipeline
+        .max_qs_verification_lanes
+        .map_or_else(
+            || workers.saturating_sub(1).clamp(2, 4),
+            |max| max.min(workers),
+        )
+        .min(authors)
+        .min(capacity)
+        .max(1)
+}
+
+#[test]
+fn resolved_qs_width() {
+    let mut p = crate::config::NetworkPipeline::default();
+    assert_eq!(qs_lanes(p, 4, 31, 64, false), 1);
+    p.parallel_verification = true;
+    for (workers, expected) in [(1, 2), (2, 2), (4, 3), (16, 4)] {
+        assert_eq!(qs_lanes(p, workers, 31, 64, false), expected);
+    }
+    assert_eq!(qs_lanes(p, 4, 31, 64, true), 1);
+    p.max_qs_verification_lanes = Some(1);
+    assert_eq!(qs_lanes(p, 4, 31, 64, false), 1);
+}
+
+/// In split mode, a full batch lane must never stop draining the independent
+/// consensus or control receivers. RPC replies retain the original wire lease.
 pub fn dispatch(
-    incoming: Receiver,
+    mut incoming: Receiver,
     sender: NativeSender,
     verifier: Arc<Verifier>,
     qs: Inbound,
@@ -687,25 +719,28 @@ pub fn dispatch(
         incoming: rx,
     };
     let children = RpcWorkers::new(task_group.clone());
+    let split = if pipeline.split_streams {
+        Some((
+            incoming
+                .take_stream(1)
+                .ok_or_else(|| anyhow!("batch stream missing"))?,
+            incoming
+                .take_stream(2)
+                .ok_or_else(|| anyhow!("repair stream missing"))?,
+        ))
+    } else {
+        None
+    };
     let task = task_group.spawn(async move {
-        let batch_sender = sender.clone();
-        let mut workers = vec![AbortOnDrop(children.tasks.spawn(async move {
-            if let Err(err) = batch_sender.batches.run(&batch_sender.shared).await {
-                batch_sender.fail(err);
-            }
-        }))];
-        let forward = if pipeline.parallel_verification {
-            // The finite omission experiment drops the first K batch
-            // messages globally. Preserve its exact ingress order.
-            let width = if sender.payload_fault_snapshot().is_some() {
-                1
-            } else {
-                tokio::runtime::Handle::current()
-                    .metrics()
-                    .num_workers()
-                    .min(sender.authors.len())
-                    .min(pipeline.max_qs_verification_lanes.unwrap_or(1))
-            };
+        let mut workers = Vec::new();
+        let mut forward = if pipeline.parallel_verification {
+            let width = qs_lanes(
+                pipeline,
+                tokio::runtime::Handle::current().metrics().num_workers(),
+                sender.authors.len(),
+                capacity,
+                sender.payload_fault_snapshot().is_some(),
+            );
             let (send, receivers) = QsLanes::new(width, capacity);
             for recv in receivers {
                 workers.push(AbortOnDrop(children.tasks.spawn(dispatch_loop(
@@ -722,6 +757,21 @@ pub fn dispatch(
         } else {
             None
         };
+        if let Some((batches, control)) = split {
+            // SignedBatchInfo and ProofOfStore share stream 2 with RPCs.
+            // Dispatch these directly, without taking a bulk mailbox permit.
+            for (rx, lanes) in [(batches, forward.take()), (control, None)] {
+                workers.push(AbortOnDrop(children.tasks.spawn(dispatch_loop(
+                    Input::Shared(rx),
+                    sender.clone(),
+                    verifier.clone(),
+                    qs.clone(),
+                    tx.clone(),
+                    children.clone(),
+                    lanes,
+                ))));
+            }
+        }
         dispatch_loop(
             Input::Shared(incoming),
             sender,
@@ -825,7 +875,7 @@ async fn stalled_peer_gates_repairs_and_recovers_after_ack() {
     let open =
         || Transport::bind(0, test_auth(0, 3, WIRE), addresses.clone(), limits.clone()).unwrap();
     // Until the receiver authenticates and admits frames, retain all credit.
-    // Ungated transmission fails on the 61st identical frame.
+    // The 61st frame must isolate just this peer before sequence allocation.
     {
         let mut before = open();
         for _ in 0..60 {
@@ -833,11 +883,12 @@ async fn stalled_peer_gates_repairs_and_recovers_after_ack() {
                 .send_or_defer(1, Channel::QuorumStore, repair.clone())
                 .unwrap();
         }
-        let error = before
+        let outcome = before
             .send_or_defer(1, Channel::QuorumStore, repair.clone())
-            .unwrap_err();
-        assert!(error.contains("retained byte budget for peer 1"), "{error}");
-        assert_eq!(before.snapshot().resource_exhaustions, 1);
+            .unwrap();
+        assert!(outcome.dropped);
+        assert_eq!(before.stalled_peers(), 1);
+        assert_eq!(before.snapshot().resource_exhaustions, 0);
     }
     let (mut service, tx, _rx) = Service::start(open(), 0, WIRE, AsyncLimits::default()).unwrap();
     let sender = NativeSender::new(
@@ -1124,15 +1175,19 @@ async fn dispatch_loop(
                 if verified.is_err() {
                     continue;
                 }
-                profile::dispatch(consensus_kind(&message), false, leased.frame.received_at, started);
+                profile::dispatch(
+                    consensus_kind(&message),
+                    false,
+                    leased.frame.received_at,
+                    started,
+                );
                 if tx.try_send((leased, message, profile::now())).is_err() {
                     sender.fail("native consensus inbox envelope exhausted or closed");
                     break;
                 }
             }
             Channel::QuorumStore => {
-                let message = match shared_crypto_aptos::decode::<QsWire>(&leased.frame.payload)
-                {
+                let message = match shared_crypto_aptos::decode::<QsWire>(&leased.frame.payload) {
                     Ok(message) => message,
                     Err(_) => continue,
                 };
@@ -1179,12 +1234,16 @@ async fn dispatch_loop(
                         // at the QS level: the native requester retries.
                         let slots = &sender.reply_gates[from].slots;
                         let Ok(peer_permit) = slots.clone().try_acquire_owned() else {
+                            sender.rejected.fetch_add(1, Ordering::Relaxed);
                             profile::elapsed("qs_repair", "peer_overload", Some(received));
                             continue;
                         };
                         let Ok(permit) = sender.inbound_rpcs.clone().try_acquire_owned() else {
-                            sender.fail("inbound native RPC envelope exhausted");
-                            break;
+                            // No reply was admitted. Keep the receiver alive so the
+                            // native requester can retry here or at another author.
+                            sender.rejected.fetch_add(1, Ordering::Relaxed);
+                            profile::elapsed("qs_repair", "global_overload", Some(received));
+                            continue;
                         };
                         let qs = qs.clone();
                         let sender = sender.clone();
@@ -1192,9 +1251,9 @@ async fn dispatch_loop(
                             // Charge queueing, lookup and byte pressure to the
                             // same inbound lifetime. A stalled peer cannot keep
                             // a slot or a looked-up payload indefinitely.
-                            let outcome = sender.serve_repair(
-                                &qs, from, id, request, received + REPLY_TIMEOUT,
-                            ).await;
+                            let outcome = sender
+                                .serve_repair(&qs, from, id, request, received + REPLY_TIMEOUT)
+                                .await;
                             profile::elapsed("qs_repair", outcome, Some(received));
                             drop(leased);
                             (permit, peer_permit)
@@ -1208,7 +1267,9 @@ async fn dispatch_loop(
             }
         }
     }
-    for request in requests.iter() { request.abort(); }
+    for request in requests.iter() {
+        request.abort();
+    }
     while requests.next().await.is_some() {}
 }
 

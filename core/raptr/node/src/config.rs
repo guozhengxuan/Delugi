@@ -130,7 +130,7 @@ impl Default for Limits {
 pub struct NetworkPipeline {
     pub split_streams: bool,
     pub parallel_verification: bool,
-    /// Cap keyed QS workers. Omission keeps one lane and older signed profiles.
+    /// Cap keyed QS workers. Omission sizes lanes from the runtime worker count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_qs_verification_lanes: Option<usize>,
 }
@@ -175,6 +175,10 @@ pub struct OutputVerification {
     /// Keep an ordered publication miss off the speculative Rayon queue.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prioritize_publication: Option<bool>,
+    /// Independent retention cap for speculative, already checked transactions.
+    /// Does not enlarge the materializer's unresolved transaction allowance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest_cache_transactions: Option<u64>,
 }
 
 impl Default for OutputVerification {
@@ -184,6 +188,7 @@ impl Default for OutputVerification {
             min_batch_txns: 64,
             verify_on_ingest: None,
             prioritize_publication: None,
+            ingest_cache_transactions: None,
         }
     }
 }
@@ -195,31 +200,52 @@ impl OutputVerification {
         self
     }
 
-    pub(crate) fn for_publication(self, offloaded: bool, competing: bool) -> Self {
-        let mut policy = self.resolved();
-        if offloaded && competing && policy.prioritize_publication == Some(true) {
-            policy.parallel = false;
+    pub(crate) fn cache_transactions(self) -> u64 {
+        self.ingest_cache_transactions.unwrap_or(262_144)
+    }
+
+    // Separate from the global Rayon executor used by native work and
+    // speculative checks. The serial control still uses only one worker.
+    pub(crate) fn publication_workers(self, scheduling: Scheduling) -> usize {
+        if !scheduling.offload_publication || !self.resolved().prioritize_publication.unwrap() {
+            return 0;
         }
-        policy
+        if self.parallel {
+            scheduling.rayon_workers.unwrap_or(2).clamp(1, 2)
+        } else {
+            1
+        }
     }
 }
 
 #[test]
-fn only_offloaded_cache_misses_bypass_parallel_verification() {
+fn publication_workers_require_priority_and_offload() {
     let policy = OutputVerification::default();
-    assert!(!policy.for_publication(true, true).parallel);
-    assert!(policy.for_publication(false, true).parallel);
-    assert!(policy.for_publication(true, false).parallel);
-    let control = OutputVerification {
-        prioritize_publication: Some(false),
-        ..policy
-    };
-    assert!(control.for_publication(true, true).parallel);
-    let serial = OutputVerification {
-        parallel: false,
-        ..control
-    };
-    assert!(!serial.for_publication(true, true).parallel);
+    let scheduling = Scheduling::default();
+    assert_eq!(policy.publication_workers(scheduling), 2);
+    assert_eq!(
+        policy.publication_workers(Scheduling {
+            offload_publication: false,
+            ..scheduling
+        }),
+        0
+    );
+    assert_eq!(
+        OutputVerification {
+            prioritize_publication: Some(false),
+            ..policy
+        }
+        .publication_workers(scheduling),
+        0
+    );
+    assert_eq!(
+        OutputVerification {
+            parallel: false,
+            ..policy
+        }
+        .publication_workers(scheduling),
+        1
+    );
 }
 
 /// Scheduling only. Protocol timers and batch eligibility are independent.
@@ -341,8 +367,8 @@ impl Config {
     // declare their queue and could use the retained adapter with other limits.
     pub(crate) fn validate_pool_limits(&self) -> Result<()> {
         if self.effective_mempool_policy() == MempoolPolicy::BenchmarkFifo {
-            // The pinned QS count-only splitter stops at sender_max_num_batches.
-            // SimpleMempool has already consumed the entire pull at that point.
+            // Preserve the original count guard. Before each FIFO removal,
+            // the adapter also checks native BCS batch and total byte limits.
             let qs = self.quorum_store.clone().unwrap_or_default();
             ensure!(
                 qs.sender_max_total_txns > 0
@@ -376,6 +402,10 @@ impl Config {
             ensure!(
                 (1..=1_000_000).contains(&policy.min_batch_txns),
                 "invalid output verification batch threshold"
+            );
+            ensure!(
+                (1..=1_000_000).contains(&policy.cache_transactions()),
+                "invalid verified ingest cache bound"
             );
         }
         let n = config.addresses.len();

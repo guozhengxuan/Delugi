@@ -132,6 +132,22 @@ def replay(verifier, root, replica, ledger, *, compact_qc=False, slot_values=Non
     return result,prefix
 
 
+def merge_decisions(agreed, slots, replica, count):
+    """Compare all overlapping decisions, even past the shortest frozen ledger."""
+    demand(type(count) is int and count > 0 and len(slots) == count,
+           "wrong number of decided Autobahn slots")
+    projected = []
+    for slot in range(1, count + 1):
+        demand(slot in slots and slots[slot][0] == replica, "missing or foreign decided Autobahn slot")
+        cut = slots[slot][1]
+        demand(isinstance(cut, str) and re.fullmatch(r"[0-9a-f]{64}", cut),
+               "invalid native cut projection")
+        first, prior = agreed.setdefault(slot, (replica, cut))
+        demand(prior == cut, f"conflicting native cuts at slot {slot} on replicas {first} and {replica}")
+        projected.append(cut)
+    return projected
+
+
 def main(mode, verifier, input_path, config_json):
     config = json.loads(config_json)
     root = Path(config["directory"]).resolve(strict=True)
@@ -169,14 +185,16 @@ def main(mode, verifier, input_path, config_json):
         ids = config["correct"]
     rows = []
     prefixes = []
-    slot_values = {}
+    # A freeze is local. Verify each observer's complete decision history,
+    # including decisions beyond that observer's materialized header prefix.
+    agreed = {}
     for i in ids:
+        slots = {}
         summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"),
-                                 compact_qc=compact_qc,slot_values=slot_values)
+                                 compact_qc=compact_qc,slot_values=slots)
+        cuts = merge_decisions(agreed, slots, i, summary["complete_slots"])
         if mode == "ledger":
-            # Transfer one normalized digest per verified slot. Slots with no
-            # new headers or with blocked payloads must still be compared.
-            summary["slot_cuts"] = [slot_values[s][1] for s in range(1, len(slot_values)+1)]
+            summary["slot_cuts"] = cuts
         rows.append(summary); prefixes.append(prefix)
     longest = max(prefixes,key=len)
     demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")

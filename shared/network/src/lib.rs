@@ -61,6 +61,12 @@ pub trait Authentication: Clone + Send + Sync + 'static {
     fn independent_inbox_routes(&self) -> bool {
         false
     }
+    /// Select explicit peer-local refusals and bounded replays instead of
+    /// terminal exhaustion. Only adapters with native repair opt in. Separate
+    /// streams then get physically separate receive mailboxes and byte limits.
+    fn isolate_peer_stalls(&self) -> bool {
+        false
+    }
     /// Derive a stream from authenticated contents only. Must be deterministic.
     fn stream_for(&self, _layer: Self::Channel, _payload: &[u8]) -> usize {
         0
@@ -353,10 +359,90 @@ pub struct Backpressure {
     pub maximum_ack_wait_us: u64,
 }
 
+/// Opt-in diagnostics. Dropped frames were refused *before* committing a
+/// sequence. Already admitted frames retain their original bytes across resets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StreamIsolation {
+    pub stalls: u64,
+    pub resets: u64,
+    pub ack_timeouts: u64,
+    pub dropped_frames: u64,
+    pub dropped_bytes: u64,
+    pub stalled: bool,
+    pub outstanding_bytes: u64,
+    #[serde(skip)]
+    reset: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PeerIsolation {
+    pub stalls: u64,
+    pub dropped_frames: u64,
+    pub dropped_bytes: u64,
+    pub resets: u64,
+    pub stalled: bool,
+    pub by_stream: Vec<StreamIsolation>,
+}
+
+impl PeerIsolation {
+    fn stall(&mut self, stream: usize, request_reset: bool) {
+        let route = &mut self.by_stream[stream];
+        if !route.stalled {
+            route.stalls += 1;
+            self.stalls += 1;
+            route.stalled = true;
+            self.stalled = true;
+            if request_reset {
+                route.reset.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn refuse(&mut self, stream: usize, bytes: u64) {
+        self.dropped_frames += 1;
+        self.dropped_bytes += bytes;
+        let route = &mut self.by_stream[stream];
+        route.dropped_frames += 1;
+        route.dropped_bytes += bytes;
+        // A shared per-peer byte limit may block a previously idle stream.
+        // Reset only the route retaining the most bytes. An idle route has
+        // no outstanding ACK with which to signal recovery.
+        if let Some((blocked, _)) = self
+            .by_stream
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.outstanding_bytes != 0)
+            .max_by_key(|(_, r)| r.outstanding_bytes)
+        {
+            self.stall(blocked, true);
+        }
+    }
+
+    fn acknowledge(&mut self, stream: usize, bytes: u64, low_water: bool) {
+        let route = &mut self.by_stream[stream];
+        route.outstanding_bytes -= bytes;
+        if route.stalled && (low_water || route.outstanding_bytes == 0) {
+            route.stalled = false;
+            route.reset.store(false, Ordering::Release);
+            self.stalled = self.by_stream.iter().any(|s| s.stalled);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StreamInbox {
+    pub bytes: u64,
+    pub maximum_bytes: u64,
+    pub limit_bytes: u64,
+    pub pending_overflows: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PeerCounters<C: Ord> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backpressure: Option<Backpressure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<PeerIsolation>,
     pub layers: BTreeMap<C, LayerCounters>,
     #[serde(default)]
     pub written_categories: WrittenCategories,
@@ -418,6 +504,8 @@ pub struct TransportSnapshot<C: Ord> {
     pub resource_exhaustions: u64,
     #[serde(default)]
     pub inbox_payload_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_streams: Vec<StreamInbox>,
     #[serde(default)]
     pub maximum_inbox_payload_bytes: u64,
     #[serde(default)]
@@ -495,6 +583,9 @@ pub struct SendReceipt {
     /// False means successfully enqueued to the writer; true means retained
     /// in the bounded FIFO until a later retry_deferred call succeeds.
     pub deferred: bool,
+    /// True only for an explicitly isolated peer. Sequence zero means the
+    /// frame was never scheduled, signed sequence space has no gap.
+    pub dropped: bool,
 }
 
 type Stats<C> = Arc<Mutex<TransportSnapshot<C>>>;
@@ -504,7 +595,8 @@ pub struct Transport<P: Authentication> {
     policy: P,
     outgoing: BTreeMap<(Id, usize), SyncSender<QueuedFrame<P>>>,
     sequences: BTreeMap<(Id, usize), u64>,
-    incoming: Receiver<Received<P::Channel>>,
+    incoming: Vec<Receiver<Received<P::Channel>>>,
+    recv_cursor: std::cell::Cell<usize>,
     stop: Arc<AtomicBool>,
     stats: Stats<P::Channel>,
     outbound_budget: Arc<ByteBudget>,
@@ -516,6 +608,16 @@ pub struct Transport<P: Authentication> {
     handles: Vec<JoinHandle<()>>,
 }
 
+fn inbox_limits(count: usize, base: usize) -> Result<Vec<usize>, String> {
+    let mut limits = vec![base; count];
+    if count > 1 {
+        base.checked_mul(count + 2)
+            .ok_or("stream inbox byte limit overflow")?;
+        limits[1] = base * 3;
+    }
+    Ok(limits)
+}
+
 impl<P: Authentication> Transport<P> {
     /// Read-only facade identity; does not alter transport scheduling or wire data.
     pub fn local_id(&self) -> Id {
@@ -523,6 +625,31 @@ impl<P: Authentication> Transport<P> {
     }
     pub fn max_wire_bytes(&self) -> usize {
         self.policy.max_wire_bytes()
+    }
+
+    /// Compute the same per-stream byte limits for the TCP inbox and
+    /// asynchronous verification leases. The bulk route gets three units,
+    /// each control route one. Default profiles still have a single envelope.
+    pub fn inbox_limits(&self, base_bytes: usize) -> Result<Vec<usize>, String> {
+        inbox_limits(self.incoming.len(), base_bytes)
+    }
+
+    pub fn inbox_stream_for(&self, layer: P::Channel, payload: &[u8]) -> usize {
+        if self.incoming.len() == 1 {
+            0
+        } else {
+            self.policy.stream_for(layer, payload)
+        }
+    }
+
+    pub fn stalled_peers(&self) -> usize {
+        self.stats
+            .lock()
+            .unwrap()
+            .peers
+            .values()
+            .filter(|p| p.isolation.as_ref().is_some_and(|x| x.stalled))
+            .count()
     }
 
     pub fn bind(
@@ -581,7 +708,17 @@ impl<P: Authentication> Transport<P> {
         }
         let listener = TcpListener::bind(bind_address).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let (in_tx, incoming) = mpsc::sync_channel(settings.inbox_capacity);
+        let isolated = policy.isolate_peer_stalls();
+        let inboxes = if isolated { streams } else { 1 };
+        let byte_limits = inbox_limits(inboxes, settings.max_inbox_bytes)?;
+        let total_frames = settings
+            .inbox_capacity
+            .checked_mul(inboxes)
+            .ok_or("stream inbox frame limit overflow")?;
+        let (in_tx, incoming): (Vec<_>, Vec<_>) = (0..inboxes)
+            .map(|_| mpsc::sync_channel(settings.inbox_capacity))
+            .unzip();
+        let in_tx = Arc::new(in_tx);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(TransportSnapshot {
             peers: (0..addresses.len() as Id)
@@ -596,7 +733,7 @@ impl<P: Authentication> Transport<P> {
                     "frame_bytes_excluding_length_prefix",
                     policy.max_frame_body_bytes() as u64,
                 ),
-                ("inbox_frames", settings.inbox_capacity as u64),
+                ("inbox_frames", total_frames as u64),
                 ("outbox_frames_per_peer", settings.outbox_capacity as u64),
                 (
                     "deferred_frames_per_peer",
@@ -618,7 +755,10 @@ impl<P: Authentication> Transport<P> {
                     "retained_outbound_bytes",
                     settings.max_outstanding_bytes as u64,
                 ),
-                ("inbox_payload_bytes", settings.max_inbox_bytes as u64),
+                (
+                    "inbox_payload_bytes",
+                    byte_limits.iter().sum::<usize>() as u64,
+                ),
                 ("read_buffer_bytes", settings.max_read_buffer_bytes as u64),
                 ("reader_connections", settings.max_reader_connections as u64),
                 (
@@ -641,7 +781,33 @@ impl<P: Authentication> Transport<P> {
             .collect(),
             ..TransportSnapshot::default()
         }));
-        if policy.independent_inbox_routes() {
+        if isolated {
+            let mut snapshot = stats.lock().unwrap();
+            for peer in snapshot.peers.values_mut() {
+                peer.isolation = Some(PeerIsolation {
+                    by_stream: (0..streams).map(|_| StreamIsolation::default()).collect(),
+                    ..Default::default()
+                });
+            }
+            if inboxes > 1 {
+                snapshot.limits.insert(
+                    "inbox_frames_per_stream".into(),
+                    settings.inbox_capacity as u64,
+                );
+                snapshot.limits.insert(
+                    "pending_decode_bytes_per_stream".into(),
+                    settings.max_read_buffer_bytes as u64,
+                );
+                snapshot.inbox_streams = byte_limits
+                    .into_iter()
+                    .map(|limit| StreamInbox {
+                        limit_bytes: limit as u64,
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+        }
+        if policy.independent_inbox_routes() || isolated {
             let mut snapshot = stats.lock().unwrap();
             for peer in snapshot.peers.values_mut() {
                 peer.backpressure = Some(Backpressure::default());
@@ -691,6 +857,10 @@ impl<P: Authentication> Transport<P> {
             for stream in 0..streams {
                 let (tx, rx) = mpsc::sync_channel(writer_settings.outbox_capacity);
                 outgoing.insert((peer, stream), tx);
+                let reset = stats.lock().unwrap().peers[&peer]
+                    .isolation
+                    .as_ref()
+                    .map(|iso| iso.by_stream[stream].reset.clone());
                 let args = (
                     policy.clone(),
                     writer_settings.clone(),
@@ -698,7 +868,7 @@ impl<P: Authentication> Transport<P> {
                     stats.clone(),
                 );
                 handles.push(thread::spawn(move || {
-                    writer(peer, address, rx, args.0, args.1, args.2, args.3)
+                    writer(peer, address, rx, args.0, args.1, args.2, args.3, reset)
                 }));
             }
         }
@@ -718,6 +888,7 @@ impl<P: Authentication> Transport<P> {
             outgoing,
             sequences: BTreeMap::new(),
             incoming,
+            recv_cursor: std::cell::Cell::new(0),
             stop,
             stats,
             outbound_budget,
@@ -797,7 +968,7 @@ impl<P: Authentication> Transport<P> {
         let encoded = self
             .policy
             .encode_frame(self.id, to, sequence, layer, payload)?;
-        let mut frame = QueuedFrame {
+        Ok(QueuedFrame {
             stream,
             auth: encoded.auth,
             bytes: encoded.bytes,
@@ -805,40 +976,45 @@ impl<P: Authentication> Transport<P> {
             accounting,
             reservation: None,
             peer_reservation: None,
+        })
+    }
+
+    /// Reserve per-peer bytes first. Those budgets sum to at most the
+    /// aggregate cap. The reverse order could turn the last peer's refusal
+    /// into a global exception when all other peers are already full.
+    fn reserve(&self, frame: &mut QueuedFrame<P>, isolate: bool) -> Result<bool, String> {
+        let to = frame.auth.to;
+        let budget = &self.peer_outbound_budgets[&to];
+        let Some(credit) = budget.reserve(frame.bytes.len()) else {
+            if isolate {
+                return Ok(false);
+            }
+            let mut stats = self.stats.lock().unwrap();
+            stats.resource_exhaustions += 1;
+            let counters = &stats.peers[&to];
+            let reason = format!(
+                "transport resource envelope exhausted: retained byte budget for peer {to}"
+            );
+            return Err(if let Some(pressure) = &counters.backpressure {
+                format!(
+                    "{reason} (layer={:?} stream={} frame_bytes={} limit={} sampled_retained={} peak_retained={} inflight_bytes={} outstanding_frames={} retries={} max_ack_wait_us={})",
+                    frame.auth.layer, frame.stream, frame.bytes.len(), budget.maximum,
+                    budget.used.load(Ordering::Acquire), budget.high_water.load(Ordering::Acquire),
+                    counters.inflight_bytes, counters.outstanding_frames, counters.retries,
+                    pressure.maximum_ack_wait_us,
+                )
+            } else {
+                reason
+            });
         };
+        frame.peer_reservation = Some(credit);
         frame.reservation = Some(self.outbound_budget.reserve(frame.bytes.len()).ok_or_else(
             || {
                 self.stats.lock().unwrap().resource_exhaustions += 1;
                 "transport resource envelope exhausted: aggregate retained byte budget".to_string()
             },
         )?);
-        frame.peer_reservation = Some(
-            self.peer_outbound_budgets[&to]
-                .reserve(frame.bytes.len())
-                .ok_or_else(|| {
-                    let mut stats = self.stats.lock().unwrap();
-                    stats.resource_exhaustions += 1;
-                    let counters = &stats.peers[&to];
-                    let reason = format!(
-                        "transport resource envelope exhausted: retained byte budget for peer {to}"
-                    );
-                    if let Some(pressure) = &counters.backpressure {
-                        let budget = &self.peer_outbound_budgets[&to];
-                        // Reservations can retire concurrently. This is a sample,
-                        // not the atomic observation that rejected this frame.
-                        format!(
-                            "{reason} (layer={layer:?} stream={} frame_bytes={} limit={} sampled_retained={} peak_retained={} inflight_bytes={} outstanding_frames={} retries={} max_ack_wait_us={})",
-                            frame.stream, frame.bytes.len(), budget.maximum,
-                            budget.used.load(Ordering::Acquire), budget.high_water.load(Ordering::Acquire),
-                            counters.inflight_bytes, counters.outstanding_frames, counters.retries,
-                            pressure.maximum_ack_wait_us,
-                        )
-                    } else {
-                        reason
-                    }
-                })?,
-        );
-        Ok(frame)
+        Ok(true)
     }
 
     fn enqueue(&self, frame: QueuedFrame<P>) -> Result<(), TrySendError<QueuedFrame<P>>> {
@@ -848,10 +1024,15 @@ impl<P: Authentication> Transport<P> {
         // Hold this lock over the enqueue so worker counters cannot precede
         // logical enqueue, including the outstanding decrement on fast peers.
         let mut stats = self.stats.lock().unwrap();
-        match self.outgoing[&(to, frame.stream)].try_send(frame) {
+        let stream = frame.stream;
+        let bytes = frame.bytes.len() as u64;
+        match self.outgoing[&(to, stream)].try_send(frame) {
             Ok(()) => {
                 let peer = stats.peers.get_mut(&to).unwrap();
                 peer.outstanding_frames += 1;
+                if let Some(iso) = &mut peer.isolation {
+                    iso.by_stream[stream].outstanding_bytes += bytes;
+                }
                 let layer = peer.layers.entry(layer).or_default();
                 layer.enqueued_frames += 1;
                 layer.enqueued_payload_bytes += payload_length;
@@ -886,7 +1067,8 @@ impl<P: Authentication> Transport<P> {
         {
             return Err(format!("peer {to} has an earlier deferred FIFO entry"));
         }
-        let frame = self.prepare(to, layer, payload, P::Accounting::default())?;
+        let mut frame = self.prepare(to, layer, payload, P::Accounting::default())?;
+        self.reserve(&mut frame, false)?;
         let sequence = frame.auth.sequence;
         let payload_length = frame.auth.payload_length as u64;
         match self.enqueue(frame) {
@@ -905,7 +1087,8 @@ impl<P: Authentication> Transport<P> {
     /// Own the exact signed frame until it is queued and acknowledged. A full
     /// writer mailbox is temporary backpressure, not a lost protocol effect.
     /// FIFO spans every layer assigned to a stream, including deferred entries.
-    /// Exhausting the declared finite envelope is an explicit terminal error.
+    /// Exhaustion is terminal unless the policy explicitly permits peer-local
+    /// failure and handles an unscheduled receipt via protocol recovery.
     pub fn send_or_defer(
         &mut self,
         to: Id,
@@ -926,13 +1109,23 @@ impl<P: Authentication> Transport<P> {
     ) -> Result<SendReceipt, String> {
         let route = (to, self.policy.stream_for(layer, &payload));
         let backlog = self.deferred.get(&route).map_or(0, VecDeque::len);
-        if backlog >= self.max_deferred_frames_per_peer {
-            self.stats.lock().unwrap().resource_exhaustions += 1;
+        let mut frame = self.prepare(to, layer, payload, accounting)?;
+        let isolate = self.policy.isolate_peer_stalls();
+        if backlog >= self.max_deferred_frames_per_peer || !self.reserve(&mut frame, isolate)? {
+            let mut stats = self.stats.lock().unwrap();
+            if let Some(iso) = &mut stats.peers.get_mut(&to).unwrap().isolation {
+                iso.refuse(route.1, frame.bytes.len() as u64);
+                return Ok(SendReceipt {
+                    sequence: 0,
+                    deferred: false,
+                    dropped: true,
+                });
+            }
+            stats.resource_exhaustions += 1;
             return Err(format!(
                 "transport resource envelope exhausted: deferred frame budget for peer {to}"
             ));
         }
-        let frame = self.prepare(to, layer, payload, accounting)?;
         let sequence = frame.auth.sequence;
         let payload_length = frame.auth.payload_length as u64;
         let pending = if backlog > 0 {
@@ -959,7 +1152,11 @@ impl<P: Authentication> Transport<P> {
             peer.maximum_deferred_bytes = peer.maximum_deferred_bytes.max(peer.deferred_bytes);
         }
         self.scheduled(to, layer, sequence, payload_length);
-        Ok(SendReceipt { sequence, deferred })
+        Ok(SendReceipt {
+            sequence,
+            deferred,
+            dropped: false,
+        })
     }
 
     /// One head per stream per call, with a rotating first stream. Never wait on a
@@ -1010,15 +1207,66 @@ impl<P: Authentication> Transport<P> {
         &self,
         timeout: Duration,
     ) -> Result<Received<P::Channel>, RecvTimeoutError> {
-        let incoming = self.incoming.recv_timeout(timeout)?;
-        self.stats.lock().unwrap().inbox_payload_bytes -= incoming.payload.len() as u64;
-        Ok(incoming)
+        if self.incoming.len() == 1 {
+            let item = self.incoming[0].recv_timeout(timeout)?;
+            self.release_inbox(0, item.payload.len());
+            return Ok(item);
+        }
+        let start = Instant::now();
+        loop {
+            match self.try_recv() {
+                Ok(item) => return Ok(item),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(RecvTimeoutError::Disconnected)
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
+    fn release_inbox(&self, route: usize, len: usize) {
+        let mut stats = self.stats.lock().unwrap();
+        stats.inbox_payload_bytes -= len as u64;
+        if let Some(lane) = stats.inbox_streams.get_mut(route) {
+            lane.bytes -= len as u64;
+        }
+    }
+
+    pub fn try_recv_stream(
+        &self,
+        stream: usize,
+    ) -> Result<Received<P::Channel>, mpsc::TryRecvError> {
+        let item = self
+            .incoming
+            .get(stream)
+            .ok_or(mpsc::TryRecvError::Disconnected)?
+            .try_recv()?;
+        self.release_inbox(stream, item.payload.len());
+        Ok(item)
     }
 
     pub fn try_recv(&self) -> Result<Received<P::Channel>, mpsc::TryRecvError> {
-        let incoming = self.incoming.try_recv()?;
-        self.stats.lock().unwrap().inbox_payload_bytes -= incoming.payload.len() as u64;
-        Ok(incoming)
+        if self.incoming.len() == 1 {
+            return self.try_recv_stream(0);
+        }
+        let mut error = mpsc::TryRecvError::Disconnected;
+        for offset in 0..self.incoming.len() {
+            let stream = (self.recv_cursor.get() + offset) % self.incoming.len();
+            match self.try_recv_stream(stream) {
+                Ok(item) => {
+                    self.recv_cursor.set((stream + 1) % self.incoming.len());
+                    return Ok(item);
+                }
+                Err(mpsc::TryRecvError::Empty) => error = mpsc::TryRecvError::Empty,
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        Err(error)
     }
 
     pub fn snapshot(&self) -> TransportSnapshot<P::Channel> {
@@ -1342,12 +1590,22 @@ fn retire_ack<P: Authentication>(
         .entry(entry.frame.auth.layer)
         .or_default()
         .acknowledged_frames += 1;
+    if let Some(iso) = &mut counters.isolation {
+        let credit = entry.frame.peer_reservation.as_ref().unwrap();
+        let remaining = credit.budget.used.load(Ordering::Acquire) - credit.bytes;
+        iso.acknowledge(
+            entry.frame.stream,
+            entry.frame.bytes.len() as u64,
+            remaining <= credit.budget.maximum / 2,
+        );
+    }
     counters.outstanding_frames -= 1;
     counters.inflight_frames -= 1;
     counters.inflight_bytes -= entry.frame.bytes.len() as u64;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer<P: Authentication>(
     peer: Id,
     address: SocketAddr,
@@ -1356,6 +1614,7 @@ fn writer<P: Authentication>(
     settings: TransportSettings,
     stop: Arc<AtomicBool>,
     stats: Stats<P::Channel>,
+    reset: Option<Arc<AtomicBool>>,
 ) {
     let mut connection: Option<WriterConnection> = None;
     let mut eager = settings.preconnect;
@@ -1366,6 +1625,7 @@ fn writer<P: Authentication>(
     let mut received_ack = None;
     while !stop.load(Ordering::Acquire) {
         let mut ack_failed = false;
+        let mut timed_out = false;
         if let Some(active) = &connection {
             loop {
                 let ack =
@@ -1391,19 +1651,33 @@ fn writer<P: Authentication>(
                 .and_then(|entry| entry.sent_at)
                 .is_some_and(|at| at.elapsed() >= settings.ack_timeout)
             {
+                timed_out = true;
                 ack_failed = true;
             }
         }
-        if ack_failed {
+        // Exactly one writer owns a stream. Close only this socket and
+        // interrupt its ACK reader. Retain the ordered signed suffix, since
+        // discarding previously issued sequence numbers would wedge replay.
+        let requested = reset
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if ack_failed || (requested && connection.is_some()) {
             // An idle peer closing is normal and does not fail any frame's ACK.
-            if !pending.is_empty() {
-                stats
-                    .lock()
-                    .unwrap()
-                    .peers
-                    .get_mut(&peer)
-                    .unwrap()
-                    .ack_failures += 1;
+            if let Some(entry) = pending.front() {
+                let mut snapshot = stats.lock().unwrap();
+                let peer = snapshot.peers.get_mut(&peer).unwrap();
+                if ack_failed {
+                    peer.ack_failures += 1;
+                }
+                if let Some(iso) = &mut peer.isolation {
+                    let route = entry.frame.stream;
+                    if timed_out {
+                        iso.stall(route, false);
+                        iso.by_stream[route].ack_timeouts += 1;
+                    }
+                    iso.resets += 1;
+                    iso.by_stream[route].resets += 1;
+                }
             }
             connection.take();
             for entry in &mut pending {
@@ -1574,6 +1848,7 @@ fn writer<P: Authentication>(
 // Reconnects can race on the same authenticated route. Keep its sequence lock
 // through mailbox admission, but let other routes enqueue or acknowledge a
 // replay while this one waits for capacity. Allocate only committee routes.
+type Inboxes<C> = Arc<Vec<SyncSender<Received<C>>>>;
 enum ReceiveOrder {
     Shared(Mutex<BTreeMap<(Id, usize), u64>>),
     Independent(BTreeMap<(Id, usize), Mutex<u64>>),
@@ -1583,7 +1858,7 @@ enum ReceiveOrder {
 fn accept_loop<P: Authentication>(
     id: Id,
     listener: TcpListener,
-    inbox: SyncSender<Received<P::Channel>>,
+    inbox: Inboxes<P::Channel>,
     policy: P,
     settings: TransportSettings,
     stop: Arc<AtomicBool>,
@@ -1591,17 +1866,24 @@ fn accept_loop<P: Authentication>(
     read_budget: Arc<ByteBudget>,
 ) {
     let active = Arc::new(AtomicUsize::new(0));
-    let received = Arc::new(if policy.independent_inbox_routes() {
-        let mut routes = BTreeMap::new();
-        for &peer in stats.lock().unwrap().peers.keys() {
-            for stream in 0..policy.streams_per_peer() {
-                routes.insert((peer, stream), Mutex::new(0));
+    let decoded = Arc::new(
+        (0..inbox.len())
+            .map(|_| ByteBudget::new(settings.max_read_buffer_bytes))
+            .collect::<Vec<_>>(),
+    );
+    let received = Arc::new(
+        if policy.independent_inbox_routes() || policy.isolate_peer_stalls() {
+            let mut routes = BTreeMap::new();
+            for &peer in stats.lock().unwrap().peers.keys() {
+                for stream in 0..policy.streams_per_peer() {
+                    routes.insert((peer, stream), Mutex::new(0));
+                }
             }
-        }
-        ReceiveOrder::Independent(routes)
-    } else {
-        ReceiveOrder::Shared(Mutex::new(BTreeMap::new()))
-    });
+            ReceiveOrder::Independent(routes)
+        } else {
+            ReceiveOrder::Shared(Mutex::new(BTreeMap::new()))
+        },
+    );
     let mut readers = Vec::<JoinHandle<()>>::new();
     while !stop.load(Ordering::Acquire) {
         // Reap finished connections so reconnects cannot grow the handle list.
@@ -1633,10 +1915,12 @@ fn accept_loop<P: Authentication>(
                     read_budget.clone(),
                     settings.max_inbox_bytes,
                     settings.frame_read_timeout,
+                    decoded.clone(),
                 );
                 readers.push(thread::spawn(move || {
                     reader(
                         id, socket, args.0, args.1, args.2, args.3, args.4, args.6, args.7, args.8,
+                        args.9,
                     );
                     args.5.fetch_sub(1, Ordering::AcqRel);
                 }));
@@ -1659,7 +1943,7 @@ fn accept_loop<P: Authentication>(
 fn reader<P: Authentication>(
     id: Id,
     mut stream: TcpStream,
-    inbox: SyncSender<Received<P::Channel>>,
+    inbox: Inboxes<P::Channel>,
     policy: P,
     stop: Arc<AtomicBool>,
     stats: Stats<P::Channel>,
@@ -1667,6 +1951,7 @@ fn reader<P: Authentication>(
     read_budget: Arc<ByteBudget>,
     max_inbox_bytes: usize,
     frame_timeout: Duration,
+    decoded: Arc<Vec<Arc<ByteBudget>>>,
 ) {
     let mut known_peer = None;
     let mut known_stream = None;
@@ -1722,6 +2007,22 @@ fn reader<P: Authentication>(
             .get_mut(&auth.from)
             .unwrap()
             .verified_data_bytes_read += (bytes.len() + 4) as u64;
+        let lane = if inbox.len() > 1 { route } else { 0 };
+        // A full authenticated inbox must never pin a common raw socket
+        // read lease while waiting for the route lock or queue admission.
+        // Bound decoded waiters too. Refuse overflow without an ACK so the
+        // sender can replay the exact signed frame after reconnect.
+        let _decoded = if inbox.len() > 1 {
+            let Some(permit) = decoded[lane].reserve(payload.len()) else {
+                stats.lock().unwrap().inbox_streams[lane].pending_overflows += 1;
+                return;
+            };
+            drop(bytes);
+            drop(_reservation);
+            Some(permit)
+        } else {
+            None
+        };
         {
             let key = (auth.from, route);
             let (mut shared, mut single);
@@ -1772,10 +2073,15 @@ fn reader<P: Authentication>(
                     incoming.received_at = Instant::now();
                     let mut counters = stats.lock().unwrap();
                     let payload_bytes = incoming.payload.len() as u64;
-                    let enqueue = if counters.inbox_payload_bytes + payload_bytes > max_inbox_bytes as u64 {
+                    let full = if let Some(usage) = counters.inbox_streams.get(lane) {
+                        payload_bytes > usage.limit_bytes - usage.bytes
+                    } else {
+                        payload_bytes > max_inbox_bytes as u64 - counters.inbox_payload_bytes
+                    };
+                    let enqueue = if full {
                         Err(TrySendError::Full(incoming))
                     } else {
-                        inbox.try_send(incoming)
+                        inbox[lane].try_send(incoming)
                     };
                     match enqueue {
                         Ok(()) => {
@@ -1786,6 +2092,10 @@ fn reader<P: Authentication>(
                                         .maximum_inbox_wait_us
                                         .max(start.elapsed().as_micros() as u64);
                                 }
+                            }
+                            if let Some(usage) = counters.inbox_streams.get_mut(lane) {
+                                usage.bytes += payload_bytes;
+                                usage.maximum_bytes = usage.maximum_bytes.max(usage.bytes);
                             }
                             counters.inbox_payload_bytes += payload_bytes;
                             counters.maximum_inbox_payload_bytes = counters

@@ -31,3 +31,29 @@ fn exact_bcs_payload_offsets_cover_multibyte_vector_lengths() {
         }
     }
 }
+
+#[test]
+fn sender_byte_limits_match_the_native_payload_including_uleb_boundaries() {
+    use crate::quorum_store::batch_generator::batch_layout;
+    use aptos_config::config::QuorumStoreConfig;
+    use aptos_consensus_types::common::BatchPayload;
+    let mut qs = QuorumStoreConfig::default();
+    qs.sender_max_num_batches = 3;
+    let txns = create_vec_signed_transactions(129);
+    let payload = |n: usize| BatchPayload::new(PeerId::ZERO, txns[..n].to_vec()).num_bytes();
+    qs.sender_max_batch_bytes = payload(128);
+    assert_eq!(batch_layout(&qs, txns.iter()), vec![128, 1]);
+    qs.sender_max_batch_bytes -= 1;
+    assert_eq!(batch_layout(&qs, txns.iter()), vec![127, 2]);
+    qs.sender_max_batch_bytes = payload(1) - 1;
+    assert!(batch_layout(&qs, txns.iter()).is_empty());
+    qs.sender_max_batch_bytes = payload(2);
+    qs.sender_max_total_bytes = payload(2) + payload(1);
+    assert_eq!(batch_layout(&qs, txns.iter()), vec![2, 1]);
+    qs.sender_max_total_bytes -= 1;
+    assert_eq!(batch_layout(&qs, txns.iter()), vec![2]);
+    qs.sender_max_batch_bytes = payload(129);
+    qs.sender_max_total_bytes = payload(129);
+    qs.receiver_max_batch_bytes = payload(1);
+    assert_eq!(batch_layout(&qs, txns.iter()), vec![1, 1, 1]);
+}

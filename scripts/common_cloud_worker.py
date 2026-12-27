@@ -243,6 +243,19 @@ def start(request):
         return value
 
 
+def _check_storage(root, request):
+    disk_limit = request.get('disk_bytes', envelope(request)['disk_bytes'])
+    if request['protocol'] == 'raptr':
+        from run_raptr_shared_local import sampled_run_bytes
+        sampled_run_bytes(root, disk_limit)
+    else:
+        size = sum(p.stat().st_size for p in root.rglob('*') if p.is_file() and not p.is_symlink())
+        if size > disk_limit:
+            raise ValueError('owned run exceeded sampled disk envelope')
+    if any(p.stat().st_size > MAX_LOG for p in (root/'node.stdout', root/'node.stderr')):
+        raise ValueError('owned process log exceeded sampled log envelope')
+
+
 def supervise(nonce):
     root = root_for(nonce)
     child = cgroup = None
@@ -287,17 +300,10 @@ def supervise(nonce):
                 next_sample = time.monotonic() + 0.5
             if time.monotonic() >= deadline:
                 raise TimeoutError('finite pilot process deadline expired')
-            disk_limit = request.get('disk_bytes', envelope(request)['disk_bytes'])
-            if request['protocol'] == 'raptr':
-                from run_raptr_shared_local import sampled_run_bytes
-                sampled_run_bytes(root, disk_limit)
-            else:
-                size = sum(p.stat().st_size for p in root.rglob('*') if p.is_file() and not p.is_symlink())
-                if size > disk_limit:
-                    raise ValueError('owned run exceeded sampled disk envelope')
-            if any(p.stat().st_size > MAX_LOG for p in (root/'node.stdout', root/'node.stderr')):
-                raise ValueError('owned process log exceeded sampled log envelope')
+            _check_storage(root, request)
             time.sleep(.25)
+        # Journal freeze can exceed the envelope after the final live poll.
+        _check_storage(root, request)
         summary.update(exit_code=child.returncode, status='completed' if child.returncode == 0 else 'failed',
                        effective_budget=effective)
     except BaseException as error:
@@ -393,7 +399,7 @@ def arm(request):
         if (root / 'arm.json').exists():
             return read(root / 'arm.json')  # Lost reply: do not move the epoch.
         value = {'schema': 1, 'run_id': config['run_id'], 'configuration_sha256': saved['configuration_sha256'],
-                 'epoch_us': clock_us() + 1_000_000}
+                 'epoch_us': clock_us() + 2_500_000}
         # Raptr polls without the lifecycle lock and parses the first visible
         # arm file immediately. Publish the complete record without replacing
         # an existing epoch, even if another file appeared after the read.

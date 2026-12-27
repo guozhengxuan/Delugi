@@ -182,6 +182,9 @@ impl Auth {
 impl Authentication for Auth {
     type Channel = Channel;
     type Accounting = ByteAccounting;
+    fn isolate_peer_stalls(&self) -> bool {
+        true
+    }
     fn independent_inbox_routes(&self) -> bool {
         true
     }

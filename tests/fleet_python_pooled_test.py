@@ -78,7 +78,7 @@ class PooledPython(unittest.TestCase):
             self.assertEqual(receipt['status'], 'completed')
             self.assertEqual([a['phase'] for a in receipt['attempts']], ['update', 'install'])
         self.assertEqual({h['python_executable'] for h in self.hosts}, {self.private})
-        backend = SimpleNamespace(settings=settings, managers={31: manager}, remaining=lambda n: 1500,
+        backend = SimpleNamespace(_require_live=lambda nodes: remote.Backend._require_live(backend, nodes), settings=settings, managers={31: manager}, remaining=lambda n: 1500,
             inventories={31: dict(hosts=self.hosts)}, authorization=dict(plan_sha256='x'))
         with patch.object(remote.wan_bandwidth, 'qualify', return_value=dict(passed=True)) as probe:
             remote.Backend.qualify_bandwidth(backend, 31, 1000)

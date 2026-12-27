@@ -34,8 +34,12 @@ use delugi_raptr_core::roles::{operation, role_finish, role_start};
 use futures::{SinkExt, StreamExt};
 use futures_channel::mpsc;
 use shared_runtime_async::time::MissedTickBehavior;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+
+pub const REPAIR_REQUESTS_PER_PEER: usize = 100;
+const MAX_CONCURRENT_PERSISTENCE: usize = 64;
+const MAX_CONCURRENT_RETRIEVALS: usize = 4;
 
 pub struct AssemblyConfig {
     pub epoch: u64,
@@ -71,8 +75,22 @@ pub enum Message {
 
 #[derive(Debug)]
 struct Retrieval {
+    // Hold a credit until dequeue even when a remote timeout cancels the
+    // waiting RPC. Aptos FIFO silently discards arrivals above capacity.
+    _credit: OwnedSemaphorePermit,
     request: BatchRequest,
     response: oneshot::Sender<Result<BatchResponse>>,
+}
+
+fn retrieval_channel() -> (
+    aptos_channel::Sender<Author, Retrieval>,
+    aptos_channel::Receiver<Author, Retrieval>,
+) {
+    aptos_channel::new(
+        QueueStyle::FIFO,
+        REPAIR_REQUESTS_PER_PEER,
+        Some(&crate::quorum_store::counters::BATCH_RETRIEVAL_TASK_MSGS),
+    )
 }
 
 // SignedBatchInfoMsg::verify at the pinned revision checks the two size
@@ -133,6 +151,7 @@ pub struct Inbound {
     proof_cache: ProofCache,
     messages: aptos_channel::Sender<Author, (Author, VerifiedEvent)>,
     retrieval: aptos_channel::Sender<Author, Retrieval>,
+    retrieval_credits: Arc<BTreeMap<Author, Arc<Semaphore>>>,
 }
 impl Inbound {
     pub fn receive(&self, sender: Author, message: Message) -> Result<()> {
@@ -201,9 +220,23 @@ impl Inbound {
     ) -> Result<BatchResponse> {
         request.verify(sender)?;
         ensure!(request.epoch() == self.epoch, "retrieval epoch mismatch");
+        let credit = self
+            .retrieval_credits
+            .get(&sender)
+            .ok_or_else(|| anyhow::anyhow!("unknown repair peer"))?
+            .clone()
+            .acquire_owned()
+            .await?;
         let (response, rx) = oneshot::channel();
         self.retrieval
-            .push(sender, Retrieval { request, response })
+            .push(
+                sender,
+                Retrieval {
+                    request,
+                    response,
+                    _credit: credit,
+                },
+            )
             .map_err(|e| anyhow::anyhow!("QS retrieval queue: {e:?}"))?;
         rx.await.map_err(anyhow::Error::from)?
     }
@@ -318,6 +351,7 @@ impl Assembly {
                 .start(network.clone(), generator_rx, pressure_rx, interval),
             ),
         );
+        let persistence = Arc::new(Semaphore::new(MAX_CONCURRENT_PERSISTENCE));
         for rx in worker_rxs {
             tasks.push(
                 task_group.spawn(
@@ -333,6 +367,7 @@ impl Assembly {
                         config.receiver_max_total_bytes as u64,
                         config.batch_expiry_gap_when_init_usecs,
                         task_group.clone(),
+                        persistence.clone(),
                     )
                     .start(rx),
                 ),
@@ -370,23 +405,46 @@ impl Assembly {
             .push(task_group.spawn(
                 NetworkListener::new(messages_rx, proof_tx, worker_txs, manager_tx).start(),
             ));
-        let (retrieval, mut retrieval_rx) = aptos_channel::new::<Author, Retrieval>(
-            QueueStyle::LIFO,
-            10,
-            Some(&crate::quorum_store::counters::BATCH_RETRIEVAL_TASK_MSGS),
+        let retrieval_credits = Arc::new(
+            verifier
+                .get_ordered_account_addresses()
+                .into_iter()
+                .map(|author| (author, Arc::new(Semaphore::new(REPAIR_REQUESTS_PER_PEER))))
+                .collect(),
         );
-        let retrieval_task = task_group.spawn(async move {
-            while let Some(request) = retrieval_rx.next().await {
-                crate::quorum_store::counters::RECEIVED_BATCH_REQUEST_COUNT.inc();
-                let response = match store.get_batch_from_local(&request.request.digest()) {
-                    Ok(value) => Ok(BatchResponse::Batch(
-                        value.try_into().expect("stored native batch payload"),
-                    )),
-                    Err(_) => ledger.latest().map(BatchResponse::NotFound),
-                };
-                let _ = request.response.send(response);
-            }
-        });
+        let (retrieval, retrieval_rx) = retrieval_channel();
+        // Independent digest reads can complete out of order. Each original
+        // request retains its own reply channel and signed negative proof.
+        let reads = task_group.clone();
+        let retrieval_task = task_group.spawn(retrieval_rx.for_each_concurrent(
+            MAX_CONCURRENT_RETRIEVALS,
+            move |request| {
+                let store = store.clone();
+                let ledger = ledger.clone();
+                let reads = reads.clone();
+                async move {
+                    let Retrieval {
+                        _credit,
+                        request,
+                        response,
+                    } = request;
+                    drop(_credit);
+                    if response.is_closed() {
+                        return;
+                    }
+                    crate::quorum_store::counters::RECEIVED_BATCH_REQUEST_COUNT.inc();
+                    let result = reads
+                        .spawn_blocking(move || {
+                            match store.get_batch_from_local(&request.digest()) {
+                                Ok(value) => value.try_into().map(BatchResponse::Batch),
+                                Err(_) => ledger.latest().map(BatchResponse::NotFound),
+                            }
+                        })
+                        .await;
+                    let _ = response.send(result.map_err(anyhow::Error::from).and_then(|v| v));
+                }
+            },
+        ));
         Ok(Self {
             payload_requests,
             batch_reader,
@@ -399,6 +457,7 @@ impl Assembly {
                 proof_cache,
                 messages,
                 retrieval,
+                retrieval_credits,
             },
             tasks,
             retrieval_task,
@@ -435,6 +494,57 @@ impl Assembly {
 mod tests {
     use super::*;
     use aptos_config::config::ConsensusConfig;
+
+    #[tokio::test]
+    async fn admitted_repair_requests_are_fifo_and_cancelled_slots_stay_charged() -> Result<()> {
+        use aptos_crypto::HashValue;
+
+        let signer = ValidatorSigner::random(None);
+        let author = signer.author();
+        let (retrieval, mut rx) = retrieval_channel();
+        let (messages, _events) = aptos_channel::new(QueueStyle::FIFO, 1, None);
+        let credits = Arc::new(Semaphore::new(REPAIR_REQUESTS_PER_PEER));
+        let node = Inbound {
+            epoch: 1,
+            author,
+            config: QuorumStoreConfig::default(),
+            verifier: Arc::new(ValidatorVerifier::new_single(author, signer.public_key())),
+            proof_cache: ProofCache::builder().max_capacity(10).build(),
+            messages,
+            retrieval,
+            retrieval_credits: Arc::new(BTreeMap::from([(author, credits.clone())])),
+        };
+        assert_eq!(REPAIR_REQUESTS_PER_PEER, 100);
+        let mut calls = Vec::new();
+        for i in 0..=REPAIR_REQUESTS_PER_PEER {
+            let request = BatchRequest::new(author, 1, HashValue::new([i as u8; 32]));
+            let mut call = Box::pin(node.request_batch(author, request));
+            assert!(futures::poll!(&mut call).is_pending());
+            calls.push(call);
+        }
+        assert_eq!(credits.available_permits(), 0);
+        drop(calls.remove(0));
+        assert_eq!(credits.available_permits(), 0);
+        let cancelled = rx.next().await.unwrap();
+        assert_eq!(cancelled.request.digest(), HashValue::zero());
+        assert!(cancelled.response.is_closed());
+        drop(cancelled);
+        assert!(futures::poll!(calls.last_mut().unwrap()).is_pending());
+        for (i, call) in calls.into_iter().enumerate() {
+            let request = rx.next().await.unwrap();
+            assert_eq!(
+                request.request.digest(),
+                HashValue::new([(i + 1) as u8; 32])
+            );
+            assert!(request
+                .response
+                .send(Err(anyhow::anyhow!("reply {}", i)))
+                .is_ok());
+            assert_eq!(call.await.unwrap_err().to_string(), format!("reply {}", i));
+        }
+        assert_eq!(credits.available_permits(), REPAIR_REQUESTS_PER_PEER);
+        Ok(())
+    }
 
     #[test]
     fn ack_verification_separates_deferred_checks_and_real_invalid_signatures() -> Result<()> {

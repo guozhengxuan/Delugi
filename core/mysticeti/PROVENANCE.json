@@ -31,8 +31,8 @@
     },
     {
       "file": "crates/mysticeti-core/src/wal.rs",
-      "reason": "Kept production 256 MiB MAP_SIZE (0x10000000) active unless mock-unit-crypto is enabled, matching native WAL framing. Complete interrupted and partial vectored writes, move the large WAL test fixture off the stack.",
-      "port_sha256": "237875999e80b714a55f1ff498e5e5553ff3a1e8d7d38669ea3a6f683f12ac41"
+      "reason": "Kept production 256 MiB MAP_SIZE (0x10000000) active unless mock-unit-crypto is enabled, matching native WAL framing. Complete interrupted and partial vectored writes, move the large WAL test fixture off the stack. Write identical boundary padding with a 64 KiB zero buffer using write_all.",
+      "port_sha256": "7f505bfb432e36c6d3e3682678880f4e925e09bd5e054496dd6bfea118c1a035"
     },
     {
       "file": "crates/mysticeti-core/src/core.rs",

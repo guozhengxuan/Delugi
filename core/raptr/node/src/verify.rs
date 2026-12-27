@@ -806,6 +806,22 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
     check_mempool(config.mempool_policy, &profile, &body["counts"])?;
     check_pipeline(config.network_pipeline, &profile, &body)?;
+    // Older signed evidence has neither field. A partial or fabricated
+    // resolution must not change the verification width reported for a run.
+    if profile.get("qs_verification_lanes").is_some() || body.get("qs_verification_lanes").is_some() {
+        let expected = crate::network::qs_lanes(
+            config.network_pipeline.unwrap_or_default(),
+            usize::try_from(uint(&profile, "tokio_workers")?)?,
+            config.addresses.len(),
+            config.limits.inbox_frames,
+            config.payload_fault.as_ref().is_some_and(|fault| fault.node == signer),
+        ) as u64;
+        ensure!(
+            uint(&profile, "qs_verification_lanes")? == expected
+                && uint(&body, "qs_verification_lanes")? == expected,
+            "Raptr verification lanes differ from the signed configuration"
+        );
+    }
     let scheduling_marker = (
         check_scheduling(config.scheduling, &profile)?,
         profile.get("available_cpus").is_some(),

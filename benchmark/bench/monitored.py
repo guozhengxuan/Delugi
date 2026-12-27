@@ -31,13 +31,14 @@ import aliyun_policy
 # Five serial regions must authenticate and join the NIC meter. The total
 # campaign clock starts before the first region and never resets at this gate.
 SETUP_LIMIT_S = 900
-# Two seconds normally, plus one bounded wait for a single outstanding
-# reply. Leave room for the poll interval, receipt fsync and monitor callback.
+# Two seconds normally, plus one bounded wait for a single region
+# of outstanding replies. Leave room for the poll interval, receipt fsync and monitor callback.
 SINGLE_LATE_S = 2
 ACTIVE_GAP_S = 5
 # Avoid losing an in-flight create response. During acquisition no peer
 # traffic is enabled, and the worker checks liveness before each allocation.
 PROVISION_CANCEL_GRACE_S = 45
+ACTIVE_CANCEL_GRACE_S = 8
 
 
 def _heartbeat_limits(nodes, enrolled, joining):
@@ -286,7 +287,13 @@ class FleetCost:
                     estimated_bytes_by_region=self.charged.copy(),
                     total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
                     delayed_replica=row.get('delayed_replica') if row else None,
+                    delayed_region=row.get('delayed_region') if row else None,
+                    delayed_replicas=row.get('delayed_replicas') if row else None,
                     sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
+
+
+def _delayed(status):
+    return status.get('delayed_replica') is not None or bool(status.get('delayed_replicas'))
 
 
 def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
@@ -309,7 +316,7 @@ def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
                 or status['prior_setup_fen'] != prior_setup_fen
                 or status['estimated_fen'] != prior_setup_fen + status['compute_fen'] + status['traffic_fen']):
             raise RuntimeError(f'invalid {nodes}-host refinement meter')
-        if started >= requested and status.get('delayed_replica') is None:
+        if started >= requested and not _delayed(status):
             check(policy, status['elapsed_ms'] / 1000, status)
             return {key: status[key] for key in ('sequence', 'elapsed_ms', 'estimated_fen')}
         time.sleep(.04)
@@ -347,6 +354,10 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
                               for p in plans)
 
     class WatchedManager(InstanceManager):
+        def require_live(self):
+            if not live():
+                raise TimeoutError('inactive spending monitor before dispatch')
+
         def _acquire(self):
             # The deadline is fleet-wide, including earlier setup time.
             self.sampled = []
@@ -469,6 +480,29 @@ def cleanup(settings, nodes=4):
         raise RuntimeError('incomplete monitored cleanup')
 
 
+def finalize_interrupted(root):
+    """Seal a torn worker state after join. Never re-dispatch or promote partial evidence."""
+    import campaign_execute as execution
+    directory = Path(root) / 'runs' / 'sweep'
+    path = directory / 'state.json'
+    if not path.exists():
+        return  # Cancellation before sweep initialization.
+    state = execution.read(path)
+    active = state.get('active_trial')
+    if state['status'] != 'running' and active is None:
+        return
+    plan = execution.read(directory / 'plan.json')
+    reason = 'monitor observed incomplete sweep after worker exit'
+    if active is not None and not any(r['trial_id'] == active['trial_id'] for r in state['rows']):
+        state['rows'].append({**active, 'status': 'interrupted', 'error': reason})
+    execution.retain_unrun(state, plan)
+    state.update(status='interrupted', active_trial=None)
+    state.setdefault('error', reason)
+    execution.aliyun_bench.save(path, state)
+    execution.table(state['rows'], directory / 'results.csv')
+    return state
+
+
 def supervise(settings, params, authorization, *, on_sample=None):
     """Start exactly one worker, or fail before launch. Never resume or repeat."""
     bench = Bench(settings, params)
@@ -568,7 +602,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
                     setup_complete = len(hosts) == nodes
                 # Refresh all counters immediately after a delayed response.
                 # No pulse or progress has been granted for a partial poll.
-                if not (cost and status.get('delayed_replica') is not None):
+                if not (cost and _delayed(status)):
                     teardown.wait(0.25 if cost else 0.8)
             # The worker's independent deadline may have initiated teardown
             # between polls. Keep that event in the budget record too.
@@ -592,9 +626,9 @@ def supervise(settings, params, authorization, *, on_sample=None):
             elif not setup_complete and stop['elapsed_s'] >= SETUP_LIMIT_S:
                 stop['limit'] = 'setup'
         cloud.save(root/'stop.json', stop)
-        grace = 3
-        if cost:
-            grace = 1 if setup_complete else PROVISION_CANCEL_GRACE_S
+        # The guard has already revoked trial and acquisition permissions.
+        # Give the worker time to record cancelled work before killing its group.
+        grace = PROVISION_CANCEL_GRACE_S if cost and not setup_complete else ACTIVE_CANCEL_GRACE_S
         teardown.wait(grace)
         if teardown.is_set():
             worker.join(300)
@@ -610,15 +644,19 @@ def supervise(settings, params, authorization, *, on_sample=None):
             except ProcessLookupError:
                 pass
         worker.join()
-        if cost:
-            cleanup(bench.settings, nodes=nodes)
-        else:
-            cleanup(bench.settings)
-        end = dict(unix=time.time(), elapsed_s=_elapsed(start), worker_exit=worker.exitcode)
-        if cost:
-            end.update(estimate_through_last_sample=cost.status(end['elapsed_s']),
-                       cleanup_traffic_unobserved=True)
-        cloud.save(root/'end.json', end)
+        try:
+            finalize_interrupted(root)
+        finally:
+            # A local disk or state-replay failure cannot bypass owned cleanup.
+            if cost:
+                cleanup(bench.settings, nodes=nodes)
+            else:
+                cleanup(bench.settings)
+            end = dict(unix=time.time(), elapsed_s=_elapsed(start), worker_exit=worker.exitcode)
+            if cost:
+                end.update(estimate_through_last_sample=cost.status(end['elapsed_s']),
+                           cleanup_traffic_unobserved=True)
+            cloud.save(root/'end.json', end)
     if worker.exitcode or not (root/'outcome.json').exists():
         raise RuntimeError('worker exited without a campaign result')
     return read(root/'outcome.json')

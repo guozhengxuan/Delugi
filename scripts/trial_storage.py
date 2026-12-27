@@ -106,35 +106,81 @@ def read(path, digest):
     return _unpack(root)
 
 
+def _digest(path):
+    hasher = hashlib.sha256()
+    with path.open('rb') as source:
+        while block := source.read(1024 * 1024):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def write_result(path, result):
+    # Large-committee traces dominate even failed results. Store the exact
+    # trace once, under a fixed name (never a path supplied by the reply).
+    path = Path(path)
+    if 'tcp_window_sha256' in result:
+        raise ValueError('unexpected external TCP binding from adapter')
+    trace = result.get('tcp_window')
+    if isinstance(trace, dict) and len(trace.get('hosts', [])) > 8:
+        sidecar = path.with_name('tcp-window.json')
+        if sidecar.is_symlink():
+            raise ValueError('linked TCP evidence')
+        if sidecar.exists():
+            regular_size(sidecar.lstat())
+            digest = _digest(sidecar)
+            if read(sidecar, digest) != json.loads(json.dumps(trace, allow_nan=False)):
+                raise ValueError('conflicting TCP evidence')
+        else:
+            write(sidecar, trace)
+            regular_size(sidecar.lstat())
+            digest = _digest(sidecar)
+        result = dict(result, tcp_window_sha256=digest)
+        del result['tcp_window']
+    write(path, result)
+
+
+def _store_part(path, staging, chunk):
+    digest = hashlib.sha256(chunk).hexdigest()
+    target = _part(path, digest)
+    with os.fdopen(os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as part:
+        part.write(chunk)
+    try:
+        os.link(staging, target)
+    except FileExistsError:
+        _checked(target, digest, len(chunk))
+    staging.unlink()
+    return digest
+
+
 def write(path, value):
-    """Publish the root last. Never accept a conflicting or linked existing part."""
+    """Encode once, publish the root last, never stage a whole oversized JSON file."""
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError('linked trial result')
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         temp = Path(directory) / 'result'
-        size = 0
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-            for text in json.JSONEncoder(separators=(',', ':'), allow_nan=False).iterencode(_pack(value)):
-                size += stream.write(text.encode())
-                if size > DOCUMENT_BYTES:
-                    raise CapacityError('trial evidence exceeds the document budget')
-        if size > FILE_BYTES:
-            parts = []
-            with temp.open('rb') as stream:
-                while chunk := stream.read(PART_BYTES):
-                    digest = hashlib.sha256(chunk).hexdigest()
-                    target = _part(path, digest)
-                    part = Path(directory) / 'part'
-                    part.write_bytes(chunk)
-                    part.chmod(0o600)
-                    try:
-                        os.link(part, target)
-                    except FileExistsError:
-                        _checked(target, digest, len(chunk))
-                    part.unlink()
-                    parts.append(digest)
-            temp.write_text(json.dumps({PARTS:parts, 'bytes':size}))
-            regular_size(temp.stat())
+        part = Path(directory) / 'part'
+        size, parts, buffer = 0, [], bytearray()
+        for text in json.JSONEncoder(separators=(',', ':'), allow_nan=False).iterencode(_pack(value)):
+            block = text.encode()
+            size += len(block)
+            if size > DOCUMENT_BYTES:
+                raise CapacityError('trial evidence exceeds the document budget')
+            # Until the single-file threshold is crossed preserve legacy readers.
+            # Thereafter stage and hash only full parts plus the final remainder.
+            for offset in range(0, len(block), PART_BYTES):
+                buffer.extend(block[offset:offset+PART_BYTES])
+                if size > FILE_BYTES:
+                    while len(buffer) >= PART_BYTES:
+                        chunk = buffer[:PART_BYTES]
+                        del buffer[:PART_BYTES]
+                        parts.append(_store_part(path, part, chunk))
+        if parts:
+            if buffer:
+                parts.append(_store_part(path, part, buffer))
+            buffer = json.dumps({PARTS:parts, 'bytes':size}).encode()
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as root:
+            root.write(buffer)
+        regular_size(temp.stat())
         temp.replace(path)

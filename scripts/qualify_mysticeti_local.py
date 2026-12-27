@@ -190,8 +190,14 @@ def run(args):
                    adaptive_drain=result['adaptive_drain'], cohort=cohort,
                    output_gaps=result['output_gaps'], warmup_us=result.get('warmup_us', 0),
                    replica_evidence_bytes=result['replica_evidence_bytes'])
+    import campaign_execute
+    import sweep_results
+    row = dict(protocol='mysticeti-c', status='completed', nodes=args.nodes,
+               rate=args.rate, duration_s=args.duration)
+    row['metrics'] = sweep_results.metrics(summary, row)
+    summary['throughput_accepted'] = campaign_execute.accepted(row)
     (out/'summary.json').write_text(json.dumps(summary,allow_nan=False,indent=2)+'\n')
-    print(json.dumps(dict(nodes=args.nodes, rate=args.rate, early=early,
+    print(json.dumps(dict(nodes=args.nodes, rate=args.rate, early=early, throughput_accepted=summary['throughput_accepted'],
                          **{k:cohort[k] for k in ('scheduled','admitted','completed','unadmitted','admitted_unfinished')})))
 
 

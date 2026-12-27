@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn auth(id: u32) -> Auth {
-    let keys: Vec<_> = (0..2)
+    sized_auth(id, 2, 128)
+}
+fn sized_auth(id: u32, members: u8, max_wire_bytes: usize) -> Auth {
+    let keys: Vec<_> = (0..members)
         .map(|i| {
             let secret = SecretKey::from_bytes(&[i + 1; 32]).unwrap();
             Arc::new(Keypair {
@@ -25,7 +28,7 @@ fn auth(id: u32) -> Auth {
         },
         keys.iter().map(|k| k.public).collect(),
         keys[id as usize].clone(),
-        128,
+        max_wire_bytes,
     )
     .unwrap()
 }
@@ -400,4 +403,252 @@ fn insufficient_split_windows_are_rejected_before_binding() {
     )
     .is_err());
     assert!(Transport::bind(0, auth(0), addresses(), settings).is_ok());
+}
+
+/// Saturate the actual signed transport, from the async lease through the
+/// TCP inbox to a blocked reader. This exercises frame identities and ACKs,
+/// independently of the native consensus or batch payload verifier.
+#[tokio::test]
+async fn held_qs_credits_leave_consensus_and_repair_independent() {
+    const WIRE: usize = 4096;
+    const UNIT: usize = 2 * WIRE;
+    let pairs = addresses();
+    let open = |id| {
+        let auth = sized_auth(id, 2, WIRE).with_split_streams(true);
+        let config = TransportSettings {
+            max_inbox_bytes: UNIT,
+            max_read_buffer_bytes: auth.max_frame_body_bytes(),
+            inbox_capacity: 256,
+            preconnect: true,
+            ..Default::default()
+        };
+        let transport = Transport::bind(id, auth, pairs.clone(), config).unwrap();
+        Service::start(
+            transport,
+            id,
+            WIRE,
+            AsyncLimits {
+                inbox_bytes: UNIT,
+                inbox_frames: 256,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let (_b, btx, mut consensus) = open(1);
+    let (_a, tx, _rx) = open(0);
+    let mut batches = consensus.take_stream(1).unwrap();
+    let mut repair = consensus.take_stream(2).unwrap();
+    assert!(consensus.take_stream(1).is_none());
+    let send = |channel, bytes| tx.send(1, channel, bytes, ByteAccounting::default());
+    // Six async leases, one staged, six TCP inbox slots and a fourteenth
+    // stalled on admission. Do not consume the QS mailbox until the end.
+    for i in 0..14 {
+        let mut batch = vec![0; WIRE];
+        batch[2] = i;
+        let sent = send(Channel::QuorumStore, batch).await.unwrap();
+        assert!(!sent.dropped);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let held = btx.snapshot();
+            if held.leased_bytes == 3 * UNIT
+                && held.pending_bytes == WIRE as u64
+                && held.transport.inbox_streams[1].bytes == (3 * UNIT) as u64
+                && held.transport.peers[&0]
+                    .backpressure
+                    .as_ref()
+                    .unwrap()
+                    .inbox_blocked_frames
+                    != 0
+                && tx.snapshot().transport.peers[&1].layers[&Channel::QuorumStore]
+                    .acknowledged_frames
+                    == 13
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for i in 0..100u8 {
+            assert!(!send(Channel::Consensus, vec![i; 64]).await.unwrap().dropped);
+            if i % 10 == 0 {
+                assert!(
+                    !send(Channel::QuorumStore, vec![2, i])
+                        .await
+                        .unwrap()
+                        .dropped
+                );
+            }
+        }
+        for i in 0..100u8 {
+            let item = consensus.recv().await.unwrap();
+            assert_eq!(item.frame.from, 0);
+            assert_eq!(item.frame.layer, Channel::Consensus);
+            assert_eq!(item.frame.sequence, 1 + 3 * i as u64);
+            assert_eq!(item.frame.payload, vec![i; 64]);
+            if i % 10 == 0 {
+                let item = repair.recv().await.unwrap();
+                assert_eq!(item.frame.from, 0);
+                assert_eq!(item.frame.layer, Channel::QuorumStore);
+                assert_eq!(item.frame.sequence, 3 + 3 * (i as u64 / 10));
+                assert_eq!(item.frame.payload, vec![2, i]);
+            }
+        }
+        loop {
+            let snapshot = tx.snapshot().transport;
+            let stats = &snapshot.peers[&1];
+            if stats.layers[&Channel::Consensus].acknowledged_frames == 100
+                && stats.layers[&Channel::QuorumStore].acknowledged_frames == 13 + 10
+            {
+                assert_eq!(stats.outstanding_frames, 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("held QS async+TCP = 24576 + 24576 bytes, 100 consensus and 10 repair frames delivered and ACKed in {elapsed:?}");
+    // Debug builds include unoptimized Ed25519. Enforce the time limit on
+    // release runs only, retaining the same message and ACK checks in debug.
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < Duration::from_millis(50));
+    }
+    assert_eq!(btx.snapshot().leased_bytes, 3 * UNIT);
+    assert_eq!(
+        tx.snapshot().transport.peers[&1]
+            .isolation
+            .as_ref()
+            .unwrap()
+            .dropped_frames,
+        0
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for i in 0..14u8 {
+            let item = batches.recv().await.unwrap();
+            assert_eq!(item.frame.payload[2], i);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(btx.snapshot().leased_bytes, 0);
+}
+
+/// Full windows on an unresponsive fourth replica must affect neither the
+/// other replicas nor signed sequence continuity when that replica returns.
+#[tokio::test]
+async fn isolated_peer_reconnects_and_replays_all_streams_without_sequence_gaps() {
+    let mut listeners: Vec<_> = (0..4)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let pairs: Vec<_> = listeners.iter().map(|s| s.local_addr().unwrap()).collect();
+    let slow = listeners.pop().unwrap();
+    drop(listeners);
+    let limit = 4096;
+    let open = |id| {
+        let policy = sized_auth(id, 4, 128).with_split_streams(true);
+        let config = TransportSettings {
+            max_outstanding_bytes: limit * 3,
+            ack_timeout: Duration::from_millis(100),
+            reconnect_delay: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let transport = Transport::bind(id, policy, pairs.clone(), config).unwrap();
+        Service::start(transport, id, 128, AsyncLimits::default()).unwrap()
+    };
+    let (_a, tx, _rx) = open(0);
+    let (_b, _btx, mut healthy) = open(1);
+    let payloads = [
+        (Channel::Consensus, vec![1; 128]),
+        (Channel::QuorumStore, vec![0; 128]),
+        (Channel::QuorumStore, vec![2; 128]),
+    ];
+    let mut issued = [0; 3];
+    let mut dropped = [0; 3];
+    for _ in 0..16 {
+        for (stream, (layer, data)) in payloads.iter().enumerate() {
+            let receipt = tx
+                .send(3, *layer, data.clone(), ByteAccounting::default())
+                .await
+                .unwrap();
+            if receipt.dropped {
+                assert_eq!(receipt.sequence, 0);
+                dropped[stream] += 1;
+            } else {
+                assert_eq!(receipt.sequence, stream as u64 + 1 + 3 * issued[stream]);
+                issued[stream] += 1;
+            }
+        }
+    }
+    assert!(issued.iter().all(|n| *n > 0));
+    assert!(dropped.iter().all(|n| *n > 0));
+    assert_eq!(tx.stalled_peers(), 1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !tx.snapshot().transport.peers[&3]
+            .isolation
+            .as_ref()
+            .unwrap()
+            .by_stream
+            .iter()
+            .all(|s| s.ack_timeouts > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for (layer, data) in &payloads {
+            let sent = tx
+                .send(1, *layer, data.clone(), ByteAccounting::default())
+                .await
+                .unwrap();
+            assert!(!sent.dropped);
+            assert_eq!(healthy.recv().await.unwrap().frame.payload, *data);
+        }
+    })
+    .await
+    .unwrap();
+    let status = tx.snapshot();
+    let peer = &status.transport.peers[&3];
+    let isolation = peer.isolation.as_ref().unwrap();
+    assert_eq!(isolation.dropped_frames, dropped.iter().sum::<u64>());
+    assert!(isolation.stalled && isolation.stalls > 0 && isolation.resets > 0);
+    assert!(peer.maximum_retained_outbound_bytes <= limit as u64);
+    assert_eq!(status.transport.resource_exhaustions, 0);
+    assert!(status.terminal_error.is_none());
+    drop(slow);
+    let (_d, dtx, mut returned) = open(3);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut counts = [0u64; 3];
+        for _ in 0..issued.iter().sum::<u64>() {
+            let item = returned.recv().await.unwrap();
+            let stream = (item.frame.sequence as usize - 1) % 3;
+            assert_eq!(item.frame.sequence, stream as u64 + 1 + 3 * counts[stream]);
+            assert_eq!(item.frame.payload, payloads[stream].1);
+            counts[stream] += 1;
+        }
+        assert_eq!(counts, issued);
+        while tx.snapshot().transport.retained_outbound_bytes != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(tx.stalled_peers(), 0);
+        for (stream, (layer, data)) in payloads.iter().enumerate() {
+            let sent = tx
+                .send(3, *layer, data.clone(), ByteAccounting::default())
+                .await
+                .unwrap();
+            assert!(!sent.dropped);
+            assert_eq!(sent.sequence, stream as u64 + 1 + 3 * issued[stream]);
+            assert_eq!(returned.recv().await.unwrap().frame.sequence, sent.sequence);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(dtx.snapshot().transport.rejected_frames, 0);
+    assert_eq!(tx.snapshot().transport.resource_exhaustions, 0);
+    assert!(tx.snapshot().terminal_error.is_none());
 }

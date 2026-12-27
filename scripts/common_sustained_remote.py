@@ -226,7 +226,7 @@ class DelugiDeployment(RemoteDeployment):
         return [values[i] for i in origins]
 
 
-def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled'):
+def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled', persist_result=True):
     from compact_campaign import delugi_compression, delugi_compact_vote
     from run_network import verify_shared_delugi_build, archive_shared_delugi_build
     from spec_provenance import archive_current_spec as archive_spec, verify_spec_unchanged
@@ -317,16 +317,18 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     verify_spec_unchanged(selected)
     # archive_spec records its source identities; the campaign also revalidates
     # the selected snapshot before every trial.
-    prep.json_file(output/'result.json',result)
+    if persist_result:
+        import trial_storage
+        trial_storage.write_result(output/'result.json', result)
     return result
 
 
 def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
-              log_sample_hosts=None):
+              log_sample_hosts=None, persist_result=True):
     if connection_factory is cloud.Connection:
         with cloud.campaign_connections() as factory:
             return run_raptr(resolved, inventory, output, factory, network_mode=network_mode,
-                             log_sample_hosts=log_sample_hosts)
+                             log_sample_hosts=log_sample_hosts, persist_result=persist_result)
     output=Path(output);output.mkdir(mode=0o700,parents=True,exist_ok=False)
     hosts=copy.deepcopy(inventory['hosts']);n=resolved['nodes'];e=resolved['effective']
     if len(hosts)!=n or n not in worker.SHARED_COMMITTEES:raise ValueError('exact sustained committee required')
@@ -390,7 +392,20 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 return None
         result['ready']=_poll_raptr(hosts,wait_ready,'committee readiness',timeout=240,interval=.2)
         if case=='silent-first-leader':result['pause']=rpc(hosts[1],'pause')
-        result['arm']=all_ok(selected,lambda h:rpc(h,'arm'),'arm')
+        # Record controller-local RPC bounds even if another arm fails.
+        # Host epochs remain in their own clock domains.
+        bounds = result['arm_rpc_bounds'] = {h['replica']: {} for h in selected}
+        def arm_host(host):
+            times = bounds[host['replica']]
+            times['controller_send_monotonic_ns'] = time.monotonic_ns()
+            try:
+                arm = rpc(host, 'arm')
+            except BaseException:
+                times['controller_error_monotonic_ns'] = time.monotonic_ns()
+                raise
+            times['controller_receive_monotonic_ns'] = time.monotonic_ns()
+            return arm
+        result['arm'] = all_ok(selected, arm_host, 'arm')
         if adaptive_drain.enabled('raptr', case, config['drain_ms']/1000):
             result['adaptive_drain'] = adaptive_drain.remote(connections,
                 {i: root/'replicas'/f'node-{i}' for i in correct}, config['measurement_duration_ms']/1000+10)
@@ -490,5 +505,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 failure_logs.confirm_cleanup(result, clean, result.get('network'), protocol='raptr', phase=phase)
             elif result.get('process_failures'):
                 failure_logs.confirm_cleanup(result, clean, result.get('network'))
-        prep.json_file(output/'result.json',result)
+        if persist_result:
+            import trial_storage
+            trial_storage.write_result(output/'result.json', result)
     return result

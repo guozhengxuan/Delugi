@@ -30,6 +30,12 @@ pub trait QuorumStoreSender: Send + Clone {
 /// boundary; transport acceptance is never a proof or custody acknowledgement.
 #[async_trait::async_trait]
 pub trait NetworkTransport: Send + Sync {
+    /// Defer local generation before taking ownership of FIFO transactions.
+    /// The production transport counts distinct congested remote peers.
+    fn batch_pull_paused(&self) -> bool {
+        false
+    }
+
     async fn request_batch(
         &self,
         request: BatchRequest,
@@ -49,6 +55,10 @@ pub trait NetworkTransport: Send + Sync {
 #[derive(Clone)]
 pub struct NetworkSender(Arc<dyn NetworkTransport>);
 impl NetworkSender {
+    pub(crate) fn batch_pull_paused(&self) -> bool {
+        self.0.batch_pull_paused()
+    }
+
     pub fn new(transport: Arc<dyn NetworkTransport>) -> Self {
         Self(transport)
     }

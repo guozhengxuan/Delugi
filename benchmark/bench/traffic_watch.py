@@ -169,8 +169,9 @@ class TrafficWatch:
                     pending = sorted(key.data for key in selector.get_map().values())
                     # Keep the selector, challenge and partial lines intact.
                     # One absolute extension, never a new request or a stale sample.
-                    if len(pending) == 1 and deadline < hard_deadline:
-                        delayed, = pending
+                    regions = {self.hosts[i]['region'] for i in pending}
+                    if len(regions) == 1 and deadline < hard_deadline:
+                        delayed = pending
                         deadline = hard_deadline
                         continue
                     sequence = self.last['sequence'] + 1 if self.last else 1
@@ -212,7 +213,8 @@ class TrafficWatch:
             if start >= deadline:
                 raise TimeoutError('traffic polling gap')
         hard_deadline = deadline
-        if not joining and self.single_late_s and 'delayed_replica' not in self.last:
+        if (not joining and self.single_late_s and 'delayed_replicas' not in self.last
+                and 'delayed_replica' not in self.last):
             hard_deadline = min(start + int((self.timeout_s + self.single_late_s) * 1e9),
                                 self.last['monotonic_ns'] + int(self.max_gap_s * 1e9))
         samples, delayed = self._read(deadline, hard_deadline)
@@ -227,7 +229,10 @@ class TrafficWatch:
             for totals in (row, *regions.values()):
                 totals.pop('traffic_fen')
         if delayed is not None:
-            row['delayed_replica'] = delayed
+            row['delayed_region'] = self.hosts[delayed[0]]['region']
+            row['delayed_replicas'] = delayed
+            if len(delayed) == 1:
+                row['delayed_replica'] = delayed[0]  # Legacy single-host readers.
             row['poll_duration_ms'] = (row['monotonic_ns'] - start) / 1e6
             deadline = hard_deadline
         self.receipt.write(json.dumps(row, separators=(',', ':')) + '\n')

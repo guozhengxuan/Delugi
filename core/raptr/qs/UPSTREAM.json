@@ -8,10 +8,10 @@
       "upstream_sha256": "7c17638a782d81e3db95e1e5c847a84b932173f070ca338fb05a13b744e7023f",
       "local": "src/quorum_store/batch_coordinator.rs",
       "substitutions": [],
-      "local_sha256": "fad3c689bba68c2e6b1ef0d9f69dd2a05f846dc674cc3df64d49fada42978681",
+      "local_sha256": "b19d5ae6b299f576b5a1b29b7f33c0b7f032afc9993f82717d626c7db9a4c210",
       "byte_identical": false,
       "reviewed_adaptations": [
-        "Inject shared TaskGroup at constructor and original detached persistence/blocking launch sites. Successful persist/sign/broadcast order and native body unchanged; shared failure is latched, normal closed/cancelled work exits during owner shutdown.",
+        "Inject shared TaskGroup for persistence and blocking work. Share 64 permits across all receive workers and acquire before spawning. Retain the native persist, sign and proof sequence. Do not clone or enqueue foreign payloads for a generator that tracks only its own author.",
         "Record each validated batch at the Quorum Store receiver before the existing persistence pipeline."
       ]
     },
@@ -25,12 +25,14 @@
           "after": "use crate::mempool::"
         }
       ],
-      "local_sha256": "592dc0475647ae6beefa536dc609d49329c9441d70cc80985cd5e3b63f5b722d",
+      "local_sha256": "39899b4e1f870f1184071402dc19746754df15e3d07d63240181b1722d4d035b",
       "byte_identical": false,
       "reviewed_adaptations": [
-        "Inject shared TaskGroup at original async/blocking persistence sites; wrap identical Batch::new in native construction provider. Reexport exact pinned Tokio interval type. Native adaptive pull/exclusion/batch boundaries unchanged.",
+        "Inject shared TaskGroup at original async/blocking persistence sites and wrap identical Batch::new in the native construction provider. Reexport the pinned Tokio interval type. Preserve native adaptive pull and exclusion policy.",
         "Record each new batch immediately before the native broadcast call.",
-        "Cap concurrent persistence and local broadcast at eight jobs before a scheduled pull. A full gate defers the pull to the next tick without blocking command processing or modifying transactions, batch formation or signatures."
+        "Cap concurrent persistence and local broadcast at eight jobs before a scheduled pull. A full gate defers the pull to the next tick without blocking command processing or modifying transactions, batch formation or signatures.",
+        "Apply sender and receiver byte, count and aggregate bounds to the native signed BCS payload, including author and ULEB128 vector length. The benchmark FIFO previews the same split before consuming a pull to retain the unsent tail.",
+        "Allow the transport to defer a scheduled pull before taking transactions if the number of distinct congested remote peers exceeds the fault bound."
       ]
     },
     {
@@ -328,12 +330,12 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "fb28b0320d2298dad7ee89c6094d8751c8142aea3edfdeb30feff08a00eb8c3d",
+    "sha256": "efb1f6180a49b4809eb3f33fa4d2602042ebc0a5fe32eb2ea4b2d05ceaa338d1",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
-    "src/assembly.rs": "3eee202ab47643e822e35255a511433e3764fe7117d9e21df8e477bfde3d238e",
-    "src/network.rs": "357c18680075c275aa766eea43262a0a0bdaf0ff0e35f3ab49a00cf4ea5d96cc",
+    "src/assembly.rs": "5da7cefa64ffecc343128a7c1e1a4c83cca51a555223d82d8b1f25d1561d077c",
+    "src/network.rs": "6136a0bb21332fe2af301bd0ab559dc7ca15c515ffcaae6e376b435ab6f45898",
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
     "src/quorum_store/quorum_store_db.rs": "e1125928756de6a5ff09acb520b7fa48da75ea395bc0dd8b9e78aabdd2fbc7d9",
@@ -343,7 +345,7 @@
   "additional_tests": [
     {
       "path": "src/quorum_store/tests/byte_ranges_test.rs",
-      "sha256": "c8e91d3c05768913daedf0e21c06979965a4df3eebcd1bd21798ef6ee3dd1a18"
+      "sha256": "93bc29be108e3e22de12c630f647d775803df2ef40ad27f6abc80ad5e5cd756d"
     }
   ],
   "validation": {

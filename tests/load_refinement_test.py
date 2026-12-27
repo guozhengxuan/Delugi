@@ -71,14 +71,14 @@ class Refinement(unittest.TestCase):
                     with patch(target, return_value=reply) as driver:
                         engine.run_published(cell, 'published', self.root, catalog, mode)
                         args = ('local',) if p == 'delugi' else ()
-                        driver.assert_called_once_with(cell, 'published', *args, self.root, network_mode=mode)
+                        driver.assert_called_once_with(cell, 'published', *args, self.root, network_mode=mode, persist_result=False)
                 else:
                     with patch('remote_native.plan') as prepare, patch('remote_native.execute', return_value=reply) as execute:
                         engine.run_published(cell, 'published', self.root, catalog, mode)
                         settings = prepare.call_args.args[1]
                         self.assertEqual(settings['network']['mode'], mode)
                         self.assertEqual(settings['rate'], cell['effective']['total_honest_input_tps'])
-                        execute.assert_called_once_with(prepare.return_value, self.root)
+                        execute.assert_called_once_with(prepare.return_value, self.root, persist_result=False)
                 path = self.root / 'result.json'
                 self.assertEqual(engine.read_trial_result(path, engine.prep.sha(path)), reply)
 

@@ -1,15 +1,17 @@
-//! Closed-loop network and consensus are excluded. Replay an open-loop 50k/s
+//! Closed-loop network and consensus are excluded. Replay an open-loop 75k/s
 //! signed workload at ONE replica using production FIFO ingress, QS storage,
 //! fetch validation, materialization, verification and disk journals.
 //! Run this ignored test by itself in release mode, with RAPTR_STRESS_DIR
-//! naming a fresh local directory (allow 5 GiB). Optional RAPTR_STRESS_CONFIG
+//! naming a fresh local directory (allow 7 GiB). Optional RAPTR_STRESS_CONFIG
 //! supplies the sustained n31 configuration. No addresses are contacted.
 //! RAPTR_STRESS_ORIGIN selects the local ingress (default 0). The other
 //! authorities are signed inputs, not independently scheduled processes.
 //! RAPTR_STRESS_WAVE=1 holds a full final wave per stalled payload in place
 //! of a single proof batch. RAPTR_STRESS_EXTRA_HOLD_MS delays release after
 //! the third reservation blocks. RAPTR_STRESS_INGRESS overrides the generated
-//! profile's ingress slots only. Neither option changes production defaults.
+//! profile's ingress slots only. RAPTR_STRESS_RATE=50000 replays the
+//! older load. RAPTR_STRESS_COMMIT_SLOTS controls the bounded synthetic
+//! producer queue. Report both capacities. Never alter production defaults.
 
 use super::*;
 use crate::dissemination::CommittedFetch;
@@ -45,20 +47,48 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const N: usize = 31;
-const TOTAL: usize = 2_250_000;
-const WARM: usize = 750_000;
-const US_PER_TX: u64 = 20;
-const INCIDENT: usize = 675_000;
-const FIRST: usize = INCIDENT + 49_859;
-const SECOND: usize = INCIDENT + 99_719;
-const THIRD: usize = SECOND + 21_814;
-const PIPE: usize = 4;
+#[derive(Clone, Copy)]
+struct Load {
+    rate: usize,
+    total: usize,
+    warm: usize,
+    wave: usize,
+    incident: usize,
+    first: usize,
+    second: usize,
+    third: usize,
+}
+
+impl Load {
+    fn new(rate: usize) -> Result<Self> {
+        ensure!(matches!(rate, 50_000 | 75_000));
+        // Preserve the original 13.5 s start and the two exact observed
+        // reservation sizes regardless of the aggregate arrival rate.
+        let incident = rate * 27 / 2;
+        Ok(Self {
+            rate,
+            total: rate * 45,
+            warm: rate * 15,
+            wave: rate * 150 / 1000,
+            incident,
+            first: incident + 49_859,
+            second: incident + 99_719,
+            third: incident + 99_719 + 21_814,
+        })
+    }
+
+    fn offset(self, position: usize) -> u64 {
+        // floor(13 1/3 us * i) at 75k. Rounding each interval to 13 us
+        // would put the last wave 1.125 s ahead of the real ingress.
+        position as u64 * 1_000_000 / self.rate as u64
+    }
+}
 
 fn count_before(total: usize, i: usize) -> usize {
     (total + N - 1 - i) / N
 }
 
-fn config_for(dir: &Path, id: usize) -> Result<Config> {
+fn config_for(load: Load, dir: &Path, id: usize) -> Result<Config> {
     let raw = if let Some(f) = std::env::var_os("RAPTR_STRESS_CONFIG") {
         fs::read(f)?
     } else {
@@ -70,10 +100,10 @@ fn config_for(dir: &Path, id: usize) -> Result<Config> {
             "key_directory":dir, "output_directory":dir, "arm_path":dir.join("unused"),
             "addresses":(0..N).map(|i|format!("127.0.0.1:{}",30000+i)).collect::<Vec<_>>(),
             "delta_ms":2000, "measurement_duration_ms":45000,"drain_ms":5000,
-            "finite_workload":{"counts":(0..N).map(|i|count_before(TOTAL,i)).collect::<Vec<_>>(),
+            "finite_workload":{"counts":(0..N).map(|i|count_before(load.total,i)).collect::<Vec<_>>(),
                 "useful_bytes":25,"interval_us":0,"start_delay_ms":0},
-            "sustained_workload":{"total_honest_input_tps":50000,
-                "honest_origins":(0..N).collect::<Vec<_>>(),"spool_limit_bytes":600027127},
+            "sustained_workload":{"total_honest_input_tps":load.rate,
+                "honest_origins":(0..N).collect::<Vec<_>>(),"spool_limit_bytes":count_before(load.total,0)*(3*25+8192)},
             "limits":{"ingress_capacity":ingress,"max_journal_bytes":4294967296u64},
             "scheduling":{"offload_publication":true,"tokio_workers":4,"rayon_workers":4},
             "output_verification":{"verify_on_ingest":true,"parallel":true}
@@ -93,23 +123,29 @@ fn config_for(dir: &Path, id: usize) -> Result<Config> {
                 .as_ref()
                 .unwrap()
                 .total_honest_input_tps
-                == 50_000
+                == load.rate as u64
     );
     for i in 0..N {
-        ensure!(cfg.finite_workload.counts[i] == count_before(TOTAL, i) as u64);
-        ensure!(cfg.planned_offset_us(i as u32, 0)? == i as u64 * US_PER_TX);
+        ensure!(cfg.finite_workload.counts[i] == count_before(load.total, i) as u64);
+        ensure!(cfg.planned_offset_us(i as u32, 0)? == load.offset(i));
     }
     Ok(cfg)
 }
 
 // Native batches at <=150 ms intervals. Only the aggregate size of the first
 // two pending slices was retained on replica 19. Their split is synthetic.
-fn waves() -> Vec<(usize, usize)> {
+fn waves(load: Load) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut lo = 0;
-    for end in [INCIDENT, FIRST, SECOND, THIRD, TOTAL] {
+    for end in [
+        load.incident,
+        load.first,
+        load.second,
+        load.third,
+        load.total,
+    ] {
         while lo < end {
-            let hi = (lo + 7500).min(end);
+            let hi = (lo + load.wave).min(end);
             out.push((lo, hi));
             lo = hi;
         }
@@ -117,7 +153,7 @@ fn waves() -> Vec<(usize, usize)> {
     out
 }
 
-fn prepare_remote(dir: &Path, w: &Workload, authors: &[AccountAddress]) -> Result<()> {
+fn prepare_remote(load: Load, dir: &Path, w: &Workload, authors: &[AccountAddress]) -> Result<()> {
     // Sign once before timing just like Workload::prepare. Only the local
     // origin enters this replica's ingress. Do not pre-validate remote data.
     let keys = (0..N)
@@ -128,7 +164,7 @@ fn prepare_remote(dir: &Path, w: &Workload, authors: &[AccountAddress]) -> Resul
             )?)
         })
         .collect::<Result<Vec<_>>>()?;
-    waves()
+    waves(load)
         .into_par_iter()
         .try_for_each(|(lo, hi)| -> Result<()> {
             let mut batches = vec![];
@@ -184,6 +220,7 @@ struct Commit {
 // disk. Stall one fetch in each earlier slice until the next reservation has
 // actually blocked. The native manager still controls subblock/proof order.
 struct LocalBatches {
+    load: Load,
     db: Arc<QuorumStoreDB>,
     gate: watch::Receiver<bool>,
     proof_author: AccountAddress,
@@ -202,10 +239,12 @@ impl BatchReader for LocalBatches {
         let db = self.db.clone();
         let mut gate = self.gate.clone();
         let batch = info.batch_id().id as usize;
+        let load = self.load;
         let hold = if self.wave {
-            [FIRST, SECOND].contains(&batch)
+            [load.first, load.second].contains(&batch)
         } else {
-            info.author() == self.proof_author && [INCIDENT + 7500, FIRST + 7500].contains(&batch)
+            info.author() == self.proof_author
+                && [load.incident + load.wave, load.first + load.wave].contains(&batch)
         };
         let blocked = self.blocked.clone();
         async move {
@@ -229,6 +268,7 @@ impl BatchReader for LocalBatches {
 }
 
 fn produce(
+    load: Load,
     w: Workload,
     db: Arc<QuorumStoreDB>,
     authors: Vec<AccountAddress>,
@@ -242,15 +282,15 @@ fn produce(
     let cache = ProofCache::builder().max_capacity(1000).build();
     let (mut lag, mut peak_fifo, mut sent, mut batches, mut round) = (0, 0, 0u64, 0, 0_i64);
     let mut last = 0;
-    for (lo, hi) in waves() {
+    for (lo, hi) in waves(load) {
         let path = w.config.output_directory.join(format!("wave-{hi}"));
         let remote: Vec<PersistedValue> = shared_crypto_aptos::decode(&fs::read(&path)?)?;
         fs::remove_file(path)?;
-        let due = epoch + hi as u64 * US_PER_TX;
+        let due = epoch + load.offset(hi);
         wait_for_offer(due, clock, std::thread::sleep);
         // Spread author writes within a fixed interval. The producer never
         // waits for the output consumer or for a free commit queue slot.
-        let spread = (hi - lo) as u64 * US_PER_TX / 2;
+        let spread = (load.offset(hi) - load.offset(lo)) / 2;
         for (j, batch) in remote.into_iter().enumerate() {
             wait_for_offer(
                 due + j as u64 * spread / N as u64,
@@ -281,7 +321,7 @@ fn produce(
             return Err(anyhow!("wrong FIFO response"));
         };
         ensure!(
-            local.len() == expected || hi == TOTAL,
+            local.len() == expected || hi == load.total,
             "local admission lag at {hi}: {} of {expected}",
             local.len()
         );
@@ -300,7 +340,7 @@ fn produce(
         }
         last = clock();
         lag = lag.max(last - due);
-        if hi > INCIDENT && hi < THIRD && hi != FIRST && hi != SECOND {
+        if hi > load.incident && hi < load.third && hi != load.first && hi != load.second {
             continue;
         }
         round += 1;
@@ -335,13 +375,13 @@ fn produce(
         send.try_send(Commit { end: hi, native })
             .map_err(|_| anyhow!("bounded commit queue full or closed at {hi}"))?;
     }
-    ensure!(lag < 300_000, "producer fell behind by {lag} us");
     Ok(
         json!({"submitted":sent,"batches":batches,"slices":round,"last_store_us":last-epoch,"max_store_lag_us":lag,"peak_sampled_fifo":peak_fifo}),
     )
 }
 
 async fn materialize(
+    load: Load,
     w: Workload,
     db: Arc<QuorumStoreDB>,
     m: Materializer,
@@ -359,6 +399,7 @@ async fn materialize(
     let (sender, mut notifications) = futures_channel::mpsc::channel(1);
     let manager = Arc::new(QuorumStorePayloadManager::new(
         Arc::new(LocalBatches {
+            load,
             db,
             gate: hold,
             proof_author: authors[usize::from(w.id == 0)],
@@ -401,7 +442,7 @@ async fn materialize(
         peak_input = peak_input.max(rx.len() + 1);
         let request = m.reserve_ready(slice);
         tokio::pin!(request);
-        if end == THIRD {
+        if end == load.third {
             let snapshot = m.snapshot();
             ensure!(
                 snapshot.pending_slices == 2
@@ -425,7 +466,7 @@ async fn materialize(
             wait = began;
         }
         let ticket = request.await?.context("frozen during stress")?;
-        if end == THIRD {
+        if end == load.third {
             wait = clock() - wait;
         }
         let snap = m.snapshot();
@@ -479,9 +520,16 @@ struct Credit {
 // The timed path verifies payload hashes and Ed25519 signatures on all
 // transactions. Independently scan the actual journal for identity coverage,
 // stable ordering, cutoff and credit. Do not infer success from a counter.
-fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Result<Value> {
+fn audit(
+    load: Load,
+    dir: &Path,
+    epoch: u64,
+    id: usize,
+    rows: &[Row],
+    output: &Value,
+) -> Result<Value> {
     let mut hash = Sha256::new();
-    let mut seen = Seen::new(TOTAL);
+    let mut seen = Seen::new(load.total);
     let mut origins = [0usize; N];
     let (mut window, mut measured, mut last) = (0usize, 0usize, 0u64);
     let mut sections = 0;
@@ -506,7 +554,7 @@ fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Res
                 let index = c.sequence * N + c.origin;
                 ensure!(
                     c.origin < N
-                        && index < TOTAL
+                        && index < load.total
                         && c.eligible
                         && c.first_seen
                         && !seen.contains(index)
@@ -517,7 +565,7 @@ fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Res
                 }
                 seen.insert(index);
                 origins[c.origin] += 1;
-                if index >= WARM {
+                if index >= load.warm {
                     measured += 1;
                     window += usize::from(last < epoch + 45_000_000);
                 }
@@ -529,10 +577,11 @@ fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Res
     );
     for (i, count) in origins.iter().enumerate() {
         if i != id {
-            ensure!(*count == count_before(TOTAL, i));
+            ensure!(*count == count_before(load.total, i));
         }
     }
     let mut delays = vec![];
+    let mut incident_delays = vec![];
     let mut local_window = 0;
     for row in rows {
         if let Some(start) = row.admitted_us {
@@ -540,6 +589,9 @@ fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Res
                 .first_materialized_us
                 .context("unfinished local request")?;
             ensure!(end >= start && seen.contains(row.sequence as usize * N + id));
+            if (load.incident..load.third).contains(&(row.sequence as usize * N + id)) {
+                incident_delays.push(end - start);
+            }
             if row.planned_us >= 15_000_000 {
                 delays.push(end - start);
                 local_window += usize::from(end < epoch + 45_000_000);
@@ -548,12 +600,16 @@ fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Res
             ensure!(row.first_materialized_us.is_none());
         }
     }
+    ensure!(!delays.is_empty() && !incident_delays.is_empty());
+    incident_delays.sort_unstable();
     delays.sort_unstable();
     let percentile = |p: usize| delays[(delays.len() * p).div_ceil(100) - 1];
     Ok(
         json!({"output_rows":sections,"per_origin_occurrences":origins,"exact_unique":seen.len(),
         "final_acceptance_us":last-epoch,"measured_completed":measured,"measured_in_window":window,
         "measured_window_replica_tps":window as f64/30.0,"measured_local_completed":delays.len(),
+        "incident_local_completed":incident_delays.len(),
+        "incident_local_p99_us":incident_delays[(incident_delays.len()*99).div_ceil(100)-1],
         "measured_local_in_window":local_window,"measured_local_latency_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)}}),
     )
 }
@@ -569,7 +625,16 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         .unwrap_or_else(|_| "0".into())
         .parse::<usize>()?;
     ensure!(id < N);
-    let cfg = Arc::new(config_for(&dir, id)?);
+    let load = Load::new(
+        std::env::var("RAPTR_STRESS_RATE")
+            .unwrap_or_else(|_| "75000".into())
+            .parse()?,
+    )?;
+    let pipe: usize = std::env::var("RAPTR_STRESS_COMMIT_SLOTS")
+        .unwrap_or_else(|_| "4".into())
+        .parse()?;
+    ensure!((1..=32).contains(&pipe));
+    let cfg = Arc::new(config_for(load, &dir, id)?);
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build_global()?;
@@ -585,7 +650,7 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         &keys.transport,
     )?;
     ensure!(w.verified.is_some());
-    prepare_remote(&dir, &w, &keys.authors)?;
+    prepare_remote(load, &dir, &w, &keys.authors)?;
     let l = &cfg.limits;
     let executor = shared_runtime_async::Executor::new(
         tokio::runtime::Handle::current(),
@@ -618,7 +683,7 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(peak)
     });
-    let (tx, rx) = mpsc::channel(PIPE);
+    let (tx, rx) = mpsc::channel(pipe);
     let (keep, requests) = futures_channel::mpsc::channel(1);
     let (producer, writer) = (w.clone(), db.clone());
     let authors = keys.authors.clone();
@@ -632,10 +697,13 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     let verifier = keys.verifier.clone();
     let epoch = clock();
     let (mut ingress, pool) = w.start(epoch, requests, tasks.clone())?;
-    let commits = tasks
-        .spawn_blocking(move || produce(producer, writer, authors, signers, verifier, epoch, tx));
+    let commits = tasks.spawn_blocking(move || {
+        produce(
+            load, producer, writer, authors, signers, verifier, epoch, tx,
+        )
+    });
     let (feed, reservations, peak_output) = tokio::time::timeout(Duration::from_secs(50), async {
-        let reservations = materialize(w.clone(), db.clone(), m.clone(), rx, readers).await?;
+        let reservations = materialize(load, w.clone(), db.clone(), m.clone(), rx, readers).await?;
         let feed = commits.await??;
         let snap = m.snapshot();
         ensure!(
@@ -668,9 +736,9 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     })?;
     let files = frozen.write(&node, l.max_journal_bytes, &mut counts)?;
     let output = &files[1];
-    let coverage = audit(&node, epoch, id, &rows, output)?;
+    let coverage = audit(load, &node, epoch, id, &rows, output)?;
     let total =
-        TOTAL as u64 - cfg.finite_workload.counts[id] + counts["admitted"].as_u64().unwrap();
+        load.total as u64 - cfg.finite_workload.counts[id] + counts["admitted"].as_u64().unwrap();
     ensure!(counts["benchmark_mempool"]["notified_commits"] == counts["admitted"]);
     ensure!(
         counts["native_commit_transactions"] == total && counts["unique_eligible_output"] == total
@@ -682,10 +750,10 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         stats["hit_transactions"].as_u64().unwrap() + stats["miss_transactions"].as_u64().unwrap()
             == total
     );
-    let report = json!({"local_origin":id,"planned":TOTAL,"unadmitted":TOTAL as u64-total,
+    let report = json!({"local_origin":id,"planned":load.total,"unadmitted":load.total as u64-total,
         "timed_duration_us":end-epoch,"producer":feed,"materializer":reservations,
         "peak_sampled_output_sections":peak_output,"output_capacity":l.output_capacity,"ingress_capacity":l.ingress_capacity,
-        "executor":jobs,"commit_queue_limit":PIPE,"local":counts,"ingest":stats,
+        "executor":jobs,"commit_queue_limit":pipe,"aggregate_tps":load.rate,"local":counts,"ingest":stats,
         "coverage":coverage,"journal":files});
     fs::write(
         dir.join("summary.json"),
@@ -694,6 +762,55 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     println!("REPLICA_STRESS {report}");
     // A last-moment unadmitted offer does not turn into a completion.
     // Keep its diagnostic data, but do not claim a full scheduled pass.
-    ensure!(total == TOTAL as u64, "not all scheduled arrivals admitted");
+    ensure!(
+        total == load.total as u64,
+        "not all scheduled arrivals admitted"
+    );
+    ensure!(coverage["measured_completed"] == load.total - load.warm);
+    ensure!(
+        coverage["measured_local_completed"]
+            == count_before(load.total, id) - count_before(load.warm, id)
+    );
+    ensure!(
+        feed["max_store_lag_us"].as_u64().unwrap() < 200_000,
+        "producer lag exceeded 200 ms"
+    );
+    ensure!(
+        coverage["measured_local_latency_us"]["p99"]
+            .as_u64()
+            .unwrap()
+            < 2_000_000,
+        "measured admission-to-verified-origin p99 reached 2 s"
+    );
+    Ok(())
+}
+
+#[test]
+fn stress_producer_follows_exact_native_rate_and_incident_bounds() -> Result<()> {
+    for rate in [50_000, 75_000] {
+        let load = Load::new(rate)?;
+        assert_eq!(load.offset(load.total), 45_000_000);
+        assert_eq!(load.offset(load.warm), 15_000_000);
+        assert_eq!(load.offset(load.incident), 13_500_000);
+        assert_eq!(load.second - load.incident, 99_719);
+        let mut previous = 0;
+        for (lo, hi) in waves(load) {
+            assert_eq!(lo, previous);
+            assert!(hi > lo && load.offset(hi) - load.offset(lo) <= 150_000);
+            previous = hi;
+        }
+        assert_eq!(previous, load.total);
+        for origin in 0..N {
+            let plan =
+                shared_mempool::RatePlan::new(rate as u64, 45_000_000, N as u64, origin as u64, 0)
+                    .map_err(anyhow::Error::msg)?;
+            for seq in [0, 1, 10_001, count_before(load.total, origin) - 1] {
+                assert_eq!(
+                    plan.planned_us(seq as u64),
+                    Some(load.offset(seq * N + origin))
+                );
+            }
+        }
+    }
     Ok(())
 }

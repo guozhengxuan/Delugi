@@ -241,6 +241,43 @@ def simpleit_threshold(package, native):
     shutil.copyfile(module, native / "primary/src/auth.rs")
 
 
+def project_lock(lock_text):
+    """Drop only packages unreachable without the optional Dispersed checkout.
+
+    Keep every retained record verbatim except Cargo's disambiguating version
+    suffix when the other version is no longer in the graph. No re-resolution.
+    """
+    from collections import defaultdict
+    packages = tomllib.loads(lock_text)["package"]
+    by_name = defaultdict(list)
+    for i, pkg in enumerate(packages):
+        by_name[pkg["name"]].append(i)
+    pending = [i for i, pkg in enumerate(packages)
+               if "source" not in pkg and not pkg["name"].startswith("simpleit-dispersed-")]
+    keep = set()
+    while pending:
+        i = pending.pop()
+        if i in keep:
+            continue
+        keep.add(i)
+        for dep in packages[i].get("dependencies", ()):
+            name, *spec = dep.split(" ", 2)
+            choices = [j for j in by_name[name]
+                       if (not spec or packages[j]["version"] == spec[0])
+                       and (len(spec) < 2 or packages[j].get("source") == spec[1].strip("()"))]
+            if len(choices) != 1:
+                raise ValueError(f"ambiguous dependency in unified lock: {dep}")
+            pending.append(choices[0])
+    header, *entries = lock_text.split("[[package]]")
+    if len(entries) != len(packages):
+        raise ValueError("unexpected Cargo lock layout")
+    unique = {name for name, ids in by_name.items() if len(ids) > 1 and len(keep.intersection(ids)) == 1}
+    def short(match):
+        return f' "{match[1]}",' if match[1] in unique else match[0]
+    return header + "".join("[[package]]" + re.sub(r'^ "([^ "]+) [^"]+",$', short, entries[i], flags=re.M)
+                              for i in sorted(keep))
+
+
 def configure(workspace, upstream, variants):
     simpleit_threshold(workspace / "core/simple-it", variants["simpleit-mempool"])
     root = tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]
@@ -290,7 +327,10 @@ def configure(workspace, upstream, variants):
         text += "\n[profile.dev.package." + name + "]\n"
         text += "".join(k + " = " + toml_value(v) + "\n" for k,v in profile.items())
     main.write_text(text)
-    shutil.copyfile(workspace / LOCK, workspace / "Cargo.lock")
+    if "simpleit-dispersed" in variants:
+        shutil.copyfile(workspace / LOCK, workspace / "Cargo.lock")
+    else:
+        (workspace / "Cargo.lock").write_text(project_lock((workspace / LOCK).read_text()))
 
 
 def read_preparation(directory):
@@ -306,7 +346,8 @@ def read_preparation(directory):
 
 
 def prepare(work, upstream, simpleit_checkout, sources):
-    key = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
+    variants_requested = {p: v for p, v in NATIVE.items() if simpleit_checkout is not None or v != "dispersed"}
+    key = hashlib.sha256(json.dumps([sources, variants_requested], sort_keys=True).encode()).hexdigest()
     snapshot = work / "prepared"
     backup = work / "prepared.previous"
     if backup.exists():
@@ -330,7 +371,7 @@ def prepare(work, upstream, simpleit_checkout, sources):
                     raise ValueError(f"source changed during preparation: {name}")
             package = workspace / "core/simple-it"
             variants = {}
-            for profile, variant in NATIVE.items():
+            for profile, variant in variants_requested.items():
                 if profile.startswith("autobahn"):
                     variants[profile] = workspace / "core/autobahn/profiles" / variant
                     continue
@@ -360,7 +401,8 @@ def prepare(work, upstream, simpleit_checkout, sources):
                         "variant_input_sha256": before, "generated_files": tree(workspace)}
             write_json(stage / "preparation.json", identity)
             for name in ("dispersed", "simpleit-mempool", "simpleit-dispersed"):
-                shutil.rmtree(stage / name)
+                if (stage / name).exists():
+                    shutil.rmtree(stage / name)
             if old is not None:
                 for name, digest in identity["generated_files"].items():
                     dest = workspace / name
@@ -498,12 +540,12 @@ def binary_inputs(binary, workspace, sources, generated):
     return [name for name in result if name in sources and sources[name] == generated[name]], result
 
 
-def build_products(command, workspace, env, metadata, directory):
+def build_products(command, workspace, env, metadata, directory, products=PRODUCTS):
     """Check what Cargo actually compiled, including features, package IDs and emitted executables."""
     packages = {p["id"]: p["name"] for p in metadata["packages"]}
-    expected = {name: package for package, names in PRODUCTS.items() for name in names}
+    expected = {name: package for package, names in products.items() for name in names}
     features, emitted = {}, set()
-    tracked = {"common-node", "delugi-core", "raptr", "raptr-qs", "raptr-shared-node", *PRODUCTS}
+    tracked = {"common-node", "delugi-core", "raptr", "raptr-qs", "raptr-shared-node", *products}
     with subprocess.Popen(command, cwd=workspace, env=env, stdout=subprocess.PIPE, text=True) as cargo:
         for line in cargo.stdout:
             item = json.loads(line)
@@ -557,12 +599,16 @@ def run(args):
         raptr_repo = source_repository(args.raptr_repo, work, "raptr", "https://github.com/aptos-labs/aptos-core.git",
                                        RAPTR_PIN, args.online)
         simpleit_pin = json.loads((ROOT / "core/simple-it/dispersed/sources.json").read_bytes())["upstream_git_commit"]
-        simpleit_repo = source_repository(args.simpleit_dispersed_repo, work, "simpleit-dispersed",
+        subset = getattr(args, "without_dispersed", False)
+        if subset and (args.online or args.simpleit_dispersed_repo):
+            raise ValueError("the mempool-only Simple-IT build is for offline use without Dispersed")
+        products = {k: v for k, v in PRODUCTS.items() if not subset or k != "simpleit-dispersed-native"}
+        simpleit_repo = None if subset else source_repository(args.simpleit_dispersed_repo, work, "simpleit-dispersed",
                                          "https://github.com/qyu100/Simple-IT.git", simpleit_pin, args.online)
         upstream = aptos_sources(raptr_repo, work)
         workspace, identity = prepare(work, upstream, simpleit_repo, sources)
         config_hashes = cargo_configs(workspace, env)
-        features = [name + "-native/benchmark" for name in NATIVE]
+        features = [name + "-native/benchmark" for name in NATIVE if name + "-native" in products]
         features.append("delugi-moonshot/simpleit-lanes")
         proc = subprocess.run([*cargo, "metadata", "--format-version", "1", "--filter-platform", host,
                                "--features", ",".join(features), *flags],
@@ -586,23 +632,24 @@ def run(args):
         command = [*cargo, "build", *flags, "--jobs", str(args.jobs), "--target-dir", str(target)]
         if args.release:
             command.append("--release")
-        for package, binaries in PRODUCTS.items():
+        for package, binaries in products.items():
             command += ["-p", package]
             for name in binaries:
                 command += ["--bin", name]
         command += ["--features", ",".join(features), "--message-format=json-render-diagnostics"]
-        compiled_features = build_products(command, workspace, env, metadata, directory)
+        compiled_features = build_products(command, workspace, env, metadata, directory, products)
         after = tree(workspace)
         if (after != identity["generated_files"] or inputs() != sources or cargo_configs(workspace, env) != config_hashes
                 or verify_external(metadata, workspace / "Cargo.lock") != external):
             raise ValueError("build inputs changed during compilation")
         artifacts, compiled, linked = {}, {}, {}
-        for name in (name for group in PRODUCTS.values() for name in group):
+        for name in (name for group in products.values() for name in group):
             binary = directory / name
             compiled[name], linked[name] = binary_inputs(binary, workspace, sources, after)
             artifacts[name] = {"file": name, "sha256": sha(binary), "bytes": binary.stat().st_size}
         write_json(receipt, {"format": "delugi-unified-build-v1", "status": "built", "sources": sources,
-                             "lock_sha256": sha(ROOT / LOCK), "rustc": compiler, "profile": mode,
+                             "lock_sha256": sha(ROOT / LOCK), "compiled_lock_sha256": sha(workspace / "Cargo.lock"),
+                             "excluded_profiles": ["simpleit-dispersed"] if subset else [], "rustc": compiler, "profile": mode,
                              "cargo": subprocess.check_output([*cargo, "-V"], env=env, text=True).strip(),
                              "features": features, "compiled_features": compiled_features, "artifacts": artifacts, "command": command,
                              "environment": {k: v for k, v in env.items() if k.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))
@@ -626,6 +673,8 @@ def main():
     p.add_argument("--cargo-home", type=Path, help="Shared Cargo registry and Git cache")
     p.add_argument("--toolchain", help=f"Rustup toolchain or system PATH with rustc {RUST}")
     p.add_argument("--jobs", type=int, default=2)
+    p.add_argument("--without-dispersed", action="store_true",
+                   help="Offline subset for Simple-IT Mempool campaigns without a Dispersed Git checkout")
     p.add_argument("--prepare-only", action="store_true", help="Verify the shared manifest and lock without compiling")
     p.add_argument("--release", action="store_true")
     p.add_argument("--online", action="store_true", help="Fetch missing pinned Git inputs, toolchain and Cargo dependencies")

@@ -75,6 +75,61 @@ pub struct BatchGenerator {
     back_pressure: BackPressure,
 }
 
+/// Prefix lengths for the exact native BatchPayload encoding. The digest
+/// covers the author, ULEB128 vector length and each signed transaction.
+/// Use the same splitter before removing a destructive FIFO prefix, since
+/// unlike an Aptos retained pool the benchmark cannot re-pull its tail.
+pub fn batch_layout<'a>(
+    config: &QuorumStoreConfig,
+    txns: impl Iterator<Item = &'a SignedTransaction>,
+) -> Vec<usize> {
+    let count = config
+        .sender_max_batch_txns
+        .min(config.receiver_max_batch_txns);
+    let batch_bytes = config
+        .sender_max_batch_bytes
+        .min(config.receiver_max_batch_bytes);
+    let batches = config
+        .sender_max_num_batches
+        .min(config.receiver_max_num_batches);
+    let mut bytes_left = config
+        .sender_max_total_bytes
+        .min(config.receiver_max_total_bytes);
+    let total = config
+        .sender_max_total_txns
+        .min(config.receiver_max_total_txns);
+    let mut txns = txns.take(total).peekable();
+    let mut layout = Vec::new();
+    while layout.len() < batches && txns.peek().is_some() {
+        let mut n = 0usize;
+        let mut bytes = PeerId::LENGTH;
+        let mut next_prefix = 1usize;
+        while n < count {
+            let Some(txn) = txns.peek() else { break };
+            // The 1st, 128th, 16,384th, ... transaction adds a ULEB byte.
+            let grow = n + 1 == next_prefix;
+            let size = bytes
+                .saturating_add(txn.txn_bytes_len())
+                .saturating_add(grow as usize);
+            if size > batch_bytes.min(bytes_left) {
+                break;
+            }
+            bytes = size;
+            n += 1;
+            if grow {
+                next_prefix = next_prefix.saturating_mul(128);
+            }
+            txns.next();
+        }
+        if n == 0 {
+            break;
+        }
+        layout.push(n);
+        bytes_left -= bytes;
+    }
+    layout
+}
+
 impl BatchGenerator {
     pub(crate) fn new(
         epoch: u64,
@@ -217,34 +272,14 @@ impl BatchGenerator {
         bucket_start: u64,
         total_batches_remaining: &mut u64,
     ) {
-        let mut txns_remaining = num_txns_in_bucket;
-        while txns_remaining > 0 {
+        let layout = batch_layout(&self.config, txns.iter().take(num_txns_in_bucket));
+        for num_batch_txns in layout {
             if *total_batches_remaining == 0 {
                 return;
             }
-            let num_take_txns = std::cmp::min(self.config.sender_max_batch_txns, txns_remaining);
-            let mut batch_bytes_remaining = self.config.sender_max_batch_bytes as u64;
-            let num_batch_txns = num_take_txns;
-            // let num_batch_txns = txns
-            //     .iter()
-            //     .take(num_take_txns)
-            //     .take_while(|txn| {
-            //         let txn_bytes = txn.txn_bytes_len() as u64;
-            //         if batch_bytes_remaining.checked_sub(txn_bytes).is_some() {
-            //             batch_bytes_remaining -= txn_bytes;
-            //             true
-            //         } else {
-            //             false
-            //         }
-            //     })
-            //     .count();
-            if num_batch_txns > 0 {
-                let batch_txns: Vec<_> = txns.drain(0..num_batch_txns).collect();
-                let batch = self.create_new_batch(batch_txns, expiry_time, bucket_start);
-                batches.push(batch);
-                *total_batches_remaining = total_batches_remaining.saturating_sub(1);
-                txns_remaining -= num_batch_txns;
-            }
+            let batch_txns = txns.drain(0..num_batch_txns).collect();
+            batches.push(self.create_new_batch(batch_txns, expiry_time, bucket_start));
+            *total_batches_remaining -= 1;
         }
     }
 
@@ -477,6 +512,9 @@ impl BatchGenerator {
                             dynamic_pull_max_txn,
                             self.config.sender_max_total_txns as u64,
                         );
+                        if network_sender.batch_pull_paused() {
+                            continue;
+                        }
                         let Ok(generator) = generators.clone().try_acquire_owned() else {
                             continue;
                         };

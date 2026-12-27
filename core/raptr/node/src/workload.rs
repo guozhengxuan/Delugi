@@ -25,6 +25,7 @@ use aptos_types::{
 use delugi_raptr_core::{PublishedSection, SectionKind};
 use futures::StreamExt;
 use raptr_qs::mempool::{QuorumStoreRequest, QuorumStoreResponse};
+use raptr_qs::quorum_store::batch_generator::batch_layout;
 use rayon::prelude::*;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
@@ -385,6 +386,7 @@ pub struct Workload {
     state: Arc<Mutex<State>>,
     pub(crate) verified: Option<Arc<Mutex<ingest::Cache>>>,
     ingest_jobs: Arc<tokio::sync::Semaphore>,
+    publication_pool: Option<Arc<rayon::ThreadPool>>,
     // Publication and freeze always take this gate before state. Pool pulls
     // and admission need only state, even during verification and journal I/O.
     publication: Arc<Mutex<Outputs>>,
@@ -616,6 +618,16 @@ impl Workload {
             );
             let tx = shared_crypto_aptos::workload_signing(|| raw.sign(&private, public.clone()))?
                 .into_inner();
+            if sequence == 0 {
+                // Every signed synthetic transaction has the same BCS width
+                // for a given configuration. Reject impossible limits before
+                // arming instead of spinning on the FIFO head forever.
+                let qs = config.quorum_store.clone().unwrap_or_default();
+                ensure!(
+                    batch_layout(&qs, std::iter::once(&tx)) == [1],
+                    "signed transaction cannot fit in a native QS batch"
+                );
+            }
             let (_, _, request_id) = identify(&config, &committee, &tx)?;
             let row = Row {
                 sequence,
@@ -665,8 +677,25 @@ impl Workload {
         };
         let sustained = config.schema == 2;
         let pool = Pool::new(&config);
+        let workers = config
+            .output_verification
+            .unwrap_or_default()
+            .publication_workers(config.scheduling.unwrap_or_default());
+        let publication_pool = if workers == 0 {
+            None
+        } else {
+            Some(Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .thread_name(|index| format!("raptr-pub-{index}"))
+                    .build()?,
+            ))
+        };
         Ok(Self {
-            ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest::job_limit(&config.limits))),
+            publication_pool,
+            ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest::job_limit(
+                &config.limits,
+            ))),
             verified: config
                 .output_verification
                 .unwrap_or_default()
@@ -729,6 +758,16 @@ impl Workload {
                         pool.pre_epoch_pulls += 1;
                     }
                 }
+                // SimpleMempool consumes its entire FIFO response. Plan the
+                // exact QS prefix before removal so a byte split or batch-count
+                // ceiling never strands the unsent tail in pending.
+                let max_txns = if let Pool::Benchmark(pool) = &state.pool {
+                    let qs = self.config.quorum_store.clone().unwrap_or_default();
+                    let prefix = pool.ready.iter().take(max_txns as usize);
+                    batch_layout(&qs, prefix).into_iter().sum::<usize>() as u64
+                } else {
+                    max_txns
+                };
                 let batch = state.pool.pull(max_txns, max_bytes, non_full, &exclude)?;
                 let response = reply.send(Ok(QuorumStoreResponse::GetBatchResponse(batch)));
                 if let (
@@ -898,8 +937,17 @@ impl Workload {
         let queued = profile::now();
         tasks
             .spawn_blocking(move || {
-                profile::elapsed("publication", "blocking_queue", queued);
-                consumer.publish_materialized(materialized)
+                // Keep the task owned, joined and charged in the shared
+                // executor. Nested par_iter work stays on this replica's
+                // publication pool even when speculative verification is busy.
+                let publish = || {
+                    profile::elapsed("publication", "blocking_queue", queued);
+                    consumer.publish_materialized(materialized)
+                };
+                match &consumer.publication_pool {
+                    Some(pool) => pool.install(publish),
+                    None => publish(),
+                }
             })
             .await?
     }
@@ -1007,18 +1055,11 @@ impl Workload {
         // the full check before taking the admission lock. Eligibility and
         // ordering still linearize together at the timestamp below.
         let validation = profile::now();
-        // Only the oldest released section is here. While ingest jobs are
-        // outstanding the ordered worker can check misses itself. Otherwise
-        // keep Rayon parallelism for bursts. The snapshot affects scheduling
-        // at both levels, never cache trust or verification requirements.
-        let competing = verified.is_some()
-            && self.ingest_jobs.available_permits() < ingest::job_limit(&self.config.limits);
-        let scheduling = self.config.scheduling.unwrap_or_default();
         let policy = self
             .config
             .output_verification
             .unwrap_or_default()
-            .for_publication(scheduling.offload_publication, competing);
+            .resolved();
         let check_batch = |batch: ingest::Batch| -> Result<_> {
             // Only the authenticated materializer can supply a checked batch.
             // Recheck the cache for late results before full verification.
@@ -1563,6 +1604,10 @@ mod endpoint_tests {
         let run = |handoff: bool| -> Result<_> {
             let mut config = (*fixture.workload.config).clone();
             config.limits.max_pending_transactions = 1;
+            config.output_verification = Some(config::OutputVerification {
+                ingest_cache_transactions: Some(1),
+                ..Default::default()
+            });
             let w = Workload::prepare(
                 Arc::new(config),
                 Arc::new(keys.committee.clone()),
@@ -1681,9 +1726,12 @@ mod endpoint_tests {
     #[test]
     fn ingest_checks_bind_full_descriptor_and_native_payload_before_credit() -> Result<()> {
         let mut fixture = PublicationFixture::with_count(2)?;
-        Arc::make_mut(&mut fixture.workload.config)
-            .limits
-            .max_pending_transactions = 1;
+        let config = Arc::make_mut(&mut fixture.workload.config);
+        config.limits.max_pending_transactions = 1;
+        config.output_verification = Some(config::OutputVerification {
+            ingest_cache_transactions: Some(1),
+            ..Default::default()
+        });
         let w = &fixture.workload;
         fixture.admit()?;
         let section = fixture.section(0)?;
@@ -2268,6 +2316,74 @@ mod endpoint_tests {
             v.iter().map(|tx| tx.sequence_number()).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn byte_limited_fifo_returns_every_transaction_once_in_order() -> Result<()> {
+        let mut fixture = PublicationFixture::with_count(5)?;
+        let w = &mut fixture.workload;
+        let tx = w.transactions.get(0)?;
+        let one =
+            aptos_consensus_types::common::BatchPayload::new(fixture.author, vec![tx.clone()])
+                .num_bytes();
+        let config = Arc::make_mut(&mut w.config);
+        let qs = config.quorum_store.get_or_insert_with(Default::default);
+        qs.sender_max_batch_bytes = one;
+        qs.sender_max_total_bytes = 2 * one;
+        qs.sender_max_num_batches = 2;
+        qs.sender_max_total_txns = 5;
+        qs.sender_max_batch_txns = 5;
+        for i in 0..5 {
+            w.state.lock().unwrap().pool.insert(w.transactions.get(i)?);
+        }
+        let mut seen = Vec::new();
+        for expected in [2, 2, 1, 0] {
+            let (reply, mut rx) = futures::channel::oneshot::channel();
+            w.handle_pool_request(QuorumStoreRequest::GetBatchRequest(
+                5,
+                u64::MAX,
+                true,
+                BTreeMap::new(),
+                reply,
+            ))?;
+            let QuorumStoreResponse::GetBatchResponse(batch) = rx.try_recv()?.unwrap()? else {
+                anyhow::bail!("missing FIFO response");
+            };
+            assert_eq!(batch.len(), expected);
+            seen.extend(batch.iter().map(|tx| tx.sequence_number()));
+        }
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+        let mut cfg = (*w.config).clone();
+        cfg.quorum_store.as_mut().unwrap().sender_max_batch_bytes = one - 1;
+        let keys = config::Keys::load(&fixture.root.join("keys"), 0)?;
+        assert!(
+            Workload::prepare(Arc::new(cfg), Arc::new(keys.committee), 0, &keys.transport).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_pool_runs_nested_work_on_dedicated_workers() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        let pool = w.publication_pool.as_ref().unwrap();
+        assert_eq!(pool.current_num_threads(), 2);
+        let names: Vec<_> = pool.install(|| {
+            (0..128usize)
+                .into_par_iter()
+                .map(|_| std::thread::current().name().unwrap().to_owned())
+                .collect()
+        });
+        assert!(names.iter().all(|name| name.starts_with("raptr-pub-")));
+        assert_eq!(
+            w.config
+                .output_verification
+                .unwrap_or_default()
+                .cache_transactions(),
+            262_144
+        );
+        assert_eq!(w.config.limits.max_pending_transactions, 100_000);
         Ok(())
     }
 

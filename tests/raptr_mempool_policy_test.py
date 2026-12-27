@@ -40,10 +40,11 @@ class RaptrMempoolPolicyTests(unittest.TestCase):
         for parallel in (False, True):
             policy = {'parallel': parallel, 'min_batch_txns': 64}
             self.assertEqual(self.config({'output_verification': policy})['output_verification'], policy)
-            policy.update(verify_on_ingest=True, prioritize_publication=parallel)
+            policy.update(verify_on_ingest=True, prioritize_publication=parallel, ingest_cache_transactions=262144)
             self.assertEqual(self.config({'output_verification': policy})['output_verification'], policy)
         for policy in (None, {'parallel': 1}, {'parallel': 'false'}, {'min_batch_txns': True},
                        {'prioritize_publication': 1}, {'prioritize_publication': 'true'},
+                       {'ingest_cache_transactions': 0}, {'ingest_cache_transactions': 1_000_001},
                        {'min_batch_txns': 0}, {'min_batch_txns': 1_000_001}, {'workers': 12}):
             with self.assertRaises(ValueError):
                 raptr_options({'output_verification': policy})

@@ -79,13 +79,36 @@ struct Local {
     bulk_enabled: bool,
 }
 
+struct Mailbox<C> {
+    incoming: mpsc::Sender<ReceivedBytes<C>>,
+    bytes: Arc<Semaphore>,
+    // Split profiles keep loopback outside remote leases. Both paths still
+    // enforce bounded byte and frame counts and serialize local sequence.
+    local_bytes: Option<Arc<Semaphore>>,
+    limit: usize,
+    local_limit: usize,
+}
+
+impl<C> Mailbox<C> {
+    fn loopback(&self) -> &Arc<Semaphore> {
+        self.local_bytes.as_ref().unwrap_or(&self.bytes)
+    }
+
+    fn used(&self) -> usize {
+        self.limit - self.bytes.available_permits() + self.local_limit
+            - self
+                .local_bytes
+                .as_ref()
+                .map_or(0, |b| b.available_permits())
+    }
+}
+
 struct Inner<P: Authentication> {
     id: Id,
     max_message_bytes: usize,
     limits: Limits,
     transport: Mutex<Transport<P>>,
-    incoming: mpsc::Sender<ReceivedBytes<P::Channel>>,
-    bytes: Arc<Semaphore>,
+    mailboxes: Vec<Mailbox<P::Channel>>,
     local: Mutex<Local>,
     status: Arc<Status>,
 }
@@ -132,20 +155,19 @@ impl<P: Authentication> Sender<P> {
         if payload.len() > self.inner.max_message_bytes {
             return Err("self message exceeds declared bound".into());
         }
-        // Local data and the remote pump share the same admission threshold.
-        // Consensus self-send can still use the reserved bytes and frames.
+        let lane = self.inner.mailbox(channel, payload)?;
+        // Preserve one frame for control on profiles sharing a mailbox.
         let mut local = self
             .inner
             .local
             .lock()
             .map_err(|_| "self sequence lock poisoned")?;
         local.bulk_enabled = true;
-        if !self.inner.can_admit_data(payload.len(), false) {
+        if !self.inner.can_admit_data(lane, payload.len(), true, false) {
             return Ok(None);
         }
-        let lease = match self
-            .inner
-            .bytes
+        let lease = match lane
+            .loopback()
             .clone()
             .try_acquire_many_owned(payload.len() as u32)
         {
@@ -153,7 +175,7 @@ impl<P: Authentication> Sender<P> {
             Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
             Err(_) => return Err("async transport mailbox closed".into()),
         };
-        let permit = match self.inner.incoming.try_reserve() {
+        let permit = match lane.incoming.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => return Ok(None),
             Err(_) => return Err("async transport mailbox closed".into()),
@@ -182,11 +204,12 @@ impl<P: Authentication> Sender<P> {
         Ok(Some(SendReceipt {
             sequence: next,
             deferred: false,
+            dropped: false,
         }))
     }
 
-    /// No socket write or ACK wait occurs in this future. Exhaustion is an
-    /// explicit error: an actor must fail the run or retain/retry the effect.
+    /// No socket write or ACK wait occurs in this future. On profiles with
+    /// peer isolation, check receipt.dropped for explicit peer-local refusal.
     pub async fn send(
         &self,
         to: Id,
@@ -209,6 +232,7 @@ impl<P: Authentication> Sender<P> {
         if payload.len() > self.inner.max_message_bytes {
             return Err("self message exceeds declared bound".into());
         }
+        let lane = self.inner.mailbox(channel, &payload)?;
         let mut local = self
             .inner
             .local
@@ -218,9 +242,8 @@ impl<P: Authentication> Sender<P> {
             .sequence
             .checked_add(1)
             .ok_or("self sequence exhausted")?;
-        let lease = self
-            .inner
-            .bytes
+        let lease = lane
+            .loopback()
             .clone()
             .try_acquire_many_owned(payload.len() as u32)
             .map_err(|_| "async self-delivery byte envelope exhausted")?;
@@ -232,8 +255,7 @@ impl<P: Authentication> Sender<P> {
             payload,
             received_at: Instant::now(),
         };
-        self.inner
-            .incoming
+        lane.incoming
             .try_send(ReceivedBytes {
                 frame,
                 _lease: lease,
@@ -247,6 +269,7 @@ impl<P: Authentication> Sender<P> {
         Ok(SendReceipt {
             sequence: next,
             deferred: false,
+            dropped: false,
         })
     }
 
@@ -258,6 +281,11 @@ impl<P: Authentication> Sender<P> {
             .lock()
             .map_err(|_| "transport lock poisoned")?
             .has_peer_headroom(to, frames)
+    }
+
+    /// Count distinct peers, even if several of a peer's routes are stalled.
+    pub fn stalled_peers(&self) -> usize {
+        self.inner.transport.lock().unwrap().stalled_peers()
     }
 
     pub fn snapshot(&self) -> Snapshot<P::Channel> {
@@ -273,23 +301,52 @@ impl<P: Authentication> Sender<P> {
 }
 
 impl<P: Authentication> Inner<P> {
-    /// Leave room for non-waiting control sends. Once a producer has
-    /// opted into local bulk delivery, the bridge reserves an additional
-    /// message where possible so steady ingress cannot starve that producer.
-    /// Neither reservation expands the physical byte or frame envelope.
-    fn can_admit_data(&self, len: usize, reserve_local_batch: bool) -> bool {
+    fn mailbox(&self, channel: P::Channel, payload: &[u8]) -> Result<&Mailbox<P::Channel>, String> {
+        let lane = if self.mailboxes.len() == 1 {
+            0
+        } else {
+            self.transport
+                .lock()
+                .map_err(|_| "transport lock poisoned")?
+                .inbox_stream_for(channel, payload)
+        };
+        self.mailboxes
+            .get(lane)
+            .ok_or_else(|| "invalid loopback stream".into())
+    }
+
+    fn can_admit_data(
+        &self,
+        lane: &Mailbox<P::Channel>,
+        len: usize,
+        local: bool,
+        reserve_local_batch: bool,
+    ) -> bool {
+        let (budget, limit) = if local && lane.local_bytes.is_some() {
+            (lane.loopback(), lane.local_limit)
+        } else {
+            (&lane.bytes, lane.limit)
+        };
         let extra = usize::from(reserve_local_batch);
-        let reserve = self
-            .max_message_bytes
-            .saturating_mul(1 + extra)
-            .min(self.limits.inbox_bytes / 2);
-        let needed = len.saturating_add(reserve).min(self.limits.inbox_bytes);
-        self.bytes.available_permits() >= needed
-            && self.incoming.capacity() > (self.limits.inbox_frames / 2).min(32 + extra)
+        let reserve = if !local && lane.local_bytes.is_some() {
+            // Local loopback credits are independent of this remote lease.
+            0
+        } else {
+            self.max_message_bytes
+                .saturating_mul(1 + extra)
+                .min(limit / 2)
+        };
+        let needed = len.saturating_add(reserve).min(limit);
+        budget.available_permits() >= needed
+            && lane.incoming.capacity() > (self.limits.inbox_frames / 2).min(32 + extra)
+    }
+
+    fn leased_bytes(&self) -> usize {
+        self.mailboxes.iter().map(Mailbox::used).sum()
     }
 
     fn record_leased(&self) {
-        let used = self.limits.inbox_bytes - self.bytes.available_permits();
+        let used = self.leased_bytes();
         self.status
             .maximum_leased_bytes
             .fetch_max(used as u64, Ordering::Relaxed);
@@ -297,14 +354,14 @@ impl<P: Authentication> Inner<P> {
     fn snapshot(&self) -> Snapshot<P::Channel> {
         Snapshot {
             transport: self.transport.lock().unwrap().snapshot(),
-            inbox_frame_limit: self.limits.inbox_frames,
-            inbox_byte_limit: self.limits.inbox_bytes,
-            leased_bytes: self.limits.inbox_bytes - self.bytes.available_permits(),
+            inbox_frame_limit: self.limits.inbox_frames * self.mailboxes.len(),
+            inbox_byte_limit: self.mailboxes.iter().map(|l| l.limit + l.local_limit).sum(),
+            leased_bytes: self.leased_bytes(),
             maximum_leased_bytes: self.status.maximum_leased_bytes.load(Ordering::Relaxed),
             pending_bytes: self.status.pending_bytes.load(Ordering::Relaxed),
             maximum_pending_bytes: self.status.maximum_pending_bytes.load(Ordering::Relaxed),
-            // One decoded frame can be staged between the service and facade.
-            maximum_extra_pending_bytes: self.max_message_bytes,
+            // One decoded frame per stream can be staged at the bridge.
+            maximum_extra_pending_bytes: self.max_message_bytes * self.mailboxes.len(),
             inbound_frames: self.status.inbound_frames.load(Ordering::Relaxed),
             self_frames: self.status.self_frames.load(Ordering::Relaxed),
             terminal_error: self.status.error.lock().unwrap().clone(),
@@ -329,19 +386,35 @@ pub struct Snapshot<C: Ord> {
 
 pub struct Receiver<C> {
     incoming: mpsc::Receiver<ReceivedBytes<C>>,
+    extra: [Option<mpsc::Receiver<ReceivedBytes<C>>>; 2],
     status: Arc<Status>,
 }
 
 impl<C> Receiver<C> {
+    /// Move a data/repair stream into a separate dispatcher. Stream zero
+    /// stays on the original receiver. Without a split, recv serves all lanes.
+    pub fn take_stream(&mut self, stream: usize) -> Option<Self> {
+        let incoming = self.extra.get_mut(stream.checked_sub(1)?)?.take()?;
+        Some(Self {
+            incoming,
+            extra: [None, None],
+            status: self.status.clone(),
+        })
+    }
+
     /// Cancellation safe: a cancelled wait leaves the message in the mailbox.
     pub async fn recv(&mut self) -> Result<ReceivedBytes<C>, String> {
         loop {
             let changed = self.status.changed.notified();
             self.status.check()?;
-            tokio::select! {
-                item = self.incoming.recv() => return item.ok_or_else(|| "async transport receive mailbox closed".into()),
-                _ = changed => {}
-            }
+            let [one, two] = &mut self.extra;
+            let item = tokio::select! {
+                item = self.incoming.recv() => item,
+                item = async { one.as_mut().unwrap().recv().await }, if one.is_some() => item,
+                item = async { two.as_mut().unwrap().recv().await }, if two.is_some() => item,
+                _ = changed => continue,
+            };
+            return item.ok_or_else(|| "async transport receive mailbox closed".into());
         }
     }
 }
@@ -378,7 +451,41 @@ impl<P: Authentication> Service<P> {
         {
             return Err("invalid async transport envelope".into());
         }
-        let (incoming, rx) = mpsc::channel(limits.inbox_frames);
+        let credits = transport.inbox_limits(limits.inbox_bytes)?;
+        let local_limit = if credits.len() > 1 {
+            limits.inbox_bytes
+        } else {
+            0
+        };
+        if limits.inbox_frames > Semaphore::MAX_PERMITS
+            || credits.iter().any(|&limit| limit > Semaphore::MAX_PERMITS)
+            || credits
+                .iter()
+                .try_fold(0usize, |sum, n| {
+                    sum.checked_add(*n)?.checked_add(local_limit)
+                })
+                .is_none()
+        {
+            return Err("invalid async transport stream limits".into());
+        }
+        let (mailboxes, receivers): (Vec<_>, Vec<_>) = credits
+            .into_iter()
+            .map(|limit| {
+                let (incoming, rx) = mpsc::channel(limits.inbox_frames);
+                (
+                    Mailbox {
+                        incoming,
+                        bytes: Arc::new(Semaphore::new(limit)),
+                        local_bytes: (local_limit != 0)
+                            .then(|| Arc::new(Semaphore::new(local_limit))),
+                        limit,
+                        local_limit,
+                    },
+                    rx,
+                )
+            })
+            .unzip();
+        let mut receivers = receivers.into_iter();
         let status = Arc::new(Status {
             stopped: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -394,8 +501,7 @@ impl<P: Authentication> Service<P> {
             max_message_bytes,
             limits,
             transport: Mutex::new(transport),
-            incoming,
-            bytes: Arc::new(Semaphore::new(limits.inbox_bytes)),
+            mailboxes,
             local: Mutex::default(),
             status: status.clone(),
         });
@@ -420,7 +526,8 @@ impl<P: Authentication> Service<P> {
             },
             Sender { inner },
             Receiver {
-                incoming: rx,
+                incoming: receivers.next().unwrap(),
+                extra: [receivers.next(), receivers.next()],
                 status,
             },
         ))
@@ -443,8 +550,8 @@ impl<P: Authentication> Drop for Service<P> {
 }
 
 fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
-    let mut pending: Option<Received<P::Channel>> = None;
-    let mut leased: Option<ReceivedBytes<P::Channel>> = None;
+    let mut pending: Vec<Option<Received<P::Channel>>> =
+        (0..inner.mailboxes.len()).map(|_| None).collect();
     while !inner.status.stopped.load(Ordering::Acquire) {
         {
             let mut transport = inner
@@ -452,21 +559,26 @@ fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
                 .lock()
                 .map_err(|_| "transport lock poisoned")?;
             transport.retry_deferred()?;
-            if pending.is_none() && leased.is_none() {
-                match transport.try_recv() {
+            for (stream, slot) in pending.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                match transport.try_recv_stream(stream) {
                     Ok(frame) => {
                         if frame.payload.len() > inner.max_message_bytes {
                             return Err("received message exceeds async envelope".into());
                         }
-                        inner
+                        let bytes = frame.payload.len() as u64;
+                        let total = inner
                             .status
                             .pending_bytes
-                            .store(frame.payload.len() as u64, Ordering::Relaxed);
+                            .fetch_add(bytes, Ordering::Relaxed)
+                            + bytes;
                         inner
                             .status
                             .maximum_pending_bytes
-                            .fetch_max(frame.payload.len() as u64, Ordering::Relaxed);
-                        pending = Some(frame);
+                            .fetch_max(total, Ordering::Relaxed);
+                        *slot = Some(frame);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -475,51 +587,46 @@ fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
                 }
             }
         }
-        // Serialize the credit check and reservation with self delivery.
-        // Never hold this lock during a wait, I/O or native dispatch.
-        let local = inner
-            .local
-            .lock()
-            .map_err(|_| "self sequence lock poisoned")?;
-        if let Some(frame) = pending.take() {
-            if !inner.can_admit_data(frame.payload.len(), local.bulk_enabled) {
-                drop(local);
-                // Keep the same bounded pending frame and retry deferred TCP
-                // writes on every poll. Never drop or reorder a remote frame.
-                pending = Some(frame);
-                thread::park_timeout(inner.limits.poll_interval);
-                continue;
-            }
-            match inner
-                .bytes
-                .clone()
-                .try_acquire_many_owned(frame.payload.len() as u32)
-            {
-                Ok(lease) => {
-                    inner.status.pending_bytes.store(0, Ordering::Relaxed);
-                    inner.record_leased();
-                    leased = Some(ReceivedBytes {
-                        frame,
-                        _lease: lease,
-                    });
-                }
-                Err(_) => pending = Some(frame),
-            }
-        }
-        if let Some(item) = leased.take() {
-            match inner.incoming.try_send(item) {
-                Ok(()) => {
-                    inner.status.inbound_frames.fetch_add(1, Ordering::Relaxed);
+        let mut progressed = false;
+        {
+            // Serialize reservations with loopback, never wait with a lock.
+            // A full lane retains just its own frame and yields to all others.
+            let local = inner
+                .local
+                .lock()
+                .map_err(|_| "self sequence lock poisoned")?;
+            for (lane, slot) in inner.mailboxes.iter().zip(&mut pending) {
+                let Some(frame) = slot.as_ref() else { continue };
+                let len = frame.payload.len();
+                if !inner.can_admit_data(lane, len, false, local.bulk_enabled) {
                     continue;
                 }
-                Err(mpsc::error::TrySendError::Full(item)) => leased = Some(item),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err("async transport mailbox closed".into())
-                }
+                let permit = match lane.incoming.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(_) => return Err("async transport mailbox closed".into()),
+                };
+                let lease = match lane.bytes.clone().try_acquire_many_owned(len as u32) {
+                    Ok(lease) => lease,
+                    Err(tokio::sync::TryAcquireError::NoPermits) => continue,
+                    Err(_) => return Err("async transport mailbox closed".into()),
+                };
+                inner
+                    .status
+                    .pending_bytes
+                    .fetch_sub(len as u64, Ordering::Relaxed);
+                inner.record_leased();
+                permit.send(ReceivedBytes {
+                    frame: slot.take().unwrap(),
+                    _lease: lease,
+                });
+                inner.status.inbound_frames.fetch_add(1, Ordering::Relaxed);
+                progressed = true;
             }
         }
-        drop(local);
-        thread::park_timeout(inner.limits.poll_interval);
+        if !progressed {
+            thread::park_timeout(inner.limits.poll_interval);
+        }
     }
     inner.status.pending_bytes.store(0, Ordering::Relaxed);
     Ok(())
