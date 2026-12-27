@@ -245,8 +245,51 @@ impl Pool {
     }
 }
 
+// Sustained admission rows are already on disk. Keep just the two
+// immutable local completion fields until the sequential freeze pass.
+// Event zero is reserved. Config::parse bounds count * (8192 + 3*size)
+// by 16 GiB, so even the largest plan adds less than 32 MiB per origin.
+#[derive(Default)]
+struct CompletionIndex(Vec<(u64, u64)>);
+
+impl CompletionIndex {
+    fn record(&mut self, index: usize, timestamp: u64, event: u64) -> Result<()> {
+        let slot = self
+            .0
+            .get_mut(index)
+            .context("completion outside local plan")?;
+        ensure!(
+            slot.1 == 0 && event != 0,
+            "duplicate or invalid completion event"
+        );
+        *slot = (timestamp, event);
+        Ok(())
+    }
+
+    fn apply(&self, index: usize, row: &mut Row) -> Result<()> {
+        let &(timestamp, event) = self.0.get(index).context("missing completion slot")?;
+        ensure!(
+            row.sequence == index as u64
+                && row.first_materialized_us.is_none()
+                && row.first_materialized_event.is_none(),
+            "inconsistent admission spool"
+        );
+        if event != 0 {
+            ensure!(
+                row.admitted_us.is_some_and(|t| t <= timestamp)
+                    && row.admission_event.is_some_and(|id| id < event),
+                "completion before admission"
+            );
+            row.first_materialized_us = Some(timestamp);
+            row.first_materialized_event = Some(event);
+        }
+        Ok(())
+    }
+}
+
 struct State {
     rows: Rows<Row>,
+    completions: CompletionIndex,
     // One bit per planned LOCAL sequence. Admission is immutable once the
     // receipt is written. Later commits/rejections only affect pool credit.
     admitted: Seen,
@@ -711,6 +754,7 @@ impl Workload {
             publication: Arc::new(Mutex::new(output)),
             state: Arc::new(Mutex::new(State {
                 admitted: Seen::new(rows.len()),
+                completions: CompletionIndex(vec![(0, 0); if sustained { rows.len() } else { 0 }]),
                 rows,
                 pool,
                 retained: 0,
@@ -1211,21 +1255,19 @@ impl Workload {
         let append = profile::now();
         journal.push_encoded(bytes)?;
         profile::elapsed("publication", "append", append);
-        // The publication mutex serializes output and freeze throughout.
-        // Each row here is already admitted, so admission can only modify
-        // *other* rows. Break up disk seeks for large commits to let ingress
-        // and the native commit callback proceed. Publish completion credit
-        // only after every journal row has succeeded, keeping drained() safe.
-        for chunk in completed.chunks(32) {
-            let (mut state, _held) = profile::lock(&self.state, "publication_rows");
-            for &sequence in chunk {
+        // Never publish a credit before journal append succeeds. Admission
+        // and freeze observe the same atomic section as the finite path.
+        let (mut state, _held) = profile::lock(&self.state, "publication_commit");
+        for &sequence in &completed {
+            if state.sustained {
+                state.completions.record(sequence, append_us, event)?;
+            } else {
                 let mut row = state.rows.read(sequence)?;
                 row.first_materialized_us = Some(append_us);
                 row.first_materialized_event = Some(event);
                 state.rows.write(sequence, row)?;
             }
         }
-        let (mut state, _held) = profile::lock(&self.state, "publication_commit");
         state.journal_bytes = journal_bytes;
         for index in new_ids {
             state.seen.insert(index);
@@ -1270,6 +1312,7 @@ impl Workload {
             freeze_us,
             Frozen {
                 rows,
+                completions: std::mem::take(&mut state.completions),
                 output,
                 epoch_us: state.epoch_us,
                 sustained: state.sustained,
@@ -1290,6 +1333,7 @@ impl Workload {
 
 pub struct Frozen {
     rows: Rows<Row>,
+    completions: CompletionIndex,
     output: Outputs,
     epoch_us: u64,
     sustained: bool,
@@ -1305,7 +1349,10 @@ impl Frozen {
     ) -> Result<()> {
         let (mut admitted, mut rejected, mut cancelled, mut completed) = (0u64, 0u64, 0u64, 0u64);
         for index in 0..self.rows.len() {
-            let row = self.rows.read(index)?;
+            let mut row = self.rows.read(index)?;
+            if self.sustained {
+                self.completions.apply(index, &mut row)?;
+            }
             admitted += u64::from(row.admitted_us.is_some());
             rejected += u64::from(row.rejected_us.is_some());
             cancelled += u64::from(row.cancelled_us.is_some());
@@ -2536,8 +2583,36 @@ mod endpoint_tests {
         Ok(())
     }
 
+    #[test]
+    fn frozen_completion_requires_unique_credit_after_admission() -> Result<()> {
+        let mut slots = CompletionIndex(vec![(0, 0)]);
+        let mut row = fixture_state().rows.read(0)?;
+        slots.apply(0, &mut row)?;
+        assert_eq!(row.first_materialized_us, None);
+        assert!(slots.record(1, 11, 3).is_err());
+        assert!(slots.record(0, 11, 0).is_err());
+        slots.record(0, 11, 3)?;
+        assert!(slots.record(0, 12, 4).is_err());
+        assert!(slots.apply(0, &mut row).is_err());
+        row.admitted_us = Some(12);
+        row.admission_event = Some(1);
+        assert!(slots.apply(0, &mut row).is_err());
+        row.admitted_us = Some(11);
+        row.admission_event = Some(3);
+        assert!(slots.apply(0, &mut row).is_err());
+        row.admission_event = Some(2);
+        slots.apply(0, &mut row)?;
+        assert_eq!(
+            (row.first_materialized_us, row.first_materialized_event),
+            (Some(11), Some(3))
+        );
+        assert!(slots.apply(0, &mut row).is_err());
+        Ok(())
+    }
+
     fn fixture_state() -> State {
         State {
+            completions: CompletionIndex::default(),
             rows: Rows::Memory(vec![Row {
                 sequence: 0,
                 request_id: String::new(),
