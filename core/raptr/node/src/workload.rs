@@ -711,7 +711,7 @@ impl Workload {
         }
         let planned_file = planned.map(Journal::finish).transpose()?;
         let output = if config.schema == 2 {
-            Outputs::Disk(Journal::create(
+            Outputs::Disk(Journal::output(
                 &directory.join("output.jsonl"),
                 config.limits.max_journal_bytes,
             )?)

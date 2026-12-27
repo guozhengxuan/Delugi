@@ -136,10 +136,62 @@ impl<T: Serialize + DeserializeOwned + Clone> Rows<T> {
     }
 }
 
+// One ordered hash consumer per sustained output file. The writer keeps
+// doing all IO itself. Send the exact owned bytes already written (including
+// the newline), never re-read a mutable path for signing. The per-row limit
+// bounds each of the two retained buffers: one processing and one waiting.
+struct OutputHash {
+    sender: Option<std::sync::mpsc::SyncSender<Box<[u8]>>>,
+    worker: Option<std::thread::JoinHandle<(Sha256, u64)>>,
+}
+
+impl OutputHash {
+    fn start() -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Box<[u8]>>(1);
+        let worker = std::thread::Builder::new()
+            .name("raptr-output-hash".into())
+            .spawn(move || {
+                let mut hash = Sha256::new();
+                let mut count = 0;
+                for bytes in receiver {
+                    hash.update(&bytes);
+                    count += bytes.len() as u64;
+                }
+                (hash, count)
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        })
+    }
+
+    fn finish(&mut self, expected: u64) -> Result<Sha256> {
+        self.sender.take();
+        let (hash, count) = self
+            .worker
+            .take()
+            .context("closed output hash")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("output hasher failed"))?;
+        ensure!(count == expected, "incomplete output hash");
+        Ok(hash)
+    }
+}
+
+impl Drop for OutputHash {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub struct Journal {
     writer: BufWriter<File>,
     path: PathBuf,
     hash: Sha256,
+    output_hash: Option<OutputHash>,
     bytes: u64,
     rows: u64,
     limit: u64,
@@ -151,12 +203,19 @@ impl Journal {
             writer: BufWriter::with_capacity(64 * 1024, create(path)?),
             path: path.into(),
             hash: Sha256::new(),
+            output_hash: None,
             bytes: 0,
             rows: 0,
             limit,
             poisoned: false,
         })
     }
+    pub fn output(path: &Path, limit: u64) -> Result<Self> {
+        let mut journal = Self::create(path, limit)?;
+        journal.output_hash = Some(OutputHash::start()?);
+        Ok(journal)
+    }
+
     pub fn append(&mut self, value: &impl Serialize) -> Result<()> {
         self.append_encoded(serde_json::to_vec(value)?)
     }
@@ -174,7 +233,16 @@ impl Journal {
         ensure!(total <= self.limit, "journal storage envelope exhausted");
         self.poisoned = true;
         self.writer.write_all(&bytes)?;
-        self.hash.update(&bytes);
+        if let Some(ordered) = &self.output_hash {
+            ordered
+                .sender
+                .as_ref()
+                .context("output hash already closed")?
+                .send(bytes.into_boxed_slice())
+                .map_err(|_| anyhow::anyhow!("output hasher stopped"))?;
+        } else {
+            self.hash.update(&bytes);
+        }
         self.bytes = total;
         self.rows += 1;
         self.poisoned = false;
@@ -187,6 +255,9 @@ impl Journal {
         ensure!(!self.poisoned, "incomplete journal");
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
+        if let Some(mut ordered) = self.output_hash.take() {
+            self.hash = ordered.finish(self.bytes)?;
+        }
         Ok(
             json!({"name":self.path.file_name().unwrap().to_str().unwrap(),
                   "sha256":crate::config::hex(self.hash.finalize().as_slice()),
@@ -264,6 +335,31 @@ mod tests {
         s.remove().unwrap();
         std::fs::remove_dir(d).unwrap();
     }
+    #[test]
+    fn ordered_output_requires_all_bytes_before_receipt() -> Result<()> {
+        let d = directory();
+        let path = d.join("ordered.jsonl");
+        let mut journal = Journal::output(&path, 16 << 20)?;
+        for i in 0..16 {
+            journal.append(&json!({"i":i,"payload":"ab".repeat(512 * (i + 1))}))?;
+        }
+        let proof = journal.finish()?;
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(proof["sha256"], crate::config::digest(&bytes));
+        assert_eq!(proof["rows"], 16);
+        assert_eq!(proof["bytes"], bytes.len());
+        let mut damaged = Journal::output(&d.join("bad.jsonl"), 16)?;
+        damaged.append(&json!(1))?;
+        damaged.bytes += 1;
+        assert!(damaged.finish().is_err());
+        let mut stopped = Journal::output(&d.join("closed.jsonl"), 16)?;
+        stopped.output_hash.as_mut().unwrap().sender.take();
+        assert!(stopped.append(&json!(1)).is_err());
+        assert!(stopped.finish().is_err());
+        std::fs::remove_dir_all(d)?;
+        Ok(())
+    }
+
     #[test]
     fn encoded_outputs_bind_exact_bytes_including_the_newline() -> Result<()> {
         let d = directory();
