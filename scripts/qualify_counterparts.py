@@ -173,8 +173,14 @@ def simpleit(plan, bins, manifest, base, settings):
             for request, root in zip(requests, roots):
                 remote.publish_startup(root, 'arm.json', remote.startup_identity(request) | dict(
                     state='arm_requested', readiness_sha256=remote.prep.sha(root/'readiness.json')))
-            for future in futures:
-                if future.result(timeout=300) != 0:
+            # Reuse the host replay bound. All hosts share one deadline,
+            # including warmup, freeze and verified evidence collection.
+            import evidence_progress
+            budget = evidence_progress.limits(evidence_progress.population(settings))
+            final = (time.monotonic() + 2 * settings['startup_seconds'] + settings['duration']
+                     + settings['drain'] + 10 + budget['supervisor_tail_s'])
+            for future in concurrent.futures.as_completed(futures, timeout=max(0, final-time.monotonic())):
+                if future.result() != 0:
                     raise RuntimeError('Simple-IT host verification failed')
         except BaseException:
             for request, root in zip(requests, roots):
@@ -189,6 +195,47 @@ def simpleit(plan, bins, manifest, base, settings):
     result.update(status='completed', protocol=protocol)
     save(base/'summary.json', {key:value for key,value in result.items() if key != 'hosts'})
     return result
+
+
+def local_metrics(result, row):
+    """Retain local traffic windows only when native evidence separates warmup."""
+    from campaign_traffic import count
+    metrics = sweep_results.metrics(result, row)
+    if metrics is None or metrics.get('traffic_measurement_written_bytes') is not None:
+        return metrics
+    protocol, nodes = row['protocol'], row['nodes']
+    if protocol == 'autobahn':
+        ledger = result.get('traffic_ledger') or {}
+        processes = ledger.get('per_process', [])
+        end = (row['warmup_s'] + row['duration_s'])*1_000_000
+        if len(processes) != nodes*2 or any(count(p.get('observed_us', 0)) < end for p in processes):
+            return metrics  # Each primary and worker must have sampled the whole window.
+        window = sum(count(p['window_written_bytes']) for p in processes)
+        total = sum(count(p['written_bytes']) for p in processes)
+        if (any(p['window_written_bytes'] > p['written_bytes'] for p in processes)
+                or window != ledger['measurement_written_bytes'] or total != ledger['whole_run_written_bytes']):
+            raise ValueError('Autobahn native window counters disagree')
+        boundary = ledger['includes']
+        quality = 'native per-operation window filtering'
+    elif protocol == 'mysticeti-c':
+        from qualify_mysticeti_local import traffic_summary
+        ledger = result.get('traffic') or {}
+        samples = ledger.get('samples', {})
+        if any(len(samples.get(k, [])) != nodes for k in ('before_load', 'before_measure', 'after_measure', 'final')):
+            return metrics
+        if traffic_summary(samples) != ledger:
+            raise ValueError('Mysticeti sampled traffic counters disagree')
+        window = count(ledger['measurement_written_bytes'])
+        total = count(ledger['through_final_sample_bytes'])
+        metrics['traffic_load_written_bytes'] = count(ledger['load_including_warmup_bytes'])
+        boundary = ledger['boundary']
+        quality = 'sampled host-local scrape boundaries'
+    else:
+        return metrics
+    metrics.update(traffic_measurement_written_bytes=window, traffic_sampled_total_written_bytes=total,
+                   traffic_window_quality=quality, traffic_boundary=boundary,
+                   traffic_mbps_per_replica=window * 8 / row['duration_s'] / nodes / 1e6)
+    return metrics
 
 
 def main():
@@ -225,7 +272,7 @@ def main():
                 cohort = result.get('reduction', result)['cohort']
                 if cohort['warmup']['scheduled'] != rate*15:
                     raise ValueError('warmup population differs')
-                row.update(status=result['status'], metrics=sweep_results.metrics(result, row))
+                row.update(status=result['status'], metrics=local_metrics(result, row))
                 row['accepted'] = engine.accepted(row)
             except Exception as exc:
                 row.update(status='failed', metrics=None, error=str(exc))
