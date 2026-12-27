@@ -15,6 +15,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Review(unittest.TestCase):
+    def test_autobahn_drain_cannot_admit_late_arrivals(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from baselines import autobahn_cohort as ingress
+
+        # Execute the ingress callback before observing the frozen ledger.
+        # The socket setup crosses the load cutoff, no real I/O is used.
+        for global_rate in (None, 8):
+            for stamp, expected in ((999999, 2), (1000000, 0), (1000001, 0)):
+                root = Path(self.enterContext(TemporaryDirectory()))
+                args = SimpleNamespace(rate=2, origin=0, epoch_ns=0, duration_us=500000,
+                    warmup_us=500000, drain_us=5000000, workers=1, global_rate=global_rate,
+                    honest_origins='0,1,2,3', planned_counts='2,2,2,2', useful_bytes=25,
+                    observer_dir=root, output=root/'ledger.json', address='127.0.0.1:1')
+                ns = [0]
+                def execute(*, target, daemon):
+                    def run():
+                        target()
+                        ns[0] = 6000000000
+                    return SimpleNamespace(start=run)
+                stream = Mock()
+                stream.setsockopt.side_effect = lambda *_: ns.__setitem__(0, stamp*1000)
+                with patch.object(ingress.threading, 'Thread', execute), \
+                     patch.object(ingress.socket, 'create_connection', return_value=stream), \
+                     patch.object(ingress.time, 'clock_gettime_ns', lambda *_: ns[0]), \
+                     patch.object(ingress, 'write_ledger'):
+                    ledger = ingress.collect(args)
+                self.assertEqual(stream.sendall.call_count, expected)
+                self.assertEqual(len(ledger['requests']), 2)
+                self.assertEqual(sum(r['admitted_us'] is not None for r in ledger['requests']), expected)
+                self.assertEqual(ledger['native_enqueued_count'], expected)
+
     def test_overlapping_decisions(self):
         spec = importlib.util.spec_from_file_location('autobahn_verify', ROOT/'core/autobahn/src/verify_output.py')
         verified = importlib.util.module_from_spec(spec)

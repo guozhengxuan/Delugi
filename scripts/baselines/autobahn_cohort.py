@@ -257,7 +257,9 @@ def collect(args, *, output_journal=None):
         if args.origin in origins:count=plan['counts'][args.origin]
     def scheduled(sequence):
         return arrival_offset_us(plan,args.origin,sequence) if global_rate is not None and args.origin in origins else sequence*1_000_000//args.rate
-    admission_end=args.warmup_us+args.duration_us if global_rate is not None else deadline
+    # A per-origin schedule closes at the same half-open cutoff as the
+    # global schedule. The drain is exclusively for earlier admissions.
+    admission_end=args.warmup_us+args.duration_us
     detailed=getattr(args,"cohort_observer","full")=="full"
     if output_journal is not None and not detailed:
         raise ValueError("only full observers record Autobahn output rows")
