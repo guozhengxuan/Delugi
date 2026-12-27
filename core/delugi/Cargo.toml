@@ -15,6 +15,7 @@ libc = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 shared-metrics = { path = "../../shared/metrics" }
 shared-crypto = { path = "../../shared/crypto" }
 shared-mempool = { path = "../../shared/mempool" }

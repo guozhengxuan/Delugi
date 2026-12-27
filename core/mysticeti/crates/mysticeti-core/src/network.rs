@@ -612,6 +612,7 @@ impl Worker {
             latency_sender,
             peer_id,
             ping_interval,
+            max_frame_size,
         )
         .boxed();
         let read_fut =
@@ -628,6 +629,7 @@ impl Worker {
         latency_sender: HistogramSender<Duration>,
         peer_id: usize,
         ping_interval: Duration,
+        max_frame_size: u32,
     ) -> io::Result<()> {
         let start = Instant::now();
         let mut ping_deadline = start + ping_interval;
@@ -691,6 +693,10 @@ impl Worker {
                     // todo - pass signal to break main loop
                     let Some(message) = received else {return Ok(())};
                     let serialized = bincode::serialize(&message).expect("Serialization should not fail");
+                    if serialized.len() > max_frame_size as usize {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData,
+                            format!("outbound Mysticeti frame {} exceeds {max_frame_size}", serialized.len())));
+                    }
                     if let NetworkMessage::Block(block) = &message {
                         let faulty_author = std::env::var("BENCHMARK_FAULT_AUTHOR").ok().and_then(|x| x.parse::<u64>().ok());
                         if faulty_author == Some(block.author()) && !benchmark_fault::permit("own_signed_block", &peer_id.to_string(), serialized.len()) { continue; }

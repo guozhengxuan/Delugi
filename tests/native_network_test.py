@@ -62,4 +62,16 @@ class AggregateController(unittest.TestCase):
                          {'mode':'observed-wan-v1'}):
             with self.subTest(settings=settings),self.assertRaises(ValueError):observed_wan(settings)
 
+    def test_gcp_private_egress_scope_is_preserved_in_trial_evidence(self):
+        n = self.fixture()
+        n.inventory['netem'] = dict(mode='observed-wan-v1', delay_ms=0, rate_mbps=1000)
+        for h in n.hosts.values():
+            h['egress_policy'] = 'gcp-cross-region-htb'
+        evidence = n.configure_network()
+        self.assertEqual(evidence['backend'], 'observed-gcp-vpc-wan-v1')
+        self.assertIn('excluding local peers', evidence['bandwidth_scope'])
+        n.hosts[0].pop('egress_policy')
+        with self.assertRaisesRegex(ValueError, 'mixed'):
+            n.configure_network()
+
 if __name__=='__main__':unittest.main()

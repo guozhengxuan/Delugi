@@ -65,6 +65,18 @@ fn check_scheduling(requested: Option<config::Scheduling>, profile: &Value) -> R
             "Raptr scheduling differs from configuration"
         );
     }
+    let mode = requested.unwrap_or_default();
+    if profile.get("available_cpus").is_some()
+        || mode.tokio_workers.is_some()
+        || mode.rayon_workers.is_some()
+    {
+        let (tokio, rayon) = mode.workers(uint(profile, "available_cpus")?.try_into()?)?;
+        ensure!(
+            uint(profile, "tokio_workers")? == tokio as u64
+                && uint(profile, "rayon_workers")? == rayon as u64,
+            "effective worker counts differ from Raptr scheduling policy"
+        );
+    }
     Ok(marked)
 }
 
@@ -74,6 +86,11 @@ fn scheduling_markers_are_bound_without_breaking_legacy_archives() -> Result<()>
     let mode = config::Scheduling::default();
     assert!(check_scheduling(None, &json!({"scheduling":mode}))?);
     assert!(check_scheduling(Some(mode), &json!({})).is_err());
+    let mut profile = json!({"scheduling":mode, "available_cpus":8,
+        "tokio_workers":4, "rayon_workers":4});
+    check_scheduling(None, &profile)?;
+    profile["rayon_workers"] = json!(2);
+    assert!(check_scheduling(None, &profile).is_err());
     for changed in [
         config::Scheduling {
             disable_lifo_slot: !mode.disable_lifo_slot,
@@ -95,16 +112,29 @@ fn scheduling_markers_are_bound_without_breaking_legacy_archives() -> Result<()>
 fn check_output_verification(
     requested: Option<config::OutputVerification>,
     profile: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     // Historical profiles used serial identification without a policy field.
-    if requested.is_some() || profile.get("output_verification").is_some() {
+    let modern = profile.get("available_cpus").is_some();
+    let priority_marked = profile["output_verification"]
+        .get("prioritize_publication")
+        .is_some();
+    if modern || requested.is_some() || profile.get("output_verification").is_some() {
+        let mut expected = requested.unwrap_or_default();
+        if modern {
+            // Older signed profiles recorded ingest but had no priority
+            // switch. Never infer a missing value for an explicit request.
+            let legacy_priority = expected.prioritize_publication.is_none() && !priority_marked;
+            expected = expected.resolved();
+            if legacy_priority {
+                expected.prioritize_publication = None;
+            }
+        }
         ensure!(
-            profile.get("output_verification")
-                == Some(&serde_json::to_value(requested.unwrap_or_default())?),
+            profile.get("output_verification") == Some(&serde_json::to_value(expected)?),
             "application verification policy differs from configuration"
         );
     }
-    Ok(())
+    Ok(priority_marked)
 }
 
 #[test]
@@ -112,6 +142,7 @@ fn signed_output_verification_policy_matches_requested_mode() -> Result<()> {
     let serial = config::OutputVerification {
         parallel: false,
         min_batch_txns: 64,
+        ..Default::default()
     };
     let legacy = json!({});
     check_output_verification(None, &legacy)?;
@@ -121,6 +152,36 @@ fn signed_output_verification_policy_matches_requested_mode() -> Result<()> {
     assert!(check_output_verification(Some(serial), &legacy).is_err());
     let profile = json!({"output_verification":serial});
     check_output_verification(Some(serial), &profile)?;
+    let ingest = json!({"available_cpus":8,"output_verification":serial.resolved()});
+    assert!(check_output_verification(Some(serial), &ingest)?);
+    let mut old_ingest = ingest.clone();
+    old_ingest["output_verification"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prioritize_publication");
+    assert!(!check_output_verification(Some(serial), &old_ingest)?);
+    for enabled in [true, false] {
+        let explicit = config::OutputVerification {
+            prioritize_publication: Some(enabled),
+            ..serial
+        };
+        assert!(check_output_verification(Some(explicit), &old_ingest).is_err());
+        assert_eq!(
+            check_output_verification(Some(explicit), &ingest).is_ok(),
+            enabled
+        );
+        let receipt = json!({"available_cpus":8,"output_verification":explicit.resolved()});
+        check_output_verification(Some(explicit), &receipt)?;
+    }
+    assert!(check_output_verification(Some(serial.resolved()), &profile).is_err());
+    assert!(check_output_verification(
+        Some(config::OutputVerification {
+            verify_on_ingest: Some(false),
+            ..serial
+        }),
+        &ingest
+    )
+    .is_err());
     let wrong = config::OutputVerification {
         min_batch_txns: 32,
         ..serial
@@ -171,6 +232,7 @@ fn pipeline_requires_matching_transport_receipts() -> Result<()> {
         let config = config::NetworkPipeline {
             split_streams: split,
             parallel_verification: true,
+            max_qs_verification_lanes: None,
         };
         let sparse = json!({"network_pipeline":config});
         assert_eq!(
@@ -181,6 +243,11 @@ fn pipeline_requires_matching_transport_receipts() -> Result<()> {
         let mut profile = body.clone();
         profile["network_pipeline"] = json!(config);
         check_pipeline(Some(config), &profile, &body)?;
+        let widened = config::NetworkPipeline {
+            max_qs_verification_lanes: Some(4),
+            ..config
+        };
+        assert!(check_pipeline(Some(widened), &profile, &body).is_err());
         assert!(check_pipeline(Some(config), &profile, &legacy).is_err());
         assert!(check_pipeline(None, &profile, &body).is_err());
         for count in [json!(null), json!("1"), json!(if split { 1 } else { 3 })] {
@@ -520,7 +587,7 @@ fn journal(
 
 struct Verified {
     signer: u32,
-    scheduling_marker: bool,
+    scheduling_marker: (bool, bool, bool),
     sections: Vec<[u8; 32]>,
     summary: Value,
 }
@@ -739,8 +806,11 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
     check_record(&records["effective-profile.json"], &hash, size, 1)?;
     check_mempool(config.mempool_policy, &profile, &body["counts"])?;
     check_pipeline(config.network_pipeline, &profile, &body)?;
-    let scheduling_marker = check_scheduling(config.scheduling, &profile)?;
-    check_output_verification(config.output_verification, &profile)?;
+    let scheduling_marker = (
+        check_scheduling(config.scheduling, &profile)?,
+        profile.get("available_cpus").is_some(),
+        check_output_verification(config.output_verification, &profile)?,
+    );
     if profile.get("batch_policy").is_some() || profile.get("rotating_omission").is_some() {
         ensure!(
             profile.get("batch_policy") == Some(&serde_json::to_value(&config.batch_policy)?)
@@ -749,22 +819,22 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
         );
     }
     if let Some(settings) = &config.latency_trace {
-        let (trace, hash, size) =
-            json_file(&relative(root, "latency-trace.json")?, MANIFEST_LIMIT)?;
-        check_record(&records["latency-trace.json"], &hash, size, 1)?;
+        let record = &records["latency-trace.json"];
+        let (trace, hash, size) = crate::latency::verify(
+            open(&relative(root, "latency-trace.json")?, JOURNAL_LIMIT)?,
+            record.bytes,
+            MANIFEST_LIMIT,
+            settings.max_events,
+        )?;
+        check_record(record, &hash, size, 1)?;
         ensure!(
             string(&trace, "schema")? == "raptr-latency-trace-v1"
                 && string(&trace, "run_id")? == config.run_id
                 && string(&trace, "configuration_sha256")? == config::digest(raw)
                 && uint(&trace, "replica")? == signer as u64
-                && string(&trace, "clock")? == "CLOCK_MONOTONIC"
-                && uint(&trace, "max_events")? == settings.max_events as u64
-                && array(&trace, "events")?.len() <= settings.max_events,
+                && string(&trace, "clock")? == "CLOCK_MONOTONIC",
             "latency trace binding or envelope mismatch"
         );
-        // Overflow remains valid raw evidence, but the stage reducer refuses
-        // incomplete traces; it must never fabricate absent boundaries.
-        uint(&trace, "dropped")?;
     }
     let endpoint_v2 = profile.get("output_endpoint").is_some();
     if endpoint_v2 {

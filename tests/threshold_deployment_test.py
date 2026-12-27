@@ -77,13 +77,17 @@ class ThresholdDeployment(unittest.TestCase):
         digest = "a" * 64
         for n in (6, 7, 20, 50):
             run = dict(case='healthy', nodes=n, threshold_lanes_only=True, threshold_public_sha256=digest)
-            distinct = n - (n - 1) // 3 != 2 * ((n - 1) // 3) + 1
+            distinct = n != 50 and n - (n - 1) // 3 != 2 * ((n - 1) // 3) + 1
             phases = {phase: dict.fromkeys(auth.OPS, int(phase in ('availability', 'prepare')
                                                          or phase == 'fast' and distinct))
                       for phase in auth.PHASES}
             counters = {str(i): dict(schema='autobahn-threshold-v1', signer=f'{i:064x}',
                                      public_sha256=digest, phases=phases) for i in range(n)}
             run_simpleit_local.summarize_threshold(counters, run)
+            if n == 50:
+                phases['fast']['sign'] = 1
+                with self.assertRaisesRegex(ValueError, 'legacy 33-share'):
+                    run_simpleit_local.summarize_threshold(counters, run)
             if distinct:
                 for op in auth.OPS:
                     with self.subTest(n=n, op=op):

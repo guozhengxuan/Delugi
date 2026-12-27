@@ -105,6 +105,13 @@ impl Synchronizer {
     /// Returns the proposals of a consensus message if we have them all. If at least one parent is missing,
     /// we return an empty vector, synchronize with other nodes, and re-schedule processing
     /// of the header for when we will have all the parents.
+    pub(crate) fn valid_commit_shape(&self, tips: &HashMap<PublicKey, Proposal>) -> bool {
+        tips.len() == self.genesis_headers.len() && tips.iter().all(|(pk, tip)| {
+            self.genesis_headers.get(pk).is_some_and(|genesis|
+                tip.height > 0 || tip.header_digest == genesis.digest())
+        })
+    }
+
     pub async fn get_proposals(&mut self, consensus_message: &ConsensusMessage, delivered_header: &Header) -> DagResult<Vec<Header>> { 
         let mut missing = Vec::new();
         let mut proposals_vector = Vec::new();
@@ -175,11 +182,12 @@ impl Synchronizer {
             },
             ConsensusMessage::Commit { slot: _, view: _, qc: _, proposals } => {
                 for (pk, proposal) in proposals {
+                    // A genesis-only cut is ready, even though it delivers no
+                    // headers. An empty return vector means sync is pending.
                     if proposal.height == 0 {
-                        continue;
-                    }
-                    if proposal.header_digest == self.genesis_headers.get(&pk).unwrap().digest() {
-                        proposals_vector.push(self.genesis_headers.get(&pk).unwrap().clone());
+                        let genesis = self.genesis_headers.get(pk).ok_or(DagError::UnknownAuthority(*pk))?;
+                        ensure!(proposal.header_digest == genesis.digest(), DagError::InvalidQCTicket);
+                        proposals_vector.push(genesis.clone());
                         continue;
                     }
 

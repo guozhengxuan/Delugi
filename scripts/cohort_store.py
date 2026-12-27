@@ -8,6 +8,7 @@ linear in workload/state history and is not made constant-memory by this tool.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import hashlib
 import json
@@ -106,6 +107,7 @@ class ShardedArchive:
 
     def rows(self, replica, stream):
         descriptor = self.ledgers[replica]["streams"][stream]
+        encode = json.JSONEncoder(separators=(",", ":")).encode
         digest = hashlib.sha256()
         total = pages = byte_count = 0
         with confined_open(self.root, descriptor["path"]) as index:
@@ -138,7 +140,7 @@ class ShardedArchive:
                         or (expected_next is not None and not entries)):
                     raise ValueError("page continuation differs from exact population")
                 for row in entries:
-                    if not isinstance(row, dict) or len(json.dumps(row, separators=(",", ":")).encode()) > MAX_ROW_BYTES:
+                    if not isinstance(row, dict) or len(encode(row)) > MAX_ROW_BYTES:
                         raise ValueError("ledger row exceeds bounded object envelope")
                     yield row
         if (not pages or total != descriptor["entries"] or pages != descriptor["pages"] or byte_count != descriptor["bytes"]
@@ -146,8 +148,40 @@ class ShardedArchive:
             raise ValueError("stream index digest or population differs")
 
 
-def collect_sharded(controller, snapshots, directory, warmup_seconds, measurement_seconds, frozen_at=None, *, workers=1):
-    """Archive one page per worker at a time, retaining replica order in the index."""
+def _encode_page(page):
+    """Write each compact ASCII row once, enforcing both bounds before hashing."""
+    encode = json.JSONEncoder(separators=(",", ":"), ensure_ascii=True).encode
+    raw = bytearray(b"{")
+    for index, (key, value) in enumerate(page.items()):
+        if index:
+            raw.extend(b",")
+        raw.extend(encode(key).encode("ascii"))
+        raw.extend(b":")
+        if key == "entries":
+            raw.extend(b"[")
+            for n, row in enumerate(value):
+                if n:
+                    raw.extend(b",")
+                encoded = encode(row)
+                if not isinstance(row, dict) or len(encoded) > MAX_ROW_BYTES:
+                    raise AssertionError("ledger row exceeds archive object envelope")
+                raw.extend(encoded.encode("ascii"))
+                if len(raw) > MAX_PAGE_BYTES:
+                    raise AssertionError("ledger page exceeds archive byte envelope")
+            raw.extend(b"]")
+        else:
+            raw.extend(encode(value).encode("ascii"))
+    raw.extend(b"}\n")
+    if len(raw) > MAX_PAGE_BYTES:
+        raise AssertionError("ledger page exceeds archive byte envelope")
+    return raw
+
+
+def collect_sharded(controller, snapshots, directory, warmup_seconds, measurement_seconds, frozen_at=None,
+                    *, workers=1, prefetch=False):
+    """Seal frozen pages in order. A single local guest may fetch one page ahead."""
+    if prefetch and (len(snapshots) != 1 or workers != 1):
+        raise ValueError("page prefetch requires one replica-local stream")
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=False)
     if not 1 <= workers <= 8:
@@ -172,12 +206,17 @@ def collect_sharded(controller, snapshots, directory, warmup_seconds, measuremen
             offset = pages = index_bytes = 0
             total = None
             index_hash = hashlib.sha256()
-            with index_path.open("xb") as index:
+            with index_path.open("xb") as index, (
+                    ThreadPoolExecutor(max_workers=1) if prefetch else nullcontext()) as reader:
+                pending = None
                 while True:
-                    record = controller.request(replica, command, offset=offset, limit=MAX_PAGE_ENTRIES)
+                    record = (pending.result() if pending is not None else
+                              controller.request(replica, command, offset=offset, limit=MAX_PAGE_ENTRIES))
+                    pending = None
                     page = record["reply"]["data"]
                     entries = page["entries"]
-                    if page["replica"] != replica or (total is not None and page["total"] != total):
+                    if (not isinstance(entries, list) or type(page["total"]) is not int
+                            or page["replica"] != replica or (total is not None and page["total"] != total)):
                         raise AssertionError("ledger changed during frozen collection")
                     total = page["total"]
                     if len(entries) > MAX_PAGE_ENTRIES or offset + len(entries) > total:
@@ -189,11 +228,13 @@ def collect_sharded(controller, snapshots, directory, warmup_seconds, measuremen
                     expected_next = offset + len(entries) if offset + len(entries) < total else None
                     if page["next_offset"] != expected_next or (expected_next is not None and not entries):
                         raise AssertionError("invalid ledger pagination")
-                    if any(not isinstance(row, dict) or len(json.dumps(row, separators=(",", ":")).encode()) > MAX_ROW_BYTES for row in entries):
-                        raise AssertionError("ledger row exceeds archive object envelope")
-                    raw = (json.dumps(page, separators=(",", ":")) + "\n").encode()
-                    if len(raw) > MAX_PAGE_BYTES:
-                        raise AssertionError("ledger page exceeds archive byte envelope")
+                    # Keep one synchronous control request in flight while
+                    # encoding and writing this already validated page. Nothing
+                    # enters the index out of order, even on a failed read.
+                    if reader is not None and expected_next is not None:
+                        pending = reader.submit(controller.request, replica, command,
+                                                offset=expected_next, limit=MAX_PAGE_ENTRIES)
+                    raw = _encode_page(page)
                     path = destination / f"{stream}-{pages:08d}.json"
                     with path.open("xb") as target:
                         target.write(raw)

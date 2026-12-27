@@ -68,6 +68,23 @@ class Decomposition(unittest.TestCase):
             data['dropped']=1;path.write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError,'incomplete'):d.analyze('index',root)
 
+    def test_logged_preplay_does_not_replace_eligible_origin_credit(self):
+        self.assertFalse(d._eligible({**self.request, 'materialized_us':None}, self.output, False))
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            d._eligible({**self.request, 'materialized_us':21}, self.output, False)
+        with self.assertRaisesRegex(ValueError, 'eligibility'):
+            d._eligible(self.request, self.output, False)
+        self.assertTrue(d._eligible({**self.request, 'materialized_us':20}, self.output, False))
+
+    def test_pending_trace_writer_is_polled_outside_the_control_rpc(self):
+        class Controller:
+            replies = iter([{'finishing': True}, {'next_offset': None, 'events': []}])
+            def request(self, *args, **kwargs):
+                return {'reply': {'data': next(self.replies)}}
+        with patch.object(d.time, 'sleep') as sleep:
+            self.assertEqual(list(d._live_pages(Controller(), 1)), [{'next_offset': None, 'events': []}])
+            sleep.assert_called_once()
+
     def test_collector_checks_page_identity_and_stability(self):
         class Controller:
             corrupt=False

@@ -30,7 +30,7 @@ impl VotesAggregator {
         }
     }
 
-    pub fn append(
+    pub async fn append(
         &mut self,
         vote: Vote,
         committee: &Committee,
@@ -59,7 +59,7 @@ impl VotesAggregator {
                     votes: self.votes.clone(),
                 };
 
-                dissemination_cert.seal_availability()?;
+                dissemination_cert = dissemination_cert.seal_availability().await?;
                 crypto::threshold::observe_role("availability_generate", start);
                 self.diss_cert = Some(dissemination_cert);
             }
@@ -93,7 +93,7 @@ pub struct QCMaker {
     pub try_fast: bool,  //TODO: Configure it for Fast path (if it's a Quorummaker for Prepare)
     qc_dig: Digest, 
     first: bool,          //Indicate when SlowQC is first ready -> I.e. only start ONE timer.
-    completed_fast: bool, //Indicate whether or not we succeeded on Fast Path. This stops timer that loopbacks from re-submitting QC
+    sealed: bool, // No further shares accepted after either path emits its QC.
 }
 
 impl QCMaker {
@@ -105,7 +105,7 @@ impl QCMaker {
             try_fast: false, // explicitly set it. (NOT done via constructor) 
             qc_dig: Digest::default(),
             first: true, 
-            completed_fast: false,
+            sealed: false,
         }
     }
 
@@ -115,7 +115,7 @@ impl QCMaker {
         vote: (Digest, Signature),
         committee: &Committee,
     ) -> DagResult<(bool, Option<QC>)> {   //bool = QC is available. Option = Some only if QC ready to be used.
-        //println!("calling append");
+        if self.sealed { return Ok((false, None)); }
         ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
         //println!("after ensure");
 
@@ -129,18 +129,20 @@ impl QCMaker {
         //else Slow path:
         if self.weight >= committee.quorum_threshold() {
             // Ensure QC is only made once.
-            self.weight = 0; 
+            self.sealed = true;
             return Ok((true, Some(QC { id: vote.0, votes: self.votes.clone() })))
         }
         
         Ok((false, None))
     }
 
+    pub fn sealed(&self) -> bool { self.sealed }
+
     pub fn check_fast_qc(&mut self, vote_dig: Digest, committee: &Committee) -> DagResult<(bool, Option<QC>)> {
         if self.weight >= committee.fast_threshold() {
             // Ensure QC is only made once.
             self.weight = 0; 
-            self.completed_fast = true;
+            self.sealed = true;
             return Ok((true, Some(QC { id: vote_dig, votes: self.votes.clone() })))
         }
         else if self.weight >= committee.quorum_threshold() {
@@ -155,13 +157,14 @@ impl QCMaker {
 
     //Call this function to fetch slowQC after fastQC timer expires
     pub fn get_qc(&mut self) -> DagResult<(bool, Option<QC>)> {
-        if self.completed_fast {
+        if self.sealed {
             return Ok((false, None)); //Already finished fast.
         }
         ensure!(
             self.qc_dig != Digest::default(),  //I.e. SlowQC is ready!
             DagError::InvalidSlowQCRequest
         );
+        self.sealed = true;
         return Ok((true, Some(QC { id: self.qc_dig.clone(), votes: self.votes.clone() })));
     }
 }

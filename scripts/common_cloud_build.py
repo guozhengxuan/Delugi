@@ -35,6 +35,9 @@ PACKAGES = ['build-essential', 'clang', 'libclang-dev', 'llvm', 'lld', 'cmake', 
 PREFIX = '/tmp/delugi-linux-build-'
 MAX_EXPORT = 2*1024**3
 BUILD_JOBS = 2
+NATIVE_PROFILES = ('autobahn', 'autobahn-blips', 'mysticeti-c', 'commit-moonshot',
+                   'simpleit-mempool', 'simpleit-dispersed')
+NATIVE_SUFFIX = '.tar.gz'
 
 
 def root_for(nonce):
@@ -207,6 +210,29 @@ def run_build(nonce, commit, install_packages=False, *, dedicated=False):
     return state
 
 
+def native_archives(directory, index):
+    """Resolve a release consistently on the standalone builder and controller."""
+    # Earlier indexes list only profile -> digest and always refer to raw tar.
+    # Do not select a different file if the indexed one is missing or corrupt.
+    suffix = index.get('native_suffix', '.tar')
+    if (suffix not in ('.tar', NATIVE_SUFFIX) or not isinstance(index.get('native'), dict)
+            or set(index['native']) != set(NATIVE_PROFILES)):
+        raise ValueError('incomplete or unsupported unified Linux publication')
+    if directory.is_symlink():
+        raise ValueError('symlinked publication directory')
+    archives = {}
+    for profile in NATIVE_PROFILES:
+        archive = directory / (profile + suffix)
+        alternate = directory / (profile + ('.tar' if suffix == NATIVE_SUFFIX else NATIVE_SUFFIX))
+        if (archive.is_symlink() or not archive.is_file() or alternate.is_symlink() or alternate.exists()):
+            raise ValueError('missing or ambiguous native archive for ' + profile)
+        with archive.open('rb') as stream:
+            if (stream.read(2) == b'\x1f\x8b') != (suffix == NATIVE_SUFFIX):
+                raise ValueError('native archive encoding differs from index for ' + profile)
+        archives[profile] = archive
+    return archives
+
+
 def export(nonce):
     root = root_for(nonce)
     state = json.loads((root/'status.json').read_text())
@@ -215,13 +241,22 @@ def export(nonce):
     names = ['owner.json','status.json','launcher.json','build.stdout','build.stderr']
     names += [p.relative_to(root).as_posix() for p in (root/'logs').glob('*.log')]
     if state['status'] == 'completed':
+        directory = root/'publication'
+        index = state['publication']
+        archives = native_archives(directory, index)
+        manifest = directory/'index.json'
+        if manifest.is_symlink() or not manifest.is_file() or json.loads(manifest.read_text()) != index:
+            raise ValueError('release index differs from the build record')
         names += ['publication/common-node.tar.gz','publication/index.json']
-        names += ['publication/'+p+'.tar' for p in ('autobahn','autobahn-blips','mysticeti-c',
-                  'commit-moonshot','simpleit-mempool','simpleit-dispersed')]
+        names += [path.relative_to(root).as_posix() for path in archives.values()]
     names += [p.relative_to(root).as_posix() for p in (root/'source/results/cloud-build').rglob('*') if p.is_file()]
     paths = [root/name for name in sorted(set(names)) if (root/name).is_file()]
     if any(p.is_symlink() for p in paths) or sum(p.stat().st_size for p in paths)>MAX_EXPORT:
         raise ValueError('build export exceeds file envelope')
+    if state['status'] == 'completed':
+        if (digest(directory/'common-node.tar.gz') != index['common']['sha256']
+                or any(digest(path) != index['native'][p] for p, path in archives.items())):
+            raise ValueError('publication changed before export')
     with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as outgoing:
         for path in paths: outgoing.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
 

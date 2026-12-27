@@ -31,9 +31,13 @@ def mysticeti_leader_timeout(bound_ms, override=None):
 
 
 def transport(value):
-    if not isinstance(value,dict) or set(value)-set(TRANSPORT_COUNTS+TRANSPORT_TIMERS):
+    if not isinstance(value,dict) or set(value)-set(TRANSPORT_COUNTS+TRANSPORT_TIMERS)-{'preconnect'}:
         raise ValueError('unknown shared transport parameter; use explicit *_ms timer names')
     for name,v in value.items():
+        if name == 'preconnect':
+            if type(v) is not bool:
+                raise ValueError('transport.preconnect must be a boolean')
+            continue
         high=300000 if name in TRANSPORT_TIMERS else 16*1024**3
         if type(v) is not int or not 1<=v<=high:
             raise ValueError(f'transport.{name} must be an integer in 1..{high}')
@@ -45,9 +49,10 @@ def load_transport(path):
 # These are fields consumed by the pinned native factory, not invented aliases.
 # Protocol-selection switches and unused Aptos settings are intentionally absent.
 RAPTR_FIELDS = {
-    'scheduling': {'disable_lifo_slot':bool, 'offload_publication':bool},
-    'output_verification': {'parallel':bool, 'min_batch_txns':1_000_000},
-    'network_pipeline': {'split_streams':bool, 'parallel_verification':bool},
+    'scheduling': {'tokio_workers':256, 'rayon_workers':256, 'disable_lifo_slot':bool, 'offload_publication':bool},
+    'output_verification': {'verify_on_ingest':bool, 'prioritize_publication':bool,
+                            'parallel':bool, 'min_batch_txns':1_000_000},
+    'network_pipeline': {'split_streams':bool, 'parallel_verification':bool, 'max_qs_verification_lanes':256},
     'latency_trace': {'max_events':1_000_000},
     'limits': {'max_wire_bytes':2**20, 'inbox_frames':100000, 'inbox_bytes':128*2**20,
         'maximum_rpcs':100000, 'ingress_capacity':100000, 'output_capacity':100000,
@@ -77,6 +82,9 @@ def raptr_options(value):
             continue
         if not isinstance(fields,dict) or set(fields)-RAPTR_FIELDS[group].keys():
             raise ValueError('unsupported Raptr '+group+' parameter')
+        if (group == 'network_pipeline' and 'max_qs_verification_lanes' in fields
+                and fields.get('parallel_verification') is not True):
+            raise ValueError('Raptr QS lanes require parallel_verification')
         for name,v in fields.items():
             if RAPTR_FIELDS[group][name] is bool:
                 if type(v) is not bool:

@@ -35,6 +35,7 @@ class UnifiedPublication(unittest.TestCase):
             "upstream_raptr": builder.RAPTR_ARCHIVE_SHA, "dev_package_profiles": builder.DEV_PACKAGE_PROFILES,
             "environment": {"RUSTFLAGS": "--cfg tokio_unstable", "CFLAGS": "sensitive local option"},
         }
+        self.record["compiled_features"]["delugi-moonshot"] = ["simpleit-lanes"]
         for profile in unified.PROVENANCE:
             for name in unified.recipe(profile)["binaries"].values():
                 path = self.build / name
@@ -59,8 +60,8 @@ class UnifiedPublication(unittest.TestCase):
     def package(self, profile):
         return unified.package(self.receipt, profile, self.root / f"{profile}.tar")
 
-    def publish(self, profile):
-        packed = self.package(profile)
+    def publish(self, profile, packed=None):
+        packed = packed or self.package(profile)
 
         class FixtureConnection:
             def __init__(self, host):
@@ -71,13 +72,16 @@ class UnifiedPublication(unittest.TestCase):
 
             def upload(self, source, target):
                 self.uploads.append(Path(target).name)
+                if Path(target).name == "bundle.tar.gz":
+                    self.wire_hash = unified.prep.sha(Path(source))
 
             def command(self, argv, **kwargs):
                 request = json.loads(kwargs["input"])
                 assert argv[-1] == "_install"
                 assert request["nonce"] == self.nonce and request["archive_sha256"] == self.sha
                 assert set(self.uploads) == {"deployment_prepare.py", "unified_publication.py",
-                                             "build_unified_native.py", "counterpart_artifacts.py", "bundle.tar"}
+                                             "build_unified_native.py", "counterpart_artifacts.py", "bundle.tar.gz"}
+                assert request["transfer"]["sha256"] == self.wire_hash
                 receipt = unified._receipt(request, unified._root(self.nonce))
                 return SimpleNamespace(stdout=json.dumps(receipt))
 
@@ -109,6 +113,58 @@ class UnifiedPublication(unittest.TestCase):
                     self.assertEqual(sum(trial["settings"]["counts"]), 60060)
                     self.assertEqual(trial["hosts"], hosts)
                     unified.validate_placement(trial)
+
+    def test_gzip_is_deterministic_and_bound_to_original_linux_binaries(self):
+        profile = "mysticeti-c"
+        archive = self.root / "a.tar.gz"
+        # The native WAL contributes a large zero-filled region in each ELF.
+        for name in unified.recipe(profile)["binaries"].values():
+            binary = self.build / name
+            with binary.open("ab") as stream:
+                stream.truncate(2**21)
+            self.record["artifacts"][name].update(bytes=binary.stat().st_size, sha256=unified.prep.sha(binary))
+        self.receipt.write_text(json.dumps(self.record))
+        self.package(profile)
+        raw = self.root / (profile + ".tar")
+        packed = unified.package(self.receipt, profile, archive)
+        other = unified.package(self.receipt, profile, self.root / "b.tar.gz")
+        self.assertEqual(packed["sha256"], other["sha256"])
+        checked = unified.validate(archive, profile)
+        self.assertTrue(checked["gzip"])
+        self.assertEqual(checked["tar_sha256"], unified.prep.sha(raw))
+        self.assertLess(archive.stat().st_size, raw.stat().st_size // 100)
+        self.assertEqual(checked["pin"], unified.validate(raw, profile)["pin"])
+        with patch.object(unified, "_compress", side_effect=AssertionError("recompressed release")):
+            publication = self.publish(profile, packed)
+        self.assertEqual(publication["transfer"]["sha256"], packed["sha256"])
+        root = self.root / "installation"
+        root.mkdir()
+        shutil.copyfile(archive, root / "bundle.tar.gz")
+        unified._unpack(publication, root)
+        for name in unified.recipe(profile)["binaries"].values():
+            self.assertEqual(unified.prep.sha(root / "artifacts" / name), self.record["artifacts"][name]["sha256"])
+        self.assertFalse((root / "bundle.tar").exists())
+
+    def test_bounded_gzip_rejects_truncation_trailing_data_expansion_and_tampering(self):
+        profile = "autobahn"
+        packed = unified.package(self.receipt, profile, self.root / "one.tar.gz")
+        publication = self.publish(profile, packed)
+        root = self.root / "install"
+        root.mkdir()
+        wire = root / "bundle.tar.gz"
+        data = Path(packed["archive"]).read_bytes()
+        for invalid in (data[:-1], data + data, data + b"trailer", data[:-8] + bytes(8)):
+            wire.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                unified.validate(wire, profile)
+            with self.assertRaisesRegex(ValueError, "transfer identity"):
+                unified._unpack(publication, root)
+        wire.write_bytes(data)
+        for change in (dict(tar_bytes=1), dict(tar_sha256="0"*64), dict(encoding="raw")):
+            altered = dict(publication, transfer=dict(publication["transfer"], **change))
+            with self.assertRaisesRegex(ValueError, "size limit|identity"):
+                unified._unpack(altered, root)
+        self.assertEqual(list(root.iterdir()), [wire])
 
     def test_rejects_receipt_and_machine_mismatches(self):
         for changed in ({"profile": "debug"}, {"rustc": self.record["rustc"].replace(unified.TARGET, "aarch64-apple-darwin")},
@@ -168,7 +224,7 @@ class UnifiedPublication(unittest.TestCase):
         nonce = publication["nonce"]
         root = self.root / ("delugi-build-" + nonce)
         root.mkdir(mode=0o700)
-        shutil.copyfile(self.root / f"{profile}.tar", root / "bundle.tar")
+        unified._compress(self.root / f"{profile}.tar", root / "bundle.tar.gz")
         with patch.object(unified, "_root", return_value=root), patch.object(unified.prep, "owned_root", return_value=root), \
                 patch.object(unified.platform, "system", return_value="Linux"), \
                 patch.object(unified.platform, "machine", return_value="x86_64"):

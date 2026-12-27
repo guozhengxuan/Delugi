@@ -52,9 +52,9 @@ def _number(value, flag):
     return int(value)
 
 
-def select_parameters(path, protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
+def select_parameters(path, protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Load a fresh parameter file for this invocation. Apply before plan hashing."""
-    value = read(path)
+    value = copy.deepcopy(path) if isinstance(path, dict) else read(path)
     bench = value['bench']
     if protocols is not None:
         bench['protocols'] = _items(protocols, 'protocols')
@@ -73,6 +73,12 @@ def select_parameters(path, protocols=None, nodes=None, rate=None, tx_size=None,
             bench.setdefault('refinement', {})['max_points'] = points
         else:
             bench.pop('refinement', None)
+    if refine_scope is not None:
+        if refine_scope not in ('shared', 'protocol'):
+            raise ValueError('--refine-scope must be shared or protocol')
+        if not bench.get('refinement', {}).get('max_points'):
+            raise ValueError('--refine-scope needs a positive --refine-points or saved refinement limit')
+        bench['refinement']['scope'] = refine_scope
     return value
 
 
@@ -80,9 +86,9 @@ def parameters(value):
     campaign.fields(value, ('bench', 'node', 'specification'), 'benchmark parameters')
     b, n = value['bench'], value['node']
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
-                        *(key for key in ('refinement', 'schedule') if isinstance(b, dict) and key in b)), 'bench')
+                        *(key for key in ('refinement', 'schedule', 'warmup', 'controller_version') if isinstance(b, dict) and key in b)), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
-                        *(k for k in ('tcp_window','host_vcpus') if isinstance(n,dict) and k in n)), 'node')
+                        *(key for key in ('tcp_window','host_vcpus') if isinstance(n,dict) and key in n)), 'node')
     options=n['protocol_options']
     if not isinstance(options,dict) or set(options)-set(campaign.ALL_PROTOCOLS) or any(not isinstance(v,dict) for v in options.values()):
         raise ValueError('protocol_options must name supported implementations with object values')
@@ -98,20 +104,19 @@ def parameters(value):
     config = {'schema':1,'kind':campaign.KIND,'protocols':b['protocols'],
         'committees':b['nodes'] if isinstance(b['nodes'],list) else [b['nodes']],
         'total_honest_input_tps':b['rate'] if isinstance(b['rate'],list) else [b['rate']],
-        'useful_transaction_bytes':b['tx_size'],'duration':{'warmup_s':0,'measure_s':b['duration'],'drain_s':b['drain']},
+        'useful_transaction_bytes':b['tx_size'],'duration':{'warmup_s':b.get('warmup', 0),'measure_s':b['duration'],'drain_s':b['drain']},
         'repeats':b['runs'],'supplemental_points_or_reruns_per_curve':0,'seed':b['seed'],
         'fault_cases':cases[1:],'fault_input_tps':b['fault_rate'],
         'network':{'added_one_way_delay_ms':n['delay_ms'],'validator_egress_mbps':n['egress_mbps']},
         'timing':{'Delta_ms':n['Delta_ms'],'mapping':'native_reviewed'},'shared_transport':n['transport'],
         'batching':n['batching'],'proposal_budget':n['proposal_budget'],
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
-    for key in ('refinement', 'schedule'):
+    for key in ('refinement', 'schedule', 'controller_version'):
         if key in b:
             config[key] = b[key]
-    if 'host_vcpus' in n:
-        config['host_vcpus'] = n['host_vcpus']
-    if 'tcp_window' in n:
-        config['tcp_window'] = n['tcp_window']
+    for key in ('tcp_window','host_vcpus'):
+        if key in n:
+            config[key] = n[key]
     return campaign.validate(copy.deepcopy(config))
 
 
@@ -119,8 +124,12 @@ class Settings:
     def __init__(self, filename):
         self.filename = Path(filename).expanduser().resolve()
         self.data = read(self.filename)
+        self.provider = self.data.get('provider', 'aliyun')
+        if self.provider != 'aliyun':
+            raise ValueError('unknown deployment provider')
         campaign.fields(self.data, ('schema','loom_settings','state_directory','artifacts','testbeds',
-            'ssh','ports','resources','timeouts','keep_alive'), 'deployment settings')
+            'ssh','ports','resources','timeouts','keep_alive',
+            *(['provider'] if 'provider' in self.data else [])), 'deployment settings')
         if type(self.data['schema']) is not int or self.data['schema']!=1 or type(self.data['keep_alive']) is not bool:
             raise ValueError('settings schema1 and explicit keep_alive boolean required')
         for key in ('loom_settings','state_directory','artifacts'):
@@ -157,12 +166,14 @@ class Settings:
                 if t['network_mode'] != 'observed-wan-v1':
                     raise ValueError('the bandwidth probe requires an observed WAN')
                 t['bandwidth_test'] = wan_bandwidth.settings(t['bandwidth_test'])
+                if t['bandwidth_test'].get('diagnostic_only'):
+                    raise ValueError('diagnostic-only bandwidth requires the supervised GCP backend')
 
     def plan(self, params):
         plan=campaign.create_plan(parameters(params))
         resolved=adapters.resolve_plan(plan)
         if plan['config'].get('host_vcpus') == 8:
-            if self.data['resources'] != dict(cpus=list(range(8)), memory_bytes=32*2**30):
+            if (self.provider != 'aliyun' or self.data['resources'] != dict(cpus=list(range(8)), memory_bytes=32*2**30)):
                 raise ValueError('8-vCPU profile requires a dedicated 8-vCPU / 32 GiB Aliyun testbed')
         for n in plan['config']['committees']:
             if str(n) not in self.data['testbeds']:raise ValueError(f'no saved testbed for {n} nodes')
@@ -291,12 +302,16 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         'ports':{'consensus':port,'control':port+1},'resources':{'cpus':[0,1,2,3],'memory_bytes':16*2**30},
         'timeouts':{'provision_s':600,'poll_s':5,'install_s':900,'minimum_remaining_s':1800},'keep_alive':True}
     if shared:
-        if monitored and n == 31 and any(p['instance_type']=='ecs.g9i.2xlarge' for p in leases):
+        if monitored and n in cloud.POOLED_LAYOUTS and any(p['instance_type']=='ecs.g9i.2xlarge' for p in leases):
             if any(p['instance_type']!='ecs.g9i.2xlarge' for p in leases):
                 raise ValueError('mixed CPU pilot machine types')
             data['resources'] = dict(cpus=list(range(8)), memory_bytes=32*2**30)
-            from plan_cpu_pilot import default_profile
-            params = default_profile()
+            if leases[0]['monitored_budget'].get('schema') == 2:
+                params['node']['host_vcpus'] = 8
+                params['bench']['controller_version'] = 2
+            else:
+                from plan_cpu_pilot import default_profile
+                params = default_profile()
         testbed=data['testbeds'][str(n)]
         shared_fleet(leases,testbed)
         testbed['bandwidth_test']=wan_bandwidth.settings()
@@ -309,7 +324,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
             data['state_directory'] = str(private/'monitored-run')
             if n in cloud.POOLED_LAYOUTS:
                 testbed['bandwidth_test'] = wan_bandwidth.settings(dict(warmup_s=1, measure_s=3))
-                data['timeouts']['minimum_remaining_s'] = 600
+                data['timeouts']['minimum_remaining_s'] = leases[0]['monitored_budget'].get('minimum_remaining_s', 600)
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),
         'state_directory':data['state_directory'],'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}

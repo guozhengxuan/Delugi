@@ -251,6 +251,46 @@ class BoundedNativeArchives(unittest.TestCase):
                     json.dumps(valid)+'junk','{"requests":[],"outputs":[],"batches":[],}'):
             with self.assertRaises(ValueError):list(native.JsonStream(io.StringIO(raw)).ledger_items())
 
+    def test_flat_rows_and_fallback_match_at_every_chunk_boundary(self):
+        rows = [{"output_index": 0, "request_id": 'end}"\\\n', "v": True},
+                {"output_index": 1, "request_id": "☃", "nested": [None, {"n": -42.5}]},
+                {"output_index": 2, "request_id": "plain", "v": False}]
+        for ascii_only in (False, True):
+            raw = json.dumps(dict(requests=[], outputs=rows, batches=[]), ensure_ascii=ascii_only)
+            for size in (1, 7, 32, native.READ_CHUNK):
+                class ShortRead(io.StringIO):
+                    def read(self, count):
+                        return super().read(min(size, count))
+                parser = native.JsonStream(ShortRead(raw))
+                self.assertEqual(list(parser.ledger_items()), [("outputs", row) for row in rows])
+                self.assertEqual(parser.bytes, len(raw.encode("utf-8")))
+
+    def test_flat_and_nested_rows_preserve_ledger_guards(self):
+        for row in ('{"a":1,"a":2}', '{"a":1,"\\u0061":2}', '{"a":[],"a":1}',
+                    '{"a":NaN}', '{"a":Infinity}', '{"a":-Infinity}',
+                    '{"a":'+('1'*129)+'}', '{"a":0.'+('1'*129)+'}',
+                    '{"a":"'+('x'*native.MAX_ROW_BYTES)+'"}',
+                    '{"a":'+'['*66+'0'+']'*66+'}', '{"a":10,}', '{"a":"\\uXXYY"}',
+                    '{"a":1} junk', 'null'):
+            raw = '{"requests":[],"outputs":[' + row + '],"batches":[]}'
+            with self.subTest(row=row[:40]), self.assertRaises(ValueError):
+                list(native.JsonStream(io.StringIO(raw)).ledger_items())
+
+    def test_flat_output_rows_still_validate_duplicates_and_source_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = '{"requests":[],"outputs":[{"output_index":0},{"output_index":0}],"batches":[]}'
+            (root/"ledger.json").write_text(raw)
+            store = native.NativeStore(root/"store.sqlite")
+            try:
+                with self.assertRaisesRegex(ValueError, "ordinal regressed"):
+                    store.legacy(root/"ledger.json", 0)
+            finally:
+                store.close()
+            duplicate = '{"requests":[],"outputs":[],"outputs":[],"batches":[]}'
+            with self.assertRaisesRegex(ValueError, "duplicate native ledger field"):
+                list(native.JsonStream(io.StringIO(duplicate)).ledger_items())
+
     def test_large_ignored_receipt_and_many_rows_do_not_become_python_populations(self):
         class BoundedRead(io.StringIO):
             def read(self,size=-1):

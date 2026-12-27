@@ -73,7 +73,7 @@ class CampaignTests(unittest.TestCase):
     def test_shared_high_rate_plan(self):
         example = json.loads((ROOT/'benchmark/parameters.adaptive-n50.example.json').read_bytes())
         c = parameters(example)
-        self.assertEqual(set(c['protocols']), drain.PROTOCOLS)
+        self.assertEqual(set(c['protocols']) | {'mysticeti-c'}, drain.PROTOCOLS)
         self.assertEqual(c['duration'], dict(warmup_s=0,measure_s=10,drain_s=5))
         for p in c['protocols']:
             r = campaign_adapters.resolve(c, p, 50, 500_000)
@@ -94,8 +94,9 @@ class CampaignTests(unittest.TestCase):
         for rate in (500_001, True, 0):
             with self.assertRaises(ValueError):
                 compact_campaign.validate(dict(c, total_honest_input_tps=[1,rate]))
+        compact_campaign.validate(dict(c, protocols=['mysticeti-c'], protocol_options={'mysticeti-c':{}}))
         with self.assertRaises(ValueError):
-            compact_campaign.validate(dict(c, protocols=['mysticeti-c'], protocol_options={'mysticeti-c':{}}))
+            compact_campaign.validate(dict(c, protocols=['simpleit-dispersed'], protocol_options={'simpleit-dispersed':{}}))
 
 
 class ReportTests(unittest.TestCase):

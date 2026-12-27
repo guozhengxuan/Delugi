@@ -28,6 +28,66 @@ after materialization. The optional implementation shares the unified
 Autobahn crypto crate, the pinned BLS12-381 library and a single lockfile.
 `sources.json` pins both sides of every modified file plus the added module.
 
+## Author-collected lane certificates
+
+This opt-in experiment changes dissemination in Simple-IT Mempool. Label it
+**Simple-IT Mempool + author-collected lane BLS**. Keep the existing broadcast
+profile as a separate baseline. For the unified local runner, add
+`--threshold-signatures --threshold-lanes-only --author-collected`.
+In a campaign set the corresponding options under `simpleit-mempool`.
+
+```json
+{
+  "threshold_signatures": true,
+  "threshold_lanes_only": true,
+  "author_collected": true,
+  "use_fast_path": false
+}
+```
+
+The recorded mode is `simpleit-mempool-author-v1`. Keys use the existing
+dealer schema. A separate statement domain binds a share to the lane
+author, height and exact header digest. A header digest commits to its
+parent and transaction boundaries.
+
+1. A primary checks the authenticated sender, header, predecessor and
+   parent proof. It stores the body before voting at most once per author
+   and height. Each voter returns one strong share directly to the author.
+   The author handles its own share locally. A repair supplies a body only.
+2. Only the author collects shares for its current header. It verifies
+   distinct signers, interpolates at `n-f`, checks the group signature and
+   advances the proposer. Late shares cannot reopen a ballot. The child
+   carries the parent's proof. The first header has a genesis parent and
+   no proof.
+3. A leader selects certified tips and attaches a proof for every
+   non-genesis tip. A voter checks the exact set and each statement before
+   using the frontier. Only byte-identical proofs for the same origin,
+   height and digest can reuse local verification. A deferred child cannot
+   update the frontier until its ordering parent is accepted. Offline
+   replay checks proofs in applied cuts and materialized header ancestry.
+4. Opt-RBC CutVote, CutCertificate and DECIDE keep their native channel
+   authentication, quorum rules and signature-free wire formats. The
+   threshold metrics use `prepare` for the strong lane statement alone.
+   The runner requires signing, share verification, combination and group
+   verification in nonempty runs and rejects activity in the other phases.
+
+At 31 equal-weight members, two sets of 21 intersect in at least 11,
+including an honest voter for at most 10 faults. Each certificate also
+attests to at least 11 honest stores. It satisfies both the leader's
+21-vote selection rule and the follower's 11-vote support rule. A weak
+11-share certificate alone would not suffice. A faulty author can withhold
+its certificate and stall its lane. A leader that has a valid proof can
+transfer it to voters that missed the child. The ordinary ordering and
+body-repair assumptions still apply.
+
+The author collection pattern follows Autobahn. All members remain
+eligible to vote and Simple-IT keeps its strong lane threshold. With one
+complete vote wave per header, the broadcast control sends 930 remote
+votes carrying 1,860 shares. This variant sends 30 remote votes carrying
+30 shares. It also carries group proofs in child headers and cuts. Report
+actual wire bytes, completed work and censoring separately. Neither
+threshold variant is the original signature-free dissemination protocol.
+
 ## Starting the unified Mempool profile
 
 Both signature modes bind their primary and worker listeners before publishing
@@ -59,13 +119,51 @@ advancement and the larger of the two thresholds for cut formation. At
 n=16 those local/cut counts are 12/11 upstream and 11/12 here. At n=31
 they are 25/21 and 21/25. Both use a quorum for DECIDE. The integrated
 proposal eligibility and local vote support checks separately enforce
-2f+1 and f+1 batch votes as described in §5.
+2f+1 and f+1 batch votes for n=3f+1. The 50-member extension uses n−f and f+1.
 
 These are separate profiles. A healthy trial alone cannot demonstrate
 equivalence to the [paper's local safe-delivery condition](https://arxiv.org/pdf/2606.14404#page=7).
-In particular, both artifacts process forwarded cut certificates. A
-committee tally on such a certificate does not itself demonstrate that
-the receiver has locally delivered the proposal.
+The cut constructor still uses the larger of n−f and
+ceil((n + 2f − 2) / 2). With equal stakes the count alone bounds the
+number of permanently silent members as follows.
+
+| Committee | f | DECIDE | Votes to construct a cut | Maximum silent members for construction |
+|---|---:|---:|---:|---:|
+| 31 | 10 | 21 | 25 | 6 |
+| 50 | 16 | 34 | 40 | 10 |
+
+The timeout path changes rounds without reducing that requirement.
+These are necessary vote counts. They give no liveness guarantee for
+every schedule inside those limits. At 50 members, selection and advancement require 34 votes, while support requires 17.
+This is an experimental n=3f+2 extension. The previous 33-vote selection
+profile needs its matching historical replay tools. Never pool those runs.
+
+## Mempool channel and content checks
+
+Both builds apply the witnessed overlay to the pinned failure source.
+The original source tree stays unchanged. Direct header broadcasts
+must name the authenticated TLS peer, as must votes and cut proposals.
+The v2 header ID uses the domain `simpleit-mempool/header/v2`, author,
+height, parent, transaction count and length-prefixed transactions.
+Counts, heights and lengths use little-endian u64. The digest remains
+the first 32 bytes of SHA-512. Use matching binaries throughout a run
+and the original verifier for archives created with the previous IDs.
+
+A relayed header can satisfy only a pending parent or committed-body
+lookup by its verified ID. It goes directly to the header waiter and
+cannot trigger a vote on the relayed body. A previously authenticated
+child can resume after its parent arrives. Before publishing an expanded
+cut the committer checks height, origin, digest, parent linkage and the
+boundary with the last tip delivered for each lane.
+
+Forwarded lists of voter names cannot authenticate a tally on a
+hop-by-hop channel. The signature-free receiver now relies on its own
+collection of distinct authenticated lane and cut votes. The lane-BLS
+receiver also collects its own cut votes. Native cut certificate broadcasts
+are retained for traffic accounting. The fully signed experimental receiver
+continues to verify forwarded proofs. This changes how a partial broadcast
+can affect progress. Offline receipts attest the local tally, without
+independent signatures for the individual signature-free votes.
 
 ## What the primary verifies
 
@@ -79,8 +177,8 @@ Autobahn and Simple-IT reject one another's key schemas.
 | Statement | Threshold key | When interpolation and final verification are required |
 |---|---|---|
 | Origin, height and header ID | ⌊n/3⌋+1 | Native block certificate for a remote lane |
-| Same lane statement | n−f | Local lane advancement and selection at n=3f+1 |
-| Same lane statement | 2f+1 | Separate selection threshold when n−f differs |
+| Same lane statement | n−f | Local lane advancement and selection at n=3f+1 or n=50 |
+| Same lane statement | 2f+1 | Separate selection when n−f differs, except n=50 |
 | Round and cut ID | n−f | Cut certificate |
 | Round and decided cut ID | n−f | DECIDE quorum |
 
@@ -103,8 +201,7 @@ authentication. This experiment does not add a new fallback protocol.
 The runner records `signature_mode`, `threshold_public_sha256` and
 `threshold_metrics`. Shared counter names reflect the backend. Read the
 included `phase_mapping` field. In particular, `prepare` covers distinct
-lane and cut statements and `fast` denotes the separate selection key
-at 50 members. The snapshots count successful live operations and are
+lane and cut statements. At 50 members the legacy `fast` key is unused. The snapshots count successful live operations and are
 lower bounds. Offline verification rechecks the signed observer file
 hashes, cut certificates and individual DECIDE shares. Lane aggregation
 is enforced by the live eligibility path. Lane votes are not archived
@@ -115,8 +212,8 @@ for replay and exclude the private-key directories from evidence bundles.
 
 The pinned author code broadcasts lane votes and handles them in the same
 primary loop as ordering traffic. The experimental threshold profile adds
-pairing checks to that path. With 50 members each vote carries three shares
-for availability (17), selection (33) and advancement (34). This applies
+pairing checks to that path. With 50 members each vote carries two shares
+for availability (17) and selection plus advancement (34). This applies
 even when ordering itself is signature-free.
 
 ### Why the Autobahn cost differs
@@ -131,9 +228,9 @@ payload distribution, retransmission and group verification.
 | Voters, including the author | 34 | 50 |
 | Remote destinations per voter | 1 for remote voters, 0 for the author | 49 |
 | Remote vote deliveries | 33 | 2,450 |
-| BLS shares on each vote | 1 | 3 |
-| BLS shares delivered remotely | 33 | 7,350 |
-| Combinations with all ballots processed | 1 | 101 |
+| BLS shares on each vote | 1 | 2 |
+| BLS shares delivered remotely | 33 | 4,900 |
+| Combinations with all ballots processed | 1 | 100 |
 
 Autobahn [skips f voters on pure lane headers and unicasts the rest](../../autobahn/profiles/normal/primary/src/core.rs#L435-L517).
 The author combines at 17 votes and carries the certificate in its next
@@ -144,8 +241,8 @@ dissemination rule.
 Simple-IT [broadcasts the votes](../mempool/primary/src/core.rs#L400-L423)
 so each primary can evaluate support for a cut and eligibility of lane
 tips. The [experimental BLS adaptation](auth.rs#L279-L365) adds one
-17-share and one 33-share combination at each of the 50 primaries and
-one 34-share combination at the origin. These are traffic and operation
+17-share and one 34-share combination at each of the 50 primaries.
+The origin uses that same 34-share result to advance its lane. These are traffic and operation
 counts for a complete wave. They do not predict a latency ratio. Measure
 actual completions with the per-role histograms. Avoid dividing counters
 from a stalled run by the number of planned headers.
@@ -155,7 +252,8 @@ from a stalled run by the number of planned headers.
 The receiver first binds the author to the authenticated connection.
 Threshold lane votes then acquire a permit shared by all connections at
 the primary. The limit is the detected CPU count minus one, clamped to
-1–3. A four-vCPU host therefore allows three concurrent remote vote checks.
+1–6. A four-vCPU host allows three concurrent remote vote checks and an
+eight-vCPU host allows six. The limit applies across all peer connections.
 The socket task awaits its own check before reading another frame. A
 cancelled task cannot release the permit of an active blocking job.
 Invalid votes are discarded. The original bounded channel still carries
@@ -230,9 +328,9 @@ cargo +stable test --offline --locked --release --target-dir "$WORK/target" \
 The small signed test runs at n=5. The explicit n=50 test generates a fresh
 committee and signs one vote per lane per remote signer in isolated processes.
 It replays the same 2,450 decoded votes at a single primary in serial,
-concurrent, concurrent, serial order. Each pass must verify 7,350 shares,
-combine and verify 50 availability certificates, 50 selection certificates
-and one local advancement certificate, and select identical lane tips.
+concurrent, concurrent, serial order. Each pass must verify 4,900 shares,
+combine and verify 50 availability and 50 selection certificates, then
+select identical lane tips.
 The timed interval includes dispatch to a bounded channel, verification and
 ballot aggregation. It excludes key generation, signing, decoding, sockets,
 ordering and application output. A successful replay alone cannot establish
@@ -256,7 +354,7 @@ or change the configured batch budget of any deployment.
 
 ### Recovery of committed lane bodies
 
-In the threshold profile, a missing committed tip or ancestor can lose
+In every Mempool profile a missing committed tip or ancestor can lose
 its initial request or reply. The committer checks the oldest blocked
 cut again at the configured `sync_retry_delay` even if ordering goes idle.
 The header waiter uses a monotonic clock and allows at most one request
@@ -264,11 +362,13 @@ per digest per retry interval, with the existing `sync_retry_nodes` fan-out.
 The timer sends nothing for a completed cut. A missing or mismatched
 lane certificate still blocks expansion until a matching certificate
 arrives through the normal verified path. No new proof is synthesized
-and no partial cut is published. The signature-free reference retains
-its original one-shot header requests.
+and no partial cut is published. The witnessed overlay also keys cut votes
+by round and cut ID and stops polling an expired proposal timer while
+waiting for the lane parent. These changes apply in both the standalone
+and unified builds.
 
-The local event `commit_blocked` distinguishes `certificate` from
-`header_chain` failures. The latter includes storage errors. The
+The local event `commit_blocked` distinguishes `certificate`, `header_chain`
+(including storage errors) and `parent_mismatch` failures. The
 50-member committer test uses certificates at the internal channel
 after Core verification. It exercises lost requests, recovery without
 new decisions, a missing parent, a wrong certificate and duplicate

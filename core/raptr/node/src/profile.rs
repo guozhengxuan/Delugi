@@ -49,8 +49,24 @@ impl Profile {
             .add(duration);
     }
 
-    // Intersect a particular consensus frame's wait with recent serial QS
-    // service. This is a lower bound if more than 1024 intervals overlap.
+    // Verification lanes can finish out of order. Keep the union of recent
+    // service intervals so one microsecond of queue time is counted at most
+    // once, even when several lanes were active.
+    fn record_qs(&mut self, mut start: Instant, mut end: Instant) {
+        let i = self.qs.partition_point(|&(_, b)| b < start);
+        while self.qs.get(i).is_some_and(|&(a, _)| a <= end) {
+            let (a, b) = self.qs.remove(i).unwrap();
+            start = start.min(a);
+            end = end.max(b);
+        }
+        self.qs.insert(i, (start, end));
+        if self.qs.len() > 1024 {
+            self.qs.pop_front();
+        }
+    }
+
+    // Lower bound from completed, retained intervals. Overlap does not imply
+    // that QS blocked the consensus worker.
     fn overlap(&self, received: Instant, start: Instant) -> Duration {
         self.qs
             .iter()
@@ -114,10 +130,7 @@ pub(crate) fn dispatch(kind: &'static str, qs: bool, received: Instant, start: O
             p.add(kind, "queue", start.saturating_duration_since(received));
             p.add(kind, "service", end.duration_since(start));
             if qs {
-                if p.qs.len() == 1024 {
-                    p.qs.pop_front();
-                }
-                p.qs.push_back((start, end));
+                p.record_qs(start, end);
             } else {
                 p.add(kind, "qs_overlap", p.overlap(received, start));
             }
@@ -137,6 +150,19 @@ mod tests {
         p.qs.extend([(at(1), at(5)), (at(8), at(13))]);
         assert_eq!(p.overlap(at(3), at(12)), Duration::from_micros(6));
         assert_eq!(p.overlap(at(13), at(17)), Duration::ZERO);
+    }
+
+    #[test]
+    fn overlapping_lanes_count_wall_time_once_even_out_of_order() {
+        let mut p = Profile::default();
+        let base = Instant::now();
+        let at = |n| base + Duration::from_micros(n);
+        for (a, b) in [(7, 13), (1, 5), (4, 9), (3, 8), (18, 20)] {
+            p.record_qs(at(a), at(b));
+        }
+        assert_eq!(p.qs.len(), 2);
+        assert_eq!(p.overlap(at(2), at(19)), Duration::from_micros(12));
+        assert_eq!(p.overlap(at(5), at(7)), Duration::from_micros(2));
     }
 
     #[test]

@@ -11,6 +11,9 @@ sys.path[:0] = [str(ROOT / 'scripts'), str(ROOT / 'benchmark')]
 from baselines import autobahn_threshold as auth
 from bench.logs import LogParser, ParseError
 import campaign_execute as engine
+import common_sustained_remote as sustained
+import failure_logs
+import replica_evidence
 import run_sweep
 import spec_provenance
 import sweep_results
@@ -151,6 +154,69 @@ class EightTrials(unittest.TestCase):
     def replica_exit():
         return dict(status='failed', error='nonzero replica exit', process_failures={20: 1},
                     trial_cleanup=dict(hosts=list(range(31)), processes_stopped=True, network_restored=True))
+
+    def raptr_shortfall(self):
+        # A tiny verified population exercises the real reduction and progress
+        # gates. The executor sees the same 31-host failed result shape.
+        nonce = 'a'*32
+        stopped = {i:dict(nonce=nonce, status='completed', exit_code=0, aborted=False,
+                          owned_group_cleanup=dict(group_empty=True), cleanup_confirmed=True) for i in range(31)}
+        result = dict(status='failed', nonce=nonce, adaptive_drain=dict(errors={}), correct_replicas=list(range(31)),
+                      authentication={}, completion=stopped, cleanup=stopped,
+                      network=dict(backend='observed-provider-wan-v1', synthetic_network_changes=False,
+                                   cleanup=dict(synthetic_network_changes=False)))
+        reports = []
+        for i in range(31):
+            receipt = f'{i:064x}'
+            result['authentication'][i] = dict(verified=True, signer=i, receipt_sha256=receipt,
+                                              sections=0, planned=1, admitted=1, origin_completed=0)
+            ledger = dict(window_start_us=0, window_end_us=30_000_000, observed_us=35_000_000)
+            rows = [dict(sequence=0, request_id=receipt, useful_bytes=25, origin=i,
+                         scheduled_us=1, admitted_us=2)]
+            reports.append(replica_evidence.summarize('raptr', nonce*2, i, ledger, rows, [],
+                                                       binding=receipt, size=25, count=1))
+        replica_evidence.finish(result, reports, 'raptr', nonce*2, [1]*31, 30_000_000, 25)
+        with self.assertRaisesRegex(ValueError, 'round four') as error:
+            sustained._require_raptr_progress(result, range(31), [dict(highest_round=0)]*31)
+        result['error'] = str(error.exception)
+        failure_logs.confirm_cleanup(result, stopped, result['network'])
+        return result
+
+    def test_verified_raptr_shortfall_stays_failed_and_does_not_block_next_protocol(self):
+        self.failure = {5: self.raptr_shortfall()}
+        state = self.execute()
+        self.assertEqual(state['status'], 'completed_with_failures', state.get('error'))
+        self.assertEqual(self.calls, EXPECTED)
+        self.assertEqual(state['rows'][4]['status'], 'failed')
+        self.assertIsNone(state['rows'][4]['metrics'])
+        self.assertEqual(self.execute()['status'], 'completed_with_failures')
+        self.assertEqual(self.calls, EXPECTED)
+        # Even a recomputed file binding cannot substitute an unverified receipt.
+        path = self.output / 'trials' / state['rows'][4]['trial_id'] / 'result.json'
+        saved = json.loads(path.read_bytes())
+        saved['authentication']['21']['verified'] = False
+        engine.aliyun_bench.save(path, saved)
+        state['rows'][4]['result'] = engine.file_binding(path)
+        engine.aliyun_bench.save(self.output / 'state.json', state)
+        with self.assertRaisesRegex(ValueError, 'confirmed isolation'):
+            self.execute()
+        self.assertEqual(self.calls, EXPECTED)
+
+    def test_only_verified_healthy_raptr_shortfalls_with_complete_cleanup_are_isolated(self):
+        result = self.raptr_shortfall()
+        check = engine.isolated_replica_failure
+        for protocol, case in [('autobahn', 'healthy'), ('delugi', 'healthy'), ('raptr', 'silent-first-leader')]:
+            self.assertFalse(check(result, 31, protocol=protocol, case=case))
+        for invalid in (dict(verification_failures=[0]), dict(supervisor_errors=[21]), dict(network={}),
+                        dict(raptr_progress={}), dict(adaptive_drain=dict(errors={2:'timeout'})),
+                        dict(authentication={}), dict(completion={}), dict(cleanup={}), dict(process_failures={2:1}),
+                        dict(replica_evidence=result['replica_evidence'][:-1]), dict(trial_cleanup=None)):
+            self.assertFalse(check(result | invalid, 31, protocol='raptr', case='healthy'))
+        result['replica_evidence'][21]['admitted'] = 0
+        self.assertFalse(check(result, 31, protocol='raptr', case='healthy'))
+        report = result['replica_evidence'][21]
+        report['sha256'] = replica_evidence.fingerprint({k:v for k,v in report.items() if k != 'sha256'})
+        self.assertFalse(check(result, 31, protocol='raptr', case='healthy'))
 
     def test_native_exits_retain_failures_and_finish_remaining_cells_in_one_lease(self):
         self.failure = {2: self.replica_exit(), 5: self.replica_exit()}

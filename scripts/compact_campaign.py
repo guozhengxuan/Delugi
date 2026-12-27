@@ -77,14 +77,17 @@ def tcp_window(value):
 
 
 def _validate_schedule(config):
-    """An explicit schedule replaces the load grid and exhausts the trial budget."""
+    """An explicit schedule replaces the coarse grid, including its order."""
     schedule = config['schedule']
     if not isinstance(schedule, list) or not schedule:
         raise ValueError('schedule requires a nonempty ordered list of trials')
     if (len(config['committees']) != 1 or config['repeats'] != 1 or config['fault_cases']
-            or config.get('fault_input_tps') is not None or 'refinement' in config
+            or config.get('fault_input_tps') is not None
             or config['supplemental_points_or_reruns_per_curve']):
-        raise ValueError('schedule requires one committee, healthy only, one run and no extra trials')
+        raise ValueError('schedule requires one committee, healthy only and one run')
+    if 'refinement' in config and (config['refinement'].get('scope') != 'protocol'
+            or any(not isinstance(e, dict) or set(e) != {'protocol', 'rate'} for e in schedule)):
+        raise ValueError('schedule refinement requires protocol scope and fixed CPU and TCP settings')
     paired = any(isinstance(e, dict) and 'trial_vcpus' in e for e in schedule)
     if paired:
         if (config.get('host_vcpus') != 8 or config['committees'] != [31]
@@ -154,6 +157,12 @@ def trial_config(config, trial):
     """Resolve an ordered trial's network or CPU policy without changing later trials."""
     if 'schedule' not in config:
         return config
+    if trial.get('phase') == 'refined' and config.get('refinement', {}).get('scope') == 'protocol':
+        # Supplemental IDs and rates are authenticated against the decision
+        # during dispatch and replay. The coarse schedule cannot set overrides.
+        fields(trial, ('protocol', 'case', 'total_honest_input_tps', 'repeat', 'phase', 'nodes', 'id'),
+               'refined trial')
+        return config
     schedule = config['schedule']
     ordinal = integer(trial.get('ordinal'), 0, len(schedule) - 1, 'schedule ordinal')
     expected = _identify_trial(_scheduled_trial(schedule[ordinal], config['committees'][0]), ordinal)
@@ -165,13 +174,12 @@ def trial_config(config, trial):
 
 
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus','controller_version'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
+    if 'controller_version' in config:
+        integer(config['controller_version'], 2, 2, 'controller version')
     if 'host_vcpus' in config:
         integer(config['host_vcpus'], 8, 8, 'dedicated host vCPUs')
-        if not isinstance(config.get('schedule'), list) or not any(
-                isinstance(e,dict) and 'trial_vcpus' in e for e in config['schedule']):
-            raise ValueError('8-vCPU treatment requires paired schedule')
     if 'tcp_window' in config:
         tcp_window(config['tcp_window'])
     from evaluation_parameters import transport
@@ -201,7 +209,7 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('choose at least one input rate')
     # Other adapters retain their original tested native population envelope.
     cap = 500_000 if set(config['protocols']) <= {
-        'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn'
+        'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn', 'mysticeti-c'
     } else 80_000
     for rate in rates:
         integer(rate, 1, cap, 'total honest tx/s')
@@ -211,8 +219,21 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
     fields(config['duration'], ('warmup_s', 'measure_s', 'drain_s'), 'duration')
     for key, value in config['duration'].items():
         integer(value, 0, 60, key)
-    if config['duration']['warmup_s'] != 0 or not 1 <= config['duration']['measure_s'] <= 60 or config['duration']['drain_s'] > 15:
-        raise ValueError('finite run requires 1..60s measurement, no offered warmup, and at most 15s drain')
+    duration = config['duration']
+    warmup = duration['warmup_s']
+    if 'controller_version' not in config and config.get('host_vcpus') == 8 and (
+            config.get('tcp_window', {}).get('retain_after_idle') is not True
+            or config.get('shared_transport', {}).get('preconnect') is not True
+            or not 10 <= warmup <= 15 or duration['measure_s'] != 30
+            or any(n not in (31, 50) for n in committees)):
+        raise ValueError('eight-vCPU healthy profiles require 31 or 50, TCP retain, preconnect, 10–15s warmup and 30s measurement')
+    if (not 1 <= duration['measure_s'] <= 60-warmup or duration['drain_s'] > 15):
+        raise ValueError('finite load including warmup must fit 60s, with at most 15s drain')
+    if warmup:
+        import adaptive_drain
+        if (config['fault_cases'] or duration['drain_s'] != 5
+                or not set(protocols) <= adaptive_drain.PROTOCOLS):
+            raise ValueError('warmup needs healthy replica-local verification and five-second drain')
     integer(config['repeats'], 1, 10, 'repeats')
     if config.get('fault_input_tps') is not None:
         integer(config['fault_input_tps'],1,cap,'fixed fault input rate')
@@ -366,8 +387,8 @@ def create_plan(config, *, root=spec_provenance.ROOT):
               'requested_values_are_not_effective_adapter_values': True,
               'comparison_eligible': False}
     if 'refinement' in config:
-        result['supplemental_limit'] = (config['refinement']['max_points'] * config['repeats']
-                                        * len(config['committees']) * len(config['protocols']))
+        from load_refinement import trial_limit
+        result['supplemental_limit'] = trial_limit(config) * len(config['committees'])
         result['maximum_trial_count'] = len(trials) + result['supplemental_limit']
     result['plan_sha256'] = digest(result)
     return result

@@ -152,6 +152,7 @@ def _rollback_new_testbeds(managers):
 
 class Bench:
     refinement_meter = None
+    trial_admission = None
 
     def __init__(self,settings='settings.json',params='parameters.json',*,manager_factory=InstanceManager,backend_factory=Backend):
         self.settings=Settings(settings)
@@ -182,6 +183,7 @@ class Bench:
         return bindings
 
     def lifecycle(self,action):
+        self._require_supervisor()
         self.settings.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.settings.root/'dispatch'):
             return self._lifecycle(action)
@@ -200,6 +202,7 @@ class Bench:
         return result
 
     def install(self):
+        self._require_supervisor()
         self.validate()
         self.settings.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         with cloud.lease_lock(self.settings.root/'dispatch'):
@@ -217,7 +220,12 @@ class Bench:
                 records[str(n)]={p:backend.publish(n,p) for p in self.plan['config']['protocols']}
         return {'status':'installed','committees':list(records),'reuses_publications':True}
 
+    def _require_supervisor(self):
+        if self.settings.provider == 'gcp':
+            raise ValueError('GCP requires a separate deployment authorization and supervision')
+
     def remote(self,name=None,*,log_sample_hosts=None):
+        self._require_supervisor()
         if log_sample_hosts is not None:
             if isinstance(log_sample_hosts, str) and re.fullmatch(r'0|[1-9][0-9]?', log_sample_hosts):
                 log_sample_hosts = int(log_sample_hosts)
@@ -228,7 +236,7 @@ class Bench:
         with cloud.lease_lock(self.settings.root/'dispatch'):
             return self._remote(name, log_sample_hosts)
 
-    def _remote(self,name=None,log_sample_hosts=None):
+    def _remote(self,name=None,log_sample_hosts=None,*,deployment=None):
         if name is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',name):
             raise ValueError('run name must be a short filename component')
         bindings=self.validate()
@@ -240,6 +248,8 @@ class Bench:
                                   for p in sorted((ROOT/folder).rglob('*.py'))}}
         if log_sample_hosts is not None:
             auth['log_sample_hosts'] = log_sample_hosts
+        if deployment is not None:
+            auth.update(kind='delugi-gcp-run-v1', deployment_sha256=deployment)
         auth['lease_hashes'] = {p:prep.sha(p) for t in self.settings.data['testbeds'].values()
                                 for p in t['lease_plans']}
         def validate(plan,authorization):
@@ -250,7 +260,7 @@ class Bench:
             return self.backend_factory(self.settings,authorization,root,manager_factory=self.manager_factory)
         state=execution.execute(self.plan,auth,output,validate=validate,backend_factory=backend,
             minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'],
-            refinement_meter=self.refinement_meter)
+            refinement_meter=self.refinement_meter, trial_admission=self.trial_admission)
         skipped = sum(row['status'] == 'not_run' for row in state['rows'])
         return {'status':state['status'],'output':str(output),'runs':len(state['rows']) - skipped,'not_run':skipped,
                 'failed_trials':[row['trial_id'] for row in state['rows'] if row['status'] == 'failed'],
@@ -270,6 +280,8 @@ class Bench:
 def manage(settings, action, nodes=None):
     """Cleanup never depends on a valid workload, specification or artifacts."""
     selected=Settings(settings)
+    if selected.provider == 'gcp':
+        raise ValueError('GCP management is on the separate provider branch')
     selected.root.mkdir(parents=True,exist_ok=True,mode=0o700)
     with cloud.lease_lock(selected.root/'dispatch'):
         available={committee_key(key) for key in selected.data['testbeds']}

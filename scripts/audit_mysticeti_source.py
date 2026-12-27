@@ -15,6 +15,15 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def port_lock(port):
+    """The unified port belongs to the root workspace. Historical exports were standalone."""
+    for name in ("Cargo.lock", "../../Cargo.lock"):
+        candidate = port / name
+        if candidate.is_file():
+            return name, sha(candidate.read_bytes())
+    raise ValueError("missing Mysticeti standalone or root workspace lock")
+
+
 def audit(upstream, port, output):
     output.mkdir(parents=True, exist_ok=False)
     git = ["git", "-C", str(upstream)]
@@ -56,10 +65,12 @@ def audit(upstream, port, output):
             added[name] = sha((port/name).read_bytes())
     output.joinpath("instrumented-to-port.patch").write_text("".join(delta))
     paper_lock = subprocess.check_output(git + ["show", f"{PIN}:Cargo.lock"])
+    lock, lock_hash = port_lock(port)
     report = {"upstream_pin":PIN, "historical_instrumentation_sha256":sha(patch),
               "paper_cargo_lock_sha256":sha(paper_lock),
               "instrumented_reference_cargo_lock_sha256":sha((upstream/"Cargo.lock").read_bytes()),
-              "in_tree_port_cargo_lock_sha256":sha((port/"Cargo.lock").read_bytes()),
+              "in_tree_port_cargo_lock_sha256":lock_hash,
+              "in_tree_port_cargo_lock":lock,
               "instrumented_to_port_patch_sha256":sha(output.joinpath("instrumented-to-port.patch").read_bytes()),
               "aligned_files":manifests,"upstream_files_outside_import":missing,"port_additions":added}
     output.joinpath("sources.json").write_text(json.dumps(report,indent=2)+"\n")

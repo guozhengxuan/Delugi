@@ -524,11 +524,17 @@ fn admit_due(
         // Never expose an upcoming or expired request to another leader.
         #[cfg(feature = "simpleit-lanes")]
         if let Some(pool) = lanes {
+            // Leave the due request on the schedule until there is room.
+            // No admission timestamp or output credit for refused work.
+            if pool.full() {
+                break;
+            }
             let accepted = monotonic_us();
             if accepted >= arm.measurement_end_us {
                 break;
             }
             pool.queue.push_back((accepted, std::mem::take(bytes)));
+            pool.peak_queued = pool.peak_queued.max(pool.queue.len());
             admitted_us.push(accepted);
             continue;
         }
@@ -861,7 +867,11 @@ pub fn run_replica_with_endpoint(
                 continue;
             }
 
-            let next_ingress_us = if sampled_end {
+            #[cfg(feature = "simpleit-lanes")]
+            let input_blocked = lanes.as_ref().is_some_and(|pool| pool.full());
+            #[cfg(not(feature = "simpleit-lanes"))]
+            let input_blocked = false;
+            let next_ingress_us = if sampled_end || input_blocked {
                 arm.freeze_us
             } else {
                 ingress_schedule

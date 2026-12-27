@@ -124,6 +124,24 @@ fn serialized_limit_uses_real_entry_lengths_and_preserves_fifo() {
 }
 
 #[test]
+fn fallback_requires_an_earlier_lock_even_with_valid_signatures() {
+    let (committee, keys) = test_committee(4);
+    let genesis = Block::genesis().id;
+    let parent = Block::new(1, 1, genesis, 0, vec![]);
+    let qc = make_qc(VoteKind::Normal, 1, parent.id, &[0, 1, 2], &keys);
+    let tc = TimeoutCertificate {
+        view: 2,
+        timeouts: keys.iter().map(|k| TimeoutMsg::new_signed(2, qc.clone(), k)).collect(),
+    };
+    let block = Block::new(3, 2, parent.id, 2, vec![]);
+    for view in [3, 4] {
+        let late = make_qc(VoteKind::Normal, view, parent.id, &[0, 1, 2], &keys);
+        let p = Proposal::new_fallback(3, block.clone(), late, tc.clone(), &keys[2]);
+        assert!(p.verify(&committee, &genesis).unwrap_err().contains("precede"));
+    }
+}
+
+#[test]
 fn full_fallback_certificates_fit_the_reserved_wire_envelope() {
     for (n, reserve) in [(4, 2316), (50, 200852)] {
         let (committee, keys) = test_committee(n);

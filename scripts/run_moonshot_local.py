@@ -36,7 +36,7 @@ DEFAULT_LANE_BYTES = 65536
 def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_block_txs=None, case="healthy",
              view_timeout_multiplier=3, transport=None, max_wire_bytes=moonshot_budget.DEFAULT_WIRE_BYTES,
              *, max_block_bytes=None, dissemination="local", forward_interval_ms=None,
-             lane_batch_bytes=None, lane_delay_ms=None, lane_verification_workers=None):
+             lane_batch_bytes=None, lane_delay_ms=None, lane_verification_workers=None, lane_queue_capacity=None):
     if case not in CASES:
         raise ValueError("unsupported Moonshot qualification case")
     integer(nodes, 4, 50, "committee size")
@@ -52,13 +52,15 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
               if v is not None}
     budget, transport = moonshot_budget.resolve(nodes, useful_bytes, limits, max_wire_bytes, transport)
     if dissemination == "simpleit":
-        # Local experiment only. Consensus still orders Moonshot proposals,
+        # Consensus still orders Moonshot proposals,
         # whose byte budget applies to the encoded certified lane tips.
         if nodes > 31 or case != "healthy" or drain_ms != 5000:
             raise ValueError("Simple-IT lanes require healthy n=3f+1 up to 31 nodes and 5 s adaptive drain")
         if max_block_txs is not None or forward_interval_ms is not None:
             raise ValueError("Simple-IT lanes do not use max_block_txs or forward_interval_ms")
         lanes = dict(
+            queue_capacity=integer(4096 if lane_queue_capacity is None else lane_queue_capacity,
+                                   1, 1_000_000, "lane_queue_capacity"),
             batch_bytes=integer(DEFAULT_LANE_BYTES if lane_batch_bytes is None else lane_batch_bytes,
                                 useful_bytes + moonshot_budget.REQUEST_IDENTITY_BYTES, 1024**2, "lane_batch_bytes"),
             delay_ms=integer(0 if lane_delay_ms is None else lane_delay_ms, 0, 1000, "lane_delay_ms"))
@@ -71,7 +73,7 @@ def controls(nodes, rate, duration_ms, drain_ms, useful_bytes, delta_ms, max_blo
             raise ValueError("Moonshot lane header exceeds max_wire_bytes")
         forwarding = {"dissemination": dissemination, "lanes": lanes}
     else:
-        if any(x is not None for x in (lane_batch_bytes, lane_delay_ms, lane_verification_workers)):
+        if any(x is not None for x in (lane_batch_bytes, lane_delay_ms, lane_verification_workers, lane_queue_capacity)):
             raise ValueError("lane options require Simple-IT lanes")
         forwarding = {"dissemination": dissemination}
         if forward_interval_ms is not None:
@@ -203,8 +205,8 @@ def native_configuration(settings, directory, run_id, members, addresses, ingres
     # Remote validators all use their own private working directory. Relative
     # names let an offline verifier replay a collected directory without edits.
     if settings.get("dissemination") == "simpleit":
-        if relative_paths:
-            raise ValueError("Moonshot Simple-IT lanes are local only")
+        if settings["lanes"].get("remote", False) is not relative_paths:
+            raise ValueError("Moonshot lanes are local only unless explicitly bound to a remote committee")
         if settings["lanes"].get("public_sha256") != digest(directory / "keys" / "threshold-public.json"):
             raise ValueError("Simple-IT public key changed after generation")
         forwarding = {"dissemination": "simpleit", "lanes": settings["lanes"]}
@@ -316,7 +318,11 @@ def check_lane_metrics(metrics, signer, lanes):
     if ("verification_workers" in lanes and
             metrics.get("verification_workers") != lanes["verification_workers"]):
         raise ValueError("Moonshot verification workers differ from configuration")
-    if metrics.get("limit_drops", 0) != 0:
+    if "queue_capacity" in lanes:
+        integer(metrics.get("peak_queued"), 0, lanes["queue_capacity"], "peak_queued")
+        for name in ("limit_drops", "unresolved_lookahead"):
+            integer(metrics.get(name), 0, 0, name)
+    if metrics.get("limit_drops", 0) != 0 or metrics.get("unresolved_lookahead", 0) != 0:
         raise ValueError("Moonshot lane verification or lookahead capacity exceeded")
     phases = crypto.get("phases")
     counters = [metrics.get(name) for name in ("headers", "votes", "cuts", "expanded", "repairs")]
@@ -327,6 +333,27 @@ def check_lane_metrics(metrics, signer, lanes):
                         for name in ("sign", "verify_share", "combine", "verify_certificate"))
     if any(type(count) is not int or count < 0 for count in counters):
         raise ValueError("invalid Moonshot lane counters")
+
+
+def lane_progress(batches, admissions, cutoff):
+    """Count FIFO prefixes by the signed local cutoff, excluding work during shutdown."""
+    sent = batched = certified = previous = 0
+    for batch in batches:
+        count = batch["requests"]
+        created = batch["created_us"]
+        proof = batch["certified_us"]
+        if (type(count) is not int or count < 1 or sent + count > len(admissions)
+                or type(created) is not int or created < previous or admissions[sent + count - 1] > created
+                or (proof is not None and (type(proof) is not int or proof < created))):
+            raise ValueError("invalid Moonshot batch timing or FIFO coverage")
+        sent += count
+        previous = created
+        if created <= cutoff:
+            batched += count
+        if proof is not None and proof <= cutoff:
+            certified += count
+    return dict(batched=batched, unbatched=len(admissions) - batched,
+                locally_certified=certified, batched_after_cutoff=sent - batched)
 
 
 def signed_measurements(directory, replica, arm, receipt, settings):
@@ -361,6 +388,8 @@ def signed_measurements(directory, replica, arm, receipt, settings):
     if lane_metrics is not None:
         check_lane_metrics(lane_metrics, body["public_key"], settings["lanes"])
         traffic["lane_metrics"] = lane_metrics
+        traffic["lane_progress_at_cutoff"] = lane_progress(
+            lane_metrics["batches"], measured["admitted_us"], cutoff)
     if stats is not None:
         check_forwarding(stats, len(measured["admitted_us"]), settings["workload_payload_bytes"])
         peers = measured["traffic_windows"]["after_shutdown"]["counters"]["peers"]
@@ -390,11 +419,14 @@ class LeaderDiagnostics:
         self.replica = replica
         self.nodes = settings["nodes"]
         self.start, self.end = arm["epoch_us"], arm["measurement_end_us"]
+        self.window_start = self.start + settings.get("warmup_us", 0)
         self.item = settings["workload_payload_bytes"] + moonshot_budget.BINCODE_LENGTH_BYTES
         self.limit = (settings["max_block_txs"] if "max_block_txs" in settings
                       else settings["max_block_bytes"] // self.item)
         self.window_blocks = self.first_output = self.last_output = 0
         self.blocks = self.window_selections = self.empty = self.full = self.entries = 0
+        self.committed_blocks = self.block_latency_us = 0
+        self.historical_selection = False
         self.peak_pending = self.block_build_us = 0
         self.covered = self.wait_us = self.build_us = 0
         self.lanes = settings.get("dissemination") == "simpleit"
@@ -405,13 +437,15 @@ class LeaderDiagnostics:
     def block(self, row):
         # Count the complete chain on this observer, separately from the
         # subset of committed blocks this origin produced.
-        if row["observed_us"] < self.end:
+        if self.window_start <= row["observed_us"] < self.end:
             if not self.window_blocks:
                 self.first_output = row["observed_us"]
             self.last_output = row["observed_us"]
             self.window_blocks += 1
         selection = row.get("selection")
         if selection is None:
+            if (row["view"] - 1) % self.nodes == self.replica:
+                self.historical_selection = True
             return  # historical signed ledger or another origin
         start, pending = selection["start_us"], selection["pending"]
         signed, committed = row.get("proposal_us"), row.get("commit_us")
@@ -422,6 +456,13 @@ class LeaderDiagnostics:
                 or (self.lanes and not 0 <= pending <= self.nodes)
                 or (not self.lanes and entries > min(pending, self.limit))):
             raise ValueError("inconsistent signed Moonshot proposal selection")
+        # Count each committed block once at its proposer, including empty
+        # blocks. Never subtract timestamps observed by different replicas.
+        if self.window_start <= signed < self.end:
+            self.committed_blocks += 1
+            self.block_latency_us += committed - signed
+        if start < self.window_start:
+            return
         self.blocks += 1
         self.window_selections += start < self.end
         # A lane tip can expand to many requests through its certified ancestors.
@@ -455,6 +496,9 @@ class LeaderDiagnostics:
         return validated if self.shared and not own else row.get("proposal_us")
 
     def attach(self, report):
+        if not self.historical_selection:
+            report["proposer_block_commit"] = dict(
+                blocks=self.committed_blocks, sum_us=self.block_latency_us)
         if self.shared:
             if self.own_inclusions + self.remote_inclusions != report["completed"]:
                 raise ValueError("Moonshot inclusion counts differ from origin completions")
@@ -511,6 +555,8 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     if digest(ingress) != ingress_sha256 or digest(ledger) != receipt["output_sha256"]:
         raise ValueError("Moonshot input or verified output changed before replica aggregation")
     count = settings["allocation"]["counts"][replica]
+    warmup = settings.get("warmup_us", 0)
+    skip = 0
     origin = {}
     with ingress.open("rb") as stream:
         for sequence, line in enumerate(stream):
@@ -518,6 +564,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
             if ((row["origin"], row["sequence"]) != (replica, sequence)
                     or row["offset_us"] != arrival_offset_us(settings["allocation"], replica, sequence)):
                 raise ValueError("incorrect Moonshot origin schedule")
+            skip += int(row["offset_us"] < warmup)
             origin[row["request_id"]] = sequence
             if local_checks is not None and sequence < len(admissions):
                 local_checks.admit(row["request_id"], admissions[sequence])
@@ -547,7 +594,9 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
             for rid in row["request_ids"]:
                 seq = origin.get(rid)
                 if seq is not None and seq not in outputs:
-                    proposal = diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
+                    proposal = None
+                    if seq >= skip:
+                        proposal = diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
                     outputs[seq] = (row["observed_us"], proposal, row.get("commit_us"))
     if evidence is not None:
         from replica_evidence import summarize
@@ -564,10 +613,10 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
                            admitted_us=admissions[seq] if seq < len(admissions) else None,
                            materialized_us=outputs.get(seq, (None,))[0])
         evidence.update(traffic=traffic, report=summarize(PROFILE, stage_run_id, replica, ledger_info, timed(),
-            prefix, binding=receipt["final_sha256"], size=settings["useful_bytes"], count=count))
+            prefix, binding=receipt["final_sha256"], size=settings["useful_bytes"], count=count, warmup_us=warmup))
     return stage_report(replica, stage_run_id, (
         (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
-        for seq in range(count)
+        for seq in range(skip, count)
     ), role_timing, diagnostics)
 
 
@@ -838,7 +887,8 @@ def reduce_local_replicas(directory, run_id, settings, arm, ingress, verified):
         traffic[str(i)] = evidence["traffic"]
     result = {}
     cohort = finish(result, reports, PROFILE, run_id, allocation["counts"], allocation["duration_us"],
-                    settings["useful_bytes"], stages)
+                    settings["useful_bytes"], stages,
+                    warmup_us=settings.get("warmup_us", 0))
     longest = max(reports, key=lambda r: len(r["prefix"]))
     checks.check(directory / f"observer-{longest['origin']}" / "output.jsonl", longest["prefix"])
     cohort["evidence_scope"] = "local signed committee replay and exact replica-local reduction"
@@ -1110,6 +1160,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--nodes", required=True, type=int)
     parser.add_argument("--rate", required=True, type=int)
+    parser.add_argument("--warmup-ms", type=int, default=0, help="Additional continuous offered load before measurement")
     parser.add_argument("--duration-ms", required=True, type=int)
     parser.add_argument("--drain-ms", required=True, type=int)
     parser.add_argument("--useful-bytes", required=True, type=int)
@@ -1129,6 +1180,8 @@ def main():
                         help="Simple-IT lane dwell time in ms, 0–1000 (default 0, no extra wait)")
     parser.add_argument("--lane-verification-workers", type=int,
                         help="Per-replica lane workers, 0 for inline or 1–3 (default Simple-IT CPU rule)")
+    parser.add_argument("--lane-queue-capacity", type=int,
+                        help="Maximum admitted requests awaiting a lane batch per origin (default 4096)")
     parser.add_argument("--view-timeout-multiplier", default=3, type=int)
     parser.add_argument("--transport-json", type=json.loads, default={})
     parser.add_argument("--max-wire-bytes", type=int, default=moonshot_budget.DEFAULT_WIRE_BYTES)
@@ -1136,12 +1189,18 @@ def main():
     parser.add_argument("--replica-summary", action="store_true",
                         help="Use replica-local aggregation after signed replay (healthy, 5 s adaptive drain)")
     args = parser.parse_args()
-    settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
+    if args.warmup_ms and (args.warmup_ms < 0 or args.duration_ms <= 0 or args.case != "healthy"
+                           or args.drain_ms != 5000 or not args.replica_summary or args.warmup_ms % 1000):
+        parser.error("whole-second warmup needs a healthy replica summary with 5 s drain")
+    settings = controls(args.nodes, args.rate, args.duration_ms + args.warmup_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
                         args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes,
                         dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms,
                         lane_batch_bytes=args.lane_batch_bytes, lane_delay_ms=args.lane_delay_ms,
-                        lane_verification_workers=args.lane_verification_workers)
+                        lane_verification_workers=args.lane_verification_workers,
+                        lane_queue_capacity=args.lane_queue_capacity)
+    if args.warmup_ms:
+        settings["warmup_us"] = args.warmup_ms*1000
     run(args.source_build_receipt, args.output, settings,
         uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps,
         replica_summary=args.replica_summary)

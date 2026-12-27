@@ -72,6 +72,10 @@ impl Pool {
         }
         Ok(json!({
             "verification_workers": self.net.worker_count,
+            "peak_queued": self.peak_queued,
+            "lookahead_deferred": self.net.lookahead_deferred,
+            "unresolved_lookahead": self.unresolved_lookahead(),
+            "proof_repairs": self.net.proof_repairs,
             "limit_drops": self.limit_drops,
             "deferral_checks": self.deferral_checks,
             "deferral_verify_us": self.deferral_verify_us,
@@ -123,6 +127,12 @@ impl Pool {
         let votes = counter(metrics, "votes")?;
         let crypto = &metrics["crypto"];
         let profile = cfg.lanes.as_ref().ok_or("missing Moonshot lane settings")?;
+        if counter(metrics, "peak_queued")? > profile.queue_capacity as u64
+            || counter(metrics, "limit_drops")? != 0
+            || counter(metrics, "unresolved_lookahead")? != 0
+        {
+            return Err("lane capacity or unrepaired lookahead gap".into());
+        }
         if let Some(expected) = profile.verification_workers {
             if counter(metrics, "verification_workers")? != expected as u64 {
                 return Err("Moonshot lane verification worker count mismatch".into());

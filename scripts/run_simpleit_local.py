@@ -21,6 +21,7 @@ import time
 import compact_campaign
 import cohort_store
 from baselines import autobahn_threshold as threshold, simpleit, simpleit_auth, raptr_artifacts as owned
+from baselines.simpleit_remote import signature_mode
 from run_raptr_sustained import journal
 from run_raptr_shared_local import atomic_json, unused_addresses, clock_us
 
@@ -72,12 +73,13 @@ def parameters(variant,nodes,useful_bytes,batch_bytes,delta_ms,*,round_timeout_m
 def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_ms=2000,
             useful_bytes=128,batch_bytes=65536,delta_ms=100,case='healthy',addresses=None,run_id=None,public_cli=None,
             round_timeout_multiplier=DEFAULT_ROUND_TIMEOUT_MULTIPLIER,threshold_signatures=False,
-            threshold_lanes_only=False,use_fast_path=None):
+            threshold_lanes_only=False,use_fast_path=None,author_collected=False):
     directory=Path(directory).resolve()
     if type(threshold_signatures) is not bool or (threshold_signatures and variant != 'simpleit-mempool'):
         raise ValueError('experimental threshold signatures require Simple-IT Mempool')
     if type(threshold_lanes_only) is not bool or (threshold_lanes_only and not threshold_signatures):
         raise ValueError('the lanes-only control requires --threshold-signatures')
+    mode = signature_mode(threshold_signatures, threshold_lanes_only, author_collected)
     compact_campaign.integer(duration_ms,1,60000,'measurement ms')
     compact_campaign.integer(drain_ms,0,15000,'drain ms')
     if case not in ('healthy','empty','silent-first-leader','missing-data'):raise ValueError('unsupported qualification case')
@@ -133,12 +135,15 @@ def prepare(binary,variant,directory,*,nodes=4,rate=1000,duration_ms=2000,drain_
         if key_hash:
             cfg['threshold_public_sha256'] = key_hash
             cfg['threshold_lanes_only'] = threshold_lanes_only
+            if author_collected:
+                cfg['author_collected'] = True
         if case=='missing-data':cfg['payload_fault']={'source':0,'recipient':1,'initial_headers':3}
         path=directory/f'workload-{i}.json';atomic_json(path,cfg);configs.append(path)
     return {'schema':1,'variant':variant,'run_id':run_id,'nodes':nodes,'correct':correct,
             'ordering_rbc':'opt-rbc',
             **({'use_fast_path':params['use_fast_path']} if variant=='simpleit-mempool' else {}),
-            'signature_mode':'simpleit-mempool-threshold-v1' if key_hash else 'native',
+            'signature_mode':mode,
+            **({'author_collected':True} if author_collected else {}),
             'threshold_lanes_only':threshold_lanes_only,
             'threshold_public_sha256':key_hash,
             'case':case,'parameters':params,'allocation':allocation,'configurations':list(map(str,configs)),
@@ -156,6 +161,8 @@ def verify_and_reduce(binary,run,directory):
     observed=correct if run['case']=='silent-first-leader' else list(range(run['nodes']))
     for i in observed:
         root=directory/f'observer-{i}';cfg=json.loads((directory/f'workload-{i}.json').read_text())
+        if cfg.get('author_collected',False) is not run.get('author_collected',False):
+            raise ValueError('Simple-IT workload certificate collection differs from local run')
         p=subprocess.run([str(binary),'verify_evaluation','--configuration',str(directory/f'workload-{i}.json'),
                           '--directory',str(root)],capture_output=True,text=True,timeout=300)
         (directory/f'verify-{i}.stdout').write_text(p.stdout);(directory/f'verify-{i}.stderr').write_text(p.stderr)
@@ -322,21 +329,36 @@ def summarize_threshold(rows, run):
     summary['phase_mapping'] = {
         'availability': 'floor(n/3)+1 native lane certificate',
         'prepare': 'n-f lane advancement and cut votes, distinct statements',
-        'fast': '2f+1 lane selection only when different from n-f',
+        'fast': ('unused, n=50 selection shares n-f advancement' if run['nodes']==50 else
+                 '2f+1 lane selection only when different from n-f'),
         'confirm': 'DECIDE',
     }
     lanes_only = run.get('threshold_lanes_only', False)
+    author = run.get('author_collected', False)
+    mode = signature_mode(run.get('threshold_signatures', True), lanes_only, author)
+    if run.get('signature_mode', mode) != mode:
+        raise ValueError('Simple-IT threshold counters differ from requested signature mode')
     if lanes_only:
         summary['phase_mapping'].update(prepare='n-f lane advancement', confirm='native DECIDE without BLS')
         if any(summary['phases']['confirm'].values()):
             raise ValueError('unexpected DECIDE threshold work in a lanes-only run')
     required = [] if lanes_only else ['prepare', 'confirm']
-    if run['case'] != 'empty':
+    if author:
+        summary['phase_mapping'].update(prepare='n-f author-collected lane certificate',
+                                        availability='unused', fast='unused')
+        for phase in ('availability', 'fast'):
+            if any(summary['phases'][phase].values()):
+                raise ValueError(f'unexpected {phase} threshold work in an author-collected run')
+        if run['case'] != 'empty':
+            required.append('prepare')
+    elif run['case'] != 'empty':
         required.append('availability')
         if lanes_only:
             required.append('prepare')
-        # A separate selection certificate is needed whenever 2f+1 != n-f.
-        if (run['nodes'] - 1) % 3:
+        # The n=50 extension binds tip selection to the 34-share advancement key.
+        if run['nodes'] == 50 and any(summary['phases']['fast'].values()):
+            raise ValueError('unexpected legacy 33-share selection in n=50 profile')
+        if run['nodes'] != 50 and (run['nodes'] - 1) % 3:
             required.append('fast')
     for phase in required:
         for op in threshold.OPS:
@@ -480,6 +502,9 @@ def main():
                    help='Experimental BLS-authenticated Mempool votes, requires the unified build')
     p.add_argument('--threshold-lanes-only', action='store_true',
                    help='With --threshold-signatures, authenticate only dissemination votes')
+    p.add_argument('--author-collected', action='store_true',
+                   help='Collect one n-f dissemination certificate at each header author. '
+                        'Requires --threshold-signatures and --threshold-lanes-only.')
     p.add_argument('--no-fast-path', dest='use_fast_path', action='store_false', default=None,
                    help='Require Mempool with Autobahn fast consensus disabled. Simple-IT uses Opt-RBC.')
     receipt_group=p.add_mutually_exclusive_group(required=True)
@@ -496,6 +521,8 @@ def main():
     a=vars(p.parse_args());source=a.pop('source_build_receipt');receipt=a.pop('build_receipt') or source;variant=a.pop('variant');directory=a.pop('output')
     if a['use_fast_path'] is not None and variant!='simpleit-mempool':
         p.error('--no-fast-path applies only to Simple-IT Mempool')
+    if a['author_collected'] and not (variant=='simpleit-mempool' and a['threshold_signatures'] and a['threshold_lanes_only']):
+        p.error('--author-collected requires Simple-IT Mempool, --threshold-signatures and --threshold-lanes-only')
     result=execute(receipt,variant,directory,source_build=bool(source),**a)
     print(json.dumps({'status':result['status'],'error':result.get('error'),'manifest':str(directory/'manifest.json')}))
     return 0 if result['status']=='completed' else 1

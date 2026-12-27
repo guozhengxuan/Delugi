@@ -182,6 +182,9 @@ impl Auth {
 impl Authentication for Auth {
     type Channel = Channel;
     type Accounting = ByteAccounting;
+    fn independent_inbox_routes(&self) -> bool {
+        true
+    }
     fn valid_local_identity(&self, id: Id, members: usize) -> bool {
         self.id == id && self.keys.len() == members
     }
@@ -209,6 +212,10 @@ impl Authentication for Auth {
     }
     fn max_frame_body_bytes(&self) -> usize {
         self.max_wire + MAX_AUTH + 4
+    }
+    fn frame_bytes_bound(&self, payload_bytes: usize) -> usize {
+        // Outer length, auth length, bounded signed auth, native bytes.
+        payload_bytes + MAX_AUTH + 8
     }
     fn max_ack_bytes(&self) -> usize {
         MAX_AUTH

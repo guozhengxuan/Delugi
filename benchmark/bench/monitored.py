@@ -26,14 +26,29 @@ from .remote import Bench
 from .traffic_watch import TrafficWatch
 import alibaba_deployment as cloud
 import campaign_budget
+import aliyun_policy
 
 # Five serial regions must authenticate and join the NIC meter. The total
 # campaign clock starts before the first region and never resets at this gate.
 SETUP_LIMIT_S = 900
-ACTIVE_GAP_S = 2.5
+# Two seconds normally, plus one bounded wait for a single outstanding
+# reply. Leave room for the poll interval, receipt fsync and monitor callback.
+SINGLE_LATE_S = 2
+ACTIVE_GAP_S = 5
 # Avoid losing an in-flight create response. During acquisition no peer
 # traffic is enabled, and the worker checks liveness before each allocation.
 PROVISION_CANCEL_GRACE_S = 45
+
+
+def _heartbeat_limits(nodes, enrolled, joining):
+    """Read timeout and maximum gap in seconds for the pooled Aliyun meter."""
+    if joining:
+        return 2, 17  # TrafficWatch uses its 15 s startup timeout for this poll.
+    if nodes == 31 and 0 < enrolled < nodes:
+        # Peers and installation are blocked. Allow one delayed reply without
+        # retries while leaving room for the next join within its 22 s gate.
+        return 5, 6
+    return 2, ACTIVE_GAP_S if enrolled == nodes else 2.5
 
 
 def direct_controller():
@@ -48,6 +63,24 @@ def direct_controller():
     return str(values[0]) + '/32'
 
 
+def _check_six_trials(config):
+    """Restrict the CNY 500 envelope to this one non-repeating workload."""
+    schedule = config.get('schedule')
+    if ('refinement' in config or not isinstance(schedule, list) or len(schedule) != 6
+            or any(not isinstance(s, dict) or set(s) != {'protocol', 'rate'} for s in schedule)):
+        raise ValueError('six-trial monitor requires six explicit protocol/rate cells')
+    first = {'raptr', 'simpleit-mempool', 'autobahn', 'commit-moonshot'}
+    last = {'simpleit-mempool', 'commit-moonshot'}
+    cells = [(s['protocol'], s['rate']) for s in schedule]
+    if (set(cells[:4]) != {(p, 35_000) for p in first}
+            or set(cells[4:]) != {(p, 50_000) for p in last}
+            or config.get('host_vcpus') != 8 or config.get('repeats') != 1
+            or config.get('fault_cases') != [] or config.get('useful_transaction_bytes') != 25
+            or config.get('duration') != dict(warmup_s=15, measure_s=30, drain_s=5)
+            or config.get('network') != dict(added_one_way_delay_ms=0, validator_egress_mbps=1000)):
+        raise ValueError('six-trial monitor requires the selected 35k then 50k healthy workload')
+
+
 def validate(bench, authorization):
     cfg = bench.settings.data
     committees = bench.plan['config']['committees']
@@ -56,13 +89,55 @@ def validate(bench, authorization):
     nodes = committees[0]
     bed = cfg['testbeds'][str(nodes)]
     plans = [cloud.validate_plan(read(path)) for path in bed['lease_plans']]
-    if nodes in cloud.POOLED_LAYOUTS:
-        if nodes != 50 and 'refinement' in bench.plan['config']:
-            raise ValueError('pooled refinement requires the 50-host monitor')
+    if nodes == 4 and bench.plan['config'].get('refinement', {}).get('scope') == 'protocol':
+        raise ValueError('monitored protocol refinement needs the 31-host meter')
+    limits = authorization.get('monitored_budget')
+    custom = aliyun_policy.valid(limits, nodes)
+    if custom:
+        guard = cfg.get('timeouts', {}).get('minimum_remaining_s')
+        opening = authorization.get('prior_setup_fen', 0)
+        aliyun_policy.check_fleet(bench.plan, authorization, plans, guard,
+                                  FleetCost(plans, opening).status(0)['estimated_fen'])
+        if 'refinement' in bench.plan['config']:
+            import refinement_budget
+            refinement_budget.policy(bench.plan, guard, limits)
+        vcpus = bench.plan['config'].get('host_vcpus', 4)
+        sku = 'ecs.g9i.2xlarge' if vcpus == 8 else 'ecs.g9i.xlarge'
+        if (vcpus not in (4, 8) or len(plans) != 5
+                or {p['region'] for p in plans} != set(cloud.REGIONAL_TRAFFIC_CNY)
+                or tuple(sorted(p['maximum_instances'] for p in plans)) != cloud.POOLED_LAYOUTS[nodes]
+                or (bed.get('overlay') or {}).get('nodes') != nodes
+                or bed['network_mode'] != 'observed-wan-v1'
+                or any(p.get('instance_type') != sku for p in plans)
+                or cfg['resources'] != dict(cpus=list(range(vcpus)), memory_bytes=vcpus * 4 * 2**30)
+                or sum(map(cloud.reservation_fen, plans)) != limits['budget_fen']):
+            raise ValueError('supervised budget requires five balanced regions and the approved host profile')
+        ceiling = limits['budget_fen']
+    elif nodes in cloud.POOLED_LAYOUTS:
         policy = authorization.get('monitored_budget')
         if not cloud.pooled_policy(policy, nodes):
             raise ValueError('invalid pooled monitored budget for this committee')
-        if policy == cloud.N31_EXTENDED_POLICY:
+        if 'refinement' in bench.plan['config']:
+            import refinement_budget
+            # The original 50-host policy admits shared groups only. The
+            # longer 31-host policy prices one protocol and its repeats.
+            if nodes == 31 and policy != cloud.N31_EXTENDED_POLICY:
+                raise ValueError('31-host refinement requires the extended monitored budget')
+            refinement_budget.policy(bench.plan, cfg.get('timeouts', {}).get('minimum_remaining_s', 0))
+        six = policy == cloud.N31_SIX_POLICY
+        extended_ceiling = policy == cloud.N31_MISSING_SIX_POLICY
+        if six:
+            _check_six_trials(bench.plan['config'])
+        if extended_ceiling:
+            # Recompute from the actual ordered trials and profile configuration.
+            # A copied label alone cannot authorize another schedule.
+            import aliyun_reconcile
+            payload = {k:v for k,v in bench.plan.items() if k != 'plan_sha256'}
+            workload = campaign_budget.digest(payload)
+            if (bench.plan.get('plan_sha256') != workload
+                    or workload not in (cloud.N31_MISSING_SIX_PLAN_SHA256, aliyun_reconcile.PAIR_PLAN_SHA256)):
+                raise ValueError('CNY 600 monitor requires the exact reviewed workload')
+        if policy == cloud.N31_EXTENDED_POLICY or six or extended_ceiling:
             guard = cfg.get('timeouts', {}).get('minimum_remaining_s')
             if type(guard) is not int or guard < 600:
                 raise ValueError('55-minute monitor requires a lease guard of at least 600 seconds')
@@ -71,10 +146,15 @@ def validate(bench, authorization):
             # The scheduled continuation replaces a prior meter with posted
             # charges. Bind both the evidence and the exact upward-rounded carry.
             import aliyun_reconcile
-            if policy != cloud.N31_EXTENDED_POLICY or 'reconciliation' not in authorization:
+            if not (policy == cloud.N31_EXTENDED_POLICY or six or extended_ceiling) or 'reconciliation' not in authorization:
                 raise ValueError('scheduled 31-host continuation requires a 55-minute policy and reconciliation')
             fields.add('reconciliation')
             record = aliyun_reconcile.verify(authorization['reconciliation'])
+            if extended_ceiling:
+                if workload == aliyun_reconcile.PAIR_PLAN_SHA256:
+                    aliyun_reconcile.check_pair_opening(record)
+                else:
+                    aliyun_reconcile.check_missing_six_opening(record)
             if (authorization.get('prior_setup_fen') != record['opening_fen']
                     or authorization.get('prior_teardown_sha256') != record['prior_teardown_sha256']):
                 raise ValueError('reconciliation amount or prior cleanup differs from authorization')
@@ -95,7 +175,11 @@ def validate(bench, authorization):
                 or any(p.get('instance_type') != sku for p in plans)
                 or cfg['resources'] != dict(cpus=list(range(vcpus)), memory_bytes=vcpus * 4 * 2**30)):
             raise ValueError(f'{nodes}-host monitor requires five balanced regions and a single authorization')
-        ceiling = cloud.N50_CEILING_FEN
+        # Only the verified opening amount carries over from the old ledger.
+        # The new authorization and its five reservations set today's ceiling.
+        ceiling = cloud.N31_SIX_CEILING_FEN if six else cloud.N50_CEILING_FEN
+        if extended_ceiling:
+            ceiling = cloud.N31_MISSING_SIX_CEILING_FEN
     else:
         if len(plans) != 4 or len({p['region'] for p in plans}) != 4:
             raise ValueError('four distinct monitored regions required')
@@ -118,7 +202,7 @@ def validate(bench, authorization):
                    or (nodes == 4 and p['maximum_instances'] != 1)
                    or p['campaign_budget'] != plans[0]['campaign_budget']
                    or p['campaign_budget']['authorization_sha256'] != campaign_budget.digest(authorization)
-                   or cloud.reservation_fen(p) != available // len(plans) for p in plans)):
+                   or (not custom and cloud.reservation_fen(p) != available // len(plans)) for p in plans)):
         raise ValueError('monitored launch requires a bound one-hour fleet budget')
     book = campaign_budget.Ledger(plans[0]['campaign_budget']['path'])
     with book.locked():
@@ -201,26 +285,35 @@ class FleetCost:
                     traffic_model='regional-host-direction-max-per-interval',
                     estimated_bytes_by_region=self.charged.copy(),
                     total_bytes=row['total_bytes'] if row else None, metered_hosts=len(row['hosts']) if row else 0,
+                    delayed_replica=row.get('delayed_replica') if row else None,
                     sequence=row['sequence'] if row else 0, unix_ns=row['unix_ns'] if row else None)
 
 
-def refinement_sample(root, live, prior_setup_fen=0):
+def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
     """Wait for a complete poll started after this trial boundary, including SSH traffic."""
+    if nodes not in (31, 50):
+        raise ValueError('unsupported refinement monitor size')
+    if limits is not None and not aliyun_policy.valid(limits, nodes):
+        raise ValueError('invalid trial meter limits')
+    policy = limits or (cloud.N31_EXTENDED_POLICY if nodes == 31 else cloud.N50_POLICY)
     requested = time.monotonic_ns()
-    deadline = requested + int(ACTIVE_GAP_S * 1e9)
+    # The in-flight poll may have started before this boundary. A recovered
+    # reading is charged immediately but cannot admit a trial. Wait for a
+    # timely refresh, still subject to the worker's independent pulse guard.
+    deadline = requested + int(2 * ACTIVE_GAP_S * 1e9)
     while live() and time.monotonic_ns() < deadline:
         status = read(root/'spend.json')
         started = status['poll_started_ns']
-        if (status['metered_hosts'] != 50 or status['includes_private'] is not True
+        if (status['metered_hosts'] != nodes or status['includes_private'] is not True
                 or type(started) is not int or started > time.monotonic_ns()
                 or status['prior_setup_fen'] != prior_setup_fen
                 or status['estimated_fen'] != prior_setup_fen + status['compute_fen'] + status['traffic_fen']):
-            raise RuntimeError('invalid 50-host refinement meter')
-        if started >= requested:
-            check(cloud.N50_POLICY, status['elapsed_ms'] / 1000, status)
+            raise RuntimeError(f'invalid {nodes}-host refinement meter')
+        if started >= requested and status.get('delayed_replica') is None:
+            check(policy, status['elapsed_ms'] / 1000, status)
             return {key: status[key] for key in ('sequence', 'elapsed_ms', 'estimated_fen')}
         time.sleep(.04)
-    raise TimeoutError('no fresh 50-host refinement sample')
+    raise TimeoutError(f'no fresh {nodes}-host refinement sample')
 
 
 def _binding(bench, plans):
@@ -241,7 +334,9 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
     def live():
         active = ready.is_set()
         ttl = ACTIVE_GAP_S if nodes in cloud.POOLED_LAYOUTS and active else 24
-        limit = SETUP_LIMIT_S if nodes in cloud.POOLED_LAYOUTS and not active else policy['stop_seconds']
+        limit = policy['stop_seconds']
+        if nodes in cloud.POOLED_LAYOUTS and not active:
+            limit = min(SETUP_LIMIT_S, limit)
         return (multiprocessing.parent_process().is_alive() and not cancel.is_set()
                 and 0 <= time.monotonic() - pulse.value < ttl and _elapsed(start) < limit)
 
@@ -326,8 +421,28 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
 
     threading.Thread(target=parent_guard, daemon=True).start()
     bench.manager_factory = WatchedManager
-    if nodes == 50 and 'refinement' in bench.plan['config']:
-        bench.refinement_meter = lambda: refinement_sample(root, live, authorization.get('prior_setup_fen', 0))
+    if aliyun_policy.valid(policy, nodes):
+        previous = None
+
+        def fresh():
+            nonlocal previous
+            import refinement_budget
+            row = refinement_sample(root, live, authorization['prior_setup_fen'], nodes, policy)
+            previous = refinement_budget.sample(row, previous)
+            return previous
+
+        def admit(row, remaining_s):
+            before = time.monotonic()
+            reading = fresh()
+            return aliyun_policy.admission(authorization, reading, max(0, remaining_s-(time.monotonic()-before)))
+
+        admit.binding = aliyun_policy.binding(authorization)
+        bench.trial_admission = admit
+        if 'refinement' in bench.plan['config']:
+            bench.refinement_meter = fresh
+    elif nodes in cloud.POOLED_LAYOUTS and 'refinement' in bench.plan['config']:
+        bench.refinement_meter = lambda: refinement_sample(
+            root, live, authorization.get('prior_setup_fen', 0), nodes)
     result = bench.remote('sweep', log_sample_hosts=1)
     cloud.save(root/'outcome.json', result)
 
@@ -386,6 +501,9 @@ def supervise(settings, params, authorization, *, on_sample=None):
                                        prior_setup_fen=authorization.get('prior_setup_fen', 0),
                                        **({'reconciliation_sha256':authorization['reconciliation']['sha256']}
                                           if 'reconciliation' in authorization else {}),
+                                       **({'authorization_sha256': campaign_budget.digest(authorization),
+                                           'plan_sha256': authorization['plan_sha256']}
+                                          if aliyun_policy.valid(policy, nodes) else {}),
                                        budget_fen=authorization['budget_fen'], nodes=nodes))
     worker.start()
     try:
@@ -415,8 +533,10 @@ def supervise(settings, params, authorization, *, on_sample=None):
                     if cost:
                         # New SSH handshakes run only during setup, while
                         # all peer traffic and installations are blocked.
-                        watch.max_gap_s = 17 if joining else ACTIVE_GAP_S
-                        watch.timeout_s = 2
+                        watch.timeout_s, watch.max_gap_s = _heartbeat_limits(nodes, len(hosts), joining)
+                        remaining = policy['stop_seconds'] - elapsed
+                        watch.single_late_s = (SINGLE_LATE_S if setup_complete and remaining > ACTIVE_GAP_S
+                                               else 0)
                     try:
                         row = watch.poll()
                     except Exception:
@@ -446,7 +566,10 @@ def supervise(settings, params, authorization, *, on_sample=None):
                 if joining:
                     metered.set()
                     setup_complete = len(hosts) == nodes
-                teardown.wait(0.25 if cost else 0.8)
+                # Refresh all counters immediately after a delayed response.
+                # No pulse or progress has been granted for a partial poll.
+                if not (cost and status.get('delayed_replica') is not None):
+                    teardown.wait(0.25 if cost else 0.8)
             # The worker's independent deadline may have initiated teardown
             # between polls. Keep that event in the budget record too.
             elapsed = _elapsed(start)
@@ -457,6 +580,9 @@ def supervise(settings, params, authorization, *, on_sample=None):
     except BaseException as exc:
         cancel.set()
         stop = dict(at=time.time(), reason=type(exc).__name__, elapsed_s=_elapsed(start))
+        detail = getattr(watch, 'timeout_detail', None)
+        if isinstance(exc, TimeoutError) and isinstance(detail, dict):
+            stop['heartbeat'] = detail
         if cost:
             stop['estimate'] = cost.status(stop['elapsed_s'])
             if stop['estimate']['estimated_fen'] >= policy['stop_fen']:

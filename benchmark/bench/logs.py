@@ -60,6 +60,23 @@ class LogParser:
             if rate is not None and rate != record.get('rate'):
                 raise ParseError('trial input rate differs from plan')
             row = {k: record.get(k) for k in ('trial_id', 'protocol', 'nodes', 'case', 'rate', 'status', 'error')}
+            if sweep:
+                for field in ('warmup_s', 'host_vcpus', 'profile_sha256', 'qs_poll_ms', 'dissemination', 'heavy_trace'):
+                    if ((field in target) != (field in record)
+                            or type(record.get(field)) is not type(target.get(field))
+                            or record.get(field) != target.get(field)):
+                        raise ParseError(f'trial {field} differs from plan')
+                    if field in target:
+                        row[field] = target[field]
+                if row.get('host_vcpus') == 8 and (row['status'] in sweep_results.SUCCESS
+                                                    or 'build_binding_sha256' in record):
+                    try:
+                        digest = sweep_results.build_digest(self.state, row['protocol'])
+                    except (AttributeError, KeyError, TypeError, ValueError) as error:
+                        raise ParseError(f'invalid retained build bindings: {error}') from error
+                    if record.get('build_binding_sha256') != digest:
+                        raise ParseError('trial build binding differs from campaign')
+                    row['build_binding_sha256'] = digest
             if record.get('trial_vcpus') != target.get('trial_vcpus'):
                 raise ParseError('trial CPU allocation differs from plan')
             if 'trial_vcpus' in target:
@@ -73,7 +90,8 @@ class LogParser:
             row['repeat'] = record.get('repeat', cell.get('repeat'))
             row['phase'] = record.get('phase', 'coarse' if row['case'] == 'healthy' else 'fault')
             resolved_path = self.directory / 'resolved' / (record['trial_id'] + '.json')
-            effective = read(resolved_path).get('effective', {}) if resolved_path.is_file() else {}
+            resolved = read(resolved_path) if resolved_path.is_file() else {}
+            effective = resolved.get('effective', {})
             duration = self.plan['config']['duration']['measure_s']
             row['duration_s'] = effective.get('duration', {}).get('measure_s', duration)
             if sweep and (row['duration_s'] != duration or record.get('duration_s') != duration):
@@ -87,11 +105,13 @@ class LogParser:
                 path = self.directory / 'trials' / row['trial_id'] / 'result.json'
                 if not path.is_file() or path.is_symlink():
                     raise ParseError('result file absent or linked')
-                raw = path.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
-                if digest != binding['sha256']:
-                    raise ParseError('frozen trial result changed')
-                result = json.loads(raw)
+                digest = binding['sha256']
+                try:
+                    result = campaign_execute.read_trial_result(path, digest)
+                except campaign_execute.TCPBindingError as error:
+                    raise ParseError('TCP window evidence missing or changed') from error
+                except (OSError, ValueError) as error:
+                    raise ParseError('frozen trial result changed') from error
                 if sweep and result.get('status') != row['status']:
                     raise ParseError('trial status differs from retained result')
                 if sweep and 'local_manifest_sha256' in result and result['protocol'] != row['protocol']:
@@ -127,15 +147,34 @@ class LogParser:
                 self.network_modes.add(topology)
                 # Reproduce the historical cache schema before adding new columns.
                 try:
-                    if sweep and result.get('status') in sweep_results.SUCCESS:
+                    isolated = result.get('status') == 'failed' and self.state['status'] == 'completed_with_failures'
+                    if sweep and (isolated or result.get('status') in sweep_results.SUCCESS):
+                        if isolated and not campaign_execute.isolated_replica_failure(
+                                result, row['nodes'], protocol=row['protocol'], case=row['case']):
+                            raise ValueError('missing confirmed isolation of replica failure')
                         campaign_execute.check_trial_environment(self.plan, self.state, result, row)
                         if 'trial_vcpus' in row:
                             campaign_execute.check_cpu_controls(self.plan, row, read(resolved_path))
                         controls = compact_campaign.trial_config(self.plan['config'], cell)
+                        if (effective.get('duration', {}).get('warmup_s', 0) != row.get('warmup_s', 0)
+                                or (not isolated and result.get('warmup_us', 0) != row.get('warmup_s', 0) * 1_000_000)):
+                            raise ValueError('resolved or retained warmup differs from plan')
+                        if row.get('host_vcpus') == 8:
+                            if compact_campaign.digest(resolved.get('requested')) != compact_campaign.digest(controls):
+                                raise ValueError('resolved profile differs from plan')
+                            native = effective.get('node_options', {})
+                            if ('qs_poll_ms' in row and native.get('quorum_store', {}).get(
+                                    'batch_generation_poll_interval_ms', 150) != row['qs_poll_ms']):
+                                raise ValueError('resolved Raptr polling interval differs from plan')
+                            if 'dissemination' in row and effective.get('dissemination', 'local') != row['dissemination']:
+                                raise ValueError('resolved Moonshot dissemination differs from plan')
+                            if bool(effective.get('causal_trace') or native.get('latency_trace')) != row['heavy_trace']:
+                                raise ValueError('resolved trace policy differs from plan')
                         if effective.get('tcp_window') != controls.get('tcp_window'):
                             raise ValueError('resolved TCP setting differs from plan')
-                        options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
-                        sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
+                        if not isolated:
+                            options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
+                            sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)
                     if result.get('status') in sweep_results.SUCCESS and 'origin_stages' in result:
                         from stage_summary import trial_summary
@@ -183,16 +222,24 @@ class LogParser:
                 label += f" ({r['signature_mode']})"
             if r.get('threshold_lanes_only'):
                 label += " (mempool only)"
+            if 'dissemination' in r:
+                label += f" ({r['dissemination']})"
+            if 'qs_poll_ms' in r:
+                label += f" (QS {r['qs_poll_ms']} ms)"
+            if r.get('heavy_trace'):
+                label += " (traced)"
             if r['protocol'].startswith('autobahn') and r.get('use_fast_path') is False:
                 label += " (fast path off)"
+            output_rate = r.get('window_all_origin_tps') if r.get('warmup_s') else r.get('goodput_tps')
             lines.append(f"{label}  {r['nodes']}  {r['case']}  {r.get('repeat')}  {r['status']}  "
-                         f"{r['rate']} / {number(r.get('admission_tps'))} / {number(r.get('goodput_tps'))}  "
+                         f"{r['rate']} / {number(r.get('admission_tps'))} / {number(output_rate)}  "
                          f"{latency(r, 'admission')} / {latency(r, 'end_to_end')}  "
                          f"{r.get('completed', '?')} / {r.get('scheduled', '?')}")
             if r.get('cohort_status') == 'unfinished_requests':
                 lines.append(f"INCOMPLETE  {r['scheduled'] - r['completed']} unfinished at collection, "
                              f"{r.get('unadmitted')} unadmitted and {r.get('admitted_unfinished')} admitted unfinished.")
-        lines += ['Output rate counts unique verified own-origin completions inside the measurement window.',
+        lines += ['Output rate counts unique verified own-origin completions inside the measurement window, including carry-in from warmup.',
+                  'Latency and completion counts cover requests scheduled during measurement.',
                   'Latency and cohort completion include drain. Censored latencies show a lower bound when available.']
         return '\n'.join(lines)
 
@@ -200,6 +247,7 @@ class LogParser:
         output=Path(output or self.directory/'logs');output.mkdir(parents=True,exist_ok=True)
         (output/'summary.txt').write_text(self.result()+'\n')
         data={'schema':1,'plan_sha256':self.plan['plan_sha256'],'status':self.state['status'],
+              'identity':self.state['identity'],
               'rows':self.rows,'source':'hash-checked trial results',
               'comparison_eligible':self.state.get('comparison_eligible',False),
               'measurement_duration_s':self.plan['config']['duration']['measure_s'],

@@ -2514,6 +2514,7 @@ dependencies = [
  "shared-runtime",
  "shared-store",
  "shared-store-rocksdb",
+ "tempfile",
 ]
 
 [[package]]

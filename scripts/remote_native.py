@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import shutil
 import socket
@@ -26,6 +27,7 @@ import uuid
 import adaptive_drain
 import deployment_prepare as prep
 import failure_logs
+import evidence_progress as evidence_policy
 import remote_worker
 import linux_netem
 import linux_egress
@@ -409,6 +411,10 @@ def rpc(request):
         check_artifacts(request)
         selected=native.generate(request["protocol"],root,request["ips"],{name:row["path"] for name,row in request["host"]["native_binaries"].items()},request["settings"],request["nonce"])
         generated={str(i):archive_selected(root,[str(path.relative_to(root)) for path in names],root/f"configuration-{i}.tar","native-configuration",{"replica":i,"nonce":request["nonce"]}) for i,names in enumerate(selected)}
+        if request["protocol"] == "mysticeti":
+            committee = prep.sha(root/"fixture/genesis/committee.yaml")
+            for row in generated.values():
+                row["committee_sha256"] = committee
         if request["settings"].get("threshold_signatures"):
             fixture=root/"fixture"
             from baselines import simpleit_remote
@@ -487,9 +493,49 @@ def rpc(request):
     raise ValueError("unsupported fixed native action")
 
 
+@contextmanager
+def _verification_phase(fd, phase):
+    """Post-freeze diagnostics only. A supervisor kill leaves the start marker."""
+    if fd is None:
+        yield
+        return
+
+    def record(event, start=None):
+        try:
+            now = time.monotonic_ns()
+            cpu = time.process_time_ns()
+            children = resource.getrusage(resource.RUSAGE_CHILDREN)
+            child_us = round((children.ru_utime + children.ru_stime) * 1_000_000)
+            row = dict(phase=phase, event=event, monotonic_ns=now)
+            if start is not None:
+                # Child accounting is posted at wait(), so this can include
+                # application CPU consumed before the measured interval ended.
+                row.update(elapsed_ns=now-start[0], process_cpu_ns=cpu-start[1],
+                           reaped_child_cpu_us=child_us-start[2])
+            # Write one unbuffered line per transition. Never log the command,
+            # environment, exception contents or any part of the signed input.
+            os.write(fd, (json.dumps(row, separators=(",", ":")) + "\n").encode("ascii"))
+            return now, cpu, child_us
+        except OSError:
+            return None  # Diagnostics must not decide verification success.
+
+    start = record("start")
+    try:
+        yield
+    except BaseException:
+        record("failed", start)
+        raise
+    else:
+        record("finished", start)
+
+
 def run_host(request):
     root=checked_root(request);preflight=check_artifacts(request);cfg=request["settings"];protocol=request["protocol"];index=request["host"]["replica"]
     in_tree=request.get("build_recipe",{}).get("kind")==unified.KIND
+    compact_mysticeti = (in_tree and protocol == "mysticeti"
+                         and compact_drain(protocol, cfg))
+    if protocol == "mysticeti" and cfg.get("discard_prefix_s") and not compact_mysticeti:
+        raise ValueError("Mysticeti warmup requires unified healthy replica-local evidence")
     if cfg.get("threshold_signatures") and not in_tree:
         raise ValueError("threshold signatures require a unified Linux publication")
     if protocol.startswith('simpleit'):
@@ -516,6 +562,7 @@ def run_host(request):
     epoch=None if protocol=="shoal" else startup_started+cfg["startup_seconds"]*1_000_000_000
     entries=native.launches(protocol,root,index,{name:row["path"] for name,row in request["host"]["native_binaries"].items()},cfg,sys.executable,epoch)
     processes=[];logs=[];app=None;admitted=None;observer=None;pool=None;events=[];result={"status":"failed","replica":index,"epoch_monotonic_ns":epoch,"preflight":preflight,"comparison_eligible":False}
+    verification_fd = None
     (root/"logs").mkdir()
     args=native.SimpleNamespace(**cfg,faulty_replica=cfg["faulty"],nodes=len(cfg["rates"]))
     result["omission_schedule"]=native.native_faults.arm(args,root,epoch) if protocol!="shoal" and index==cfg["omit_replica"] else None
@@ -586,6 +633,11 @@ def run_host(request):
             if (protocol == "autobahn" and cfg["drain"] == 5 and elapsed >= cfg["warmup"] + cfg["duration"]
                     and (root/"observer/drain.closed").is_file()):
                 break
+            if (compact_mysticeti and started and elapsed >= cfg["duration"]
+                    and (root/"observer/drain.release").is_file()):
+                if not (root/"observer/drain.ready").is_file():
+                    raise RuntimeError("Mysticeti drain release without a local readiness vote")
+                break
             if index==cfg["pause_replica"]:
                 if not paused and elapsed>=cfg["warmup"]+cfg["pause_after"]:
                     for p in native_processes:os.kill(p.pid,signal.SIGSTOP)
@@ -621,33 +673,56 @@ def run_host(request):
             "complete_setup_through_shutdown_cost":False,
             "excluded_tail":"writes and crypto after the final sample, including native shutdown; resource-wrapper CPU totals are separately retained"}
         for p in native_processes:os.kill(p.pid,signal.SIGSTOP)
-        if in_tree:proofs.await_stopped(native_processes)
+        if in_tree and protocol.startswith("autobahn"):
+            try:
+                verification_fd = os.open(root/"verification.stderr",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except OSError:
+                pass  # No existing file or link is ever reused.
+        if in_tree:
+            with _verification_phase(verification_fd, "await_stopped"):
+                proofs.await_stopped(native_processes)
         # The full Autobahn observer stops collecting at its own cutoff. A large
         # ledger can take longer to serialize. Keep native writers frozen while
         # waiting and charge this to the supervisor's offline verification budget.
-        if in_tree and app and app.wait(timeout=120)!=0:
-            raise RuntimeError("native application failed")
+        if in_tree and app:
+            with _verification_phase(verification_fd, "wait_ledger"):
+                if app.wait(timeout=evidence_policy.limits(evidence_policy.population(cfg))["finalize_s"])!=0:
+                    raise RuntimeError("native application failed")
         frozen_us=None
         if in_tree and protocol=="mysticeti":
             result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
             frozen_us=result["native_output"]["frozen_us"]
         if cfg.get("threshold_signatures"):
-            result["threshold_metrics"]=proofs.capture_threshold(root,index)
+            with _verification_phase(verification_fd, "capture_threshold"):
+                result["threshold_metrics"]=proofs.capture_threshold(root,index)
         if in_tree and protocol.startswith("autobahn") and index in cfg["correct"]:
-            threshold.check_validator_logs((root/"logs").glob("*.log"))
-            result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
-                request["host"]["native_binaries"]["cli"]["path"])
-            result["origin_stages"]=proofs.autobahn_stages(result["native_output"],index,protocol,request["nonce"])
-        archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
-            protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
-        if observer is not None:result["native_observer"]=observer.evidence()
-        result["cohort_archive"]={"path":"cohorts/index.json","sha256":archive.index_sha256,"schema":2}
+            with _verification_phase(verification_fd, "check_validator_logs"):
+                threshold.check_validator_logs((root/"logs").glob("*.log"))
+            with _verification_phase(verification_fd, "verify_autobahn"):
+                result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
+                    request["host"]["native_binaries"]["cli"]["path"])
+            with _verification_phase(verification_fd, "origin_stages"):
+                result["origin_stages"]=proofs.autobahn_stages(result["native_output"],index,protocol,request["nonce"])
+        # The compact Mysticeti reducer reads the sealed, WAL-verified journal
+        # directly. Do not duplicate every peer's transaction in a second DB.
+        if not compact_mysticeti:
+            with _verification_phase(verification_fd, "archive_ledger"):
+                archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
+                    protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
+            if observer is not None:result["native_observer"]=observer.evidence()
+            result["cohort_archive"]={"path":"cohorts/index.json","sha256":archive.index_sha256,"schema":2}
         result.update(status="completed",clock="origin ingress and materialization on this host only")
     except BaseException as error:
         result["error"]=f"{type(error).__name__}: {error}"
         result["native_exit_codes"]={name:code for (name,_,_),p in zip(entries,processes)
                                       if (code:=p.poll()) not in (None,0)}
     finally:
+        if verification_fd is not None:
+            try:
+                os.close(verification_fd)
+            except OSError:
+                pass
         for p in processes:
             if p.poll() is None:os.kill(p.pid,signal.SIGCONT);p.terminate()
         for p in processes:
@@ -673,7 +748,11 @@ class Connection(prep.Connection):
         limits = {"timeout": min(10, request["settings"]["startup_seconds"])} if request["action"] in ("readiness", "arm") else {}
         if request["action"] == "cleanup":limits = {"timeout": 30}
         if request["action"] == "failure-logs":limits = {"timeout": 15}
-        if request["action"] in ("collect", "summary"):limits = {"timeout": 900}
+        if request["action"] in ("collect", "summary"):
+            limits = {"timeout": 900}
+            if "settings" in request:
+                limits["timeout"] = max(900, evidence_policy.replay_seconds(request["settings"])
+                                        + evidence_policy.RPC_GRACE_S)
         return json.loads(self.command([interpreter(self.host),str(root/"controller/scripts/remote_native.py"),"_rpc"],input=json.dumps(request),text=True,capture_output=True,**limits).stdout)
 
 
@@ -819,7 +898,9 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             result["network"]=network.configure_network()
         runtime_limit=sum(cfg[k] for k in ("warmup","duration","drain","startup_seconds"))+30
         if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):runtime_limit+=cfg["startup_seconds"]
-        if in_tree or selected['protocol'].startswith('simpleit'):runtime_limit+=300
+        if in_tree or selected['protocol'].startswith('simpleit'):
+            result['evidence_limits'] = evidence_policy.limits(evidence_policy.population(cfg))
+            runtime_limit += result['evidence_limits']['supervisor_tail_s']
         def upload_supervisor(host):
             i=host["replica"];request=requests[i]
             prep.json_file(output/f"host-{i}.json",request);connections[i].upload(output/f"host-{i}.json",str(root/"run.json"))
@@ -860,12 +941,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                             try:result["startup_failure"]["cleanup"][i]=future.result()
                             except Exception as cleanup_error:
                                 result["startup_failure"]["cleanup"][i]={"error":f"{type(cleanup_error).__name__}: {cleanup_error}"}
-            if (startup_error is None and in_tree and can_sample_logs(cfg)
-                    and adaptive_drain.enabled(selected["protocol"], cfg["case"], cfg["drain"])):
+            if startup_error is None and in_tree and compact_drain(selected["protocol"], cfg):
                 observers = {i: (root/"fixture"/f"observer-{i}" if selected["protocol"] == "simpleit-mempool"
                                  else root/"observer") for i in connections}
                 result["adaptive_drain"] = adaptive_drain.remote(connections, observers,
-                    cfg["duration"]+cfg["startup_seconds"]+10)
+                    cfg["warmup"]+cfg["duration"]+cfg["startup_seconds"]+10)
             failures={}
             for i,future in futures.items():
                 try:future.result()
@@ -911,7 +991,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             options = runtime_evidence.log_options(omit)
             with path.open("xb") as stream:
                 connection.command([interpreter(selected["hosts"][i]),str(root/"controller/scripts/remote_native.py"),"_export"],
-                    input=json.dumps(requests[i]|options|({'compression':'gzip'} if compressed else {})).encode(),stdout=stream,stderr=subprocess.PIPE,timeout=900)
+                    input=json.dumps(requests[i]|options|({'compression':'gzip'} if compressed else {})).encode(),stdout=stream,stderr=subprocess.PIPE,timeout=max(900,result.get("evidence_limits",{}).get("rpc_s",0)))
             directory=output/f"host-{i}";directory.mkdir()
             with (gzip.open(path,'rb') if compressed else path.open('rb')) as stream:
                 evidence = runtime_evidence.unpack(stream, directory, expected_metadata=metadata | options)
@@ -1008,13 +1088,25 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 fetch=lambda i: connections[i].rpc_native(root, requests[i] | {"action":"failure-logs"}),
                 binding=plan_hash,
                 local=("supervisor.log", lambda i: failure_logs.tail(output, f"supervisor-{i}.log")))
-            if (set(result["cleanup"])==set(range(len(selected["hosts"])))
-                    and all(row.get("state")=="finished" and type(row.get("exit_code")) is int
-                            for row in result["cleanup"].values())):
+        if (launched and set(result["cleanup"]) == set(range(len(selected["hosts"])))
+                and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
+                        for row in result["cleanup"].values())):
+            profile = "mysticeti-c" if selected["protocol"] == "mysticeti" else selected["protocol"]
+            if profile in failure_logs.TRIAL_PROTOCOLS and "dispatch" in result and "startup_failure" not in result:
+                phase = ("postprocess" if result["status"] == "completed" else
+                         "workload" if result["dispatch"]["failures"] else "verification")
+                failure_logs.confirm_cleanup(result, result["cleanup"], result.get("network"),
+                                             protocol=profile, phase=phase)
+            else:
                 failure_logs.confirm_cleanup(result, result["cleanup"], result.get("network"))
         result["remote_evidence_policy"]="nonce-owned native stores/configuration/receipts retained; no host-wide deletion"
         prep.json_file(output/"result.json",result)
     return result
+
+
+def compact_drain(protocol, cfg):
+    profile = "mysticeti-c" if protocol == "mysticeti" else protocol
+    return can_sample_logs(cfg) and adaptive_drain.enabled(profile, cfg["case"], cfg["drain"])
 
 
 def can_sample_logs(cfg):

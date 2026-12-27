@@ -25,11 +25,12 @@
           "after": "use crate::mempool::"
         }
       ],
-      "local_sha256": "4765904766da2a79f7edee953c8898e94f3ead46b23ea1fcda529759f75fbe9a",
+      "local_sha256": "592dc0475647ae6beefa536dc609d49329c9441d70cc80985cd5e3b63f5b722d",
       "byte_identical": false,
       "reviewed_adaptations": [
         "Inject shared TaskGroup at original async/blocking persistence sites; wrap identical Batch::new in native construction provider. Reexport exact pinned Tokio interval type. Native adaptive pull/exclusion/batch boundaries unchanged.",
-        "Record each new batch immediately before the native broadcast call."
+        "Record each new batch immediately before the native broadcast call.",
+        "Cap concurrent persistence and local broadcast at eight jobs before a scheduled pull. A full gate defers the pull to the next tick without blocking command processing or modifying transactions, batch formation or signatures."
       ]
     },
     {
@@ -327,7 +328,7 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "c8b16f3f170828eb2e24b0679b1155085beda5d4f0ff839b69a7ca4a65d1b88c",
+    "sha256": "fb28b0320d2298dad7ee89c6094d8751c8142aea3edfdeb30feff08a00eb8c3d",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
@@ -335,7 +336,7 @@
     "src/network.rs": "357c18680075c275aa766eea43262a0a0bdaf0ff0e35f3ab49a00cf4ea5d96cc",
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
-    "src/quorum_store/quorum_store_db.rs": "7e81fe2f8930a8d8b42ef7a2df0576160fd51e4302d5f7693f9d8a8abc564e34",
+    "src/quorum_store/quorum_store_db.rs": "e1125928756de6a5ff09acb520b7fa48da75ea395bc0dd8b9e78aabdd2fbc7d9",
     "src/quorum_store/tests/policy_test.rs": "1d53d75158b12bc40d36a5d2e6715522db073435b68892a60a06bc0e612d449f",
     "src/latency.rs": "7e9aa6dc0b2b1e047451a0f754f04a002cc469e98f2df0f21e332e02a4183494"
   },

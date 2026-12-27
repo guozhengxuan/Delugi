@@ -143,6 +143,10 @@ impl Authentication for MoonshotWireAuth {
     type Channel = MoonshotChannel;
     type Accounting = MoonshotAccounting;
 
+    fn independent_inbox_routes(&self) -> bool {
+        true
+    }
+
     fn valid_local_identity(&self, id: Id, members: usize) -> bool {
         members == self.committee.n && (id as usize) < members && id == self.keypair.id
     }

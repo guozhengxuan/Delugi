@@ -41,6 +41,8 @@ pub mod core_tests;
 
 #[path = "../../../../first_view_timer.rs"]
 pub(crate) mod first_view_timer;
+#[path = "../../../../crypto_pool.rs"]
+pub(crate) mod crypto_pool;
 #[path = "../../../../view_change.rs"]
 mod view_change;
 use self::first_view_timer::{FirstViewTickets, TicketEvent};
@@ -81,7 +83,7 @@ pub struct Core {
     gc_round: Height,
 
     /// The authors of the last voted headers. (Ensures only voting for one header per round)
-    last_voted: HashMap<Height, HashSet<PublicKey>>,
+    last_voted: view_change::LaneVotes,
     /// The last header we proposed (for which we are waiting votes).
     current_header: Header,
     // Whether we have already sent certificate to proposer
@@ -120,6 +122,9 @@ pub struct Core {
     // gc_map: HashMap<Round, Digest>,
   
     committed_slots: HashMap<Slot, CommitQC>,
+    // Retain only the original signed wrapper fields, not a second copy of the cut.
+    commit_auth: HashMap<Slot, (PublicKey, Signature)>,
+    commit_waiters: HashMap<Slot, HashSet<PublicKey>>,
     last_committed_slot: u64, 
     //TODO: if we are not enforcing a ticket, then only start when we committed all instances < s-k.
     // If we just check that s-k is committed, but all it's predecessors are not, then we may still open an arbitrary number of instances in the absolute worst case
@@ -211,7 +216,7 @@ impl Core {
                 gc_round: 0,
                 current_qcs_formed: 0,
                 sent_cert_to_proposer: false,
-                last_voted: HashMap::with_capacity(2 * gc_depth as usize),
+                last_voted: view_change::LaneVotes::default(),
                 current_header: Header::default(),
                 votes_aggregator: VotesAggregator::new(),
                 network: ReliableSender::new(),
@@ -236,6 +241,8 @@ impl Core {
                 //gc_map: HashMap::with_capacity(2 * gc_depth as usize),
                 
                 committed_slots: HashMap::with_capacity(2 * gc_depth as usize),
+                commit_auth: HashMap::new(),
+                commit_waiters: HashMap::new(),
                 last_committed_slot: 0,
                 
                 use_fast_path,           //default = true
@@ -438,12 +445,7 @@ impl Core {
         }
 
         // Check if we can vote for this header.
-        if self
-            .last_voted
-            .entry(header.height())
-            .or_insert_with(HashSet::new)
-            .insert(header.author)
-        {
+        if self.last_voted.record(header.author, header.height()) {
             //println!("voting for header");
             // Process the consensus instances contained in the header (if any)
             let consensus_votes = self
@@ -578,7 +580,9 @@ impl Core {
                 continue;
             }
             let current_instance = opt_curr_instance.unwrap();
-            if !self.collecting(current_instance) {
+            if !self.collecting(current_instance)
+                || self.qc_makers.get(&(*slot, digest.clone())).is_some_and(QCMaker::sealed)
+            {
                 continue;
             }
             if !is_loopback {
@@ -665,7 +669,7 @@ impl Core {
                 }
 
                 else if let Some(mut qc) = qc_opt {
-                    current_instance.seal_cut(&mut qc, qc_maker.try_fast)?;
+                    qc = current_instance.seal_cut(qc, qc_maker.try_fast).await?;
                     //println!("QC formed");
                     self.current_qcs_formed += 1;
 
@@ -731,7 +735,7 @@ impl Core {
         // Add the vote to the votes aggregator for the actual header
         //Note: car_cert_ready is true if QC exists (f+1 votes); first = true when QC is formed the first time (this starts timer only once)
         //=> aggregator will ignore new votes after (in particular it will ignore the fake loopback vote)
-        let (car_cert_ready, first) = self.votes_aggregator.append(vote, &self.committee, &self.current_header)?;
+        let (car_cert_ready, first) = self.votes_aggregator.append(vote, &self.committee, &self.current_header).await?;
         
         //Consider consensus "ready" if we timed out (i.e. just move on without waiting for consensus)
         let consensus_ready = consensus_ready || car_timeout;
@@ -802,7 +806,9 @@ impl Core {
         }
 
         let current_instance = opt_curr_instance.unwrap();
-        if !self.collecting(current_instance) {
+        if !self.collecting(current_instance)
+            || self.qc_makers.get(&(vote.slot, vote.digest.clone())).is_some_and(QCMaker::sealed)
+        {
             return Ok(());
         }
         if !is_loopback {
@@ -850,7 +856,7 @@ impl Core {
             }
 
             else if let Some(mut qc) = qc_opt {
-                current_instance.seal_cut(&mut qc, qc_maker.try_fast)?;
+                qc = current_instance.seal_cut(qc, qc_maker.try_fast).await?;
                 //println!("QC formed");
             
                 match current_instance {
@@ -905,7 +911,10 @@ impl Core {
                     };
                    
                     // Leader tip proposal
-                    proposals.insert(self.name, Proposal { header_digest: header.id.clone(), height: header.height });
+                    // Before the first header, keep the real genesis digest already in the tips.
+                    if header.height > 0 {
+                        proposals.insert(self.name, Proposal { header_digest: header.id.clone(), height: header.height });
+                    }
 
                     for (pk, proposal) in proposals {
                         debug!("new proposal height is {:?}", proposal.height);
@@ -967,10 +976,14 @@ impl Core {
         let message = bincode::serialize(&PrimaryMessage::ConsensusRequest(consensus_req.clone())).expect("Failed to serialize timeout message");
         let handlers = self.network.broadcast(addresses, Bytes::from(message)).await;
 
-        self.cancel_handlers
-            .entry(self.current_header.height())
-            .or_insert_with(Vec::new)
-            .extend(handlers);
+        // PREPARE and CONFIRM expire at decision. Keep COMMIT delivery
+        // independent of our local decision and of other lanes' heights.
+        match &consensus_req.message {
+            ConsensusMessage::Prepare { slot, .. } | ConsensusMessage::Confirm { slot, .. } =>
+                self.consensus_cancel_handlers.entry(*slot).or_default().extend(handlers),
+            ConsensusMessage::Commit { .. } =>
+                self.cancel_handlers.entry(self.current_header.height()).or_default().extend(handlers),
+        }
 
         //process oneself
         self.process_consensus_request(consensus_req).await?;
@@ -1227,6 +1240,13 @@ impl Core {
             let role = if consensus_req.author == self.name { "proposal_verify_self" } else { "proposal_verify" };
             crypto::threshold::observe_role(role, start);
         }
+        // A lagging replica must be able to verify the original COMMIT author
+        // and cut, including in the legacy mode where the QC omits the cut.
+        if let ConsensusMessage::Commit { slot, .. } = message {
+            if !self.committed_slots.contains_key(slot) {
+                self.commit_auth.insert(*slot, (consensus_req.author, consensus_req.sig.clone()));
+            }
+        }
         // Only a leader collects these votes. A stale peer message cannot
         // replace the cut indexed by a native (slot, view, phase) routing ID.
         if consensus_req.author == self.name {
@@ -1445,6 +1465,9 @@ impl Core {
             } => {
                 // Valid commits may arrive after a timeout or a higher view.
                 // Preserve the first cut and its in-flight synchronization.
+                if !self.synchronizer.valid_commit_shape(proposals) {
+                    return Err(DagError::InvalidQCTicket);
+                }
                 if let Some(decided) = self.committed_slots.get(slot) {
                     if &decided.proposals != proposals {
                         error!("Conflicting certified cuts in slot {}", slot);
@@ -1486,7 +1509,7 @@ impl Core {
 
                 // Only send to committer if proposals and all ancestors are stored locally,
                 // otherwise sync will be triggered, and this commit message will be reprocessed
-                if !self.synchronizer.get_proposals(&commit_message, &header).await.unwrap().is_empty() {
+                if !self.synchronizer.get_proposals(&commit_message, &header).await?.is_empty() {
                     //println!("Sent to committer");
                     debug!("sending to committer");
                     self.tx_committer
@@ -1498,9 +1521,8 @@ impl Core {
                 //Try waking any prepares that are waiting for a QC ticket
                 self.try_prepare_waiting_slots().await?;
 
-                // Garbage collect (can be ascyn)
-                //self.clean_slot(sl);
-                self.clean_slot_periods(sl);
+                self.retire_decided_slot(sl);
+                self.answer_pending_timeouts(sl).await?;
             }
             _ => {}
         }
@@ -1508,39 +1530,14 @@ impl Core {
         Ok(())
     }
 
-    #[async_recursion]
-    async fn clean_slot(&mut self, slot: Slot) -> DagResult<()> {
-
-        //GC Consensus instances
-        self.consensus_instances.retain(|(s, _), _| s != &slot); 
-        self.consensus_cancel_handlers.retain(|s, _| s != &slot); 
-
-        //GC QC_Makers
-        self.qc_makers.retain(|(s, _), _| s != &slot); 
-        // self.pqc_makers.retain(|(s, _), _| s != &sl); 
-        // self.cqc_makers.retain(|(s, _), _| s != &sl); 
+    async fn relay_decision(&mut self, recipient: PublicKey, request: ConsensusRequest) -> DagResult<()> {
+        let address = self.committee.primary(&recipient)
+            .map_err(|_| DagError::UnknownAuthority(recipient))?.primary_to_primary;
+        let bytes = bincode::serialize(&PrimaryMessage::ConsensusRequest(request))?;
+        let handler = self.network.send(address, Bytes::from(bytes)).await;
+        self.cancel_handlers.entry(self.current_header.height()).or_default().push(handler);
         Ok(())
     }
-
-    #[async_recursion]
-    async fn clean_slot_periods(&mut self, slot: Slot) -> DagResult<()> {
-
-        //slot periodics
-        let slot_period = slot % self.k;
-        let k = self.k;
-
-        //GC Consensus instances
-        self.consensus_instances.retain(|(s, _), _| s % k != slot_period && s <= &slot); 
-        self.consensus_cancel_handlers.retain(|s, _| s % k != slot_period && s <= &slot); 
-        //self.committed_slots GC those that are older.
-
-        //GC QC_Makers
-        self.qc_makers.retain(|(s, _), _| s % k != slot_period && s <= &slot); 
-     
-
-        Ok(())
-    }
-
 
     #[async_recursion]
     async fn process_loopback(&mut self, consensus_message: ConsensusMessage, header: Header) -> DagResult<()> {
@@ -1788,10 +1785,31 @@ impl Core {
             .await
             .expect("failed to send cert to proposer");
 
+        if std::env::var("DELUGI_AUTOBAHN_PRECONNECT").as_deref() == Ok("1") {
+            self.network.preconnect(self.committee.others_primaries(&self.name)
+                .into_iter().map(|(_, addresses)| addresses.primary_to_primary));
+        }
+        let mut ingress = crypto_pool::Ingress::new(&self.committee);
+        let mut reap = tokio::time::interval(std::time::Duration::from_secs(1));
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let result = tokio::select! {
-                // We receive here messages from other primaries.
-                Some(message) = self.rx_primaries.recv() => {
+                _ = reap.tick() => {
+                    self.reap_acks();
+                    continue;
+                }
+                Some(message) = self.rx_primaries.recv(), if ingress.has_capacity() => {
+                    ingress.enqueue(self, message);
+                    continue;
+                }
+                Some(checked) = ingress.checks.next() => {
+                    let message = match checked {
+                        Ok(message) => message,
+                        Err(err) => {
+                            warn!("Rejected Autobahn threshold proof: {}", err);
+                            continue;
+                        }
+                    };
                     match message {
                         PrimaryMessage::Header(header, sync) => {
                             match self.sanitize_header(&header) {
@@ -1910,7 +1928,7 @@ impl Core {
             let round = self.consensus_round.load(Ordering::Relaxed);
             if round > self.gc_depth {
                 let gc_round = round - self.gc_depth;
-                self.last_voted.retain(|k, _| k >= &gc_round);
+                // LaneVotes compacts each lane independently and rejects replays.
                 //self.processing.retain(|k, _| k >= &gc_round);
 
                 //self.current_headers.retain(|k, _| k >= &gc_round);

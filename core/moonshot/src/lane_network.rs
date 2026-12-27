@@ -22,12 +22,16 @@ use std::{
 
 const LOOKAHEAD: u64 = 8;
 const REPAIR_INTERVAL_US: u64 = 500_000;
+const REQUEST_SPACING_US: u64 = 25_000;
+const REPAIR_FANOUT: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 enum Message {
     Header(Header),
     Vote(Tip, auth::Ballot),
     Fetch(Tip),
+    FetchProof(NodeId, u64),
+    Proof(Tip, auth::Cert, auth::Cert),
 }
 
 #[derive(Debug, Default)]
@@ -39,11 +43,53 @@ struct Slot {
     ballots: HashMap<Digest, Vec<([u8; 32], auth::Ballot)>>,
 }
 
+#[derive(Debug)]
+struct Retry {
+    due_us: u64,
+    cursor: usize,
+}
+
+impl Retry {
+    fn new(due_us: u64, origin: NodeId, height: u64) -> Self {
+        Self {
+            due_us,
+            cursor: (height as usize).wrapping_add(origin as usize),
+        }
+    }
+
+    // Lanes require n = 3f + 1. Partition the cyclic list after self into
+    // f disjoint triples, spreading each triple across that list. For the
+    // same request at every replica, each responder receives three fetches.
+    // A private cursor per repair keeps unrelated retries from skipping peers.
+    fn take(&mut self, now: u64, me: NodeId, n: usize) -> [NodeId; REPAIR_FANOUT] {
+        let groups = (n - 1) / REPAIR_FANOUT;
+        debug_assert_eq!(groups * REPAIR_FANOUT, n - 1);
+        let group = self.cursor % groups;
+        self.cursor = (group + 1) % groups;
+        self.due_us = now.saturating_add(REPAIR_INTERVAL_US);
+        std::array::from_fn(|k| ((me as usize + 1 + group + k * groups) % n) as NodeId)
+    }
+}
+
+#[derive(Debug)]
+struct Catchup {
+    target: u64,
+    requested_height: u64,
+    retry: Retry,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct State {
     slots: HashMap<(NodeId, u64), Slot>,
-    last_request: HashMap<Tip, u64>,
+    pub(crate) endorsed: HashMap<(NodeId, u64), Tip>,
+    // Bounded by committee size, independent of a peer's claimed height.
+    catchup: HashMap<NodeId, Catchup>,
+    overflow: HashMap<NodeId, u64>,
+    pub(crate) lookahead_deferred: u64,
+    pub(crate) proof_repairs: u64,
+    body_requests: HashMap<Tip, Retry>,
     next_request: u64,
+    prefer_proof: bool,
     next_reply: HashMap<NodeId, u64>,
     verifiers: Option<Verifiers>,
     pub(crate) worker_count: usize,
@@ -204,6 +250,83 @@ fn follows(parent: &Header, child: &Header) -> bool {
 }
 
 impl Pool {
+    pub(crate) fn schedule_repair(&mut self, tip: Tip) {
+        if self
+            .latest
+            .get(tip.origin as usize)
+            .is_some_and(|last| tip.height > last.height)
+        {
+            let state = self.net.catchup.entry(tip.origin).or_insert_with(|| Catchup {
+                target: tip.height,
+                requested_height: 0,
+                retry: Retry::new(
+                    monotonic_us().saturating_add(REPAIR_INTERVAL_US),
+                    tip.origin,
+                    tip.height,
+                ),
+            });
+            state.target = state.target.max(tip.height);
+        }
+    }
+
+    pub(crate) fn unresolved_lookahead(&self) -> usize {
+        self.net
+            .overflow
+            .iter()
+            .filter(|(i, h)| self.latest[**i as usize].height < **h)
+            .count()
+    }
+
+    fn poll_repair(&mut self, now: u64, ep: &mut MoonshotEndpoint) -> Result<(), String> {
+        self.net
+            .catchup
+            .retain(|i, state| self.latest[*i as usize].height < state.target);
+        if now < self.net.next_request {
+            return Ok(());
+        }
+        // Alternate when both classes are due. Within each class the oldest
+        // deadline wins, even if new missing bodies keep arriving.
+        let requests = &mut self.net.body_requests;
+        let body = self
+            .missing
+            .iter()
+            .filter_map(|&tip| {
+                let retry = requests
+                    .entry(tip)
+                    .or_insert_with(|| Retry::new(now, tip.origin, tip.height));
+                (retry.due_us <= now).then_some((retry.due_us, tip))
+            })
+            .min();
+        let proof = self
+            .net
+            .catchup
+            .iter()
+            .filter(|(_, state)| now >= state.retry.due_us)
+            .map(|(&i, state)| (state.retry.due_us, i))
+            .min();
+        let (message, retry) = if let Some((_, i)) =
+            proof.filter(|_| self.net.prefer_proof || body.is_none())
+        {
+            self.net.prefer_proof = false;
+            let height = self.latest[i as usize].height + 1;
+            let state = self.net.catchup.get_mut(&i).unwrap();
+            state.requested_height = height;
+            (Message::FetchProof(i, height), &mut state.retry)
+        } else if let Some((_, tip)) = body {
+            self.net.prefer_proof = true;
+            (Message::Fetch(tip), requests.get_mut(&tip).unwrap())
+        } else {
+            return Ok(());
+        };
+        self.net.next_request = now.saturating_add(REQUEST_SPACING_US);
+        let bytes = encode(&message)?;
+        for peer in retry.take(now, self.me, self.c.n) {
+            ep.send(peer, MoonshotChannel::Dissemination, bytes.clone())?;
+        }
+        self.repairs += 1;
+        Ok(())
+    }
+
     pub(crate) fn start_verifiers(&mut self) -> Result<(), String> {
         if self.net.verifiers.is_some() {
             return Err("Moonshot lane verifiers already started".into());
@@ -275,24 +398,7 @@ impl Pool {
                 break;
             }
         }
-        if !self.missing.is_empty() && now >= self.net.next_request {
-            // Rotate fairly through missing tips including missing ancestors.
-            // Limit both global fanout and repeated requests for one digest.
-            self.net.next_request = now.saturating_add(25_000);
-            let due = self
-                .missing
-                .iter()
-                .copied()
-                .map(|tip| (self.net.last_request.get(&tip).copied().unwrap_or(0), tip))
-                .min();
-            if let Some((last, tip)) = due {
-                if last == 0 || now.saturating_sub(last) >= REPAIR_INTERVAL_US {
-                    self.broadcast_lane(&Message::Fetch(tip), ep)?;
-                    self.net.last_request.insert(tip, now);
-                    self.repairs += 1;
-                }
-            }
-        }
+        self.poll_repair(now, ep)?;
 
         let Some(&(first, _)) = self.queue.front() else {
             return Ok(());
@@ -423,12 +529,30 @@ impl Pool {
             Message::Header(h) if !self.missing.contains(&h.tip) => Some(h.tip),
             _ => None,
         };
-        if tip.is_some_and(|t| {
+        if let Some(t) = tip.filter(|t| {
             self.latest
                 .get(t.origin as usize)
                 .is_some_and(|last| t.height > last.height.saturating_add(LOOKAHEAD))
         }) {
-            self.limit_drops += 1;
+            // Keep one high-water mark per origin instead of retaining
+            // arbitrary far-future bodies. Unresolved gaps fail qualification.
+            let valid = match &msg {
+                Message::Vote(_, v) => auth::verify(
+                    v,
+                    self.c.public_keys_bytes[from as usize],
+                    self.c.public_keys_bytes[t.origin as usize],
+                    t.height,
+                    t.id,
+                ),
+                Message::Header(h) => from == t.origin && self.validate(h).is_ok(),
+                _ => false,
+            };
+            if valid {
+                self.schedule_repair(t);
+                self.net.lookahead_deferred += 1;
+                let high = self.net.overflow.entry(t.origin).or_default();
+                *high = (*high).max(t.height);
+            }
             return Ok(());
         }
         match msg {
@@ -448,6 +572,64 @@ impl Pool {
                     self.progress_lane(tip.origin, tip.height, ep)?;
                 }
                 Ok(())
+            }
+            Message::FetchProof(origin, height) => {
+                let Some(&tip) = self.net.endorsed.get(&(origin, height)) else {
+                    return Ok(());
+                };
+                if let (Some(weak), Some(strong)) = (self.weak.get(&tip), self.strong.get(&tip)) {
+                    let now = monotonic_us();
+                    let next = self.net.next_reply.entry(from).or_default();
+                    if now >= *next {
+                        *next = now.saturating_add(20_000);
+                        ep.send(
+                            from,
+                            MoonshotChannel::Dissemination,
+                            encode(&Message::Proof(tip, weak.clone(), strong.clone()))?,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Message::Proof(tip, weak, strong) => {
+                // Accept only an outstanding request for the next height.
+                // A peer can relay group proofs but cannot supply local votes.
+                let Some(state) = self.net.catchup.get(&tip.origin) else {
+                    return Ok(());
+                };
+                if tip.height == 0
+                    || state.requested_height != tip.height
+                    || self.latest[tip.origin as usize].height != tip.height - 1
+                    || self.strong.contains_key(&tip)
+                    || self
+                        .net
+                        .endorsed
+                        .get(&(tip.origin, tip.height))
+                        .is_some_and(|t| *t != tip)
+                {
+                    return Ok(());
+                }
+                let key = self.c.public_keys_bytes[tip.origin as usize];
+                if !auth::check(&weak, key, tip.height, tip.id, false)
+                    || !auth::check(&strong, key, tip.height, tip.id, true)
+                {
+                    return Ok(());
+                }
+                self.net.proof_repairs += 1;
+                self.weak.insert(tip, weak);
+                self.strong.insert(tip, strong);
+                self.certified_us.insert(tip, monotonic_us());
+                let slot = self.net.slots.entry((tip.origin, tip.height)).or_default();
+                slot.ballots.clear();
+                if !self.bodies.contains_key(&tip) {
+                    self.missing.insert(tip);
+                    if !slot.voted {
+                        slot.header = None;
+                    }
+                    return Ok(());
+                }
+                slot.header = Some(tip);
+                self.progress_lane(tip.origin, tip.height, ep)
             }
             Message::Fetch(tip) => {
                 let now = monotonic_us();
@@ -473,7 +655,7 @@ impl Pool {
             return Ok(());
         }
         let repair = self.missing.remove(&tip);
-        self.net.last_request.remove(&tip);
+        self.net.body_requests.remove(&tip);
         if self.live_height(tip) {
             let slot = self.net.slots.entry((tip.origin, tip.height)).or_default();
             if slot.header.is_none() {
@@ -573,6 +755,9 @@ impl Pool {
                     }
                 }
                 self.net.slots.entry(key).or_default().voted = true;
+                if self.net.endorsed.insert(key, tip).is_some() {
+                    return Err("attempted to endorse a lane height twice".into());
+                }
                 let vote = auth::sign(self.c.public_keys_bytes[origin as usize], height, tip.id);
                 self.broadcast_lane(&Message::Vote(tip, vote.clone()), ep)?;
                 self.collect_lane_vote(self.me, tip, vote)?;
@@ -604,7 +789,125 @@ mod tests {
         types::{hex_encode, sha256, Committee, ValidatorKeypair},
     };
     use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Command, sync::Arc};
+
+    type Peers = BTreeMap<NodeId, InMemoryAuthenticatedEndpoint>;
+
+    // Exercise signed requests through the real wire codec without issuing
+    // ballots or loading a threshold signing context.
+    fn repair_mesh() -> (Pool, MoonshotEndpoint, Peers) {
+        let active: Vec<NodeId> = (0..31).collect();
+        let keys: Vec<_> = active
+            .iter()
+            .map(|&id| ValidatorKeypair::from_seed(id, [id as u8 + 1; 32]).unwrap())
+            .collect();
+        let members: Vec<_> = keys.iter().map(ValidatorKeypair::public_bytes).collect();
+        let nodes: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                json!({
+                    "id": i, "address": format!("127.0.0.1:{}", 9000 + i),
+                    "public_key": hex_encode(key), "key_path": "",
+                    "observer_dir": "", "ingress_path": ""
+                })
+            })
+            .collect();
+        let cfg: MoonshotConfig = serde_json::from_value(json!({
+            "nodes": nodes, "active": active, "arm_path":"", "run_id":hex_encode(&[7;32]),
+            "dissemination":"simpleit", "useful_bytes":25, "drain_us":5_000_000,
+            "lanes":{"batch_bytes":8192, "delay_ms":0, "public_sha256":hex_encode(&[0;32])}
+        }))
+        .unwrap();
+        let c = Committee::new(members).unwrap();
+        let pool = Pool::new(&cfg, &c, 0, None).unwrap();
+        let mut mesh = InMemoryAuthenticatedEndpoint::build_mesh(
+            Arc::new(c),
+            &keys,
+            &cfg.active,
+            cfg.max_wire_bytes,
+        );
+        (pool, MoonshotEndpoint::InMemory(mesh.remove(&0).unwrap()), mesh)
+    }
+
+    fn check_wave(peers: &Peers, expected: Message) -> Vec<NodeId> {
+        let bytes = encode(&expected).unwrap();
+        let mut targets = Vec::new();
+        for (&id, peer) in peers {
+            if let Some(frame) = peer.try_recv() {
+                assert_eq!((frame.from, frame.layer), (0, MoonshotChannel::Dissemination));
+                assert_eq!(frame.payload, bytes);
+                assert!(peer.try_recv().is_none());
+                targets.push(id);
+            }
+        }
+        assert_eq!(targets.len(), 3);
+        targets
+    }
+
+    #[test]
+    fn silent_peers_rotate_for_body_and_proof_independently() {
+        let (mut pool, mut ep, peers) = repair_mesh();
+        let tip = Tip { origin: 21, height: 7, id: [3; 32] };
+        pool.missing.insert(tip);
+        pool.schedule_repair(tip);
+        let start = monotonic_us() + REPAIR_INTERVAL_US;
+        let mut bodies = BTreeSet::new();
+        let mut proofs = BTreeSet::new();
+        for wave in 0..10 {
+            let now = start + wave * REPAIR_INTERVAL_US;
+            pool.tick(now, now, &mut ep).unwrap();
+            bodies.extend(check_wave(&peers, Message::Fetch(tip)));
+            pool.tick(now + REQUEST_SPACING_US - 1, now, &mut ep).unwrap();
+            assert_eq!(pool.repairs, wave * 2 + 1);
+            pool.tick(now + REQUEST_SPACING_US, now, &mut ep).unwrap();
+            proofs.extend(check_wave(&peers, Message::FetchProof(21, 1)));
+            pool.tick(now + REPAIR_INTERVAL_US - 1, now, &mut ep).unwrap();
+            assert_eq!(pool.repairs, wave * 2 + 2);
+        }
+        assert_eq!(bodies, (1..31).collect());
+        assert_eq!(proofs, bodies);
+        assert!(pool.missing.contains(&tip));
+        assert_eq!(pool.latest[21], Tip::zero(21));
+    }
+
+    #[test]
+    fn simultaneous_repair_load_is_balanced_across_31_responders() {
+        let mut incoming = [[0; 31]; 10];
+        for me in 0..31 {
+            let mut retry = Retry::new(0, 21, 1);
+            for (wave, counts) in incoming.iter_mut().enumerate() {
+                for peer in retry.take(wave as u64 * REPAIR_INTERVAL_US, me, 31) {
+                    assert_ne!(peer, me);
+                    counts[peer as usize] += 1;
+                }
+            }
+        }
+        assert_eq!(incoming, [[3; 31]; 10]);
+    }
+
+    #[test]
+    fn saturated_body_queue_and_proof_queue_both_make_progress() {
+        let (mut pool, mut ep, peers) = repair_mesh();
+        let tip = |origin: NodeId| Tip { origin, height: 1, id: [origin as u8; 32] };
+        for origin in 1..31 {
+            pool.missing.insert(tip(origin));
+            pool.schedule_repair(tip(origin));
+        }
+        // Thirty stalled bodies alone could consume every 25 ms slot.
+        // Even once retries are due, older requests must get a turn first.
+        let mut now = monotonic_us() + REPAIR_INTERVAL_US;
+        for origin in 1..31 {
+            pool.poll_repair(now, &mut ep).unwrap();
+            check_wave(&peers, Message::Fetch(tip(origin)));
+            now += REQUEST_SPACING_US;
+            pool.poll_repair(now, &mut ep).unwrap();
+            check_wave(&peers, Message::FetchProof(origin, 1));
+            now += REQUEST_SPACING_US;
+        }
+        assert_eq!(pool.repairs, 60);
+    }
 
     fn transaction(origin: NodeId, seq: u64) -> Vec<u8> {
         let mut tx = b"DLG-MS01".to_vec();
@@ -683,7 +986,24 @@ mod tests {
         let parent = first.tip;
         let child = second.tip;
         let file = |sender, height| dir.join(format!("v{sender}-{height}"));
+        let producer = Pool::new(&cfg, &c, 2, Some(keys[2].clone())).unwrap();
+        let mut chain = Vec::new();
+        let mut prev = Tip::zero(2);
+        for seq in 0..=LOOKAHEAD {
+            let h = producer.make_header(prev, vec![transaction(2, seq)]);
+            prev = h.tip;
+            chain.push(h);
+        }
+        let share = |sender, height| dir.join(format!("lag-{sender}-{height}"));
         if me != 0 {
+            for h in &chain {
+                let ballot = auth::sign(members[2], h.tip.height, h.tip.id);
+                fs::write(
+                    share(me, h.tip.height),
+                    bincode::serialize(&ballot).unwrap(),
+                )
+                .unwrap();
+            }
             for t in [parent, child, header(3).tip] {
                 let vote = auth::sign(members[1], t.height, t.id);
                 fs::write(file(me, t.height), encode(&Message::Vote(t, vote)).unwrap()).unwrap();
@@ -738,8 +1058,12 @@ mod tests {
             .unwrap();
         assert_eq!(p.votes, 2);
         // A relayed header alone supplies the body, but is short of f+1.
-        p.receive(3, &encode(&Message::Header(first)).unwrap(), &mut ep)
-            .unwrap();
+        p.receive(
+            3,
+            &encode(&Message::Header(first.clone())).unwrap(),
+            &mut ep,
+        )
+        .unwrap();
         assert_eq!(p.votes, 3);
         assert!(p.missing.is_empty());
         p.receive(1, &vote(1, 1), &mut ep).unwrap();
@@ -810,6 +1134,82 @@ mod tests {
         old[1].id[0] ^= 1;
         let fork = Block::new(2, 2, other.id, 1, crate::lane::encode(&old));
         assert!(p.apply(&fork).is_err());
+        // A weak marker cannot override either an endorsed or an applied prefix.
+        p.weak.insert(old[1], p.weak[&parent].clone());
+        assert!(p.gate(1, WireMessage::BlockData(fork), &genesis).is_none());
+        assert!(p.ready().is_none());
+        assert_eq!(p.cfg.queue_capacity, 4096);
+        p.cfg.queue_capacity = 1;
+        assert!(p.full());
+
+        // The repair protocol uses both independently verified group proofs.
+        // A requested proof cannot replace a signed header or reopen a vote.
+        let mut repaired = Pool::new(&cfg, &p.c, 0, Some(keys[0].clone())).unwrap();
+        let mut ballots = vec![(members[0], auth::sign(members[1], 1, parent.id))];
+        for sender in [1, 2] {
+            let Message::Vote(_, ballot) = bincode::deserialize(&vote(sender, 1)).unwrap() else {
+                panic!("expected ballot");
+            };
+            ballots.push((members[sender], ballot));
+        }
+        let cert = auth::combine(&ballots, members[1], 1, parent.id, true).unwrap();
+        let reply = encode(&Message::Proof(
+            parent,
+            p.weak[&parent].clone(),
+            cert.clone(),
+        ))
+        .unwrap();
+        repaired.receive(3, &reply, &mut ep).unwrap();
+        assert!(repaired.strong.is_empty());
+        repaired.schedule_repair(parent);
+        repaired
+            .poll_repair(monotonic_us() + REPAIR_INTERVAL_US, &mut ep)
+            .unwrap();
+        let wrong = encode(&Message::Proof(parent, p.weak[&child].clone(), cert)).unwrap();
+        repaired.receive(3, &wrong, &mut ep).unwrap();
+        assert!(repaired.strong.is_empty());
+        repaired.receive(3, &reply, &mut ep).unwrap();
+        assert!(repaired.missing.contains(&parent));
+        assert_eq!(repaired.latest[1], Tip::zero(1));
+        let recovered = encode(&Message::Header(first)).unwrap();
+        repaired.receive(2, &recovered, &mut ep).unwrap();
+        repaired.receive(2, &recovered, &mut ep).unwrap();
+        assert_eq!(repaired.latest[1], parent);
+        assert_eq!(repaired.net.endorsed.len(), 1);
+        assert_eq!(repaired.net.proof_repairs, 1);
+        // Receive height 9 first, with no intervening ballots. Pull each
+        // certified ancestor in order. No header bypasses its signature check.
+        let distant = encode(&Message::Header(chain.last().unwrap().clone())).unwrap();
+        repaired.receive(2, &distant, &mut ep).unwrap();
+        assert_eq!(repaired.unresolved_lookahead(), 1);
+        for h in chain {
+            let t = h.tip;
+            let mut shares = vec![(members[0], auth::sign(members[2], t.height, t.id))];
+            for sender in [1, 2] {
+                shares.push((
+                    members[sender],
+                    bincode::deserialize(&fs::read(share(sender, t.height)).unwrap()).unwrap(),
+                ));
+            }
+            let weak = auth::combine(&shares[..2], members[2], t.height, t.id, false).unwrap();
+            let strong = auth::combine(&shares, members[2], t.height, t.id, true).unwrap();
+            repaired
+                .poll_repair(
+                    monotonic_us() + (1 + t.height) * REPAIR_INTERVAL_US,
+                    &mut ep,
+                )
+                .unwrap();
+            let answer = encode(&Message::Proof(t, weak, strong)).unwrap();
+            repaired.receive(1, &answer, &mut ep).unwrap();
+            assert!(repaired.missing.contains(&t));
+            repaired
+                .receive(1, &encode(&Message::Header(h)).unwrap(), &mut ep)
+                .unwrap();
+            assert_eq!(repaired.latest[2], t);
+        }
+        assert_eq!(repaired.net.lookahead_deferred, 1);
+        assert_eq!(repaired.net.proof_repairs, LOOKAHEAD + 2);
+        assert_eq!(repaired.unresolved_lookahead(), 0);
         let saved = p.save(&dir).unwrap();
         let mut replay = Pool::replay(&cfg, &p.c, 0, Some(&saved)).unwrap().unwrap();
         for b in [&other, &block, &stale] {

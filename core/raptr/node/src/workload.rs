@@ -1,9 +1,14 @@
 //! Finite consensus-only application endpoint. Native signed transactions carry
 //! an authenticated experiment identity; no Aptos VM execution is claimed.
+pub(crate) mod ingest;
+#[cfg(test)]
+mod replica_stress;
+
 use crate::{
     archive::{Journal, Outputs, Rows, Slots},
     config::{self, Committee, Config, MempoolPolicy},
     dissemination::NativeCommitSink,
+    output::Materialized,
     profile,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -17,7 +22,7 @@ use aptos_types::{
         RawTransaction, Script, SignedTransaction, TransactionPayload,
     },
 };
-use delugi_raptr_core::{PublishedBatch, PublishedSection, SectionKind};
+use delugi_raptr_core::{PublishedSection, SectionKind};
 use futures::StreamExt;
 use raptr_qs::mempool::{QuorumStoreRequest, QuorumStoreResponse};
 use rayon::prelude::*;
@@ -42,8 +47,8 @@ struct Request {
 /// Older journals used the same append_us field after JSON construction.
 pub const OUTPUT_ENDPOINT: &str = "verified_contiguous_application_acceptance_v2";
 
-/// Only immutable committee data is reused. Never cache a verification result
-/// by origin, sequence, batch, sender or transaction hash.
+/// Immutable signer identity. Speculative application checks in ingest.rs
+/// are bound to the full verified descriptor and the payload it authenticates.
 struct Origin {
     public: Ed25519PublicKey,
     sender: AccountAddress,
@@ -226,12 +231,12 @@ impl Pool {
         }
     }
 
-    fn commit(&mut self, tx: &SignedTransaction) -> bool {
+    fn commit(&mut self, key: &TransactionSummary) -> bool {
         match self {
-            Self::Retained(pool) => pool.remove(&summary(tx)).is_some(),
+            Self::Retained(pool) => pool.remove(key).is_some(),
             Self::Benchmark(pool) => {
                 // Duplicate and out-of-order callbacks cannot release credit twice.
-                let removed = pool.pending.remove(&summary(tx));
+                let removed = pool.pending.remove(key);
                 pool.notified_commits += u64::from(removed);
                 removed
             }
@@ -241,6 +246,9 @@ impl Pool {
 
 struct State {
     rows: Rows<Row>,
+    // One bit per planned LOCAL sequence. Admission is immutable once the
+    // receipt is written. Later commits/rejections only affect pool credit.
+    admitted: Seen,
     pool: Pool,
     retained: usize,
     frozen: bool,
@@ -282,17 +290,37 @@ impl Seen {
     }
 }
 
-/// Admission linearizes only after the nonblocking offer succeeds and before
-/// the deadline. The caller holds the same lock as the native pool consumer.
+#[cfg(test)]
 fn admit(
     state: &mut State,
     capacity: usize,
     sequence: u64,
     enqueue: impl FnOnce() -> Result<(), ()>,
+    now: impl FnMut() -> u64,
+) -> Result<()> {
+    admit_prepared(state, capacity, sequence, None, enqueue, now)
+}
+
+/// Admission linearizes only after the nonblocking offer succeeds and before
+/// the deadline. The caller holds the same lock as the native pool consumer.
+fn admit_prepared(
+    state: &mut State,
+    capacity: usize,
+    sequence: u64,
+    offered_us: Option<u64>,
+    enqueue: impl FnOnce() -> Result<(), ()>,
     mut now: impl FnMut() -> u64,
 ) -> Result<()> {
     if state.frozen || state.error.is_some() {
         return Ok(());
+    }
+    // Fuse the preparation and admission journals. No other observer could
+    // previously see the intermediate write under this same mutex.
+    let index = usize::try_from(sequence)?;
+    let mut row = state.rows.read(index)?;
+    if state.sustained && offered_us.is_some() {
+        row.offered_us = offered_us;
+        row.prepared_us = Some(now());
     }
     let begun = now();
     let cutoff = if state.sustained {
@@ -315,7 +343,6 @@ fn admit(
         return Ok(());
     }
     let event = state.next_event;
-    let mut row = state.rows.read(sequence as usize)?;
     if state.sustained && row.offered_us.is_none() {
         row.offered_us = Some(begun);
     }
@@ -329,8 +356,6 @@ fn admit(
             Ok(()) => {
                 row.admitted_us = Some(finished_us);
                 row.admission_event = Some(event);
-                state.retained += 1;
-                state.pending_outputs += 1;
             }
             Err(error) => {
                 row.rejected_us = Some(finished_us);
@@ -339,7 +364,13 @@ fn admit(
             }
         }
     }
-    state.rows.write(sequence as usize, row)?;
+    let accepted = row.admission_event == Some(event);
+    state.rows.write(index, row)?;
+    if accepted {
+        state.admitted.insert(index);
+        state.retained += 1;
+        state.pending_outputs += 1;
+    }
     state.next_event += 1;
     Ok(())
 }
@@ -352,6 +383,8 @@ pub struct Workload {
     transactions: Arc<Prepared>,
     planned_file: Option<Value>,
     state: Arc<Mutex<State>>,
+    pub(crate) verified: Option<Arc<Mutex<ingest::Cache>>>,
+    ingest_jobs: Arc<tokio::sync::Semaphore>,
     // Publication and freeze always take this gate before state. Pool pulls
     // and admission need only state, even during verification and journal I/O.
     publication: Arc<Mutex<Outputs>>,
@@ -395,6 +428,24 @@ fn wait_for_offer(
             return observed;
         }
         sleep(Duration::from_micros(planned_us - observed));
+    }
+}
+
+// The common worker uses Instant, whereas both request journals and the
+// admission cutoff use CLOCK_MONOTONIC. Rebase for every sustained offer so
+// drift cannot accumulate over a long run. The worker handles cancellation
+// and long sleeps. The short final wait never publishes an early offer.
+fn ingress_wakeup(planned: u64, journal_now: u64, worker_elapsed: u64) -> u64 {
+    worker_elapsed.saturating_add(planned.saturating_sub(journal_now).saturating_sub(300))
+}
+
+fn pace_ingress(left: Duration) {
+    // A single sleep for the full remainder can overshoot a sub-ms period.
+    // Avoid spinning for longer than 40 us, even on a coarse timer.
+    if left > Duration::from_micros(40) {
+        std::thread::sleep(left / 2);
+    } else {
+        std::hint::spin_loop();
     }
 }
 
@@ -515,6 +566,10 @@ impl Workload {
         let sender = shared_crypto_aptos::native_hashing(|| {
             AuthenticationKey::ed25519(&public).account_address()
         });
+        ensure!(
+            sender == origins[id as usize].sender,
+            "wrong ingress signer"
+        );
         let count = config.finite_workload.counts[id as usize];
         let directory = config.output_directory.join(format!("node-{id}"));
         let mut transactions = if let Some(s) = &config.sustained_workload {
@@ -611,6 +666,14 @@ impl Workload {
         let sustained = config.schema == 2;
         let pool = Pool::new(&config);
         Ok(Self {
+            ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest::job_limit(&config.limits))),
+            verified: config
+                .output_verification
+                .unwrap_or_default()
+                .resolved()
+                .verify_on_ingest
+                .unwrap()
+                .then(Default::default),
             config,
             origins: Arc::new(origins),
             id,
@@ -618,6 +681,7 @@ impl Workload {
             planned_file,
             publication: Arc::new(Mutex::new(output)),
             state: Arc::new(Mutex::new(State {
+                admitted: Seen::new(rows.len()),
                 rows,
                 pool,
                 retained: 0,
@@ -742,9 +806,18 @@ impl Workload {
             count,
             local_epoch,
             move |seq| {
-                schedule_config
+                let offset = schedule_config
                     .planned_offset_us(origin, seq)
-                    .expect("validated arrival plan")
+                    .expect("validated arrival plan");
+                if offer_plan.is_some() {
+                    ingress_wakeup(
+                        epoch_us + offset,
+                        clock(),
+                        local_epoch.elapsed().as_micros() as u64,
+                    )
+                } else {
+                    offset
+                }
             },
             move |seq, tx| {
                 // Preparing the independent arrival is outside the admission
@@ -753,7 +826,7 @@ impl Workload {
                 let offered = match &offer_plan {
                     Some(plan) => {
                         let offset = plan.planned_us(seq).expect("validated arrival plan");
-                        wait_for_offer(epoch_us + offset, clock, std::thread::sleep)
+                        wait_for_offer(epoch_us + offset, clock, pace_ingress)
                     }
                     None => clock(),
                 };
@@ -761,16 +834,11 @@ impl Workload {
                 let (mut state, _held) = profile::lock(&owner.state, "admission");
                 let outcome = (|| -> Result<()> {
                     let prepared = prepared?;
-                    if state.sustained {
-                        let mut row = state.rows.read(seq as usize)?;
-                        row.offered_us = Some(offered);
-                        row.prepared_us = Some(clock());
-                        state.rows.write(seq as usize, row)?;
-                    }
-                    admit(
+                    admit_prepared(
                         &mut state,
                         capacity,
                         seq,
+                        Some(offered),
                         || tx.try_send((seq, prepared)).map_err(|_| ()),
                         clock,
                     )?;
@@ -792,7 +860,7 @@ impl Workload {
                     while let Ok((seq, tx)) = rx.try_recv() {
                         // An enqueue that crossed the observation deadline was
                         // tentative only; it must never enter the native pool.
-                        if !state.frozen && state.rows.read(seq as usize)?.admitted_us.is_some() {
+                        if !state.frozen && state.admitted.contains(seq as usize) {
                             state.pool.insert(tx);
                         }
                     }
@@ -814,7 +882,7 @@ impl Workload {
     /// task limit. Queue time includes any delay until the job starts.
     pub(crate) async fn publish_ordered(
         &self,
-        section: PublishedSection<SignedTransaction>,
+        materialized: Materialized,
         tasks: &shared_runtime_async::TaskGroup,
     ) -> Result<()> {
         if !self
@@ -822,16 +890,16 @@ impl Workload {
             .scheduling
             .unwrap_or_default()
             .offload_publication
-            || section.batches.is_empty()
+            || materialized.is_empty()
         {
-            return self.publish(section);
+            return self.publish_materialized(materialized);
         }
         let consumer = self.clone();
         let queued = profile::now();
         tasks
             .spawn_blocking(move || {
                 profile::elapsed("publication", "blocking_queue", queued);
-                consumer.publish(section)
+                consumer.publish_materialized(materialized)
             })
             .await?
     }
@@ -865,16 +933,69 @@ impl Workload {
         }))
     }
 
+    fn check_transactions(
+        &self,
+        transactions: Vec<SignedTransaction>,
+        kind: &'static str,
+        policy: config::OutputVerification,
+    ) -> Result<Vec<CheckedTransaction>> {
+        let started = profile::now();
+        let parallel = policy.parallel && transactions.len() >= policy.min_batch_txns;
+        let checked = if parallel {
+            transactions
+                .into_par_iter()
+                .with_min_len(32)
+                .map(|tx| self.check_output(tx))
+                .collect::<Result<_>>()?
+        } else {
+            transactions
+                .into_iter()
+                .map(|tx| self.check_output(tx))
+                .collect::<Result<_>>()?
+        };
+        profile::elapsed(
+            kind,
+            if parallel {
+                "parallel_batch"
+            } else {
+                "serial_batch"
+            },
+            started,
+        );
+        Ok(checked)
+    }
+
+    // Direct calls have no proof of native payload validation. Never consult
+    // the preverification cache for these, even with matching descriptors.
     pub fn publish(&self, section: PublishedSection<SignedTransaction>) -> Result<()> {
         self.publish_observed(section, clock, |bytes| Ok(config::hex(bytes)))
+    }
+    pub(crate) fn publish_materialized(&self, section: Materialized) -> Result<()> {
+        self.publish_inner(
+            section.into_section(),
+            self.verified.as_deref(),
+            clock,
+            |bytes| Ok(config::hex(bytes)),
+        )
     }
     fn publish_observed(
         &self,
         section: PublishedSection<SignedTransaction>,
+        now: impl FnMut() -> u64,
+        diagnostic_hex: impl FnMut(&[u8]) -> Result<String>,
+    ) -> Result<()> {
+        self.publish_inner(section, None, now, diagnostic_hex)
+    }
+    fn publish_inner(
+        &self,
+        section: impl Into<ingest::Section>,
+        verified: Option<&Mutex<ingest::Cache>>,
         mut now: impl FnMut() -> u64,
         mut diagnostic_hex: impl FnMut(&[u8]) -> Result<String>,
     ) -> Result<()> {
         let app_processing_start_us = now();
+        let section = section.into();
+        section.check_owner(verified)?;
         let mut journal = self.publication.lock().unwrap();
         {
             let state = self.state.lock().unwrap();
@@ -886,40 +1007,42 @@ impl Workload {
         // the full check before taking the admission lock. Eligibility and
         // ordering still linearize together at the timestamp below.
         let validation = profile::now();
-        let policy = self.config.output_verification.unwrap_or_default();
-        let check_batch = |batch: PublishedBatch<SignedTransaction>| -> Result<_> {
-            let started = profile::now();
-            let transactions: Vec<_> =
-                if policy.parallel && batch.transactions.len() >= policy.min_batch_txns {
-                    // As in the pinned execution pipeline, split contiguous
-                    // transactions into chunks, not one Rayon job per signature.
-                    let checked = batch
-                        .transactions
-                        .into_par_iter()
-                        .with_min_len(32)
-                        .map(|tx| self.check_output(tx))
-                        .collect::<Result<_>>()?;
-                    profile::elapsed("publication", "parallel_batch", started);
-                    checked
-                } else {
-                    let checked = batch
-                        .transactions
-                        .into_iter()
-                        .map(|tx| self.check_output(tx))
-                        .collect::<Result<_>>()?;
-                    profile::elapsed("publication", "serial_batch", started);
-                    checked
-                };
+        // Only the oldest released section is here. While ingest jobs are
+        // outstanding the ordered worker can check misses itself. Otherwise
+        // keep Rayon parallelism for bursts. The snapshot affects scheduling
+        // at both levels, never cache trust or verification requirements.
+        let competing = verified.is_some()
+            && self.ingest_jobs.available_permits() < ingest::job_limit(&self.config.limits);
+        let scheduling = self.config.scheduling.unwrap_or_default();
+        let policy = self
+            .config
+            .output_verification
+            .unwrap_or_default()
+            .for_publication(scheduling.offload_publication, competing);
+        let check_batch = |batch: ingest::Batch| -> Result<_> {
+            // Only the authenticated materializer can supply a checked batch.
+            // Recheck the cache for late results before full verification.
+            let transactions = match batch.payload {
+                ingest::Payload::Checked(checked) => checked,
+                ingest::Payload::Native(raw) => {
+                    match verified.and_then(|cache| cache.lock().unwrap().take(&batch.info)) {
+                        Some(checked) => checked,
+                        None => self.check_transactions(raw, "publication", policy)?,
+                    }
+                }
+            };
             Ok((batch.info, batch.first_occurrence, transactions))
         };
-        // Use one indexed join for the whole section when multiple batches
-        // qualify. All work shares the existing bounded Rayon pool. The
-        // sequential credit pass below always sees native wire order.
+        // One indexed join for multiple qualifying batches preserves native
+        // wire order for the sequential credit pass below.
         let parallel_section = policy.parallel
             && section
                 .batches
                 .iter()
-                .filter(|batch| batch.transactions.len() >= policy.min_batch_txns)
+                .filter(|batch| {
+                    matches!(&batch.payload, ingest::Payload::Native(raw)
+                    if raw.len() >= policy.min_batch_txns)
+                })
                 .nth(1)
                 .is_some();
         let mut accepted_batches: Vec<_> = if parallel_section {
@@ -950,7 +1073,7 @@ impl Workload {
                 let index = self.origins[origin as usize].offset + seq as usize;
                 tx.first_seen = !state.seen.contains(index) && new_ids.insert(index);
                 if origin == self.id && tx.first_seen {
-                    tx.own_credit = state.rows.read(seq as usize)?.admission_event.is_some();
+                    tx.own_credit = state.admitted.contains(seq as usize);
                     if tx.own_credit {
                         completed.push(seq as usize);
                     } else {
@@ -1041,7 +1164,8 @@ impl Workload {
             .context("journal byte overflow")?;
         ensure!(
             journal_bytes <= self.config.limits.max_journal_bytes,
-            "cumulative application journal byte envelope exhausted"
+            "cumulative application journal byte envelope exhausted: max_journal_bytes={} prior={} requested={}",
+            self.config.limits.max_journal_bytes, prior_bytes, journal_bytes
         );
         let append = profile::now();
         journal.push_encoded(bytes)?;
@@ -1123,6 +1247,13 @@ pub struct Frozen {
 }
 impl Frozen {
     fn account(&mut self, counts: &mut Value) -> Result<()> {
+        self.visit(counts, |_| Ok(()))
+    }
+    fn visit(
+        &mut self,
+        counts: &mut Value,
+        mut record: impl FnMut(Row) -> Result<()>,
+    ) -> Result<()> {
         let (mut admitted, mut rejected, mut cancelled, mut completed) = (0u64, 0u64, 0u64, 0u64);
         for index in 0..self.rows.len() {
             let row = self.rows.read(index)?;
@@ -1130,6 +1261,7 @@ impl Frozen {
             rejected += u64::from(row.rejected_us.is_some());
             cancelled += u64::from(row.cancelled_us.is_some());
             completed += u64::from(row.first_materialized_us.is_some());
+            record(row)?;
         }
         let offered = admitted + rejected + cancelled;
         for (key, value) in [
@@ -1153,18 +1285,18 @@ impl Frozen {
         limit: u64,
         counts: &mut Value,
     ) -> Result<Vec<Value>> {
-        self.account(counts)?;
         let mut journal = Journal::create(&directory.join("requests.jsonl"), limit)?;
-        for index in 0..self.rows.len() {
-            let mut row = self.rows.read(index)?;
-            if self.sustained {
+        let (sustained, epoch) = (self.sustained, self.epoch_us);
+        self.visit(counts, |mut row| {
+            if sustained {
                 row.planned_us = row
                     .planned_us
-                    .checked_add(self.epoch_us)
+                    .checked_add(epoch)
                     .context("row clock overflow")?;
             }
             journal.append(&row)?;
-        }
+            Ok(())
+        })?;
         let requests = journal.finish()?;
         self.rows.remove()?;
         Ok(vec![
@@ -1177,11 +1309,21 @@ use anyhow::Context as _;
 #[async_trait::async_trait]
 impl NativeCommitSink for Workload {
     async fn native_commit(&self, transactions: &[SignedTransaction]) -> Result<()> {
+        // Only this origin's signed transactions can enter its pool. Skip
+        // foreign senders before hashing, but still require the full native
+        // summary (including hash) for every release. This does not affect
+        // verification or application delivery of any remote transaction.
+        let sender = self.origins[self.id as usize].sender;
+        let local: Vec<_> = transactions
+            .iter()
+            .filter(|tx| tx.sender() == sender)
+            .map(summary)
+            .collect();
         let (mut state, _held) = profile::lock(&self.state, "commit_callback");
         state.native_commits += 1;
         state.native_commit_transactions += transactions.len() as u64;
-        for tx in transactions {
-            if state.pool.commit(tx) {
+        for key in &local {
+            if state.pool.commit(key) {
                 state.retained -= 1;
             }
         }
@@ -1192,6 +1334,20 @@ impl NativeCommitSink for Workload {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+    use delugi_raptr_core::PublishedBatch;
+
+    #[test]
+    fn sustained_wakeup_tracks_the_journal_even_with_clock_drift() {
+        let target = 45_000_000;
+        for elapsed in [44_998_500, 44_999_000, 44_999_500] {
+            assert_eq!(
+                ingress_wakeup(target, target - 1_000, elapsed),
+                elapsed + 700
+            );
+            assert_eq!(ingress_wakeup(target, target - 20, elapsed), elapsed);
+            assert_eq!(ingress_wakeup(target, target + 1, elapsed), elapsed);
+        }
+    }
 
     #[test]
     fn sustained_offers_wait_on_journal_clock_and_retain_lateness() {
@@ -1298,6 +1454,289 @@ mod endpoint_tests {
         }
     }
 
+    fn stored(
+        batch: &PublishedBatch<SignedTransaction>,
+    ) -> Result<raptr_qs::quorum_store::types::PersistedValue> {
+        let native: aptos_consensus_types::proof_of_store::BatchInfo =
+            shared_crypto_aptos::decode(&batch.info.to_native_bcs())?;
+        Ok(shared_crypto_aptos::decode(&shared_crypto_aptos::encode(
+            &(native, Some(&batch.transactions)),
+        )?)?)
+    }
+
+    #[tokio::test]
+    async fn freeze_releases_speculation_and_preserves_native_storage() -> Result<()> {
+        use raptr_qs::quorum_store::quorum_store_db::{QuorumStoreDB, QuorumStoreStorage};
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        let batch = stored(&fixture.section(0)?.batches[0])?;
+        w.preverify(batch.clone())?;
+        let executor = shared_runtime_async::Executor::new(
+            tokio::runtime::Handle::current(),
+            shared_runtime_async::Limits::default(),
+            |_| {},
+        )?;
+        let db = w.observe_writes(
+            QuorumStoreDB::open(fixture.root.join("db"))?,
+            executor.group("ingest")?,
+        );
+        let _ = w.freeze_archive()?;
+        let cutoff = w.freeze_ingest().unwrap();
+        assert_eq!(cutoff["cached_transactions"], 1);
+        assert_eq!(w.ingest_statistics().unwrap()["cached_transactions"], 0);
+        // Model a late check completing after the snapshot.
+        w.preverify(batch.clone())?;
+        db.save_batch(batch.clone())?;
+        assert_eq!(db.get_batch(batch.digest())?, Some(batch));
+        drop(db);
+        assert_eq!(executor.shutdown().await?.joined_blocking, 0);
+        assert_eq!(w.ingest_statistics().unwrap()["cached_transactions"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successful_native_storage_starts_owned_checks_without_publishing() -> Result<()> {
+        use raptr_qs::quorum_store::quorum_store_db::{QuorumStoreDB, QuorumStoreStorage};
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        fixture.admit()?;
+        let executor = shared_runtime_async::Executor::new(
+            tokio::runtime::Handle::current(),
+            shared_runtime_async::Limits::default(),
+            |_| {},
+        )?;
+        let db = w.observe_writes(
+            QuorumStoreDB::open(fixture.root.join("db"))?,
+            executor.group("ingest")?,
+        );
+        let section = fixture.section(0)?;
+        let batch = stored(&section.batches[0])?;
+        db.save_batch(batch.clone())?;
+        assert_eq!(db.get_batch(batch.digest())?, Some(batch));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while w.ingest_statistics().unwrap()["checked_batches"] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        drop(db);
+        assert_eq!(executor.shutdown().await?.joined_blocking, 1);
+        assert!(!w.drained());
+        let (materializer, mut receiver) = crate::output::Materializer::new(
+            delugi_raptr_core::Limits {
+                max_slices: 1,
+                max_sections: 1,
+                max_batch_occurrences: 1,
+                max_pending_transactions: 1,
+                max_pending_payload_bytes: 1024,
+            },
+            1,
+        );
+        let ticket = materializer
+            .reserve(delugi_raptr_core::CommitSlice {
+                block: section.block,
+                include_proofs: true,
+                proofs: vec![section.batches[0].info.clone()],
+                sub_blocks: vec![],
+            })?
+            .unwrap();
+        materializer.resolve(
+            ticket,
+            section.batches.into_iter().next().unwrap().transactions,
+        )?;
+        let verified = receiver.try_recv()?.into_section();
+        w.publish_inner(
+            verified,
+            w.verified.as_deref(),
+            || 23,
+            |bytes| Ok(config::hex(bytes)),
+        )?;
+        assert_eq!(w.ingest_statistics().unwrap()["hit_batches"], 1);
+        assert!(w.drained());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_checks_survive_cache_pressure_without_early_credit() -> Result<()> {
+        let fixture = PublicationFixture::with_count(2)?;
+        let keys = config::Keys::load(&fixture.root.join("keys"), 0)?;
+        let run = |handoff: bool| -> Result<_> {
+            let mut config = (*fixture.workload.config).clone();
+            config.limits.max_pending_transactions = 1;
+            let w = Workload::prepare(
+                Arc::new(config),
+                Arc::new(keys.committee.clone()),
+                0,
+                &keys.transport,
+            )?;
+            {
+                let mut state = w.state.lock().unwrap();
+                state.deadline_us = 100;
+                admit(&mut state, 2, 0, || Ok(()), || 10)?;
+            }
+            let (m, mut rx) = crate::output::Materializer::new(
+                delugi_raptr_core::Limits {
+                    max_slices: 1,
+                    max_sections: 1,
+                    max_batch_occurrences: 1,
+                    max_pending_transactions: 1,
+                    max_pending_payload_bytes: 1024,
+                },
+                1,
+            );
+            let m = if handoff {
+                m.with_prechecks(w.verified.clone())
+            } else {
+                m
+            };
+            let section = fixture.section(0)?;
+            let batch = &section.batches[0];
+            w.preverify(stored(batch)?)?;
+            let ticket = m
+                .reserve(delugi_raptr_core::CommitSlice {
+                    block: section.block,
+                    include_proofs: true,
+                    proofs: vec![batch.info.clone()],
+                    sub_blocks: vec![],
+                })?
+                .unwrap();
+            // A cache hit cannot authenticate a substituted payload.
+            assert!(m.resolve(ticket, vec![w.transactions.get(1)?]).is_err());
+            assert_eq!(w.ingest_statistics().unwrap()["hit_batches"], 0);
+            assert!(rx.try_recv().is_err());
+            m.resolve(ticket, batch.transactions.clone())?;
+            let mut newer = fixture.section(1)?;
+            newer.batches[0].info.expiration -= 1;
+            w.preverify(stored(&newer.batches[0])?)?;
+            assert_eq!(
+                w.state.lock().unwrap().rows.read(0)?.first_materialized_us,
+                None
+            );
+            let queued = rx.try_recv()?.into_section();
+            if handoff {
+                assert!(queued
+                    .check_owner(fixture.workload.verified.as_deref())
+                    .is_err());
+                assert!(matches!(
+                    &queued.batches[0].payload,
+                    ingest::Payload::Checked(_)
+                ));
+            }
+            w.publish_inner(
+                queued,
+                w.verified.as_deref(),
+                || 21,
+                |bytes| Ok(config::hex(bytes)),
+            )?;
+            let stats = w.ingest_statistics().unwrap();
+            assert_eq!(stats["early_hit_batches"], u64::from(handoff));
+            assert_eq!(stats["late_hit_batches"], 0);
+            assert_eq!(stats["miss_batches"], u64::from(!handoff));
+            assert_eq!(stats["evicted_batches"], u64::from(!handoff));
+            assert_eq!(stats["cached_transactions"], 1);
+            let (_, rows, output, counts) = w.freeze();
+            assert_eq!(rows[0].first_materialized_us, Some(21));
+            assert_eq!(counts["origin_completed"], 1);
+            Ok(serde_json::to_vec(&(rows, output, counts))?)
+        };
+        assert_eq!(run(false)?, run(true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn late_ingest_result_is_claimed_once_and_duplicates_still_check() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        fixture.admit()?;
+        let queued = ingest::Section::prepare(fixture.section(0)?, w.verified.as_ref());
+        assert_eq!(w.ingest_statistics().unwrap()["miss_batches"], 0);
+        w.preverify(stored(&fixture.section(0)?.batches[0])?)?;
+        w.publish_inner(
+            queued,
+            w.verified.as_deref(),
+            || 21,
+            |bytes| Ok(config::hex(bytes)),
+        )?;
+        let duplicate = ingest::Section::prepare(fixture.section(1)?, w.verified.as_ref());
+        w.publish_inner(
+            duplicate,
+            w.verified.as_deref(),
+            || 22,
+            |bytes| Ok(config::hex(bytes)),
+        )?;
+        let stats = w.ingest_statistics().unwrap();
+        assert_eq!(stats["early_hit_batches"], 0);
+        assert_eq!(stats["late_hit_batches"], 1);
+        assert_eq!(stats["miss_batches"], 1);
+        let (_, rows, output, counts) = w.freeze();
+        assert_eq!(rows[0].first_materialized_us, Some(21));
+        assert_eq!(counts["origin_completed"], 1);
+        assert_eq!(
+            output[1]["batches"][0]["transactions"][0]["first_seen"],
+            false
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_checks_bind_full_descriptor_and_native_payload_before_credit() -> Result<()> {
+        let mut fixture = PublicationFixture::with_count(2)?;
+        Arc::make_mut(&mut fixture.workload.config)
+            .limits
+            .max_pending_transactions = 1;
+        let w = &fixture.workload;
+        fixture.admit()?;
+        let section = fixture.section(0)?;
+        let batch = &section.batches[0];
+        w.preverify(stored(batch)?)?;
+        assert!(!w.drained());
+        let mut other = fixture.section(0)?;
+        other.batches[0].transactions[0] = w.transactions.get(1)?;
+        assert!(w.preverify(stored(&other.batches[0])?).is_err());
+        let mut changed = batch.info.clone();
+        changed.expiration -= 1;
+        let cache = w.verified.as_ref().unwrap();
+        assert!(cache.lock().unwrap().take(&changed).is_none());
+        changed = batch.info.clone();
+        changed.key.digest[0] ^= 1;
+        assert!(cache.lock().unwrap().take(&changed).is_none());
+        // A public caller has no proof of payload validation. Even with an
+        // authentic descriptor it must never consume a cached identity.
+        w.publish_observed(other, || 20, |bytes| Ok(config::hex(bytes)))?;
+        assert!(!w.drained());
+        w.publish_inner(
+            section,
+            w.verified.as_deref(),
+            || 21,
+            |bytes| Ok(config::hex(bytes)),
+        )?;
+        assert!(w.drained());
+        assert_eq!(w.ingest_statistics().unwrap()["hit_transactions"], 1);
+        // A duplicate and an evicted entry both fall back to full verification.
+        let again = fixture.section(2)?;
+        assert!(cache.lock().unwrap().take(&again.batches[0].info).is_none());
+        w.preverify(stored(&again.batches[0])?)?;
+        let mut renewed = fixture.section(2)?;
+        renewed.batches[0].info.expiration -= 1;
+        w.preverify(stored(&renewed.batches[0])?)?;
+        assert_eq!(w.ingest_statistics().unwrap()["evicted_batches"], 1);
+        w.publish_inner(
+            again,
+            w.verified.as_deref(),
+            || 22,
+            |bytes| Ok(config::hex(bytes)),
+        )?;
+        let (_, rows, output, counts) = w.freeze();
+        assert_eq!(counts["origin_completed"], 1);
+        assert_eq!(rows[0].first_materialized_us, Some(21));
+        assert_eq!(output[0]["batches"][0]["transactions"][0]["sequence"], 1);
+        assert_eq!(
+            output[2]["batches"][0]["transactions"][0]["first_seen"],
+            false
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ordered_publication_joins_blocking_work_and_credits_once() -> Result<()> {
         for offload in [true, false] {
@@ -1317,7 +1756,7 @@ mod endpoint_tests {
             for ordinal in 0..2 {
                 fixture
                     .workload
-                    .publish_ordered(fixture.section(ordinal)?, &group)
+                    .publish_ordered(Materialized::fixture(fixture.section(ordinal)?), &group)
                     .await?;
             }
             assert_eq!(
@@ -1361,7 +1800,7 @@ mod endpoint_tests {
             let busy = group.spawn_blocking(move || wait.recv());
             let queued = fixture
                 .workload
-                .publish_ordered(fixture.section(0)?, &group);
+                .publish_ordered(Materialized::fixture(fixture.section(0)?), &group);
             tokio::pin!(queued);
             assert!(futures::poll!(&mut queued).is_pending());
             let (_, rows, output, counts) = fixture.workload.freeze();
@@ -1416,11 +1855,25 @@ mod endpoint_tests {
                 transactions,
             })
         };
-        let run = |parallel| -> Result<_> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum CacheCase {
+            Direct,
+            AllHits,
+            Mixed,
+            Cold,
+        }
+        let run = |parallel, case, priority, busy: bool| -> Result<_> {
+            let ingest = case != CacheCase::Direct;
             let mut config = (*fixture.workload.config).clone();
+            config.scheduling = Some(config::Scheduling {
+                offload_publication: true,
+                ..Default::default()
+            });
             config.output_verification = Some(config::OutputVerification {
                 parallel,
                 min_batch_txns: 64,
+                prioritize_publication: priority,
+                ..Default::default()
             });
             let workload = Workload::prepare(
                 Arc::new(config),
@@ -1454,11 +1907,47 @@ mod endpoint_tests {
                 make_batch(3, repeats)?,
             ];
             let mut stamps = [20, 21, 25].into_iter();
-            workload.publish_observed(
+            let section = if case == CacheCase::Mixed {
+                // An early hit, a late hit and a full fallback within the
+                // same ordered section, including invalid signatures.
+                workload.preverify(stored(&section.batches[0])?)?;
+                let late = stored(&section.batches[1])?;
+                let prepared = ingest::Section::prepare(section, workload.verified.as_ref());
+                workload.preverify(late)?;
+                prepared
+            } else if case == CacheCase::Cold {
+                // A completely cold cache forces both large batches to miss.
+                ingest::Section::prepare(section, workload.verified.as_ref())
+            } else {
+                if ingest {
+                    for batch in &section.batches {
+                        workload.preverify(stored(batch)?)?;
+                    }
+                }
+                section.into()
+            };
+            // Hold a real slot to exercise priority even without a running DB.
+            let _job = busy.then(|| workload.ingest_jobs.try_acquire().unwrap());
+            workload.publish_inner(
                 section,
+                if ingest {
+                    workload.verified.as_deref()
+                } else {
+                    None
+                },
                 || stamps.next().unwrap(),
                 |bytes| Ok(config::hex(bytes)),
             )?;
+            if case == CacheCase::Mixed {
+                let stats = workload.ingest_statistics().unwrap();
+                assert_eq!(stats["early_hit_batches"], 1);
+                assert_eq!(stats["late_hit_batches"], 1);
+                assert_eq!(stats["miss_batches"], 1);
+            } else if case == CacheCase::Cold {
+                assert_eq!(workload.ingest_statistics().unwrap()["miss_batches"], 3);
+            } else if ingest {
+                assert_eq!(workload.ingest_statistics().unwrap()["hit_batches"], 3);
+            }
             assert!(workload.drained());
             let (_, rows, output, counts) = workload.freeze();
             assert_eq!(counts["origin_completed"], 128);
@@ -1487,9 +1976,19 @@ mod endpoint_tests {
             assert!(rows.iter().all(|r| r.first_materialized_us == Some(21)));
             Ok(serde_json::to_vec(&(rows, output, counts))?)
         };
-        let reference = run(false)?;
+        let reference = run(false, CacheCase::Direct, None, false)?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        assert_eq!(reference, pool.install(|| run(true))?);
+        for case in [CacheCase::Direct, CacheCase::AllHits] {
+            assert_eq!(reference, pool.install(|| run(true, case, None, false))?);
+        }
+        for case in [CacheCase::Mixed, CacheCase::Cold] {
+            for (priority, busy) in [(Some(false), true), (Some(true), true), (None, false)] {
+                assert_eq!(
+                    reference,
+                    pool.install(|| run(true, case, priority, busy))?
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1679,7 +2178,7 @@ mod endpoint_tests {
         for index in [2, 0, 1] {
             pool.insert(fixture.workload.transactions.get(index)?);
         }
-        assert!(!pool.commit(&fixture.workload.transactions.get(2)?));
+        assert!(!pool.commit(&first));
         assert!(pool.pull(0, 0, false, &excluded)?.is_empty());
         let batch = pool.pull(2, 0, false, &excluded)?;
         assert_eq!(batch.len(), 2);
@@ -1691,8 +2190,8 @@ mod endpoint_tests {
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].sequence_number(), 1);
         assert!(pool.pull(450, u64::MAX, true, &excluded)?.is_empty());
-        assert!(pool.commit(&fixture.workload.transactions.get(2)?));
-        assert!(!pool.commit(&fixture.workload.transactions.get(2)?));
+        assert!(pool.commit(&first));
+        assert!(!pool.commit(&first));
         let Pool::Benchmark(state) = pool else {
             panic!("expected benchmark FIFO")
         };
@@ -1812,8 +2311,22 @@ mod endpoint_tests {
             assert!(!state.pool.reject(&foreign));
             batch
         };
+        let foreign = PublicationFixture::new()?;
+        let other_sender = foreign.workload.transactions.get(0)?;
+        assert_ne!(other_sender.sender(), transactions[0].sender());
+        let mut bytes = shared_crypto_aptos::encode(&transactions[0])?;
+        *bytes.last_mut().unwrap() ^= 1;
+        let altered: SignedTransaction = shared_crypto_aptos::decode(&bytes)?;
+        assert_eq!(altered.sender(), transactions[0].sender());
+        assert_eq!(altered.sequence_number(), transactions[0].sequence_number());
+        assert_ne!(summary(&altered), summary(&transactions[0]));
         workload
-            .native_commit(&[transactions[2].clone(), transactions[2].clone()])
+            .native_commit(&[
+                other_sender,
+                altered,
+                transactions[2].clone(),
+                transactions[2].clone(),
+            ])
             .await?;
         // An empty exclusion map after proof expiry does not revive a
         // successfully handed-off transaction. Its admission remains pending.
@@ -1824,6 +2337,9 @@ mod endpoint_tests {
                 .pull(100, u64::MAX, true, &BTreeMap::new())?
                 .is_empty());
             assert_eq!(state.retained, 3);
+            assert_eq!(state.admitted.len(), 4);
+            assert!(state.admitted.contains(2));
+            assert!(!state.admitted.contains(4));
         }
         let (_, rows, output, counts) = workload.freeze();
         assert!(output.is_empty());
@@ -1831,6 +2347,7 @@ mod endpoint_tests {
         assert_eq!(counts["admitted"], 4);
         assert_eq!(counts["unfinished"], 4);
         assert_eq!(counts["origin_completed"], 0);
+        assert_eq!(counts["native_commit_transactions"], 4);
         let fifo = &counts["benchmark_mempool"];
         assert_eq!(fifo["in_ingress"], 1);
         assert_eq!(fifo["queued"], 0);
@@ -1856,7 +2373,7 @@ mod endpoint_tests {
         assert!(pool.pull(2, u64::MAX, false, &empty)?.is_empty());
         assert_eq!(pool.pull(1, u64::MAX, true, &empty)?.len(), 1);
         assert_eq!(pool.pull(1, u64::MAX, true, &empty)?.len(), 1);
-        assert!(pool.commit(&fixture.workload.transactions.get(0)?));
+        assert!(pool.commit(&key));
         assert!(pool.pull(1, u64::MAX, true, &empty)?.is_empty());
         Ok(())
     }
@@ -1887,6 +2404,7 @@ mod endpoint_tests {
             frozen: false,
             journal_bytes: 0,
             seen: Seen::new(1),
+            admitted: Seen::new(1),
             native_commits: 0,
             native_commit_transactions: 0,
             deadline_us: 100,
@@ -1951,6 +2469,31 @@ mod endpoint_tests {
         .unwrap();
         assert_eq!(state.next_event, 1);
     }
+    #[test]
+    fn prepared_admission_publishes_the_bit_only_for_a_written_successful_offer() -> Result<()> {
+        for (capacity, end, accepted) in [(0, 12, false), (1, 100, false), (1, 12, true)] {
+            let mut state = fixture_state();
+            state.sustained = true;
+            let mut times = [10, 11, end].into_iter();
+            admit_prepared(
+                &mut state,
+                capacity,
+                0,
+                Some(9),
+                || Ok(()),
+                || times.next().unwrap(),
+            )?;
+            let row = state.rows.read(0)?;
+            assert_eq!((row.offered_us, row.prepared_us), (Some(9), Some(10)));
+            assert_eq!(state.admitted.contains(0), accepted);
+            assert_eq!(state.pending_outputs, usize::from(accepted));
+            assert_eq!(row.admitted_us, accepted.then_some(end));
+            assert_eq!(row.rejected_us, (capacity == 0).then_some(end));
+            assert_eq!(row.cancelled_us, (end == 100).then_some(end));
+        }
+        Ok(())
+    }
+
     #[test]
     fn sustained_cutoff_crossing_is_cancelled_and_cannot_enter_pool() {
         let mut state = fixture_state();

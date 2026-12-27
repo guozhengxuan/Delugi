@@ -70,9 +70,9 @@ impl Helper {
                 match self.store.read(digest.to_vec()).await {
                     Ok(Some(data)) => {
                         debug!("have digest {:?} in store", digest);
-                        /*let handler = self.network.send(address, Bytes::from(data)).await;
-                        self.cancel_handlers.push(handler);*/
-                        self.network.send(address, Bytes::from(data)).await;
+                        if network::benchmark_fault::permit("payload_repair", &address.to_string(), data.len()) {
+                            self.network.send(address, Bytes::from(data)).await;
+                        }
                     },
                     Ok(None) => {
                         debug!("don't have digest {:?} in store", digest);

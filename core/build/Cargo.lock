@@ -2994,12 +2994,14 @@ dependencies = [
  "shared-runtime",
  "shared-store",
  "shared-store-rocksdb",
+ "tempfile",
 ]
 
 [[package]]
 name = "delugi-moonshot"
 version = "0.1.0"
 dependencies = [
+ "autobahn-crypto",
  "bincode",
  "common-node",
  "core-api",

@@ -193,7 +193,7 @@ impl HeaderWaiter {
             tokio::select! {
                 Some(message) = self.rx_synchronizer.recv() => {
                     match message {
-                        WaiterMessage::SyncBatches(missing, header, force_sync) => {
+                        WaiterMessage::SyncBatches(missing, header, _force_sync) => {
                             debug!("Synching the payload of {}", header);
                             debug!("Missing payloads are {:?}", missing);
                             let header_id = header.id.clone();
@@ -222,8 +222,7 @@ impl HeaderWaiter {
                             let fut = Self::waiter(wait_for, header, rx_cancel);
                             waiting.push(fut);
 
-                            if true {
-                            //if force_sync {
+                            {
                                 // Ensure we didn't already send a sync request for these parents.
                                 let mut requires_sync = HashMap::new();
                                 for (digest, worker_id) in missing.into_iter() {
@@ -577,6 +576,11 @@ impl HeaderWaiter {
                 },
 
                 () = &mut timer => {
+                    // Completed reliable sends retain their ACK until polled.
+                    // Keep unresolved sends alive across out-of-order repairs.
+                    self.cancel_handlers.retain_mut(|rx| matches!(
+                        rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
                     // We optimistically sent sync requests to a single node. If this timer triggers,
                     // it means we were wrong to trust it. We are done waiting for a reply and we now
                     // broadcast the request to all nodes.

@@ -49,7 +49,9 @@ class ThresholdPlacement(unittest.TestCase):
         for name, digest in metadata["threshold_authentication"]["source_sha256"].items():
             self.assertEqual(artifacts.digest(package / name), digest, name)
         for profile in ("normal", "blips"):
-            files = metadata["profiles"][profile]["threshold_overlays_sha256"]
+            item = metadata["profiles"][profile]
+            files = {**item["base_files_before_port_overlays"], **item["recovery_overlays_sha256"],
+                     **item["threshold_overlays_sha256"], **item["port_overlays_sha256"]}
             for name, digest in files.items():
                 self.assertEqual(artifacts.digest(package / "profiles" / profile / name), digest, name)
 
@@ -105,7 +107,7 @@ class ThresholdPlacement(unittest.TestCase):
                  "native_qc_binds_lane_tip_map": True, "threshold_public_sha256": th.public_hash(directory),
                  "signature_mode": th.mode(True), "qc_signer_identities_available": False,
                  "replicas": [{"id": i, "transactions": 0, "output_sha256": "0"*64, "complete_slots": 1,
-                               "fast_slots": 0, "slow_slots": 1} for i in ids]}
+                               "fast_slots": 0, "slow_slots": 1, "slot_cuts": ["e"*64]} for i in ids]}
         return SimpleNamespace(stdout=json.dumps(proof))
 
     def test_local_runner_uses_matching_shares_and_public_only_verification(self):
@@ -228,6 +230,11 @@ class ThresholdPlacement(unittest.TestCase):
                 self.assertIn("observer/threshold-public.json", evidence)
                 self.assertFalse(any("private" in path or "key-" in path for path in evidence))
             remote.proofs.reconcile(out, profile, cfg, archives, result)
+            self.assertEqual(result["native_cut_agreement"]["common_slots"], 1)
+            changed = deepcopy(result)
+            changed["hosts"][2]["result"]["native_output"]["proof"]["replicas"][0]["slot_cuts"] = ["f"*64]
+            with self.assertRaisesRegex(ValueError, "conflicting native cuts at slot 1"):
+                remote.proofs.reconcile(out, profile, cfg, archives, changed)
             self.assertEqual(result["threshold_metrics"]["phases"]["confirm"]["combine"], 1)
             self.assertEqual(result["signature_mode"], "threshold-bls-v2")
             self.assertIs(result["native_qc_binds_lane_tip_map"], True)
@@ -394,9 +401,11 @@ class ThresholdPlacement(unittest.TestCase):
             with patch.dict(os.environ, th.verifier_environment(self.root, True), clear=True), \
                     patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()) as output:
                 signers = "threshold" if version == 2 else "alice,bob,carol"
-                run.return_value.stdout = f"S 1 2 slow {signers}\n"
+                run.return_value.stdout = f"C 1 {'a'*64}\nS 1 2 slow {signers}\n"
                 checker.main("ledger", "verifier", ledger, config)
                 proof = json.loads(output.getvalue())
+                self.assertEqual(run.call_args.args[0][-1], "--project-cuts")
+                self.assertEqual(proof["replicas"][0]["slot_cuts"], ["a"*64])
                 self.assertEqual(proof["signature_mode"], mode)
                 self.assertEqual(proof["qc_signer_identities_available"], version == 1)
                 self.assertEqual(proof["replicas"][0]["first_slot"]["signers"],
@@ -407,6 +416,26 @@ class ThresholdPlacement(unittest.TestCase):
                 run.return_value.stdout = ""
                 with self.assertRaisesRegex(ValueError, "missing typed slot"):
                     checker.main("ledger", "verifier", ledger, config)
+
+    def test_remote_checks_all_overlapping_cuts(self):
+        rows = [{"id": i, "complete_slots": n, "slot_cuts": ["b"*64]*n}
+                for i,n in enumerate([1,3,2])]
+        self.assertEqual(th.check_slot_cuts(rows, range(3)),
+                         {"verified": True, "common_slots": 1, "longest_prefix": 3})
+        rows[2]["slot_cuts"][-1] = "c"*64
+        with self.assertRaisesRegex(ValueError, "conflicting native cuts at slot 2"):
+            th.check_slot_cuts(rows, range(3))
+        # The replica-local controller bypasses full-archive reconcile().
+        import replica_evidence
+        result = {"hosts": {i: {"result": {"native_output": {"proof": {"replicas": [
+            dict(row, fast_slots=0, slow_slots=row["complete_slots"])]}}}} for i, row in enumerate(rows)}}
+        with self.assertRaisesRegex(ValueError, "conflicting native cuts at slot 2"):
+            replica_evidence.native_finish(result, "autobahn", {"correct": [0, 1, 2]}, "trial", {},
+                                           [{"binding": {"committee": "c"*64}}]*3)
+        for bad in (None, ["b"*64], ["b"*64, "x"*64]):
+            rows[2]["slot_cuts"] = bad
+            with self.assertRaisesRegex(ValueError, "invalid native cut projection"):
+                th.check_slot_cuts(rows, range(3))
 
     def test_archive_compares_empty_cuts_across_views_and_unequal_prefixes(self):
         # The shortest replica stops before slot 2. The other two replicas

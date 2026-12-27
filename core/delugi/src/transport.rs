@@ -218,6 +218,8 @@ impl SettingsProvider for wire::ResourceProfile {
             } else {
                 gib
             };
+            // Two inbound connections per peer plus room for reconnects.
+            settings.max_reader_connections = 128;
             settings.max_inbox_bytes = 128 * 1024 * 1024;
             settings.max_read_buffer_bytes = 128 * 1024 * 1024;
             settings.frame_read_timeout = Duration::from_secs(30);
@@ -355,6 +357,15 @@ struct DelugiAuth {
 impl Authentication for DelugiAuth {
     type Channel = Layer;
     type Accounting = PayloadAccounting;
+
+    fn streams_per_peer(&self) -> usize {
+        2
+    }
+
+    fn stream_for(&self, layer: Layer, _: &[u8]) -> usize {
+        usize::from(layer == Layer::Dissemination)
+    }
+
     fn valid_local_identity(&self, id: Id, members: usize) -> bool {
         members == self.committee.keys.len()
             && self.committee.keys.get(id as usize).map(|k| k.to_bytes())
@@ -404,6 +415,14 @@ impl Authentication for DelugiAuth {
         bytes: &[u8],
     ) -> Result<(shared_network::FrameMeta<Layer>, Vec<u8>), String> {
         let (auth, payload) = verify_frame(&self.committee, to, bytes)?;
+        // After frame authentication, preverify BATCH on this peer's reader.
+        // All clones share the committee's bounded, exact-preimage Ed25519
+        // cache. The protocol still checks the complete canonical message,
+        // context, payload digest and signature on every dispatch. Invalid
+        // evidence or eviction falls back to the normal rejection/check path.
+        if auth.layer == Layer::Dissemination {
+            crate::batch::preverify_header(&self.committee, &payload);
+        }
         Ok((auth.metadata(), payload))
     }
     fn encode_ack(&self, id: Id, auth: &shared_network::FrameMeta<Layer>) -> Vec<u8> {
@@ -882,8 +901,8 @@ mod tests {
         let peers = c.keys.len() - 1;
         let frame = maximum_frame_bytes(&c) + 4;
         assert!(settings.max_outstanding_bytes / peers >= frame);
-        assert!(settings.max_reader_connections >= peers);
-        assert!(settings.max_inflight_bytes >= frame);
+        assert!(settings.max_reader_connections >= 2 * peers);
+        assert!(settings.max_inflight_bytes >= 2 * frame);
         assert!(settings.max_inbox_bytes >= c.max_wire_bytes());
         assert!(settings.max_read_buffer_bytes >= maximum_frame_bytes(&c));
     }
@@ -925,8 +944,8 @@ mod tests {
         let c = committee();
         let addresses = free_addresses();
         let settings = TransportSettings {
-            outbox_capacity: 1,
-            max_inflight_frames: 1,
+            outbox_capacity: 2,
+            max_inflight_frames: 2,
             max_deferred_frames_per_peer: 16,
             ..TransportSettings::default()
         };
@@ -977,9 +996,14 @@ mod tests {
                 && sender.snapshot().peers[&1].outstanding_frames == 0
                 && sender.snapshot().peers[&1].deferred_frames == 0
         });
-        for (index, frame) in received.iter().enumerate() {
-            assert_eq!(frame.sequence, index as u64 + 1);
-            assert_eq!(frame.payload, vec![index as u8 + 1]);
+        // The two independent FIFOs can interleave in either order.
+        for (layer, first) in [(Layer::Ordering, 1), (Layer::Dissemination, 2)] {
+            let frames: Vec<_> = received.iter().filter(|f| f.layer == layer).collect();
+            assert_eq!(frames.len(), 4);
+            for (i, f) in frames.iter().enumerate() {
+                assert_eq!(f.sequence, first + 2 * i as u64);
+                assert_eq!(f.payload, vec![f.sequence as u8]);
+            }
         }
         let snapshot = sender.snapshot();
         assert_eq!(snapshot.resource_exhaustions, 0);
@@ -1092,7 +1116,7 @@ mod tests {
             Transport::bind(1, c, wire::fixture_key(1), addresses, settings).unwrap();
         let got = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(got.from, 0);
-        assert_eq!(got.sequence, 1);
+        assert_eq!(got.sequence, 2);
         assert_eq!(got.payload, vec![3; 4096]);
         wait_for(|| sender.snapshot().peers[&1].outstanding_frames == 0);
         assert!(receiver.try_recv().is_err());
@@ -1162,7 +1186,7 @@ mod tests {
             )
             .unwrap()
         };
-        let frames = [frame(1), frame(2), frame(3)];
+        let frames = [frame(1), frame(3), frame(5)];
         let mut socket = TcpStream::connect(addresses[1]).unwrap();
         configure(&socket, Duration::from_millis(250)).unwrap();
         for chunk in frames[0].bytes.chunks(7) {
@@ -1176,7 +1200,7 @@ mod tests {
             let ack = read_frame(&mut socket, MAX_AUTH_BYTES, &stop, false, &mut |_| {}).unwrap();
             verify_ack(&c, &frame.auth, &ack).unwrap();
         }
-        for sequence in 1..=3 {
+        for sequence in [1, 3, 5] {
             assert_eq!(
                 receiver
                     .recv_timeout(Duration::from_secs(2))
@@ -1356,15 +1380,17 @@ mod tests {
                 PayloadAccounting::Repair,
             )
             .unwrap();
-        for sequence in 1..=2 {
-            assert_eq!(
-                second
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap()
-                    .sequence,
-                sequence
-            );
-        }
+        let mut received = (0..2)
+            .map(|_| {
+                let f = second.recv_timeout(Duration::from_secs(3)).unwrap();
+                (f.sequence, f.layer)
+            })
+            .collect::<Vec<_>>();
+        received.sort_unstable();
+        assert_eq!(
+            received,
+            vec![(1, Layer::OrderingBundle), (2, Layer::Dissemination)]
+        );
         assert_eq!(
             first.recv_timeout(Duration::from_secs(3)).unwrap().payload,
             vec![8; 19]

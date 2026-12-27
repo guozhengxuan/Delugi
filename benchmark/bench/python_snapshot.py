@@ -82,6 +82,6 @@ def inspect(prefix):
 
 if __name__ == '__main__':
     action, folder = sys.argv[1:]
-    if not re.fullmatch('/opt/delugi-python-[0-9a-f]{32}', folder):
+    if not re.fullmatch('/(opt|tmp)/delugi-python-[0-9a-f]{32}', folder):
         raise ValueError('invalid testbed Python directory')
     print(json.dumps({'create': create, 'inspect': inspect}[action](Path(folder))))

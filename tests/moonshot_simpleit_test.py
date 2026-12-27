@@ -20,12 +20,15 @@ class MoonshotLaneTests(unittest.TestCase):
     members = [f"{i:064x}" for i in (3, 1, 2, 4)]
 
     def test_local_options_and_bounds(self):
-        self.assertEqual(settings(nodes=31)["lanes"], dict(batch_bytes=65536, delay_ms=0))
+        self.assertEqual(settings(nodes=31)["lanes"], dict(batch_bytes=65536, delay_ms=0, queue_capacity=4096))
+        self.assertEqual(settings(lane_queue_capacity=32)["lanes"]["queue_capacity"], 32)
         self.assertEqual(settings(lane_batch_bytes=77, lane_delay_ms=1000)["lanes"],
-                         dict(batch_bytes=77, delay_ms=1000))
+                         dict(batch_bytes=77, delay_ms=1000, queue_capacity=4096))
         for count in (0, 1, 2, 3):
             self.assertEqual(settings(lane_verification_workers=count)["lanes"]["verification_workers"], count)
-        for opts in (dict(lane_verification_workers=4), dict(lane_verification_workers=False),
+        for opts in (dict(lane_queue_capacity=0), dict(lane_queue_capacity=True), dict(lane_queue_capacity=1000001),
+                     dict(dissemination="shared", lane_queue_capacity=10),
+                     dict(lane_verification_workers=4), dict(lane_verification_workers=False),
                      dict(dissemination="shared", lane_verification_workers=1), dict(nodes=34), dict(nodes=50), dict(drain_ms=0), dict(case="silent-first-leader"),
                      dict(lane_batch_bytes=76), dict(lane_batch_bytes=1024**2 + 1), dict(lane_delay_ms=-1),
                      dict(lane_delay_ms=1001), dict(lane_delay_ms=True), dict(forward_interval_ms=1),
@@ -59,7 +62,7 @@ class MoonshotLaneTests(unittest.TestCase):
             args = (bound, directory, self.run_id, self.members, list("abcd"),
                     moonshot.write_ingress(directory, self.run_id, bound))
             cfg = moonshot.native_configuration(*args)
-            self.assertEqual(cfg["lanes"], dict(public_sha256=fingerprint, batch_bytes=65536, delay_ms=0))
+            self.assertEqual(cfg["lanes"], dict(public_sha256=fingerprint, batch_bytes=65536, delay_ms=0, queue_capacity=4096))
             self.assertEqual(cfg["dissemination"], "simpleit")
             self.assertNotIn("forward_interval_ms", cfg)
             secret.chmod(0o644)
@@ -76,12 +79,27 @@ class MoonshotLaneTests(unittest.TestCase):
         counters = dict(sign=0, verify_share=0, combine=0, verify_certificate=0)
         crypto = dict(schema="autobahn-threshold-v1", public_sha256="cd" * 32,
                       signer=self.members[replica], phases=dict(availability=counters, prepare=counters))
-        return dict(headers=0, votes=0, cuts=0, expanded=0, repairs=0, crypto=crypto)
+        return dict(headers=0, votes=0, cuts=0, expanded=0, repairs=0, crypto=crypto, batches=[])
+
+    def test_lane_progress_does_not_count_shutdown_work(self):
+        batches = [dict(requests=1, created_us=3, certified_us=4),
+                   dict(requests=2, created_us=5, certified_us=7),
+                   dict(requests=1, created_us=8, certified_us=None)]
+        self.assertEqual(moonshot.lane_progress(batches, [1, 2, 3, 4, 5], 5),
+                         dict(batched=3, unbatched=2, locally_certified=1, batched_after_cutoff=1))
+        with self.assertRaises(ValueError):
+            moonshot.lane_progress(batches, [1, 2, 6, 7], 5)
 
     def test_zero_counters_valid_but_no_mislabelled_evidence(self):
         lanes = dict(public_sha256="cd" * 32)
         metrics = self.metrics(0)
         moonshot.check_lane_metrics(metrics, self.members[0], lanes)
+        bounded = dict(lanes, queue_capacity=4)
+        valid = dict(metrics, peak_queued=4, limit_drops=0, unresolved_lookahead=0)
+        moonshot.check_lane_metrics(valid, self.members[0], bounded)
+        for bad in (metrics, dict(valid, peak_queued=5), dict(valid, unresolved_lookahead=1)):
+            with self.assertRaises(ValueError):
+                moonshot.check_lane_metrics(bad, self.members[0], bounded)
         with self.assertRaisesRegex(ValueError, "capacity exceeded"):
             moonshot.check_lane_metrics(dict(metrics, limit_drops=1), self.members[0], lanes)
         for bad in (None, self.metrics(1), dict(metrics, votes=-1), dict(metrics, cuts=False),
@@ -110,7 +128,7 @@ class MoonshotLaneTests(unittest.TestCase):
             body = dict(run_id=self.run_id, observer=i, active=True, public_key=self.members[i],
                         finalized_us=6_000_200, measurements=dict(admitted_us=admitted, traffic_windows=windows))
             if not omit_metrics:
-                body["lane_metrics"] = self.metrics(i)
+                body["lane_metrics"] = dict(self.metrics(i), peak_queued=1, limit_drops=0, unresolved_lookahead=0)
             final.write_text(json.dumps(dict(body=body)))
             if completed:
                 row = dict(run_id=self.run_id, ordinal=0, view=1, block_id="ef" * 32,
@@ -140,7 +158,8 @@ class MoonshotLaneTests(unittest.TestCase):
         self.assertEqual(stages[1]["simpleit_dissemination"]["other_proposer_validated"], 1)
         self.assertEqual(stages[3]["excluded"], {"missing_boundary": 1})
         self.assertEqual(sum(r["covered"] for r in stages), 3)
-        self.assertEqual(result["reduction"]["traffic"]["2"]["lane_metrics"], self.metrics(2))
+        self.assertEqual(result["reduction"]["traffic"]["2"]["lane_metrics"],
+                         dict(self.metrics(2), peak_queued=1, limit_drops=0, unresolved_lookahead=0))
 
     def test_no_output_keeps_censoring_and_requires_native_lane_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:

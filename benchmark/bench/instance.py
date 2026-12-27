@@ -66,6 +66,8 @@ def overlay_endpoint(region, peer):
 
 class InstanceManager:
     def __init__(self, settings, nodes):
+        if settings.data.get('provider') == 'gcp':
+            raise ValueError('GCP requires a fresh supervised deployment')
         self.settings=settings;self.nodes=nodes
         self.selected=settings.data['testbeds'].get(str(nodes))
         self.base=settings.root/'testbeds'/str(nodes)

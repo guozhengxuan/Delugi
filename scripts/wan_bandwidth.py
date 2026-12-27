@@ -41,11 +41,20 @@ _BLOCK = bytes(64 * 1024)
 def settings(options=None):
     if options is None:
         options = {}
-    if not isinstance(options, dict) or set(options) - set(_DEFAULTS):
+    if not isinstance(options, dict) or set(options) - set(_DEFAULTS) - {"diagnostic_only"}:
         raise ValueError("unknown WAN bandwidth option")
+    diagnostic = options.get("diagnostic_only", False)
+    if type(diagnostic) is not bool or (diagnostic and "minimum_percent" in options):
+        raise ValueError("diagnostic_only must be boolean and cannot enable a minimum rate")
     config = {**_DEFAULTS, **options}
+    if diagnostic:
+        del config["minimum_percent"]
+    else:
+        config.pop("diagnostic_only", None)
     for key, low, high in (("port", 1024, 65535), ("warmup_s", 1, 10),
                            ("measure_s", 1, 30), ("minimum_percent", 1, 100)):
+        if key == "minimum_percent" and diagnostic:
+            continue
         if type(config[key]) is not int or not low <= config[key] <= high:
             raise ValueError(f"bandwidth {key} must be an integer in [{low}, {high}]")
     return config
@@ -225,6 +234,52 @@ async def _start(ip, leader, routes, outgoing, readers):
     return epoch, asyncio.get_running_loop().time() + delay
 
 
+def _clock_error_ns():
+    """Read the Linux x86-64 NTP error estimate. Modes=0 never adjusts time."""
+    import ctypes
+    import platform
+    if sys.platform != "linux" or platform.machine() != "x86_64" or ctypes.sizeof(ctypes.c_long) != 8:
+        return None
+
+    class Timex(ctypes.Structure):
+        # linux/timex.h. Only read the prefix, reserving the remaining ABI fields.
+        _fields_ = [("modes", ctypes.c_uint), ("offset", ctypes.c_long),
+                    ("frequency", ctypes.c_long), ("maxerror_us", ctypes.c_long),
+                    ("esterror_us", ctypes.c_long), ("status", ctypes.c_int),
+                    ("remaining", ctypes.c_byte * 256)]
+    value = Timex()
+    try:
+        state = ctypes.CDLL(None).adjtimex(ctypes.byref(value))
+    except (AttributeError, OSError):
+        return None
+    if state != 0 or value.status & 0x40 or value.maxerror_us <= 0:  # STA_UNSYNC
+        return None
+    return value.maxerror_us * 1000
+
+
+async def _latency(outgoing, readers):
+    """Timestamp each established stream once before load, including userspace delays."""
+    async def echo(reader, writer):
+        writer.write(b"\x01")  # Exclude time waiting for this peer to enter the barrier.
+        await reader.readexactly(1)
+        writer.write(struct.pack("!Q", time.time_ns()))
+        await writer.drain()
+
+    async def probe(reader, writer):
+        await reader.readexactly(1)
+        start = time.monotonic_ns()
+        sent = time.time_ns()
+        writer.write(b"\x02")
+        arrival, = struct.unpack("!Q", await reader.readexactly(8))
+        return {"rtt_ns": time.monotonic_ns() - start, "arrival_minus_send_ns": arrival - sent}
+
+    before = _clock_error_ns()
+    samples = await asyncio.gather(*(echo(*pair) for pair in readers), *(probe(*pair) for pair in outgoing))
+    after = _clock_error_ns()
+    return {"clock_maxerror_ns": max(before, after) if before and after else None,
+            "outgoing_timing": samples[len(readers):]}
+
+
 async def _transfer(start, routes, outgoing, readers, cfg, send_limits, receive_limits):
     clock = asyncio.get_running_loop().time
     begin = start + cfg["warmup_s"]
@@ -288,11 +343,14 @@ async def _worker(request):
         peers = [p for p in ips if p != ip]
         mesh = _mesh(ip, peers, request["interface"], cfg["port"], nonce, writers)
         routes, outgoing, readers, skew = await asyncio.wait_for(mesh, _SETUP_S)
+        timing = {}
+        if request.get("measure_latency"):
+            timing = await asyncio.wait_for(_latency(outgoing, readers), _LEAD_S)
         epoch, start = await asyncio.wait_for(_start(ip, ips[0], routes, outgoing, readers), _LEAD_S)
         duration = cfg["warmup_s"] + cfg["measure_s"]
         sent, received, windows = await asyncio.wait_for(
             _transfer(start, routes, outgoing, readers, cfg, *limits), _LEAD_S + duration + _DRAIN_S)
-        return {**({"regions": regions} if regions is not None else {}),
+        return {**({"regions": regions} if regions is not None else {}), **timing,
                 "replica": replica, "nonce": request["nonce"], "start_unix_ns": epoch,
                 "max_abs_handshake_delta_ns": skew, "sent_bytes": sent,
                 "received_bytes": received, "received_window_bytes_by_second": windows}
@@ -368,7 +426,9 @@ def _evaluate(results, n, target, cfg, nonce, regions=None):
             summary[direction + "_payload_mbps"] = rate
             summary[direction + "_payload_bytes"] = sum(counts)
             summary[direction + "_payload_bytes_by_second"] = counts
-            if 0 in counts or rate * 100 < target * cfg["minimum_percent"]:
+            # Diagnostics still require every directed stream and reconciled bytes.
+            # Preserve slow or idle seconds in the evidence without gating on rate.
+            if not cfg.get("diagnostic_only") and (0 in counts or rate * 100 < target * cfg["minimum_percent"]):
                 errors.append(f"replica {i} {direction} payload below threshold or stalled")
         if regions is not None:
             for direction, counts in (("private_out", private_out[i]), ("private_in", private_in[i])):
@@ -403,7 +463,8 @@ def verify_pass(report):
         raise ValueError("bandwidth qualification failed independent byte reconciliation")
 
 
-def qualify(hosts, target_mbps, *, options=None, connection_factory=None, private_intra_region=False):
+def qualify(hosts, target_mbps, *, options=None, connection_factory=None, private_intra_region=False,
+            measure_latency=False):
     """Caller must persist the report and stop the campaign unless passed is true."""
     if connection_factory is None:
         from deployment_prepare import Connection
@@ -426,6 +487,8 @@ def qualify(hosts, target_mbps, *, options=None, connection_factory=None, privat
                    "interface": host["network_interface"], "replica": host["replica"]}
         if split:
             request["regions"] = regions
+        if measure_latency:
+            request["measure_latency"] = True
         try:
             connection = connection_factory(host)
             reply = connection.command([connection.python(), "-I", "-B", "-c", source],

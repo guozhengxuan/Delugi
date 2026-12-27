@@ -107,6 +107,11 @@ def execute(settings, action, nodes=None, revision=None, *, verifier_receipt=Non
     if action not in ('dispatch','status','collect'):
         raise ValueError('unknown build action')
     selected = Settings(settings)
+    if selected.data.get('provider') == 'gcp':
+        if nodes is not None:
+            raise ValueError('GCP builds require a separate dedicated builder inventory')
+        # A separate builder never consumes the single-use validator directory.
+        selected.root = selected.root.with_name(selected.root.name + '-builder')
     selected.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with cloud.lease_lock(selected.root/'dispatch'):
         if action == 'dispatch':

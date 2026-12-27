@@ -174,6 +174,27 @@ fn finite_healthy_empty_and_unfinished_signed_archives() -> Result<()> {
     Ok(())
 }
 #[test]
+fn signed_trace_failure_and_unbound_success_are_both_rejected() -> Result<()> {
+    let mut fixture = Fixture::new(1, true, false)?;
+    let mut config: Value = serde_json::from_slice(&fixture.config)?;
+    config["latency_trace"] = json!({"max_events":8});
+    fixture.config = serde_json::to_vec(&config)?;
+    fixture.body["configuration_sha256"] = json!(config::digest(&fixture.config));
+    fixture.body["status"] = json!("failed");
+    fixture.body["error"] = json!("latency trace export failed: writer failed");
+    fixture.seal()?;
+    let failure = fixture.verify().unwrap_err();
+    assert!(format!("{failure:#}").contains("failed runtime receipt"));
+
+    // Even a freshly signed success cannot omit a requested trace.
+    fixture.body["status"] = json!("completed");
+    fixture.body["error"] = Value::Null;
+    fixture.seal()?;
+    let missing = fixture.verify().unwrap_err();
+    assert!(format!("{missing:#}").contains("missing receipt file"));
+    Ok(())
+}
+#[test]
 fn same_microsecond_preplay_is_retained_without_retroactive_credit() -> Result<()> {
     let mut fixture = Fixture::new(1, true, true)?;
     let result: Value = serde_json::from_str(&fixture.verify()?)?;
@@ -419,7 +440,7 @@ async fn actual_publication_journal_overflow_is_atomic() -> Result<()> {
             transactions: vec![transaction],
         }],
     });
-    assert!(publication.is_err());
+    assert!(publication.unwrap_err().to_string().contains("max_journal_bytes="));
     let (_freeze_us, rows, outputs, counts) = workload.freeze();
     assert!(outputs.is_empty());
     assert!(rows[0].admitted_us.is_some());

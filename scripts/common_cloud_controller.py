@@ -163,14 +163,13 @@ def _collect(plan, connection, output, destination):
             published = json.loads(index.read_text())
             if published != state['publication']:
                 raise ValueError('release index differs from the build record')
-            import campaign_execute
-            if set(published['native']) != set(campaign_execute.NATIVE_ROLES):
-                raise ValueError('incomplete unified Linux publication')
-            for profile, sha in published['native'].items():
-                if placement.sha(index.parent/(profile+'.tar')) != sha:
+            for profile, path in worker.native_archives(index.parent, published).items():
+                if placement.sha(path) != published['native'][profile]:
                     raise ValueError('collected native publication changed')
             remote = published['common']
         else:
+            if 'native' in state.get('publication', {}):
+                raise ValueError('missing unified Linux publication index')
             remote = json.loads((files/'publication/publication.json').read_text())
         binary_archive = files/'publication/common-node.tar.gz'
         if placement.sha(binary_archive)!=remote['sha256']: raise ValueError('collected publication changed')

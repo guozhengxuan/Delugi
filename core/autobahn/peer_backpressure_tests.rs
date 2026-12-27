@@ -8,6 +8,34 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn preconnect_starts_each_primary_and_worker_connection_without_sending_data() {
+    timeout(Duration::from_secs(3), async {
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let mut primary = ReliableSender::new();
+        primary.preconnect([address, address]);
+        let (socket, _) = peer.accept().await.unwrap();
+        let mut wire = Framed::new(socket, LengthDelimitedCodec::new());
+        let ack = primary.send(address, Bytes::from_static(b"first")).await;
+        assert_eq!(&wire.next().await.unwrap().unwrap()[..], b"first");
+        wire.send(Bytes::from_static(b"ack")).await.unwrap();
+        assert_eq!(&ack.await.unwrap()[..], b"ack");
+
+        let mut worker = crate::SimpleSender::new();
+        worker.preconnect([address, address]);
+        let (socket, _) = peer.accept().await.unwrap();
+        let mut wire = Framed::new(socket, LengthDelimitedCodec::new());
+        worker.send(address, Bytes::from_static(b"batch")).await;
+        assert_eq!(&wire.next().await.unwrap().unwrap()[..], b"batch");
+        assert!(timeout(Duration::from_millis(40), peer.accept())
+            .await
+            .is_err());
+    })
+    .await
+    .expect("preconnect must not wait for the first payload");
+}
+
+#[tokio::test]
 async fn stalled_peer_leaves_healthy_peer_live_and_replays_in_order() {
     timeout(Duration::from_secs(10), async {
         let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();

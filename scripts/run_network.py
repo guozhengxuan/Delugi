@@ -549,7 +549,7 @@ class Controller:
         with self.lock:
             if not self.streaming:
                 self.commands.append(record)
-            elif kind not in {"cohort", "outputs", "batches"} or reply.get("ok") is not True:
+            elif kind not in {"cohort", "outputs", "batches", "causal_trace"} or reply.get("ok") is not True:
                 self.stream.write(json.dumps(record, separators=(",", ":")) + "\n")
                 self.stream.flush()
             self.traffic[node_id]["requests"] += 1

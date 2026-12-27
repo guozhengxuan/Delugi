@@ -73,6 +73,12 @@ impl Status {
     }
 }
 
+#[derive(Default)]
+struct Local {
+    sequence: u64,
+    bulk_enabled: bool,
+}
+
 struct Inner<P: Authentication> {
     id: Id,
     max_message_bytes: usize,
@@ -80,7 +86,7 @@ struct Inner<P: Authentication> {
     transport: Mutex<Transport<P>>,
     incoming: mpsc::Sender<ReceivedBytes<P::Channel>>,
     bytes: Arc<Semaphore>,
-    local_sequence: Mutex<u64>,
+    local: Mutex<Local>,
     status: Arc<Status>,
 }
 
@@ -96,6 +102,89 @@ impl<P: Authentication> Clone for Sender<P> {
 }
 
 impl<P: Authentication> Sender<P> {
+    /// An independent bulk producer may hold a bounded, caller-owned
+    /// payload while waiting for admission. Never use this from the sole
+    /// consumer of this mailbox. None means no send effect took place.
+    pub fn try_send_bulk(
+        &self,
+        to: Id,
+        channel: P::Channel,
+        payload: &[u8],
+        accounting: &P::Accounting,
+    ) -> Result<Option<SendReceipt>, String>
+    where
+        P::Accounting: Clone,
+    {
+        self.inner.status.check()?;
+        if to != self.inner.id {
+            let mut transport = self
+                .inner
+                .transport
+                .lock()
+                .map_err(|_| "transport lock poisoned")?;
+            if !transport.can_send_bulk(to, channel, payload)? {
+                return Ok(None);
+            }
+            return transport
+                .send_or_defer_accounted(to, channel, payload.to_vec(), accounting.clone())
+                .map(Some);
+        }
+        if payload.len() > self.inner.max_message_bytes {
+            return Err("self message exceeds declared bound".into());
+        }
+        // Local data and the remote pump share the same admission threshold.
+        // Consensus self-send can still use the reserved bytes and frames.
+        let mut local = self
+            .inner
+            .local
+            .lock()
+            .map_err(|_| "self sequence lock poisoned")?;
+        local.bulk_enabled = true;
+        if !self.inner.can_admit_data(payload.len(), false) {
+            return Ok(None);
+        }
+        let lease = match self
+            .inner
+            .bytes
+            .clone()
+            .try_acquire_many_owned(payload.len() as u32)
+        {
+            Ok(lease) => lease,
+            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
+            Err(_) => return Err("async transport mailbox closed".into()),
+        };
+        let permit = match self.inner.incoming.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => return Ok(None),
+            Err(_) => return Err("async transport mailbox closed".into()),
+        };
+        accounting.validate(channel, payload)?;
+        let next = local
+            .sequence
+            .checked_add(1)
+            .ok_or("self sequence exhausted")?;
+        self.inner.record_leased();
+        permit.send(ReceivedBytes {
+            frame: Received {
+                from: to,
+                sequence: next,
+                layer: channel,
+                payload: payload.to_vec(),
+                received_at: Instant::now(),
+            },
+            _lease: lease,
+        });
+        local.sequence = next;
+        self.inner
+            .status
+            .self_frames
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(Some(SendReceipt {
+            sequence: next,
+            deferred: false,
+        }))
+    }
+
     /// No socket write or ACK wait occurs in this future. Exhaustion is an
     /// explicit error: an actor must fail the run or retain/retry the effect.
     pub async fn send(
@@ -120,12 +209,15 @@ impl<P: Authentication> Sender<P> {
         if payload.len() > self.inner.max_message_bytes {
             return Err("self message exceeds declared bound".into());
         }
-        let mut sequence = self
+        let mut local = self
             .inner
-            .local_sequence
+            .local
             .lock()
             .map_err(|_| "self sequence lock poisoned")?;
-        let next = sequence.checked_add(1).ok_or("self sequence exhausted")?;
+        let next = local
+            .sequence
+            .checked_add(1)
+            .ok_or("self sequence exhausted")?;
         let lease = self
             .inner
             .bytes
@@ -147,7 +239,7 @@ impl<P: Authentication> Sender<P> {
                 _lease: lease,
             })
             .map_err(|_| "async self-delivery frame envelope exhausted or closed")?;
-        *sequence = next;
+        local.sequence = next;
         self.inner
             .status
             .self_frames
@@ -156,6 +248,16 @@ impl<P: Authentication> Sender<P> {
             sequence: next,
             deferred: false,
         })
+    }
+
+    /// Advisory only. Normal send still enforces all hard limits.
+    pub fn has_peer_headroom(&self, to: Id, frames: usize) -> Result<bool, String> {
+        self.inner.status.check()?;
+        self.inner
+            .transport
+            .lock()
+            .map_err(|_| "transport lock poisoned")?
+            .has_peer_headroom(to, frames)
     }
 
     pub fn snapshot(&self) -> Snapshot<P::Channel> {
@@ -171,16 +273,19 @@ impl<P: Authentication> Sender<P> {
 }
 
 impl<P: Authentication> Inner<P> {
-    /// The bridge is the sole remote producer. A protocol actor may need to
-    /// send to itself before it can drain this same mailbox, so only remote
-    /// admission waits for headroom. Concurrent local sends can use that
-    /// headroom immediately. Both still use the same hard byte and frame caps.
-    fn can_admit_remote(&self, len: usize) -> bool {
-        let reserve = self.max_message_bytes.min(self.limits.inbox_bytes / 2);
-        // Even the smallest valid inbox must fit one full-size remote frame.
-        let needed = (len + reserve).min(self.limits.inbox_bytes);
+    /// Leave room for non-waiting control sends. Once a producer has
+    /// opted into local bulk delivery, the bridge reserves an additional
+    /// message where possible so steady ingress cannot starve that producer.
+    /// Neither reservation expands the physical byte or frame envelope.
+    fn can_admit_data(&self, len: usize, reserve_local_batch: bool) -> bool {
+        let extra = usize::from(reserve_local_batch);
+        let reserve = self
+            .max_message_bytes
+            .saturating_mul(1 + extra)
+            .min(self.limits.inbox_bytes / 2);
+        let needed = len.saturating_add(reserve).min(self.limits.inbox_bytes);
         self.bytes.available_permits() >= needed
-            && self.incoming.capacity() > (self.limits.inbox_frames / 2).min(32)
+            && self.incoming.capacity() > (self.limits.inbox_frames / 2).min(32 + extra)
     }
 
     fn record_leased(&self) {
@@ -291,7 +396,7 @@ impl<P: Authentication> Service<P> {
             transport: Mutex::new(transport),
             incoming,
             bytes: Arc::new(Semaphore::new(limits.inbox_bytes)),
-            local_sequence: Mutex::new(0),
+            local: Mutex::default(),
             status: status.clone(),
         });
         let work = inner.clone();
@@ -370,8 +475,15 @@ fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
                 }
             }
         }
+        // Serialize the credit check and reservation with self delivery.
+        // Never hold this lock during a wait, I/O or native dispatch.
+        let local = inner
+            .local
+            .lock()
+            .map_err(|_| "self sequence lock poisoned")?;
         if let Some(frame) = pending.take() {
-            if !inner.can_admit_remote(frame.payload.len()) {
+            if !inner.can_admit_data(frame.payload.len(), local.bulk_enabled) {
+                drop(local);
                 // Keep the same bounded pending frame and retry deferred TCP
                 // writes on every poll. Never drop or reorder a remote frame.
                 pending = Some(frame);
@@ -406,6 +518,7 @@ fn pump<P: Authentication>(inner: &Inner<P>) -> Result<(), String> {
                 }
             }
         }
+        drop(local);
         thread::park_timeout(inner.limits.poll_interval);
     }
     inner.status.pending_bytes.store(0, Ordering::Relaxed);

@@ -130,6 +130,37 @@ impl Default for Limits {
 pub struct NetworkPipeline {
     pub split_streams: bool,
     pub parallel_verification: bool,
+    /// Cap keyed QS workers. Omission keeps one lane and older signed profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_qs_verification_lanes: Option<usize>,
+}
+
+impl NetworkPipeline {
+    fn validate(self) -> Result<()> {
+        if let Some(limit) = self.max_qs_verification_lanes {
+            ensure!(
+                self.parallel_verification && (1..=256).contains(&limit),
+                "QS lanes require parallel verification and a limit in 1..=256"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn old_pipeline_serializes_unchanged_and_extra_qs_lanes_are_opt_in() {
+    let old = serde_json::json!({"split_streams":true, "parallel_verification":true});
+    let mut pipeline: NetworkPipeline = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(pipeline).unwrap(), old);
+    assert!(pipeline.validate().is_ok());
+    for limit in [0, 257] {
+        pipeline.max_qs_verification_lanes = Some(limit);
+        assert!(pipeline.validate().is_err());
+    }
+    pipeline.max_qs_verification_lanes = Some(4);
+    assert!(pipeline.validate().is_ok());
+    pipeline.parallel_verification = false;
+    assert!(pipeline.validate().is_err());
 }
 
 /// Workload identity checks only. This never changes native vote or proof verification.
@@ -138,6 +169,12 @@ pub struct NetworkPipeline {
 pub struct OutputVerification {
     pub parallel: bool,
     pub min_batch_txns: usize,
+    /// The precheck is only an optimization. Misses use full verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_on_ingest: Option<bool>,
+    /// Keep an ordered publication miss off the speculative Rayon queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prioritize_publication: Option<bool>,
 }
 
 impl Default for OutputVerification {
@@ -145,17 +182,56 @@ impl Default for OutputVerification {
         Self {
             parallel: true,
             min_batch_txns: 64,
+            verify_on_ingest: None,
+            prioritize_publication: None,
         }
     }
 }
 
-/// Scheduling only. Worker limits, protocol timers and batch eligibility
-/// remain independent of these controls.
+impl OutputVerification {
+    pub(crate) fn resolved(mut self) -> Self {
+        self.verify_on_ingest.get_or_insert(true);
+        self.prioritize_publication.get_or_insert(true);
+        self
+    }
+
+    pub(crate) fn for_publication(self, offloaded: bool, competing: bool) -> Self {
+        let mut policy = self.resolved();
+        if offloaded && competing && policy.prioritize_publication == Some(true) {
+            policy.parallel = false;
+        }
+        policy
+    }
+}
+
+#[test]
+fn only_offloaded_cache_misses_bypass_parallel_verification() {
+    let policy = OutputVerification::default();
+    assert!(!policy.for_publication(true, true).parallel);
+    assert!(policy.for_publication(false, true).parallel);
+    assert!(policy.for_publication(true, false).parallel);
+    let control = OutputVerification {
+        prioritize_publication: Some(false),
+        ..policy
+    };
+    assert!(control.for_publication(true, true).parallel);
+    let serial = OutputVerification {
+        parallel: false,
+        ..control
+    };
+    assert!(!serial.for_publication(true, true).parallel);
+}
+
+/// Scheduling only. Protocol timers and batch eligibility are independent.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scheduling {
     pub disable_lifo_slot: bool,
     pub offload_publication: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokio_workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rayon_workers: Option<usize>,
 }
 
 impl Default for Scheduling {
@@ -163,8 +239,47 @@ impl Default for Scheduling {
         Self {
             disable_lifo_slot: true,
             offload_publication: true,
+            tokio_workers: None,
+            rayon_workers: None,
         }
     }
+}
+
+impl Scheduling {
+    pub(crate) fn workers(self, cpus: usize) -> Result<(usize, usize)> {
+        ensure!(cpus > 0, "invalid available CPU count");
+        let automatic = (cpus / 2).clamp(1, 4);
+        let tokio = self.tokio_workers.unwrap_or(automatic);
+        let rayon = self.rayon_workers.unwrap_or(automatic);
+        ensure!(
+            (1..=256).contains(&tokio) && (1..=256).contains(&rayon),
+            "Raptr worker count must be in 1..=256"
+        );
+        Ok((tokio, rayon))
+    }
+}
+
+#[test]
+fn worker_counts_are_bounded_and_independently_configurable() {
+    let automatic = Scheduling::default();
+    for (cpus, workers) in [(1, 1), (4, 2), (8, 4), (64, 4)] {
+        assert_eq!(automatic.workers(cpus).unwrap(), (workers, workers));
+    }
+    let mode: Scheduling =
+        serde_json::from_str(r#"{"tokio_workers":2,"rayon_workers":6}"#).unwrap();
+    assert_eq!(mode.workers(8).unwrap(), (2, 6));
+    assert!(Scheduling {
+        tokio_workers: Some(0),
+        ..mode
+    }
+    .workers(8)
+    .is_err());
+    assert!(Scheduling {
+        rayon_workers: Some(257),
+        ..mode
+    }
+    .workers(8)
+    .is_err());
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,6 +358,8 @@ impl Config {
 
     pub fn parse(bytes: &[u8], id: u32) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
+        config.scheduling.unwrap_or_default().workers(1)?;
+        config.network_pipeline.unwrap_or_default().validate()?;
         if let Some(qs) = &config.quorum_store {
             ensure!(
                 qs.opt_qs_minimum_batch_age_usecs <= (1 << 30),

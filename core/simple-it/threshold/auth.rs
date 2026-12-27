@@ -36,7 +36,7 @@ impl LaneVerifier {
         }
         // Leave capacity for the reactor, proposer, and local aggregation.
         let limit = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3));
+            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 6));
         log::info!("Simple-IT threshold lane verification workers: {}", limit);
         Some(Self {
             committee: Arc::new(committee.clone()),
@@ -128,7 +128,7 @@ pub(crate) fn start(committee: &Committee, me: PublicKey) {
 // on the native bincode layout while retaining both lane gates.
 static LANES_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-fn ordering_enabled() -> bool {
+pub(crate) fn ordering_enabled() -> bool {
     t::enabled() && !*LANES_ONLY.get().expect("missing threshold scope")
 }
 
@@ -158,7 +158,57 @@ pub(crate) mod ordering_wire {
     }
 }
 
-pub(crate) fn check_mode(expected: Option<&str>, lanes_only: bool) {
+// Separate profile and signed statement domain. Existing lanes and ordering
+// retain the original compact encoding, including on archived replay.
+static AUTHOR_COLLECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn author_collected() -> bool {
+    AUTHOR_COLLECTED.get().copied().unwrap_or(false)
+}
+
+fn install_profile(lanes_only: bool, author: bool) {
+    assert!(
+        !author || lanes_only,
+        "author collection requires signature-free ordering"
+    );
+    AUTHOR_COLLECTED
+        .set(author)
+        .expect("collection mode already installed");
+}
+
+// Unit encodes to zero bytes in the legacy bincode layout.
+macro_rules! conditional_wire {
+    ($module:ident, $present:expr) => {
+        pub(crate) mod $module {
+            use super::*;
+            pub fn serialize<T: Serialize, S: serde::Serializer>(
+                value: &T,
+                s: S,
+            ) -> Result<S::Ok, S::Error> {
+                if $present {
+                    value.serialize(s)
+                } else {
+                    s.serialize_unit()
+                }
+            }
+            pub fn deserialize<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> Result<T, D::Error> {
+                if $present {
+                    T::deserialize(d)
+                } else {
+                    <()>::deserialize(d)?;
+                    Ok(T::default())
+                }
+            }
+        }
+    };
+}
+conditional_wire!(author_wire, author_collected());
+conditional_wire!(broadcast_wire, !author_collected());
+
+pub(crate) fn check_mode(expected: Option<&str>, lanes_only: bool, author: bool) {
+    install_profile(lanes_only, author);
     assert!(!lanes_only || expected.is_some());
     LANES_ONLY
         .set(lanes_only)
@@ -180,7 +230,11 @@ fn check(valid: bool) -> DagResult<()> {
 
 fn statement(tag: u8, round: u64, value: &Id, lane: Option<PublicKey>) -> Digest {
     let mut h = Sha256::new();
-    h.update(b"simpleit-mempool/threshold/v1");
+    if author_collected() {
+        h.update(b"simpleit-mempool/author/v1");
+    } else {
+        h.update(b"simpleit-mempool/threshold/v1");
+    }
     h.update([tag]);
     h.update(round.to_le_bytes());
     h.update(value.0);
@@ -271,12 +325,13 @@ fn combine(votes: &Votes, phase: Phase, digest: &Digest) -> DagResult<Certificat
 }
 
 // Native block certificates and local advancement (n-f) are independent. The
-// 2f+1 selection proof can reuse n-f exactly when n=3f+1.
+// n=50 extension selects at n-f, sharing the same verified statement as
+// advancement. The legacy 33-share key is never used by this profile.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Lane(Share, Share);
+pub struct Lane(#[serde(with = "broadcast_wire")] Share, Share);
 
 fn distinct_selection(n: usize) -> bool {
-    n != 3 * ((n - 1) / 3) + 1
+    n != 50 && n != 3 * ((n - 1) / 3) + 1
 }
 
 impl Lane {
@@ -285,6 +340,9 @@ impl Lane {
             return Self::default();
         }
         let digest = statement(0, height, id, Some(origin));
+        if author_collected() {
+            return Self(Share::default(), sign(Phase::Prepare, &digest, false));
+        }
         Self(
             sign(Phase::Availability, &digest, false),
             sign(
@@ -300,6 +358,9 @@ impl Lane {
             return Ok(());
         }
         let digest = statement(0, v.height, &v.id, Some(v.origin));
+        if author_collected() {
+            return verify(&self.1, v.author, Phase::Prepare, &digest, false);
+        }
         verify(&self.0, v.author, Phase::Availability, &digest, false)?;
         verify(
             &self.1,
@@ -326,6 +387,23 @@ impl LaneVotes {
         }
         let who = Member(v.author.0);
         let digest = statement(0, v.height, &v.id, Some(v.origin));
+        if author_collected() {
+            check(local)?;
+            // The single n-f proof also implies f+1 holders. The shared
+            // backend names this strong key Prepare. No ordering vote is signed.
+            if self.1.len() >= c.quorum_threshold() as usize {
+                return Ok(Certificate::default());
+            }
+            self.1
+                .push((who, v.proof.1 .0.clone().ok_or(DagError::InvalidHeaderId)?));
+            if self.1.len() == c.quorum_threshold() as usize {
+                let start = Instant::now();
+                let proof = combine(&self.1, Phase::Prepare, &digest)?;
+                t::observe_role("availability_generate", start);
+                return Ok(proof);
+            }
+            return Ok(Certificate::default());
+        }
         self.0
             .push((who, v.proof.0 .0.clone().ok_or(DagError::InvalidHeaderId)?));
         self.1
@@ -377,7 +455,7 @@ impl Certificate {
         if !t::enabled() {
             return Ok(());
         }
-        let phase = if local {
+        let phase = if local || author_collected() {
             Phase::Prepare
         } else {
             Phase::Availability
@@ -461,7 +539,8 @@ impl Ballot {
     }
 }
 
-pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String], lanes_only: bool) {
+pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String], lanes_only: bool, author: bool) {
+    install_profile(lanes_only, author);
     LANES_ONLY
         .set(lanes_only)
         .expect("threshold scope already installed");
@@ -474,7 +553,17 @@ pub(crate) fn replay(dir: &Path, hash: &str, keys: &[String], lanes_only: bool) 
     t::initialize_simpleit(&public, None, members, None).expect("threshold replay");
 }
 
-pub(crate) fn verify_event(event: serde_json::Value) {
+pub(crate) fn verify_event(event: serde_json::Value, members: &[String]) {
+    if author_collected() && event["event"] == "apply" {
+        for row in event["cuts"].as_array().expect("applied cuts") {
+            let cut: crate::messages::CutProposal =
+                serde_json::from_value(row.clone()).expect("typed cut");
+            assert_eq!(cut.tips.len(), members.len());
+            assert!(cut.tips.keys().all(|k| members.contains(&hex::encode(k.0))));
+            cut.verify_lane_proofs(|_, _, _| false)
+                .expect("invalid certified frontier");
+        }
+    }
     // In lane-only mode enforce native, proof-free ordering messages even on
     // replay. The ordinary decision verifier checks the authenticated tallies.
     if !ordering_enabled() {
@@ -501,5 +590,59 @@ pub(crate) fn verify_event(event: serde_json::Value) {
                 .expect("DECIDE share");
         }
         _ => (),
+    }
+}
+
+impl crate::messages::Header {
+    pub(crate) fn verify_parent_proof(&self) -> DagResult<()> {
+        if !author_collected() {
+            return Ok(());
+        }
+        match (self.height, &self.parent_proof) {
+            (1, None) => check(self.parent == Id::default()),
+            (h, Some(proof)) if h > 1 && self.parent != Id::default() => {
+                proof.lane(self.author, h - 1, &self.parent, false)
+            }
+            _ => Err(DagError::InvalidHeaderId),
+        }
+    }
+}
+
+impl Certificate {
+    pub(crate) fn identical(&self, other: &Self) -> bool {
+        matches!((bincode::serialize(self), bincode::serialize(other)), (Ok(a),Ok(b)) if a == b)
+    }
+}
+
+impl crate::messages::CutProposal {
+    /// Accept exactly one strong proof for each non-genesis tip. The
+    /// caller may reuse a verified proof only for the identical statement.
+    pub(crate) fn verify_lane_proofs(
+        &self,
+        known: impl Fn(&PublicKey, &crate::messages::Proposal, &Certificate) -> bool,
+    ) -> DagResult<Vec<crate::messages::Certificate>> {
+        check(author_collected())?;
+        check(self.lane_proofs.len() == self.tips.values().filter(|p| p.height > 0).count())?;
+        let mut result = Vec::new();
+        for (origin, tip) in &self.tips {
+            check((tip.height == 0) == (tip.header_digest == Id::default()))?;
+            if tip.height == 0 {
+                continue;
+            }
+            let proof = self
+                .lane_proofs
+                .get(origin)
+                .ok_or(DagError::InvalidHeaderId)?;
+            if !known(origin, tip, proof) {
+                proof.lane(*origin, tip.height, &tip.header_digest, false)?;
+                result.push(crate::messages::Certificate {
+                    origin: *origin,
+                    height: tip.height,
+                    header_id: tip.header_digest.clone(),
+                    proof: proof.clone(),
+                });
+            }
+        }
+        Ok(result)
     }
 }

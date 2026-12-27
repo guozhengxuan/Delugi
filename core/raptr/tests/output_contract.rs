@@ -315,7 +315,15 @@ fn capacity_rejection_does_not_advance_prefix_or_hide_resolved_pending_payload()
     let mut contract = OutputContract::new(bounded);
     let first = contract.reserve(initial.clone()).unwrap().ticket;
     let before = contract.snapshot();
-    assert_eq!(contract.reserve(extension.clone()), Err(Error::Capacity));
+    assert!(matches!(
+        contract.reserve(extension.clone()),
+        Err(Error::CapacityLimit {
+            field: "max_pending_transactions",
+            pending: 2,
+            limit: 2,
+            ..
+        })
+    ));
     assert_eq!(contract.snapshot(), before);
     contract
         .resolve_native_fetch(first, fetched(&initial), &FixtureVerifier)
@@ -323,6 +331,18 @@ fn capacity_rejection_does_not_advance_prefix_or_hide_resolved_pending_payload()
     assert_eq!(contract.snapshot().pending_transactions, 2);
     contract.take_ready();
     contract.reserve(extension).unwrap();
+    bounded = limits();
+    bounded.max_pending_payload_bytes = 1;
+    let mut by_bytes = OutputContract::<u8>::new(bounded);
+    assert!(matches!(
+        by_bytes.reserve(initial),
+        Err(Error::CapacityLimit {
+            field: "max_pending_payload_bytes",
+            pending: 0,
+            limit: 1,
+            ..
+        })
+    ));
 }
 
 #[test]

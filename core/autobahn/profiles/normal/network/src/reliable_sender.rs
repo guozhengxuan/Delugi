@@ -57,6 +57,14 @@ impl ReliableSender {
         }
     }
 
+    /// Start the same peer tasks used by send(), without emitting dummy
+    /// application messages or waiting on an offline peer.
+    pub fn preconnect(&mut self, addresses: impl IntoIterator<Item = SocketAddr>) {
+        for address in addresses {
+            self.connections.entry(address).or_insert_with(|| Self::spawn_connection(address));
+        }
+    }
+
     /// Helper function to spawn a new connection.
     fn spawn_connection(address: SocketAddr) -> Sender<InnerMessage> {
         let (tx, rx) = channel(CONNECTION_QUEUE_CAPACITY);

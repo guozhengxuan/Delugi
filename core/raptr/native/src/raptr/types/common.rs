@@ -348,7 +348,7 @@ impl QC {
 }
 
 #[derive(Clone, CryptoHasher, BCSCryptoHash, Serialize, Deserialize)]
-#[serde(from = "CcSerialization")]
+#[serde(try_from = "CcSerialization")]
 pub struct CC {
     round: Round,
     block_digest: HashValue,
@@ -379,14 +379,21 @@ struct CcSerialization {
     aggregated_signature: Signature,
 }
 
-impl From<CcSerialization> for CC {
-    fn from(serialized: CcSerialization) -> Self {
-        CC::new(
+impl TryFrom<CcSerialization> for CC {
+    type Error = &'static str;
+
+    fn try_from(serialized: CcSerialization) -> Result<Self, Self::Error> {
+        // The wire representation can contain only absent-signer markers.
+        // Check actual prefixes before the trusted constructor derives bounds.
+        if serialized.vote_prefixes.prefixes().next().is_none() {
+            return Err("commit certificate has no votes");
+        }
+        Ok(CC::new(
             serialized.round,
             serialized.block_digest,
             serialized.vote_prefixes,
             serialized.aggregated_signature,
-        )
+        ))
     }
 }
 
@@ -436,7 +443,7 @@ impl CC {
 }
 
 #[derive(Clone, CryptoHasher, BCSCryptoHash, Serialize, Deserialize)]
-#[serde(from = "TcSerialization")]
+#[serde(try_from = "TcSerialization")]
 pub struct TC {
     timeout_round: Round,
     vote_data: Vec<(NodeId, SubBlockId)>,
@@ -464,14 +471,72 @@ struct TcSerialization {
     timeout_reason: RoundTimeoutReason,
 }
 
-impl From<TcSerialization> for TC {
-    fn from(serialized: TcSerialization) -> Self {
-        TC::new(
+impl TryFrom<TcSerialization> for TC {
+    type Error = &'static str;
+
+    fn try_from(serialized: TcSerialization) -> Result<Self, Self::Error> {
+        if serialized.vote_data.is_empty() {
+            return Err("timeout certificate has no votes");
+        }
+        Ok(TC::new(
             serialized.timeout_round,
             serialized.vote_data,
             serialized.aggregated_signature,
             serialized.timeout_reason,
-        )
+        ))
+    }
+}
+
+#[cfg(test)]
+mod certificate_decode_tests {
+    use super::*;
+    use ::aptos_types::validator_signer::ValidatorSigner;
+
+    // Only test wire decoding here. Quorums and signatures are checked by
+    // the native verifier independently after deserialization.
+    fn signature() -> Signature {
+        ValidatorSigner::random(Some([23; 32]))
+            .sign(&CcVoteSignatureCommonData {
+                round: 3,
+                block_digest: HashValue::zero(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn commit_certificate_requires_a_prefix_and_preserves_bounds() {
+        let mut cc = CC::new(
+            3,
+            HashValue::zero(),
+            PrefixSet::new([(0, 5), (3, 0)]),
+            signature(),
+        );
+        let wire = bcs::to_bytes(&cc).unwrap();
+        let decoded: CC = bcs::from_bytes(&wire).unwrap();
+        assert_eq!((decoded.commit_prefix, decoded.extend_prefix), (0, 5));
+        assert_eq!(bcs::to_bytes(&decoded).unwrap(), wire);
+        cc.vote_prefixes = PrefixSet::empty();
+        assert!(bcs::from_bytes::<CC>(&bcs::to_bytes(&cc).unwrap()).is_err());
+        // A nonempty compressed set can still have zero signers.
+        cc.vote_prefixes = bcs::from_bytes(&bcs::to_bytes(&vec![u8::MAX]).unwrap()).unwrap();
+        assert!(bcs::from_bytes::<CC>(&bcs::to_bytes(&cc).unwrap()).is_err());
+    }
+
+    #[test]
+    fn timeout_certificate_requires_votes_and_preserves_maximum() {
+        let highest = SubBlockId::new(2, 3);
+        let mut tc = TC::new(
+            3,
+            vec![(0, highest), (1, SubBlockId::genesis())],
+            signature(),
+            RoundTimeoutReason::NoQC,
+        );
+        let wire = bcs::to_bytes(&tc).unwrap();
+        let decoded: TC = bcs::from_bytes(&wire).unwrap();
+        assert_eq!(decoded.extend_id(), highest);
+        assert_eq!(bcs::to_bytes(&decoded).unwrap(), wire);
+        tc.vote_data.clear();
+        assert!(bcs::from_bytes::<TC>(&bcs::to_bytes(&tc).unwrap()).is_err());
     }
 }
 

@@ -1,4 +1,4 @@
-//! Local experiment. Simple-IT threshold lane eligibility and prefix cuts,
+//! Experimental Simple-IT threshold lane eligibility and prefix cuts,
 //! ordered by Commit Moonshot. No lane data are inferred from the schedule.
 use crate::{
     consensus::CommittedBlockEvent,
@@ -11,16 +11,67 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    net::IpAddr,
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaneConfig {
+    /// Explicitly opt into one private overlay address per validator.
+    #[serde(default, skip_serializing_if = "local_only")]
+    pub(crate) remote: bool,
     pub(crate) batch_bytes: usize,
+    #[serde(default = "default_queue_capacity")]
+    pub(crate) queue_capacity: usize,
     pub(crate) delay_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) verification_workers: Option<usize>,
     pub(crate) public_sha256: String,
+}
+
+fn default_queue_capacity() -> usize {
+    4096
+}
+
+fn local_only(remote: &bool) -> bool {
+    !*remote
+}
+
+/// Trusted controller. The validators retain their independently generated
+/// Ed25519 keys. Only their public committee is required to deal lane shares.
+pub fn deal_for_committee(directory: &Path, path: &Path) -> Result<Vec<String>, String> {
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 8192 {
+        return Err("expected a small regular Moonshot membership file".into());
+    }
+    let keys: Vec<String> = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if !(4..=31).contains(&keys.len()) || keys.len() % 3 != 1 {
+        return Err("unsupported Moonshot lane committee size".into());
+    }
+    let members = keys
+        .iter()
+        .map(|s| hex_decode_32(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if members
+        .iter()
+        .zip(&keys)
+        .any(|(m, s)| crate::types::hex_encode(m) != *s)
+    {
+        return Err("noncanonical Moonshot member key".into());
+    }
+    let committee = Committee::new(members)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(directory)
+        .map_err(|e| e.to_string())?;
+    auth::generate(directory, &committee.public_keys_bytes)?;
+    Ok(keys)
 }
 
 #[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -101,23 +152,36 @@ pub(crate) fn validate_config(cfg: &MoonshotConfig) -> Result<(), String> {
     let profile = cfg.lanes.as_ref().ok_or("missing Moonshot lane settings")?;
     let n = cfg.nodes.len();
     let item = cfg.useful_bytes + 52;
+    let mut seen = HashSet::new();
+    for node in &cfg.nodes {
+        let ip = node.address.ip();
+        if profile.remote {
+            if !matches!(ip, IpAddr::V4(addr) if addr.is_private())
+                || node.address.port() == 0
+                || !seen.insert(ip)
+            {
+                return Err(
+                    "remote lanes require distinct private IPv4 addresses and nonzero ports".into(),
+                );
+            }
+        } else if !ip.is_loopback() {
+            return Err("local lanes require loopback addresses".into());
+        }
+    }
     if !(4..=31).contains(&n)
         || n % 3 != 1
         || cfg.active.len() != n
         || cfg.drain_us != 5_000_000
-        || cfg
-            .nodes
-            .iter()
-            .any(|node| !node.address.ip().is_loopback())
         || cfg.max_block_txs.is_some()
         || cfg.forward_interval_ms.is_some()
         || cfg.max_block_bytes.unwrap_or(1 << 20) < n * 52
         || !(item..=1_048_576).contains(&profile.batch_bytes)
+        || !(1..=1_000_000).contains(&profile.queue_capacity)
         || profile.verification_workers.is_some_and(|n| n > 3)
         || profile.delay_ms > 1000
         || profile.batch_bytes / item * (item + 8) + 256 > cfg.max_wire_bytes
     {
-        return Err("invalid local Simple-IT lane configuration or wire budget".into());
+        return Err("invalid Simple-IT lane configuration or wire budget".into());
     }
     hex_decode_32(&profile.public_sha256)?;
     Ok(())
@@ -153,6 +217,7 @@ pub(crate) struct Pool {
     run: Digest,
     layout: Layout,
     pub(crate) queue: VecDeque<(u64, Vec<u8>)>,
+    pub(crate) peak_queued: usize,
     pub(crate) latest: Vec<Tip>,
     pub(crate) bodies: HashMap<Tip, Header>,
     pub(crate) weak: HashMap<Tip, auth::Cert>,
@@ -193,6 +258,7 @@ impl Pool {
             run: hex_decode_32(&cfg.run_id)?,
             layout: Layout::from_config(cfg)?.ok_or("missing lane layout")?,
             queue: VecDeque::new(),
+            peak_queued: 0,
             applied: latest.iter().map(|t| vec![*t]).collect(),
             latest,
             bodies: HashMap::new(),
@@ -262,9 +328,32 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn full(&self) -> bool {
+        self.queue.len() >= self.cfg.queue_capacity
+    }
+
+    fn conflicts(&self, cut: &[Tip]) -> bool {
+        cut.iter().any(|t| {
+            self.net
+                .endorsed
+                .get(&(t.origin, t.height))
+                .is_some_and(|known| known != t)
+                || self.applied[t.origin as usize]
+                    .get(t.height as usize)
+                    .is_some_and(|known| known != t)
+        })
+    }
+
     fn supported(&self, cut: &[Tip]) -> bool {
-        cut.iter()
-            .all(|t| t.height == 0 || self.weak.contains_key(t))
+        // A share quorum alone does not bind the local voter's ancestry.
+        // progress_lane signs only once and only after checking the complete
+        // contiguous, weakly supported prefix. Keep that binding after GC.
+        !self.conflicts(cut)
+            && cut.iter().all(|t| {
+                t.height == 0
+                    || (self.weak.contains_key(t)
+                        && self.net.endorsed.get(&(t.origin, t.height)) == Some(t))
+            })
     }
 
     // Authenticate deferred proposals before buffering. Unsupported cuts,
@@ -281,8 +370,18 @@ impl Pool {
             _ => return Some(msg),
         };
         let cut = decode(&block.transactions, self.c.n).ok()?;
+        if self.conflicts(&cut) {
+            return None;
+        }
         if self.supported(&cut) {
             return Some(msg);
+        }
+        if self
+            .waiting
+            .iter()
+            .any(|(_, peer, m)| *peer == from && *m == msg)
+        {
+            return None;
         }
         if self.waiting.len() >= 4 * self.c.n {
             self.limit_drops += 1;
@@ -298,17 +397,17 @@ impl Pool {
             }
             _ => block.verify_well_formed(&self.c).ok()?,
         };
-        if !self
-            .waiting
-            .iter()
-            .any(|(_, peer, m)| *peer == from && *m == msg)
-        {
-            self.waiting.push_back((cut, from, msg));
+        for tip in &cut {
+            self.schedule_repair(*tip);
         }
+        self.waiting.push_back((cut, from, msg));
         None
     }
 
     pub(crate) fn ready(&mut self) -> Option<(NodeId, WireMessage)> {
+        let mut queued = std::mem::take(&mut self.waiting);
+        queued.retain(|(cut, _, _)| !self.conflicts(cut));
+        self.waiting = queued;
         let pos = self
             .waiting
             .iter()
@@ -393,6 +492,90 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::hex_encode;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn members(n: NodeId) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let key = ValidatorKeypair::from_seed(i, [i as u8; 32]).unwrap();
+                hex_encode(&key.public_bytes())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn private_lane_addresses_are_explicit_and_distinct() {
+        let nodes: Vec<_> = members(31)
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                json!({
+                    "id":i, "public_key":key, "address":format!("10.231.0.{}:9010", i+1),
+                    "key_path":"", "ingress_path":"", "observer_dir":""
+                })
+            })
+            .collect();
+        let mut cfg: MoonshotConfig = serde_json::from_value(json!({
+            "nodes":nodes, "active": (0..31).collect::<Vec<_>>(), "arm_path":"",
+            "run_id":hex_encode(&[7;32]), "dissemination":"simpleit", "useful_bytes":25,
+            "total_rate":50000, "duration_us":45000000, "drain_us":5000000,
+            "lanes":{"batch_bytes":65536,"delay_ms":0,"public_sha256":hex_encode(&[8;32])}
+        }))
+        .unwrap();
+        assert!(cfg.build_committee().is_err());
+        cfg.lanes.as_mut().unwrap().remote = true;
+        assert_eq!(cfg.build_committee().unwrap().quorum, 21);
+        for bad in [
+            "127.0.0.1:9010",
+            "10.231.0.2:9999",
+            "10.1.0.1:0",
+            "0.0.0.0:123",
+            "192.0.2.1:9010",
+            "[::1]:9010",
+        ] {
+            cfg.nodes[0].address = bad.parse().unwrap();
+            assert!(cfg.build_committee().is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn remote_dealer_binds_existing_members_without_node_secrets() {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("lane-dealer-{}", hex_encode(&nonce)));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let input = dir.join("members.json");
+        let out = dir.join("dealer");
+        let keys = members(4);
+        for invalid in [
+            members(5),
+            vec![keys[0].clone(); 4],
+            vec!["bad".to_string(); 4],
+        ] {
+            fs::write(&input, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(deal_for_committee(&out, &input).is_err());
+            assert!(!out.exists());
+        }
+        fs::write(&input, serde_json::to_vec(&keys).unwrap()).unwrap();
+        assert_eq!(deal_for_committee(&out, &input).unwrap(), keys);
+        assert!(deal_for_committee(&out, &input).is_err());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), keys.len() + 1);
+        let public = file_sha256(&out.join("threshold-public.json")).unwrap();
+        for key in keys {
+            let share = out.join(format!("threshold-{key}.json"));
+            assert_eq!(
+                share.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(share).unwrap()).unwrap();
+            assert_eq!(record["signer"], key);
+            assert_eq!(record["public_sha256"], public);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cut_is_complete_canonical_and_budgeted_by_tips() {

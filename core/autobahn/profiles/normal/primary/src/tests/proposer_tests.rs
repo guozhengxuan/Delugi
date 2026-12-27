@@ -93,6 +93,27 @@ async fn propose_payload() {
 }
 
 #[tokio::test]
+async fn ready_digest_and_expired_timer_wait_for_the_first_parent() {
+    let (name, secret) = keys().pop().unwrap();
+    let (parents, rx_parents) = channel(1);
+    let (workers, rx_workers) = channel(1);
+    let (headers, mut received) = channel(1);
+    let (_tickets, rx_tickets) = channel(1);
+    let c = committee();
+    let mut genesis = Certificate::genesis_certs(&c);
+    let digest = Digest(name.0);
+    workers.send((digest.clone(), 0)).await.unwrap();
+    Proposer::spawn(name, c.clone(), SignatureService::new(secret), 32, 5,
+        rx_parents, rx_workers, rx_tickets, headers);
+    assert!(tokio::time::timeout(Duration::from_millis(40), received.recv()).await.is_err());
+    parents.send(genesis.remove(&name).unwrap()).await.unwrap();
+    let h = tokio::time::timeout(Duration::from_secs(1), received.recv()).await.unwrap().unwrap();
+    assert_eq!(h.height, 1);
+    assert_eq!(h.payload.get(&digest), Some(&0));
+    h.verify(&c).unwrap();
+}
+
+#[tokio::test]
 async fn propose_normal() {
     let (name, secret) = keys().pop().unwrap();
     let signature_service = SignatureService::new(secret);

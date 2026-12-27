@@ -90,10 +90,29 @@ def ssh_arguments(host):
     compression = host.get('ssh_compression', False)
     if type(compression) is not bool:
         raise ValueError('SSH compression must be an explicit boolean')
+    pinned = host.get('ssh_pinned_only', False)
+    if type(pinned) is not bool:
+        raise ValueError('SSH pinning must be an explicit boolean')
+    # Do not let a user Host alias, proxy, multiplexed session, second key
+    # database or ssh-agent identity override an out-of-band host binding.
+    isolation = ["-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
+                 "-o", "UpdateHostKeys=no", "-o", "IdentitiesOnly=yes",
+                 "-o", "IdentityAgent=none"] if pinned else []
+    # Each GCE VM has a separate, loopback-only gcloud listener. The
+    # provider's VM name remains the host-key identity across port changes.
+    if 'iap_port' in host or host.get('egress_policy') == 'gcp-cross-region-htb':
+        port = host.get('iap_port')
+        target = host['ssh'].partition('@')[2]
+        if (not pinned or type(port) is not int or not 1024 <= port <= 65535
+                or not re.fullmatch(r'[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?', target)
+                or host.get('egress_policy') != 'gcp-cross-region-htb'):
+            raise ValueError('expected a pinned GCP IAP endpoint')
+        isolation += ['-p', str(port), '-o', 'HostName=127.0.0.1', '-o', 'HostKeyAlias='+target,
+                      '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'CheckHostIP=no']
     values={k:host.get(k,d) for k,d in [('ssh_connect_timeout_s',15),('ssh_keepalive_s',10),('ssh_keepalive_count',3)]}
     if any(type(v) is not int or not 1<=v<=300 for v in values.values()):
         raise ValueError('SSH timeouts/count must be integers in 1..300')
-    return ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout="+str(values['ssh_connect_timeout_s']),
+    return ["ssh", *isolation, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout="+str(values['ssh_connect_timeout_s']),
             "-o", "ServerAliveInterval="+str(values['ssh_keepalive_s']), "-o", "ServerAliveCountMax="+str(values['ssh_keepalive_count']),
             "-o", "UserKnownHostsFile=" + str(Path(host["known_hosts_file"]).expanduser()),
             "-i", str(Path(host["identity_file"]).expanduser())] + (["-C"] if compression else [])

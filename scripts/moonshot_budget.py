@@ -6,17 +6,31 @@ DEFAULT_WIRE_BYTES = 4 * 1024**2
 DEFAULT_FORWARD_INTERVAL_MS = 10
 REQUEST_IDENTITY_BYTES = 52
 BINCODE_LENGTH_BYTES = 8
+LANE_LIMITS = {
+    "lane_batch_bytes": (65536, 1, 1024**2),
+    "lane_delay_ms": (0, 0, 1000),
+    "lane_queue_capacity": (4096, 1, 1_000_000),
+    "lane_verification_workers": (3, 0, 3),
+}
 
 
 def dissemination(options):
     """Omit the local default so existing plans and signed configurations stay unchanged."""
     mode = options.get("dissemination", "local")
+    if mode == "simpleit":
+        if "forward_interval_ms" in options or "max_block_txs" in options:
+            raise ValueError("Moonshot threshold lanes require a byte budget and no forwarding interval")
+        return {"dissemination": mode, **{
+            key: integer(options.get(key, default), lo, hi, "Moonshot " + key)
+            for key, (default, lo, hi) in LANE_LIMITS.items()}}
+    if set(LANE_LIMITS).intersection(options):
+        raise ValueError("Moonshot lane parameters require simpleit dissemination")
     if mode == "local":
         if "forward_interval_ms" in options:
             raise ValueError("Moonshot forward_interval_ms requires shared dissemination")
         return {}
     if mode != "shared":
-        raise ValueError("Moonshot dissemination must be local or shared")
+        raise ValueError("Moonshot dissemination must be local, shared or simpleit")
     interval = integer(options.get("forward_interval_ms", DEFAULT_FORWARD_INTERVAL_MS),
                        1, 1000, "Moonshot forward_interval_ms")
     return {"dissemination": mode, "forward_interval_ms": interval}
@@ -24,6 +38,16 @@ def dissemination(options):
 
 def recorded_dissemination(controls):
     """Apply timer defaults only when planning, never when reading evidence."""
+    if controls.get("dissemination") == "simpleit":
+        if "lanes" in controls:
+            if set(LANE_LIMITS).intersection(controls) or not isinstance(controls["lanes"], dict):
+                raise ValueError("ambiguous Moonshot lane settings")
+            controls = {**controls, **{key: controls["lanes"][key[5:]] for key in LANE_LIMITS
+                                       if key[5:] in controls["lanes"]}}
+        if not set(LANE_LIMITS).issubset(controls):
+            raise ValueError("incomplete Moonshot threshold lane evidence")
+    elif "lanes" in controls:
+        raise ValueError("unexpected Moonshot threshold lanes")
     if controls.get("dissemination") == "shared" and "forward_interval_ms" not in controls:
         raise ValueError("Moonshot shared dissemination lacks its recorded interval")
     return dissemination(controls)
@@ -33,7 +57,7 @@ def checked_dissemination(resolved):
     """Reject a change in the requested distribution policy before either runner starts."""
     requested = dissemination(resolved["requested"]["protocol_options"]["commit-moonshot"])
     effective = resolved["effective"]
-    actual = {key: effective[key] for key in ("dissemination", "forward_interval_ms") if key in effective}
+    actual = {key: effective[key] for key in ("dissemination", "forward_interval_ms", *LANE_LIMITS) if key in effective}
     if dissemination(actual) != requested or actual != requested:
         raise ValueError("Moonshot dissemination differs from the requested configuration")
     return requested

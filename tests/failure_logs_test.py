@@ -80,6 +80,30 @@ class FailureLogs(unittest.TestCase):
         self.assertFalse(detail["verified"])
         self.assertFalse(records["supervisor.stderr"]["available"])
 
+    def test_raptr_pending_trace_failure_is_diagnostic_only(self):
+        final = self.host / "replicas/node-2/final.json"
+        final.parent.mkdir(parents=True)
+        pending = final.with_name("final.pending.json")
+        body = dict(status="failed", id=2, run_id=NONCE * 2, configuration_sha256=BINDING,
+                    error="latency trace export incomplete", files=["do-not-leak"])
+
+        def errors():
+            return logs.remote(self.host, 2, NONCE, BINDING, raptr=True)["files"]["final-errors.json"]
+
+        def receipt(**updates):
+            return json.dumps(dict(signer=2, body=dict(body, **updates)))
+
+        for invalid in [receipt(status="completed"), receipt(configuration_sha256="wrong")]:
+            pending.write_text(invalid)
+            self.assertIsNone(errors())
+        pending.write_text(receipt())
+        self.assertEqual(json.loads(errors()["text"]), dict(
+            status="failed", verified=False, provisional_receipt=True, error=body["error"]))
+        final.write_text(receipt(status="completed", error=None))
+        self.assertEqual(json.loads(errors()["text"]), dict(status="completed", verified=False))
+        final.write_text("truncated")
+        self.assertIsNone(errors())
+
     def test_reject_nonregular_sources_wrong_binding_and_destination_traversal(self):
         self.assertNotIn("sensitive-suffix", logs._record(logs.TAIL + 1, b"sensitive-suffix\n")["text"])
         key = self.root / "private.key"

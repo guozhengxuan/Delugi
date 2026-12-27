@@ -15,6 +15,7 @@ import time
 import compact_campaign as contract
 import cohort_store
 import run_raptr_shared_local as native
+import raptr_trace
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = 'raptr-shared-sustained-v1'
@@ -114,6 +115,8 @@ def bound_files(config, correct, *, replica_directory=None):
             path = native.safe_file(directory, descriptor['name'])
             record = native.file_record(path)
             maximum = config.get('limits',{}).get('max_journal_bytes',4*1024**3) if descriptor['name']=='output.jsonl' else 4*1024**3
+            if descriptor['name'] == 'latency-trace.json':
+                maximum = raptr_trace.FILE_LIMIT
             if record['sha256']!=descriptor['sha256'] or record['bytes']>min(maximum,12*1024**3):
                 raise ValueError('signed sustained evidence changed')
             if 'bytes' in descriptor and record['bytes']!=descriptor['bytes']:

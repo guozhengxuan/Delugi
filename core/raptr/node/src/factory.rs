@@ -104,21 +104,29 @@ impl ProtocolFactory for RaptrFactory {
     }
     fn run(&self, bytes: &[u8], id: u32) -> Result<(), String> {
         let config = Config::parse(bytes, id).map_err(|e| e.to_string())?;
-        shared_runtime_async::initialize_global_rayon(2)?;
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let (tokio_workers, rayon_workers) = config
+            .scheduling
+            .unwrap_or_default()
+            .workers(cpus)
+            .map_err(|e| e.to_string())?;
+        shared_runtime_async::initialize_global_rayon(rayon_workers)?;
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         // Pinned Aptos crates/aptos-runtimes/src/lib.rs disables the LIFO
-        // slot. Preserve our explicit shared-host worker limits.
+        // slot. Worker selection is separately bound into the signed profile.
         if config.scheduling.unwrap_or_default().disable_lifo_slot {
             builder.disable_lifo_slot();
         }
         let runtime = builder
-            .worker_threads(2)
+            .worker_threads(tokio_workers)
             .max_blocking_threads(32)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         runtime
-            .block_on(run(Arc::new(config), bytes, id))
+            .block_on(run(Arc::new(config), bytes, id, cpus))
             .map_err(|e| format!("{e:#}"))
     }
     fn verify_archive(&self, bytes: &[u8], path: &Path) -> Result<String, String> {
@@ -199,7 +207,47 @@ fn file_record(path: &Path, name: &str) -> Result<Value> {
     }
     Ok(json!({"name":name,"sha256":config::hex(hash.finalize().as_slice()),"bytes":bytes,"rows":1}))
 }
-async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
+
+// Retain the signed failure receipt and any earlier runtime error. A trace
+// requested by the configuration must be complete and hashed before success.
+fn bind_latency_trace(
+    result: Result<()>,
+    files: &mut Vec<Value>,
+    trace: Result<Value>,
+) -> Result<()> {
+    match trace {
+        Ok(record) => {
+            files.push(record);
+            result
+        }
+        Err(error) => {
+            let diagnostic = format!("latency trace export failed: {error:#}");
+            match result {
+                Ok(()) => Err(anyhow!(diagnostic)),
+                Err(previous) => Err(previous.context(diagnostic)),
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_trace_forces_failure_and_preserves_runtime_diagnostics() {
+    let mut files = vec![json!({"name":"output.jsonl"})];
+    for previous in [Ok(()), Err(anyhow!("prior runtime error"))] {
+        let failed_before = previous.is_err();
+        let error =
+            bind_latency_trace(previous, &mut files, Err(anyhow!("writer failed"))).unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("latency trace export failed: writer failed"));
+        assert_eq!(diagnostic.contains("prior runtime error"), failed_before);
+        assert_eq!(files.len(), 1);
+    }
+    let record = json!({"name":"latency-trace.json"});
+    bind_latency_trace(Ok(()), &mut files, Ok(record.clone())).unwrap();
+    assert_eq!(files[1], record);
+}
+
+async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()> {
     shared_network::omission::init(
         id as usize,
         config
@@ -219,12 +267,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let latency_trace = config
         .latency_trace
         .as_ref()
-        .map(|settings| {
-            delugi_raptr_core::latency::install(settings.max_events, || {
-                shared_runtime::monotonic_us().expect("host monotonic clock")
-            })
-            .map_err(anyhow::Error::msg)
-        })
+        .map(|settings| crate::latency::install(&directory, settings.max_events))
         .transpose()?;
     let committee = Arc::new(keys.committee.clone());
     let end_guard_seconds = if config.schema == 2 {
@@ -261,7 +304,9 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let mut settings = shared_network::TransportSettings::default();
     if pipeline.split_streams {
         // Leave room for overlapping reconnects. Explicit limits below win.
-        settings.max_reader_connections = settings.max_reader_connections.max(6 * (config.addresses.len() - 1));
+        settings.max_reader_connections = settings
+            .max_reader_connections
+            .max(6 * (config.addresses.len() - 1));
     }
     settings.inbox_capacity = limits.inbox_frames;
     settings.max_inbox_bytes = limits.inbox_bytes;
@@ -316,7 +361,10 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     let cache = proof_cache(&consensus);
     let cache_policy = cache.policy();
     fs::create_dir(directory.join("db"))?;
-    let storage = Arc::new(QuorumStoreDB::open(directory.join("db"))?);
+    let storage = Arc::new(workload.observe_writes(
+        QuorumStoreDB::open(directory.join("db"))?,
+        node_tasks.clone(),
+    ));
     let qs = Assembly::start(
         AssemblyConfig {
             epoch: config.epoch,
@@ -371,6 +419,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         },
         limits.output_capacity,
     );
+    let materializer = materializer.with_prechecks(workload.verified.clone());
     let mut modules = ModuleNetwork::new();
     let core_module = modules.register().await;
     let dl_module = modules.register().await;
@@ -414,12 +463,12 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         qs.inbound.clone(),
         limits.inbox_frames,
         network_tasks,
-        pipeline.parallel_verification,
+        pipeline,
     )?;
     let snapshot = sender.shared().snapshot();
     config::write_json_new(
         &directory.join("effective-profile.json"),
-        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"scheduling":config.scheduling.unwrap_or_default(),"output_verification":config.output_verification.unwrap_or_default(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","tokio_workers":2,"maximum_blocking_threads":32,"rayon_workers":2,"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
+        &json!({"schema":1,"profile":PROFILE,"network_pipeline":pipeline,"scheduling":config.scheduling.unwrap_or_default(),"output_verification":config.output_verification.unwrap_or_default().resolved(),"native_policy_commit":"a4c98047cf8aeae3571168d02fb7e343140d2948","batch_policy":config.batch_policy,"mempool_policy":config.effective_mempool_policy(),"rotating_omission":config.rotating_omission,"transport":snapshot.transport,"consensus":consensus,"quorum_store":qs_config,"crypto":"nativeBCS/BLS/SHA3; ordinaryEd25519outertransport","storage":"blob-lz4-pipelined-v1 Written WAL enabled syncfalse","available_cpus":cpus,"tokio_workers":tokio::runtime::Handle::current().metrics().num_workers(),"maximum_blocking_threads":32,"rayon_workers":rayon::current_num_threads(),"task_executor":"shared global queued-plus-running budgets; group-owned shutdown","endpoint_clock":"CLOCK_MONOTONIC; admission after successful enqueue/publication; verified contiguous application acceptance before diagnostic serialization","output_endpoint":crate::workload::OUTPUT_ENDPOINT,"latency_trace":config.latency_trace,"proof_cache_entries":cache_policy.max_capacity(),"proof_cache_ttl_seconds":cache_policy.time_to_live().map(|ttl| ttl.as_secs()),"native_end_guard_seconds":end_guard_seconds,"configured_delta_ms":config.delta_ms,"injected_delay_ms":0,"native_timer_multipliers":{"leader":4.0,"partial_qc":0.1,"fetch":2.0,"round_sync":15.0},"execution":"consensus-only, signed synthetic Script payload; no Aptos VM/state-sync; fixed quorum-signed genesis ledger","genesis_ledger_sha256":keys.committee.genesis_ledger_sha256,"committee_sha256":config::hex(&keys.public_hash),"materialization_delay_ms":config.materialization_delay_ms,"payload_fault":config.payload_fault,"limits":limits}),
         false,
     )?;
     config::write_json_new(
@@ -479,7 +528,7 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
                     // The workload is already frozen. Drain synchronously
                     // without scheduling any new blocking work.
                     while let Ok(section) = output.try_recv() {
-                        consumer.publish(section)?;
+                        consumer.publish_materialized(section)?;
                     }
                     return Ok::<(),anyhow::Error>(());
                 },
@@ -541,14 +590,18 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     }
     let snapshot_completed_us = clock()?;
     let materialized = materializer.freeze();
-    let frozen_latency = latency_trace.as_ref().map(|recorder| recorder.freeze());
+    let frozen_latency = latency_trace.map(|(recorder, writer)| (recorder.freeze(), writer));
     let frozen_roles = raptr_qs::latency::freeze_roles();
     let frozen_profile = crate::profile::freeze();
     let transport = sender.shared().snapshot();
+    let batch_admission = sender.batch_admission_snapshot();
     if let Some(error) = &transport.terminal_error {
-        result = Err(anyhow!("transport failed at observer freeze: {error}"));
+        // The shared status also carries native commit and materialization
+        // errors. Preserve the originating subsystem in the recorded reason.
+        result = Err(anyhow!("replica failed at observer freeze: {error}"));
     }
     let costs = shared_metrics::snapshot();
+    let ingest = workload.freeze_ingest();
     let payload_fault = sender.payload_fault_snapshot();
     let executor_at_freeze = executor.snapshot();
     if let Err(error) = executor.check() {
@@ -588,23 +641,55 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
     if let Some(windows) = traffic_windows.as_mut() {
         windows["after_shutdown"] = sample_transport(deadline_us)?;
     }
+    let delays = materializer.delay_telemetry();
+    let planned = workload.planned_file();
+    drop(materializer);
+    drop(workload);
     let mut files = frozen.write(&directory, config.limits.max_journal_bytes, &mut counts)?;
-    if let Some(file) = workload.planned_file() {
+    if let Some(file) = planned {
         files.push(file);
         fs::remove_file(directory.join("prepared.spool"))?;
     }
     files.push(file_record(&directory, "workload-manifest.json")?);
     files.push(file_record(&directory, "effective-profile.json")?);
-    if let Some(snapshot) = frozen_latency {
-        let mut document = crate::latency::document(snapshot, &config, &configuration_sha256, id);
-        document["adapter_profile"] = serde_json::to_value(frozen_profile)?;
-        document["role_timing"] = serde_json::to_value(frozen_roles)?;
-        let mut bytes = serde_json::to_vec(&document)?;
-        bytes.push(b'\n');
-        config::write_new(&directory.join("latency-trace.json"), &bytes, false)?;
-        files.push(file_record(&directory, "latency-trace.json")?);
+    let mut body = json!({"schema":1,"profile":PROFILE,"run_id":config.run_id,"configuration_sha256":configuration_sha256,"committee_sha256":config::hex(&keys.public_hash),"id":id,"epoch_us":arm.epoch_us,"deadline_us":deadline_us,"freeze_us":freeze_us,"snapshot_completed_us":snapshot_completed_us,"snapshot_copy_us":snapshot_completed_us.saturating_sub(freeze_us),"executor_at_freeze":executor_at_freeze,"executor_at_cleanup":executor_at_cleanup,"deadline_lateness_us":freeze_us.saturating_sub(deadline_us),"status":if result.is_ok(){"completed"}else{"failed"},"error":result.as_ref().err().map(|e|format!("{e:#}")),"files":files,"counts":counts,"transport":transport.transport,"traffic_windows":traffic_windows,"async_transport":{"leased_bytes":transport.leased_bytes,"maximum_leased_bytes":transport.maximum_leased_bytes,"pending_bytes":transport.pending_bytes,"maximum_pending_bytes":transport.maximum_pending_bytes,"maximum_extra_pending_bytes":transport.maximum_extra_pending_bytes,"self_frames":transport.self_frames,"inbound_frames":transport.inbound_frames,"terminal_error":transport.terminal_error},"output_snapshot":output_snapshot(materialized),"materializer":delays,"payload_fault":payload_fault,"metrics":costs,"ingest_verification":ingest});
+    body["batch_admission"] = batch_admission;
+    // Write a fail-closed, signed diagnostic before any potentially long
+    // spill export. Publishing final.json here could trigger adaptive drain
+    // and falsely imply a complete trace. Only a sealed receipt may do that.
+    let pending = directory.join("final.pending.json");
+    let traced = frozen_latency.is_some();
+    if let Some((snapshot, writer)) = frozen_latency {
+        body["status"] = json!("failed");
+        if result.is_ok() {
+            body["error"] = json!("latency trace export incomplete");
+        }
+        write_receipt(&pending, &keys, id, &body)?;
+        let trace = writer
+            .export(
+                &directory,
+                snapshot,
+                json!({"run_id":config.run_id, "configuration_sha256":configuration_sha256,
+                       "replica":id, "adapter_profile":frozen_profile, "role_timing":frozen_roles}),
+            )
+            .and_then(|()| file_record(&directory, "latency-trace.json"));
+        result = bind_latency_trace(result, &mut files, trace);
+        body["status"] = json!(if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        });
+        body["error"] = json!(result.as_ref().err().map(|e| format!("{e:#}")));
+        body["files"] = Value::Array(files);
     }
-    let body = json!({"schema":1,"profile":PROFILE,"run_id":config.run_id,"configuration_sha256":configuration_sha256,"committee_sha256":config::hex(&keys.public_hash),"id":id,"epoch_us":arm.epoch_us,"deadline_us":deadline_us,"freeze_us":freeze_us,"snapshot_completed_us":snapshot_completed_us,"snapshot_copy_us":snapshot_completed_us.saturating_sub(freeze_us),"executor_at_freeze":executor_at_freeze,"executor_at_cleanup":executor_at_cleanup,"deadline_lateness_us":freeze_us.saturating_sub(deadline_us),"status":if result.is_ok(){"completed"}else{"failed"},"error":result.as_ref().err().map(|e|format!("{e:#}")),"files":files,"counts":counts,"transport":transport.transport,"traffic_windows":traffic_windows,"async_transport":{"leased_bytes":transport.leased_bytes,"maximum_leased_bytes":transport.maximum_leased_bytes,"pending_bytes":transport.pending_bytes,"maximum_pending_bytes":transport.maximum_pending_bytes,"maximum_extra_pending_bytes":transport.maximum_extra_pending_bytes,"self_frames":transport.self_frames,"inbound_frames":transport.inbound_frames,"terminal_error":transport.terminal_error},"output_snapshot":output_snapshot(materialized),"materializer":materializer.delay_telemetry(),"payload_fault":payload_fault,"metrics":costs});
+    write_receipt(&directory.join("final.json"), &keys, id, &body)?;
+    if traced {
+        fs::remove_file(pending)?;
+    }
+    result
+}
+
+fn write_receipt(path: &Path, keys: &Keys, id: u32, body: &Value) -> Result<()> {
     let body_bcs = shared_crypto_aptos::encode(&serde_json::to_vec(&body)?)?;
     let mut signed = b"delugi-shared-observer-receipt-v1\0".to_vec();
     signed.extend_from_slice(&body_bcs);
@@ -614,9 +699,8 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32) -> Result<()> {
         shared_metrics::Operation::ObserverReceiptSign,
     );
     config::write_json_new(
-        &directory.join("final.json"),
+        path,
         &json!({"schema":1,"signer":id,"body":body,"body_bcs_hex":config::hex(&body_bcs),"signature_hex":config::hex(&signature)}),
         false,
-    )?;
-    result
+    )
 }

@@ -3,7 +3,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    env,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -42,6 +41,8 @@ pub trait BlockHandler: Send + Sync {
 
     fn recover_state(&mut self, _state: &Bytes);
 
+    fn recover_pending(&mut self, _payload: &[BaseStatement]) {}
+
     fn cleanup(&self) {}
 }
 
@@ -65,12 +66,75 @@ pub struct RealBlockHandler {
     metrics: Arc<Metrics>,
     receiver: mpsc::Receiver<Vec<Transaction>>,
     pending_transactions: usize,
+    payload: PendingPayload,
     consensus_only: bool,
 }
 
 /// The max number of transactions per block.
-// todo - This value should be in bytes because it is capped by the wal entry size.
 pub const SOFT_MAX_PROPOSED_PER_BLOCK: usize = 20 * 1000;
+
+// Keep a partial ingress batch in FIFO order until the next proposal.
+// Account for every pending payload, including those not yet taken by Core.
+struct PendingPayload {
+    budget: usize,
+    used: usize,
+    remainder: std::iter::Peekable<std::vec::IntoIter<Transaction>>,
+}
+
+impl PendingPayload {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            used: 0,
+            remainder: Vec::new().into_iter().peekable(),
+        }
+    }
+
+    fn take(
+        &mut self,
+        receiver: &mut mpsc::Receiver<Vec<Transaction>>,
+    ) -> Option<Vec<Transaction>> {
+        while self.remainder.peek().is_none() {
+            self.remainder = receiver.try_recv().ok()?.into_iter().peekable();
+        }
+        let mut prefix = Vec::new();
+        while let Some(tx) = self.remainder.peek() {
+            // Fixed bincode Share tag + Transaction vector length.
+            let bytes = tx.data().len() + 12;
+            assert!(
+                bytes <= self.budget,
+                "transaction exceeds network payload budget"
+            );
+            if bytes > self.budget - self.used {
+                break;
+            }
+            self.used += bytes;
+            prefix.push(self.remainder.next().unwrap());
+        }
+        (!prefix.is_empty()).then_some(prefix)
+    }
+}
+
+#[test]
+fn frame_budget_splits_ingress_without_reordering_or_discarding_requests() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let transaction = |x| Transaction::new(vec![x; 20]);
+    let bytes = bincode::serialized_size(&BaseStatement::Share(transaction(0))).unwrap() as usize;
+    assert_eq!(bytes, 32);
+    tx.try_send(vec![transaction(1), transaction(2), transaction(3)])
+        .unwrap();
+    tx.try_send(vec![transaction(4)]).unwrap();
+    let mut payload = PendingPayload::new(2 * bytes);
+    let first = payload.take(&mut rx).unwrap();
+    assert!(first == vec![transaction(1), transaction(2)]);
+    assert!(payload.take(&mut rx).is_none());
+    payload.used -= bytes;
+    assert!(payload.take(&mut rx).unwrap() == vec![transaction(3)]);
+    assert!(payload.take(&mut rx).is_none());
+    payload.used = 0;
+    assert!(payload.take(&mut rx).unwrap() == vec![transaction(4)]);
+    assert!(payload.take(&mut rx).is_none());
+}
 
 impl RealBlockHandler {
     pub fn new(
@@ -80,6 +144,7 @@ impl RealBlockHandler {
         block_store: BlockStore,
         metrics: Arc<Metrics>,
         consensus_only: bool,
+        payload_budget: usize,
     ) -> (Self, mpsc::Sender<Vec<Transaction>>) {
         let (sender, receiver) = mpsc::channel(1024);
         let transaction_log = TransactionLog::start(certified_transactions_log_path)
@@ -93,7 +158,8 @@ impl RealBlockHandler {
             block_store,
             metrics,
             receiver,
-            pending_transactions: 0, // todo - need to initialize correctly when loaded from disk
+            pending_transactions: 0,
+            payload: PendingPayload::new(payload_budget),
             consensus_only,
         };
         (this, sender)
@@ -105,7 +171,7 @@ impl RealBlockHandler {
         if self.pending_transactions >= SOFT_MAX_PROPOSED_PER_BLOCK {
             return None;
         }
-        let received = self.receiver.try_recv().ok()?;
+        let received = self.payload.take(&mut self.receiver)?;
         self.pending_transactions += received.len();
         Some(received)
     }
@@ -188,11 +254,21 @@ impl BlockHandler for RealBlockHandler {
         response
     }
 
+    fn recover_pending(&mut self, payload: &[BaseStatement]) {
+        for statement in payload {
+            if let BaseStatement::Share(tx) = statement {
+                self.pending_transactions += 1;
+                self.payload.used += tx.data().len() + 12;
+            }
+        }
+        assert!(self.payload.used <= self.payload.budget, "pending WAL payload exceeds configured budget");
+    }
+
     fn handle_proposal(&mut self, block: &Data<StatementBlock>) {
-        // todo - this is not super efficient
-        self.pending_transactions -= block.shared_transactions().count();
         let mut transaction_time = self.transaction_time.lock();
-        for (locator, _) in block.shared_transactions() {
+        for (locator, tx) in block.shared_transactions() {
+            self.pending_transactions -= 1;
+            self.payload.used -= tx.data().len() + 12;
             transaction_time.insert(locator, TimeInstant::now());
         }
         if !self.consensus_only {
@@ -351,7 +427,13 @@ impl<H: ProcessedTransactionHandler<TransactionLocator> + Default> TestCommitHan
         transaction_time: Arc<Mutex<HashMap<TransactionLocator, TimeInstant>>>,
         metrics: Arc<Metrics>,
     ) -> Self {
-        Self::new_with_handler(committee, transaction_time, metrics, Default::default())
+        Self::new_with_handler(
+            committee,
+            transaction_time,
+            metrics,
+            Default::default(),
+            false,
+        )
     }
 }
 
@@ -361,8 +443,8 @@ impl<H: ProcessedTransactionHandler<TransactionLocator>> TestCommitHandler<H> {
         transaction_time: Arc<Mutex<HashMap<TransactionLocator, TimeInstant>>>,
         metrics: Arc<Metrics>,
         handler: H,
+        consensus_only: bool,
     ) -> Self {
-        let consensus_only = env::var("CONSENSUS_ONLY").is_ok();
         Self {
             commit_interpreter: Linearizer::new(),
             transaction_votes: TransactionAggregator::with_handler(handler),

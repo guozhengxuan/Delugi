@@ -27,6 +27,6 @@ path = "src/bin/moonshot_node.rs"
 name = "moonshot-replay"
 path = "src/bin/moonshot_replay.rs"
 
-# Only the local lane builder projects this feature into the native workspace.
+# Native builders project this feature when the Autobahn crypto crate is available.
 [lints.rust]
 unexpected_cfgs = {level = "warn", check-cfg = ['cfg(feature, values("simpleit-lanes"))']}

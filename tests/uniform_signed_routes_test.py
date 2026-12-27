@@ -114,7 +114,7 @@ class SignedRoutesTests(unittest.TestCase):
         trial = self.directory / "trial"
         settings = moonshot.controls(4, 10, 100, 100, 8, 100, 16, "silent-first-leader")
 
-        def keygen(*_, env):
+        def keygen(*_, env=None):
             self.assertNotIn("MOONSHOT_SIMPLEIT_DEALER", env)
             (trial / "keys").mkdir()
             for i in range(4):

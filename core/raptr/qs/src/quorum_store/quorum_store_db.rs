@@ -25,6 +25,7 @@ pub const BATCH_ID_CF_NAME: &str = "batch_ID";
 #[cfg(feature = "rocksdb-backend")]
 pub struct QuorumStoreDB {
     db: shared_store_rocksdb::RocksStore,
+    stored: Option<Box<dyn Fn(PersistedValue, usize) + Send + Sync>>,
 }
 
 #[cfg(feature = "rocksdb-backend")]
@@ -35,7 +36,17 @@ impl QuorumStoreDB {
                 root.as_ref().join(QUORUM_STORE_DB_NAME),
                 &[BATCH_CF_NAME, BATCH_ID_CF_NAME],
             )?,
+            stored: None,
         })
+    }
+    /// Move the now-unused native payload to a nonblocking application
+    /// observer after a successful write. The observer has no custody vote.
+    pub fn observe_writes(
+        mut self,
+        stored: impl Fn(PersistedValue, usize) + Send + Sync + 'static,
+    ) -> Self {
+        self.stored = Some(Box::new(stored));
+        self
     }
     pub fn capabilities(&self) -> shared_store_rocksdb::StorageCapabilities {
         shared_store_rocksdb::CAPABILITIES
@@ -79,6 +90,9 @@ impl QuorumStoreStorage for QuorumStoreDB {
                 shared_store_rocksdb::Persistence::Written,
             )
             .map_err(anyhow::Error::from)?;
+        if let Some(stored) = &self.stored {
+            stored(batch, bytes.len());
+        }
         Ok(())
     }
     fn get_batch(&self, digest: &HashValue) -> Result<Option<PersistedValue>, DbError> {

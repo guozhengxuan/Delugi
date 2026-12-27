@@ -85,10 +85,20 @@ class DelugiFifty(unittest.TestCase):
                            ("--spec-snapshot", str(self.path)), ("--ordering-mode", "recovery")):
             self.assertEqual(args[args.index(key) + 1], value)
 
+    def test_n31_two_stream_resource_floor(self):
+        spec.validate_recovery_committee(31, 'recovery', transport={'max_reader_connections': 60})
+        for overrides in ({'max_reader_connections':59}, {'max_inflight_bytes': 64*1024**2}):
+            with self.assertRaisesRegex(ValueError, "n=31 recovery requires"):
+                spec.validate_recovery_committee(31, 'recovery', transport=overrides)
+
     def test_incompatible_modes_and_transport_fail_before_launch(self):
         for overrides in ({"ordering_mode": "recovery_timers"}, {"ordering_mode": "recovery_strict"},
                           {"resource_profile": "complete-32mib-n31-v1"}, {"quorum": 33},
-                          {"transport": {"max_reader_connections": 48}},
+                          {"transport": {"max_reader_connections": 97}},
+                          {"transport": {"max_inflight_bytes": 128 * 1024**2}},
+                          {"transport": {"max_inflight_frames": 1}},
+                          {"transport": {"max_deferred_frames_per_peer": 1}},
+                          {"transport": {"outbox_capacity": 1}},
                           {"transport": {"max_inflight_bytes": 64 * 1024**2}},
                           {"transport": {"max_outstanding_bytes": 49 * (64 * 1024**2 + 520) - 1}}):
             cfg = copy.deepcopy(self.config)

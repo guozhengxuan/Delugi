@@ -30,6 +30,14 @@ assumes one timely, full pull per tick. Dynamic pull limits, byte caps,
 missed ticks and backpressure also affect the actual service rate.
 Use the number of submitting replicas when extrapolating to other sizes.
 
+At 16 active origins the same nominal limit is 16 × 500 / 0.15 ≈
+53,333 tx/s. The monitored 100,000 and 200,000 tx/s points put the
+default FIFO pull policy under overload. Report admission, unfinished
+transactions and completed throughput separately. Those two points alone
+cannot establish the capacity of Raptr ordering. Keep host clocks
+synchronized and record their offset uncertainty when comparing the
+wall-clock age of remote batches.
+
 For a separate, explicitly tuned local test at high per-origin rates,
 add the following to the Raptr options object. Keep the same network
 switches and compare with the default on the same signed workload profile.
@@ -85,7 +93,12 @@ independently under `protocol_options.raptr`.
 ```
 
 Disabling Tokio's LIFO slot follows the [Aptos runtime builder](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/crates/aptos-runtimes/src/lib.rs#L36-L54).
-The adapter keeps two Tokio and two Rayon workers per replica. Offloading
+The adapter sets each pool to `max(1, min(available_cpus / 2, 4))` workers
+using integer division. Set `scheduling.tokio_workers` and
+`scheduling.rayon_workers` independently to integers in 1–256 to override
+this policy. The signed effective profile includes the available CPU count
+and actual pool sizes. These are thread budgets. A process CPU cap must
+be applied and checked separately. Offloading
 publication moves nonempty sections onto the existing bounded blocking
 executor. This is a benchmark adapter option. The consumer awaits each
 section in order before reading another. Queueing remains inside end-to-end
@@ -96,10 +109,12 @@ off. Explicit scheduling requests require the matching signed marker.
 All replicas in a verified archive must agree on marker presence.
 
 For a shorter-poll comparison, set
-`quorum_store.batch_generation_poll_interval_ms` to 100 on one arm and
+`quorum_store.batch_generation_poll_interval_ms` to 50 on one arm and
 150 on the control. Hold the 80 ms minimum nonempty interval and all
 sender limits fixed. The generator still checks backpressure and elapsed
-time on each tick. Compare batch sizes, availability work, output time,
+time on each tick. At 50 ms the second tick can meet the 80 ms minimum,
+so the effective nonempty interval is often near 100 ms.
+Compare batch sizes, availability work, output time,
 admissions and bytes alongside latency. Polling more often can also
 change the number of transactions pulled per second.
 
@@ -135,6 +150,11 @@ replica, before other workers. Check local resource limits before scaling.
 
 ## Verification and backpressure
 
+The adapter rejects a commit certificate with no present vote prefixes
+or a timeout certificate with no votes during deserialization. This avoids
+calling the pinned constructors with empty inputs. Valid BCS encodings,
+quorum checks and signature verification are unchanged.
+
 The pinned upstream managers schedule verification concurrently for
 [consensus](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/raptr_manager.rs#L878-L913)
 and [Quorum Store](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/epoch_manager.rs#L1621-L1665).
@@ -145,45 +165,103 @@ all readers. Socket separation alone cannot guarantee scheduling isolation.
 The `qs_overlap` diagnostic measures overlap with recorded Quorum Store work.
 Concurrent overlap does not establish that it caused the queue delay.
 
+## Trace storage
+
+In streamed archives, `latency_trace.max_events` is a memory sizing hint.
+Each sender keeps at most one full batch while waiting to hand it to the
+bounded channel. A stalled disk can still delay a producer that must send
+a full batch. The recorder releases its lock for that wait, so new events
+can fill the next batch and observation can freeze. The signed trace's
+`spool.backpressure_count` counts delayed batches. Its `backpressure_us`
+sums producer wait intervals through freeze, including overlapping waits.
+It can exceed wall-clock time.
+
+After freeze the replica signs a fail-closed diagnostic in
+`final.pending.json` before exporting any requested trace. Only then
+does it publish the authoritative `final.json` and remove the diagnostic.
+This preserves the existing completion signal and binds the exported file
+into the successful signed receipt. A trace export or hashing error
+makes the run fail. If storage still permits, `final.json` records the
+signed failure and the available evidence. The verifier rejects that
+receipt. A successful traced run always requires the complete bound trace.
+If export is interrupted before a terminal file exists, the remote failure
+collector can still extract redacted diagnostics from the pending file.
+It labels these provisional and unverified. An existing terminal file
+always takes precedence, even if malformed.
+
 ## Application verification
 
-The application checks the benchmark identity and the native transaction
-signature at materialization. This is a workload adapter cost, separate from
-verification of consensus messages and availability proofs. The default for
-new runs uses the existing two Rayon workers for batches of at least 64
-transactions. Smaller batches stay on the serial path. No additional worker
-pool is created.
+New runs precheck the benchmark identity, native Ed25519 signature, canonical
+envelope and exact request bytes after each successful Quorum Store write.
+The [pinned execution pipeline](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/execution_pipeline.rs#L145-L174)
+parallelizes transaction signature checks during block preparation. Moving
+this work earlier to QS storage is a benchmark adapter experiment. It can
+check data that never commits. Consensus and availability proofs remain
+independently authenticated. The native signed transaction stays on the wire.
 
-For a serial control, include this field in the same Raptr options object.
+At most 16 outstanding blocking jobs, one quarter of the process blocking
+task limit and 16 MiB of encoded input are allowed for speculative checks.
+The output payload limit also caps their encoded input. Completed checks
+occupy at most 8,192 batch slots and a separate cache bounded by the same
+transaction and payload limits as pending output. These are accounting
+limits on native bytes and counts, with extra in-memory object overhead.
+Jobs use the existing shared executor and Rayon pool. Batches below the
+parallel threshold run serially within their job.
+
+The cache key is the complete 120-byte native descriptor, including the
+author-bound payload digest. Both insertion and materialization independently
+validate the hash, length and count of the actual payload. Only the sealed
+materializer path consumes a cached check. Overload, eviction, duplicates
+and misses use full publication checks. The consumer retains native order,
+deduplication and the admission-dependent eligibility check. Offline replay
+still verifies the transactions from the exact journal bytes.
+
+By default, `output_verification.prioritize_publication` gives the oldest
+released section a direct verification path. With prechecks and
+`scheduling.offload_publication` enabled, the ordered blocking job samples
+the existing ingest permits once per section. If any speculative job is
+outstanding, the consumer verifies cache misses itself in wire order.
+This avoids queueing either the section or its individual batches behind
+speculative work. When all permits are free, the usual parallel thresholds
+still apply. The snapshot is a scheduling hint. It neither establishes
+CPU saturation nor cancels a running check.
+
+The consumer still awaits one section at a time. Its blocking worker may
+now perform verification concurrently with all Rayon workers. Keep the same
+CPU allocation and record CPU time in comparisons. The job and byte limits,
+late cache lookup, signature checks, eligibility and output timestamps are
+unchanged. For a controlled comparison set `prioritize_publication` explicitly
+to true or false with both prechecks and offloading enabled. An explicit
+setting requires a matching signed profile. Older profiles without this
+field describe the original shared pool and can be replayed together when
+the request also omitted it. A fleet archive cannot mix marker versions.
+
+To isolate verification timing, keep `parallel` and `min_batch_txns` fixed and
+toggle `verify_on_ingest`. The following example uses the previous parallel
+post-commit path. Setting `parallel` to false as well gives a serial control.
 
 ```json
 {
   "output_verification": {
-    "parallel": false,
+    "verify_on_ingest": false,
+    "parallel": true,
     "min_batch_txns": 64
   }
 }
 ```
 
 The threshold accepts integers from 1 through 1,000,000 and applies to
-individual batches. The two controls are independent of
-`network_pipeline.parallel_verification`. Both are bound to the signed
+individual batches. These controls are independent of
+`network_pipeline.parallel_verification`. All are bound to the signed
 effective profile. Archives predating the output policy used serial checks.
 
-The parallel path only distributes the immutable `identify` operation.
-Every occurrence goes through the same checks. Indexed collection preserves
-batch order, including duplicate and ineligible transactions. The output
-consumer joins all workers before reading admission state, assigning credit
-or sampling the output timestamp. The offline verifier still replays the
-journal in order.
-
-With latency tracing, `publication.parallel_batch` and
-`publication.serial_batch` count and time batch checks inside `identify`.
+The signed receipt's `ingest_verification` reports hits, misses, evictions,
+skipped checks and invalid payloads. With latency tracing, `ingest.validation`
+and `publication.identify` measure these phases separately. They can overlap.
 The sum of per-signature elapsed times may exceed the wall time of a
-parallel batch. For valid benchmark traffic, compare the verification count
-in the signed metrics against the raw transaction occurrences at **every**
-replica. Origin completions alone count each admitted transaction at most
-once across the whole experiment.
+parallel batch. Speculative checks may include unselected payloads and
+some cache misses may repeat a check. Origin completions count each admitted
+transaction at most once across the whole experiment.
 
 ## Publication timing
 

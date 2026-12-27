@@ -33,12 +33,16 @@ while select.select([sys.stdin], [], [], 30)[0]:
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     counters = [int((nic / key).read_text()) for key in
                 ('ifindex', 'statistics/rx_bytes', 'statistics/tx_bytes')]
+    # refresh-guest-gate
     print(challenge, boot, *counters, time.monotonic_ns(), flush=True)
 """
 
 
-def _start(host, interface):
-    command = shlex.join([host['python_executable'], '-I', '-B', '-u', '-c', _WORKER, interface])
+def _start(host, interface, *, gcp=False):
+    worker = _WORKER
+    if gcp:
+        raise ValueError('GCP monitoring is on the separate provider branch')
+    command = shlex.join([host['python_executable'], '-I', '-B', '-u', '-c', worker, interface])
     return subprocess.Popen([*ssh_arguments(host), '-T', '--', host['ssh'], command],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, bufsize=0)
@@ -81,23 +85,32 @@ class TrafficWatch:
             raise ValueError('traffic watch needs unique replica hosts and regions')
         return hosts
 
-    def __init__(self, hosts, interface, receipt_path, *, startup_s=15, timeout_s=4, max_gap_s=6):
+    def __init__(self, hosts, interface, receipt_path, *, startup_s=15, timeout_s=4, max_gap_s=6, gcp=False):
         self.hosts = self._hosts(hosts)
-        if interface == 'lo' or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', interface):
+        self.gcp = gcp
+        interfaces = interface if gcp else [interface] * len(hosts)
+        if (not isinstance(interfaces, list) or len(interfaces) != len(hosts)
+                or any(dev == 'lo' or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', dev)
+                       for dev in interfaces)):
             raise ValueError('invalid physical interface')
+        self.interfaces = interfaces
         self.interface, self.path = interface, Path(receipt_path)
         self.startup_s, self.timeout_s, self.max_gap_s = startup_s, timeout_s, max_gap_s
         self.children = []
         self.receipt = None
         self.last = None
+        self.timeout_detail = None
+        # Opt in only for an enrolled fleet. A late response must still
+        # answer this poll's nonce on the original SSH session.
+        self.single_late_s = 0
         self.active = False
 
     def __enter__(self):
         fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         self.receipt = os.fdopen(fd, 'w', encoding='utf-8')
         try:
-            for host in self.hosts:
-                self.children.append(_start(host, self.interface))
+            for host, dev in zip(self.hosts, self.interfaces):
+                self.children.append(_start(host, dev, gcp=self.gcp))
             self.active = True
             return self
         except BaseException:
@@ -109,7 +122,7 @@ class TrafficWatch:
 
     def extend(self, hosts):
         """Append a newly authenticated region, retaining all existing sessions."""
-        if not self.active or not self.last:
+        if self.gcp or not self.active or not self.last:
             raise RuntimeError('traffic watch has no valid first sample')
         self.active = False
         hosts = self._hosts(hosts)
@@ -138,9 +151,13 @@ class TrafficWatch:
         if self.receipt:
             self.receipt.close()
 
-    def _read(self, deadline):
+    def _read(self, deadline, hard_deadline):
+        delayed = None
         challenge = secrets.token_hex(16).encode('ascii')
         lines = [b''] * len(self.hosts)
+        samples = [None] * len(self.hosts)
+        boots = set()
+        previous = self.last['hosts'] if self.last else []
         with selectors.DefaultSelector() as selector:
             for i, proc in enumerate(self.children):
                 selector.register(proc.stdout, selectors.EVENT_READ, i)
@@ -149,8 +166,22 @@ class TrafficWatch:
             while selector.get_map():
                 remaining = (deadline - time.monotonic_ns()) / 1e9
                 if remaining <= 0:
-                    raise TimeoutError('traffic heartbeat timeout')
-                for key, _ in selector.select(remaining):
+                    pending = sorted(key.data for key in selector.get_map().values())
+                    # Keep the selector, challenge and partial lines intact.
+                    # One absolute extension, never a new request or a stale sample.
+                    if len(pending) == 1 and deadline < hard_deadline:
+                        delayed, = pending
+                        deadline = hard_deadline
+                        continue
+                    sequence = self.last['sequence'] + 1 if self.last else 1
+                    self.timeout_detail = dict(sequence=sequence, pending_replicas=pending)
+                    raise TimeoutError(f'traffic heartbeat timeout at poll {sequence}, pending replicas {pending}')
+                events = selector.select(remaining)
+                # A ready event can be delivered just after the soft deadline.
+                # Re-evaluate the pending set before consuming it.
+                if time.monotonic_ns() >= deadline:
+                    continue
+                for key, _ in events:
                     i = key.data
                     data = os.read(key.fd, 256)
                     lines[i] += data
@@ -159,12 +190,15 @@ class TrafficWatch:
                     if b'\n' in data:
                         if not lines[i].endswith(b'\n') or lines[i].count(b'\n') != 1:
                             raise RuntimeError('unexpected traffic heartbeat data')
+                        sample = _sample(lines[i], challenge, previous[i] if i < len(previous) else None)
+                        if sample['boot_id'] in boots:
+                            raise RuntimeError('duplicate host boot identity')
+                        boots.add(sample['boot_id'])
+                        samples[i] = dict(sample, replica=i, region=self.hosts[i]['region'])
                         selector.unregister(key.fd)
         if any(proc.poll() is not None for proc in self.children):
             raise RuntimeError('traffic monitor SSH session ended')
-        previous = self.last['hosts'] if self.last else []
-        return [dict(_sample(lines[i], challenge, previous[i] if i < len(previous) else None),
-                     replica=i, region=host['region']) for i, host in enumerate(self.hosts)]
+        return samples, delayed
 
     def poll(self):
         if not self.active:
@@ -177,15 +211,25 @@ class TrafficWatch:
             deadline = min(deadline, self.last['monotonic_ns'] + int(self.max_gap_s * 1e9))
             if start >= deadline:
                 raise TimeoutError('traffic polling gap')
-        samples = self._read(deadline)
-        if len({h['boot_id'] for h in samples}) != len(samples):
-            raise RuntimeError('duplicate host boot identity')
+        hard_deadline = deadline
+        if not joining and self.single_late_s and 'delayed_replica' not in self.last:
+            hard_deadline = min(start + int((self.timeout_s + self.single_late_s) * 1e9),
+                                self.last['monotonic_ns'] + int(self.max_gap_s * 1e9))
+        samples, delayed = self._read(deadline, hard_deadline)
         regions = {r: _totals([h for h in samples if h['region'] == r])
                    for r in sorted({h['region'] for h in samples})}
         row = dict(_totals(samples), hosts=samples, regions=regions, interface=self.interface,
                    sequence=self.last['sequence'] + 1 if self.last else 1,
                    started_ns=start, monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns(),
                    joining=joining, traffic_model='physical-rx-plus-tx-80-fen-per-gb')
+        if self.gcp:
+            row['traffic_model'] = 'gcp-physical-nic-source-tx'
+            for totals in (row, *regions.values()):
+                totals.pop('traffic_fen')
+        if delayed is not None:
+            row['delayed_replica'] = delayed
+            row['poll_duration_ms'] = (row['monotonic_ns'] - start) / 1e6
+            deadline = hard_deadline
         self.receipt.write(json.dumps(row, separators=(',', ':')) + '\n')
         self.receipt.flush()
         os.fsync(self.receipt.fileno())

@@ -43,9 +43,10 @@ def materialize(variant, source, output):
                        input=patch, cwd=workspace, env=env, check=True)
         (workspace / "primary/src/decision_journal.rs").write_bytes(extra)
         if variant == "simpleit-mempool":
-            module = "primary/src/mempool_eligibility.rs"
-            (workspace / module).write_bytes(verified_bytes(
-                HERE / "native/mempool_eligibility.rs", description["tree_files_sha256"][module]))
+            for filename in ("mempool_eligibility.rs", "mempool_ingress.rs", "mempool_repair_tests.rs"):
+                module = "primary/src/" + filename
+                (workspace / module).write_bytes(verified_bytes(
+                    HERE / "native" / filename, description["tree_files_sha256"][module]))
         actual = {p.relative_to(workspace).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in workspace.rglob("*") if p.is_file()}
         if actual != description["tree_files_sha256"]:

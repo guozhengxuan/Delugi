@@ -42,16 +42,17 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote','batching'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
+        import moonshot_budget
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
         allowed={'max_block_txs','max_block_bytes','view_timeout_multiplier','max_wire_bytes','transport',
-                 'dissemination','forward_interval_ms'}
+                 'dissemination','forward_interval_ms',*moonshot_budget.LANE_LIMITS}
     if protocol.startswith('simpleit'):
         allowed.add('round_timeout_multiplier')
     if protocol=='simpleit-mempool':
-        allowed.update(('threshold_signatures','threshold_lanes_only','use_fast_path'))
+        allowed.update(('threshold_signatures','threshold_lanes_only','author_collected','use_fast_path'))
     if protocol in ('autobahn','autobahn-blips'):
         allowed.update(('fast_path_timeout_ms','view_timeout_ms','threshold_signatures','use_fast_path'))
         if local_ports: allowed.add('leader_pause')
@@ -82,10 +83,16 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     # A missing-data sender and a stopped leader contribute no honest arrivals.
     faulty=None if case=='healthy' else (0 if case in ('missing-data','finite-missing-data') or protocol in ('delugi','commit-moonshot') else 1)
     origins=[i for i in range(nodes) if i!=faulty or case=='pause-first-leader']
+    load_us = (config['duration'].get('warmup_s', 0) + config['duration']['measure_s']) * 1_000_000
+    allocation = contract.origin_plan(rate, load_us, nodes, origins)
     effective={'useful_transaction_bytes':useful,'total_honest_input_tps':rate,
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
         'timing':{'Delta_ms':delta},'faulty_identities':[] if faulty is None else [faulty]}
+    if protocol == 'simpleit-mempool' and config.get('shared_transport',{}).get('preconnect') is False:
+        raise ValueError('unified Simple-IT always preconnects its primary streams')
+    if config.get('shared_transport',{}).get('preconnect') and protocol in ('simpleit-mempool','autobahn'):
+        effective['preconnect'] = True
     if arm is not None:
         effective['affinity'] = dict(trial_id=arm['id'], trial_vcpus=arm['trial_vcpus'],
                                      config_sha256=contract.digest(config))
@@ -213,9 +220,26 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective.update(moonshot_budget.dissemination(options))
         effective['proposal_budget'],effective['transport']=moonshot_budget.resolve(
             nodes,useful,options,effective['max_wire_bytes'],selected_transport)
+        if effective.get('dissemination')=='simpleit':
+            if 'lane_batch_bytes' not in options:
+                raise ValueError('Moonshot hybrid campaigns must specify lane_batch_bytes explicitly')
+            item=useful+moonshot_budget.REQUEST_IDENTITY_BYTES
+            batch_bytes=effective['lane_batch_bytes']
+            if (nodes>31 or nodes%3!=1 or case!='healthy' or config['duration']['drain_s']!=5
+                    or batch_bytes<item or batch_bytes//item*(item+8)+256>effective['max_wire_bytes']
+                    or effective['proposal_budget']['max_block_bytes']<nodes*52):
+                raise ValueError('Moonshot threshold lanes need a healthy 3f+1 committee up to 31, '
+                                 '5 s drain and sufficient batch, cut and wire budgets')
+            effective['implementation']='Commit Moonshot + Simple-IT threshold lanes (experimental)'
+            effective['batching']={'policy':'signed FIFO batches with two threshold certificates',
+                                   'native_batch_bytes':batch_bytes,'max_wait_ms':effective['lane_delay_ms']}
+            effective['proposal_budget']={'max_block_bytes':effective['proposal_budget']['max_block_bytes'],
+                'unit':'encoded lane references','cut_bytes':52*nodes}
         multiplier=contract.integer(options.get('view_timeout_multiplier',3),1,60_000,'Moonshot view timer multiplier')
         effective['timing'].update(view_timeout_multiplier=multiplier,view_timeout_ms=multiplier*delta)
     else:
+        if max(allocation['counts']) > 5_000_000:
+            raise ValueError('Mysticeti receipt exceeds 5,000,000 requests per origin')
         effective['storage']='native WAL; fresh directory'
         effective['batching']={'policy':'native blocks with two leaders; ingress wakeup5ms','ingress_wakeup_ms':5}
         effective['timing']['leader_timeout_ms']=mysticeti_leader_timeout(delta,options.get('leader_timeout_ms'))
@@ -226,7 +250,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
                                          'periodic_fetch_strategy_runs':not setting}
     if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,120,'native startup seconds')
     return {'schema':1,'protocol':protocol,'nodes':nodes,'case':case,'requested':copy.deepcopy(config),
-        'effective':effective,'allocation':contract.origin_plan(rate,config['duration']['measure_s']*1_000_000,nodes,origins),
+        'effective':effective,'allocation':allocation,
         'source':contract.UPSTREAMS[protocol],'comparison_eligible':False}
 
 
@@ -253,6 +277,11 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         raise ValueError('unsupported diagnostic committee')
     out=str(Path(output).resolve());base=[sys.executable,str(ROOT/capabilities(p)['local_runner'])]
     case=resolved['case']
+    warmup=e['duration'].get('warmup_s',0)
+    if warmup and (uniform or p not in ('delugi','commit-moonshot')):
+        raise ValueError('this local adapter lacks verified warmup slicing, use the replica-local campaign reducer')
+    if e.get('preconnect') and p=='autobahn':
+        base+=['--preconnect']
     if uniform:
         if n != 4 or case not in ('healthy', 'silent-first-leader'):
             raise ValueError('uniform replay requires four validators and a supported fault')
@@ -275,7 +304,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
                 '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
                 '--useful-bytes',str(u),'--delta-ms',str(d),'--case',{'missing-data':'missing-payload-recovery'}.get(case,case),'--output',out]
         args=base+['--binary',artifacts['binary'],'--shared-build-receipt',artifacts['build_receipt'],'--skip-build',
-            '--global-arrivals','--nodes',str(n),'--rate',str(r),'--warmup','0','--duration',str(seconds),'--drain',str(drain),
+            '--global-arrivals','--nodes',str(n),'--rate',str(r),'--warmup',str(warmup),'--duration',str(seconds),'--drain',str(drain),
             '--useful-bytes',str(u),'--batch-ms',str(e['batching']['max_wait_ms']),
             '--max-batch-transactions',str(e['batching']['max_transactions']),'--bound-ms',str(d),'--output',out,
             '--spec-snapshot',str(ROOT/resolved['requested']['specification']['manifest']),
@@ -302,10 +331,13 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         if n not in capabilities(p)['committee_sizes']:
             raise ValueError('unsupported committee size for the paper-derived profile')
         (limit,value),=moonshot_budget.native_limit(e['proposal_budget']).items()
+        if warmup:
+            base+=['--warmup-ms',str(warmup*1000),'--replica-summary']
         forwarding=moonshot_budget.checked_dissemination(resolved)
-        if forwarding:
-            base+=['--dissemination',forwarding['dissemination'],
-                   '--forward-interval-ms',str(forwarding['forward_interval_ms'])]
+        if forwarding.get('dissemination')=='simpleit' and not warmup:
+            base+=['--replica-summary']
+        for key,setting in forwarding.items():
+            base+=['--'+key.replace('_','-'),str(setting)]
         return base+['--source-build-receipt',artifacts['source_build_receipt'],'--output',out,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--delta-ms',str(d),'--'+limit.replace('_','-'),str(value),
@@ -320,6 +352,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
                 if key!='source_build_receipt':
                     raise ValueError('Simple-IT threshold mempool requires the unified build')
                 base+=['--threshold-signatures','--threshold-lanes-only']
+                if e.get('author_collected'):
+                    base+=['--author-collected']
         return base+['--variant',p,'--'+key.replace('_','-'),artifacts[key],'--output',out,'--case',case,
             '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
             '--useful-bytes',str(u),'--batch-bytes',str(e['batching']['useful_bytes_target']),'--delta-ms',str(d),

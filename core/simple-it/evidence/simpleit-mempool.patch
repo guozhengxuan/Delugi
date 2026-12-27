@@ -1,11 +1,12 @@
 --- a/primary/src/lib.rs
 +++ b/primary/src/lib.rs
-@@ -25,3 +25,5 @@
+@@ -25,3 +25,6 @@
  pub use crate::primary::{Primary, PrimaryWorkerMessage, Height, WorkerPrimaryMessage};
  
  pub mod evaluation;
 +mod decision_journal;
 +mod mempool_eligibility;
++mod mempool_ingress;
 --- a/primary/src/evaluation.rs
 +++ b/primary/src/evaluation.rs
 @@ -63,6 +63,7 @@
@@ -16,7 +17,7 @@
      output_bytes: u64,
      output_rows: u64,
      frozen: bool,
-@@ -76,6 +77,14 @@
+@@ -80,6 +81,14 @@
  pub fn enabled() -> bool {
      std::env::var_os("DELUGI_SIMPLEIT_WORKLOAD").is_some()
  }
@@ -31,7 +32,7 @@
  pub fn now() -> u64 {
      let mut t = libc::timespec {
          tv_sec: 0,
-@@ -248,6 +257,7 @@
+@@ -252,6 +261,7 @@
          seen: vec![false; counts.iter().sum::<u64>() as usize],
          counts,
          output,
@@ -39,7 +40,7 @@
          output_bytes: 0,
          output_rows: 0,
          frozen: false,
-@@ -298,6 +308,7 @@
+@@ -321,6 +331,7 @@
          let mut s = state.lock().unwrap();
          s.frozen = true;
          let freeze = now();
@@ -47,7 +48,7 @@
          s.output.flush().unwrap();
          s.output.get_ref().sync_all().unwrap();
          let mut requests = BufWriter::new(new_file(&cfg.directory.join("requests.jsonl")));
-@@ -332,6 +343,7 @@
+@@ -356,6 +367,7 @@
              "populations":{"planned":s.rows.len(),"offered":offered,"admitted":admitted,"rejected":rejected,
                  "cancelled":cancelled,"completed":completed,"unfinished":admitted-completed,"unoffered":s.rows.len() as u64-offered},
              "output_rows":s.output_rows,"traffic":network::eval_tls::traffic(),
@@ -55,7 +56,7 @@
              "payload_fault":{"configuration":cfg.payload_fault,"events":s.fault_events},
              "files":[file_record(cfg.directory.join("requests.jsonl")),file_record(cfg.directory.join("output.jsonl"))]});
          let bytes = serde_json::to_vec(&body).unwrap();
-@@ -684,6 +696,13 @@
+@@ -710,6 +722,13 @@
              !path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes
          );
          assert_eq!(*descriptor, file_record(path));
@@ -82,12 +83,190 @@
          parameters.log();
  
          // Atomic variable use to synchronizer all tasks with the latest consensus round. This is only
+@@ -138,6 +142,7 @@
+             address,
+             /* handler */
+             PrimaryReceiverHandler {
++                tx_repairs: tx_sync_headers.clone(),
+                 tx_primary_messages,
+                 tx_cert_requests,
+                 tx_header_requests,
+@@ -221,6 +226,7 @@
+             committee.clone(),
+             store.clone(),
+             parameters.gc_depth,
++            parameters.sync_retry_delay,
+             rx_mempool,
+             rx_committer,
+             rx_commit,
+@@ -303,6 +309,7 @@
+ /// Defines how the network receiver handles incoming primary messages.
+ #[derive(Clone)]
+ struct PrimaryReceiverHandler {
++    tx_repairs: Sender<crate::header_waiter::WaiterMessage>,
+     tx_primary_messages: Sender<PrimaryMessage>,
+     tx_cert_requests: Sender<(Vec<Digest>, PublicKey)>,
+     tx_header_requests: Sender<(Vec<Digest>, PublicKey)>,
+@@ -316,24 +323,17 @@
+
+         // Deserialize and parse the message.
+         let message: PrimaryMessage = bincode::deserialize(&serialized).map_err(DagError::SerializationError)?;
+-        // Bind directly authored votes/requests to the channel identity. Header
+-        // repair and forwarded certificate objects retain their native origin.
+-        let direct_author = match &message {
+-            PrimaryMessage::Timeout(m) => Some(&m.author),
+-            PrimaryMessage::TimeoutAccept(m) => Some(&m.author),
+-            PrimaryMessage::Decide(m) => Some(&m.author),
+-            PrimaryMessage::CertificatesRequest(_, author) => Some(author),
+-            PrimaryMessage::Vote(m) => Some(&m.author),
+-            PrimaryMessage::CutVote(m) => Some(&m.author),
+-            PrimaryMessage::CutProposal(m) => Some(&m.proposer),
+-            PrimaryMessage::ConsensusVote(m) => Some(&m.author),
+-            PrimaryMessage::HeadersRequest(_, author) => Some(author),
+-            PrimaryMessage::ProposalHeadersRequest(_, _, author) => Some(author),
+-            _ => None,
+-        };
+-        if let Some(author) = direct_author { network::eval_tls::require_peer(author.as_ref())?; }
+-        if let PrimaryMessage::Header(header,true)=&message {
+-            crate::evaluation::fault_event("repair_received",&header.id);
++        use crate::mempool_ingress::{route, Route};
++        match route(&message, false, false) {
++            Route::Direct(author) => network::eval_tls::require_peer(author.as_ref())?,
++            Route::Repair => {
++                if let PrimaryMessage::Header(header, true) = message {
++                    self.tx_repairs.send(crate::header_waiter::WaiterMessage::Repair(header)).await?;
++                }
++                return Ok(());
++            }
++            Route::Ignore => return Ok(()),
++            Route::VerifyProof => (), // Core verifies the lane or cut proof before using it.
+         }
+         match message {
+             PrimaryMessage::CertificatesRequest(missing, requestor) => self
 --- a/primary/src/committer.rs
 +++ b/primary/src/committer.rs
-@@ -114,6 +114,12 @@
+@@ -11,6 +11,11 @@
+ use crypto::Hash as _;
+ use crypto::{Digest, PublicKey};
+ use log::info;
++use tokio::time::{Duration, Instant};
++
++#[cfg(test)]
++#[path = "mempool_repair_tests.rs"]
++mod repair_tests;
+ use std::borrow::BorrowMut;
+ use std::collections::HashMap;
+ use store::Store;
+@@ -23,16 +28,25 @@
+ struct State {
+     // Keeps the last committed height for each authority. This map is used to clean up the dag and
+     // ensure we don't commit twice the same certificate.
+-    last_executed_heights: HashMap<PublicKey, Height>,
++    last_executed: HashMap<PublicKey, (Height, Digest)>,
+     // Certificates observed by the committer, indexed by height and author.
+     dag: Dag,
+     // Log containing slots and committed certificates
+     log: HashMap<Slot, ConsensusMessage>,
+     // Commits deferred until the referenced certificates arrive.
+     pending_commits: HashMap<Slot, ConsensusMessage>,
++    blocker: Option<(Slot, Digest, &'static str)>,
+ }
+
+ impl State {
++    fn blocked(&mut self, round: Slot, digest: &Digest, reason: &'static str) {
++        let next = (round, digest.clone(), reason);
++        if self.blocker.as_ref() != Some(&next) {
++            info!("event=commit_blocked round={} tip={:?} reason={}", round, digest, reason);
++            self.blocker = Some(next);
++        }
++    }
++
+     fn new(genesis: Vec<Certificate>) -> Self {
+         let genesis = genesis
+             .into_iter()
+@@ -40,16 +54,18 @@
+             .collect::<HashMap<_, _>>();
+
+         Self {
+-            last_executed_heights: genesis.iter().map(|(x, (_, _))| (*x, 0)).collect(),
++            last_executed: genesis.keys().map(|x| (*x, (0, Digest::default()))).collect(),
+             dag: [(0, genesis)].iter().cloned().collect(),
+             log: HashMap::new(),
+             pending_commits: HashMap::new(),
++            blocker: None,
+         }
+     }
+ }
+
+ pub struct Committer {
+     gc_depth: Height,
++    repair_delay: Duration,
+     rx_mempool: Receiver<Certificate>,
+     rx_deliver: Receiver<Certificate>,
+     rx_commit_message: Receiver<ConsensusMessage>,
+@@ -63,6 +79,7 @@
+         committee: Committee,
+         store: Store,
+         gc_depth: Height,
++        sync_retry_delay: u64,
+         rx_mempool: Receiver<Certificate>,
+         rx_commit: Receiver<Certificate>,
+         rx_commit_message: Receiver<ConsensusMessage>,
+@@ -78,6 +95,7 @@
+         tokio::spawn(async move {
+             Self {
+                 gc_depth,
++                repair_delay: Duration::from_millis(sync_retry_delay.max(1)),
+                 rx_mempool,
+                 rx_deliver: rx_commit,
+                 rx_commit_message,
+@@ -103,17 +121,48 @@
+         for (pk, proposal) in proposals {
+             let matching = state.dag.get(&proposal.height).and_then(|a|a.get(pk))
+                 .map(|(_,c)|c.header_id==proposal.header_digest).unwrap_or(false);
+-            if !matching { return Err(DagError::MalformedHeader(proposal.header_digest.clone())); }
+-            let stop = *state.last_executed_heights.get(pk).unwrap_or(&0);
+-            if proposal.height>stop {
+-                prepared.extend(self.synchronizer.get_all_headers_for_proposal(proposal.clone(),stop).await?);
+-            }
+-        }
++            if !matching {
++                state.blocked(round, &proposal.header_digest, "certificate");
++                return Err(DagError::MalformedHeader(proposal.header_digest.clone()));
++            }
++            let (stop, previous) = state.last_executed.get(pk)
++                .ok_or(DagError::UnknownAuthority(*pk))?;
++            if proposal.height > *stop {
++                let chain = self.synchronizer.get_all_headers_for_proposal(*pk, proposal.clone(), *stop).await;
++                let chain = match chain {
++                    Ok(chain) => chain,
++                    Err(err) => {
++                        state.blocked(round, &proposal.header_digest, "header_chain");
++                        return Err(err);
++                    }
++                };
++                // The oldest newly expanded body must extend the exact tip
++                // already delivered for this lane, including the genesis tip.
++                if chain.last().map(|header| &header.parent) != Some(previous) {
++                    state.blocked(round, &proposal.header_digest, "parent_mismatch");
++                    return Err(DagError::MalformedHeader(proposal.header_digest.clone()));
++                }
++                prepared.extend(chain);
++            }
++        }
++        state.blocker = None;
+         prepared.sort_by_key(|header|(header.height,header.author,header.id.clone()));
+         for header in &prepared {
              if header.digest()!=header.id {return Err(DagError::MalformedHeader(header.id.clone()));}
          }
-         for (pk,proposal) in proposals {state.last_executed_heights.entry(*pk).and_modify(|h|*h=(*h).max(proposal.height));}
+-        for (pk,proposal) in proposals {state.last_executed_heights.entry(*pk).and_modify(|h|*h=(*h).max(proposal.height));}
++        for (pk, proposal) in proposals {
++            if let Some(tip) = state.last_executed.get_mut(pk) {
++                if proposal.height > tip.0 {
++                    *tip = (proposal.height, proposal.header_digest.clone());
++                }
++            }
++        }
 +        crate::evaluation::decision_event(|| serde_json::json!({
 +            "event":"expand", "round":round,
 +            "headers":prepared.iter().map(|h| serde_json::json!({
@@ -97,6 +276,42 @@
          for header in prepared {
              crate::evaluation::materialize(round,header.id.clone(),bincode::serialize(&header).unwrap(),&header.payload);
              info!("Committed {:?} ",header.id);
+@@ -177,6 +226,9 @@
+
+             if state.log.contains_key(&round) {
+                 state.pending_commits.remove(&round);
++            } else {
++                // No later cut can pass the oldest unexpanded cut.
++                break;
+             }
+         }
+     }
+@@ -184,9 +236,25 @@
+     async fn run(&mut self) {
+         // The consensus state (everything else is immutable).
+         let mut state = State::new(self.genesis.clone());
++        // A repaired body arrives in the store without a certificate or
++        // commit notification. Recheck only while waiting on a header chain.
++        let mut retry_at = None;
+
+         loop {
++            let retry = match &state.blocker {
++                Some((_, _, "header_chain")) => {
++                    Some(*retry_at.get_or_insert_with(|| Instant::now() + self.repair_delay))
++                }
++                _ => {
++                    retry_at = None;
++                    None
++                }
++            };
+             tokio::select! {
++                _ = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => {
++                    retry_at = None;
++                    self.process_pending_commits(&mut state).await;
++                }
+                 Some(_) = self.rx_mempool.recv() => {},
+                 Some(commit_message) = self.rx_commit_message.recv() => {
+                     self.process_commit_message(state.borrow_mut(), commit_message).await;
 --- a/primary/src/core.rs
 +++ b/primary/src/core.rs
 @@ -3,11 +3,12 @@
@@ -122,7 +337,7 @@
  use std::pin::Pin;
  use std::sync::atomic::{AtomicU64, Ordering};
  use std::sync::Arc;
-@@ -95,16 +96,13 @@
+@@ -95,23 +96,22 @@
      // Whether we have already sent certificate to proposer
      sent_cert_to_proposer: bool,
 
@@ -137,10 +352,11 @@
 +    batch_votes: BatchVotes,
      current_proposal_tips: HashMap<PublicKey, Proposal>,
 -    current_certified_tips: HashMap<PublicKey, Proposal>,
-     cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
+-    cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
++    cut_vote_aggregators: HashMap<(u64, Digest), CutVoteAggregator>,
      timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
      timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
-@@ -112,6 +110,8 @@
+     cut_proposals: HashMap<Digest, CutProposal>,
      pending_cut_children: HashMap<Digest, Vec<CutProposal>>,
      cut_parents: HashMap<Digest, Digest>,
      cut_round_by_id: HashMap<Digest, u64>,
@@ -208,7 +424,30 @@
          self.current_proposal_tips.insert(
              header.origin(),
              Proposal {
-@@ -418,32 +415,22 @@
+@@ -357,11 +354,11 @@
+             .extend(handlers);
+
+         // Process the header.
+-        self.process_header(header, false).await
++        self.process_header(header).await
+     }
+
+     #[async_recursion]
+-    async fn process_header(&mut self, header: Header, sync: bool) -> DagResult<()> {
++    async fn process_header(&mut self, header: Header) -> DagResult<()> {
+         if header.height != 1 {
+             if self.synchronizer.get_parent(&header).await?.is_none() {
+                 return Ok(());
+@@ -372,7 +369,7 @@
+             };
+
+             ensure!(
+-                parent.height() + 1 == header.height() && parent.origin() == header.origin(),
++                parent.height().checked_add(1) == Some(header.height()) && parent.origin() == header.origin(),
+                 DagError::MalformedHeader(header.id.clone())
+             );
+         }
+@@ -418,45 +415,36 @@
                  .or_insert_with(Vec::new)
                  .extend(handlers);
 
@@ -252,7 +491,24 @@
          Ok(())
      }
 
-@@ -483,6 +470,7 @@
+     async fn process_cut_vote(&mut self, vote: CutVote) -> DagResult<()> {
+         vote.verify(&self.committee)?;
+
+-        if !self.cut_vote_aggregators.contains_key(&vote.cut_id) {
++        let key = (vote.round, vote.cut_id.clone());
++        if !self.cut_vote_aggregators.contains_key(&key) {
+             self.cut_vote_aggregators
+-                .entry(vote.cut_id.clone())
++                .entry(key.clone())
+                 .or_insert_with(CutVoteAggregator::new);
+         }
+
+-        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&vote.cut_id) {
++        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&key) {
+             if let Some(certificate) = aggregator.append(&vote, &self.committee)? {
+                 let addresses = self
+                     .committee
+@@ -483,6 +471,7 @@
          let mut queue = VecDeque::from([proposal]);
          while let Some(proposal) = queue.pop_front() {
              proposal.verify(&self.committee)?;
@@ -260,7 +516,7 @@
              let round = proposal.round;
              if self.certified_timed_out.contains(&round) {
                  continue;
-@@ -508,6 +496,11 @@
+@@ -508,6 +497,11 @@
                  continue;
              }
 
@@ -272,7 +528,7 @@
              let cut_id = self.record_cut_proposal(proposal);
              self.leader_cut_by_round
                  .entry(round)
-@@ -517,30 +510,49 @@
+@@ -517,30 +511,49 @@
                  queue.extend(children);
              }
 
@@ -345,7 +601,7 @@
          }
          Ok(())
      }
-@@ -579,17 +591,6 @@
+@@ -579,17 +592,6 @@
 
      #[async_recursion]
      async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
@@ -363,7 +619,7 @@
          // Feed committer with certificates so commit decisions are backed by certified headers.
          let _ = self.tx_committer_cert.send(certificate.clone()).await;
 
-@@ -609,11 +610,7 @@
+@@ -609,11 +611,7 @@
      }
 
      fn current_cut(&self) -> Cut {
@@ -376,7 +632,7 @@
      }
 
      fn make_cut_proposal(&self, round: u64, parent_cut: Digest) -> CutProposal {
-@@ -658,12 +655,16 @@
+@@ -658,12 +656,16 @@
              return Ok(());
          }
          let cut_id = certificate.cut_id.clone();
@@ -393,7 +649,7 @@
 
          if self.sent_decide_rounds.insert(round) {
              let decide = Decide::new(cut_id, round, &self.name, &self.name).await;
-@@ -702,7 +703,11 @@
+@@ -702,7 +704,11 @@
          }
 
          if let Some(aggregator) = self.decide_aggregators.get_mut(&key) {
@@ -406,7 +662,7 @@
                  self.decides_by_round
                      .entry(quorum_decide.round)
                      .or_insert(quorum_decide.clone());
-@@ -742,6 +747,19 @@
+@@ -742,6 +748,19 @@
              bound=cut.round;
              path.push(cut.clone());
              next=cut.parent_cut.clone();
@@ -426,7 +682,7 @@
          }
          for cut in path.into_iter().rev() {
              let proposals=cut.tips.into_iter().collect();
-@@ -970,9 +988,12 @@
+@@ -970,9 +989,12 @@
 
          if let Some(timeout_cert) = timeout_cert {
              timeout_cert.verify(&self.committee)?;
@@ -439,7 +695,26 @@
                      self.try_propose_cut_for_current_round().await?;
                      self.schedule_cut_timer(self.cut_round);
                  }
-@@ -1073,7 +1094,6 @@
+@@ -987,7 +1009,7 @@
+             DagError::HeaderTooOld(header.id.clone(), header.height)
+         );
+
+-        // Verify the header's signature.
++        // Check membership, structure and digest after channel authentication.
+         header.verify(&self.committee)?;
+
+         // TODO [issue #3]: Prevent bad nodes from sending junk headers with high round numbers.
+@@ -1066,14 +1088,15 @@
+             return Err(DagError::MalformedHeader(header_info.id));
+         };
+         let header: Header = bincode::deserialize(&bytes)?;
+-        self.process_header(header, true).await
++        ensure!(header.id == header_info.id, DagError::InvalidHeaderId);
++        self.sanitize_header(&header)?;
++        self.process_header(header).await
+     }
+
+     // Main loop listening to incoming messages.
      pub async fn run(&mut self) {
          // Initialize current proposals with the genesis tips
          self.current_proposal_tips = Header::genesis_proposals(&self.committee);
@@ -447,7 +722,18 @@
 
          // Initiate the proposer with a genesis parent
          let genesis_cert = Certificate::genesis_certs(&self.committee)
-@@ -1099,16 +1119,7 @@
+@@ -1095,23 +1118,16 @@
+                 // We receive here messages from other primaries.
+                 Some(message) = self.rx_primaries.recv() => {
+                     match message {
+-                        PrimaryMessage::Header(header, sync) => {
++                        // Only an authenticated direct header may enter the voting path.
++                        PrimaryMessage::Header(_, true) => Ok(()),
++                        PrimaryMessage::Header(header, false) => {
+                             match self.sanitize_header(&header) {
+-                                Ok(()) => self.process_header(header, sync).await,
++                                Ok(()) => self.process_header(header).await,
+                                 error => error
                              }
 
                          },
@@ -518,3 +804,225 @@
              return Ok(Some(Certificate {
                  header_id: vote.id.clone(),
                  height: vote.height,
+@@ -352,7 +358,7 @@
+     use std::collections::{BTreeMap,HashMap};
+     #[test]
+     fn constructed_cut_certificate_meets_its_native_verifier() {
+-        for n in [4u32,10,50] {
++        for n in [4u32,10,31,50] {
+             let mut authorities=BTreeMap::new();
+             for i in 0..n {
+                 authorities.insert(PublicKey([(i+1) as u8;32]),Authority{
+@@ -370,7 +376,12 @@
+                 if i+1<threshold {assert!(certificate.is_none());}
+                 else {certificate.unwrap().verify(&committee).unwrap();}
+             }
+-            assert_eq!(threshold,match n {4=>3,10=>7,50=>40,_=>unreachable!()});
+-        }
+-    }
+-}
++            assert_eq!(threshold,match n {4=>3,10=>7,31=>25,50=>40,_=>unreachable!()});
++            // A timeout can change the leader, but cannot reduce this threshold.
++            if n == 31 || n == 50 {
++                assert_eq!(n - threshold, if n == 31 { 6 } else { 10 });
++                assert!(n - committee.f_num < threshold);
++            }
++        }
++    }
++}
+--- a/primary/src/messages.rs
++++ b/primary/src/messages.rs
+@@ -42,6 +42,10 @@
+     }
+
+     pub fn verify(&self, committee: &Committee) -> DagResult<()> {
++        ensure!(
++            self.height > 0 && (self.height == 1) == (self.parent == Digest::default()),
++            DagError::MalformedHeader(self.id.clone())
++        );
+         // Ensure the header id is well formed.
+         ensure!(self.digest() == self.id, DagError::InvalidHeaderId);
+
+@@ -86,12 +90,15 @@
+ impl Hash for Header {
+     fn digest(&self) -> Digest {
+         let mut hasher = Sha512::new();
++        hasher.update(b"simpleit-mempool/header/v2");
+         hasher.update(&self.author);
+         hasher.update(self.height.to_le_bytes());
++        hasher.update(&self.parent);
++        hasher.update((self.payload.len() as u64).to_le_bytes());
+         for x in &self.payload {
++            hasher.update((x.len() as u64).to_le_bytes());
+             hasher.update(x);
+         }
+-        // hasher.update(&self.parent);
+         Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
+     }
+ }
+--- a/primary/src/header_waiter.rs
++++ b/primary/src/header_waiter.rs
+@@ -34,6 +34,7 @@
+     // SyncProposalsCAsync(Vec<Proposal>), //Consensus is independent of header.
+     SyncParent(Digest, HeaderInfo),
+     SyncHeader(Digest),
++    Repair(Header),
+ }
+
+ /// Waits for missing parent certificates and batches' digests.
+@@ -67,13 +68,30 @@
+     /// along with a timestamp (`u128`) indicating when we sent the request.
+     parent_requests: HashMap<Digest, (Height, u128)>,
+     //same, but for special parents
+-    header_requests: HashMap<Digest, (Height, u128)>,
++    header_requests: HashMap<Digest, Instant>,
+     /// Keeps the digests of the all tx batches for which we sent a sync request,
+     /// similarly to `header_requests`.
+     batch_requests: HashMap<Digest, Height>,
+     /// List of digests (either certificates, headers or tx batch) that are waiting
+     /// to be processed. Their processing will resume when we get all their dependencies.
+     pending: HashMap<Digest, (Height, Sender<()>)>,
++}
++
++// A committed tip has already passed the certificate gate. Only a fresh
++// request from an unresolved lookup can trigger another bounded fan-out.
++pub(crate) fn request_due(
++    sent: &mut HashMap<Digest, Instant>,
++    digest: Digest,
++    now: Instant,
++    retry: Duration,
++) -> bool {
++    if let Some(last) = sent.get(&digest) {
++        if now.duration_since(*last) < retry {
++            return false;
++        }
++    }
++    sent.insert(digest, now);
++    true
+ }
+
+ impl HeaderWaiter {
+@@ -207,19 +225,27 @@
+                             }
+                         }
+
++                        WaiterMessage::Repair(header) => {
++                            // A relay can satisfy a pending content lookup, never cast
++                            // an origin vote. Resumption uses the original direct child.
++                            if !self.parent_requests.contains_key(&header.id)
++                                && !self.header_requests.contains_key(&header.id) {
++                                continue;
++                            }
++                            if header.verify(&self.committee).is_err() {
++                                continue;
++                            }
++                            let bytes = bincode::serialize(&header).expect("serialize repaired header");
++                            self.store.write(header.id.to_vec(), bytes).await;
++                            self.header_requests.remove(&header.id);
++                            self.parent_requests.remove(&header.id);
++                            crate::evaluation::fault_event("repair_received", &header.id);
++                        }
++
+                         WaiterMessage::SyncHeader(missing) => {
+-                            let now = SystemTime::now()
+-                            .duration_since(UNIX_EPOCH)
+-                            .expect("Failed to measure time")
+-                            .as_millis();
+-
+-                            let mut requires_sync = Vec::new();
+-                            self.header_requests.entry(missing.clone()).or_insert_with(|| {
+-                                requires_sync.push(missing);
+-                                (0, now)
+-                            });
+-
+-                            if !requires_sync.is_empty() {
++                            let retry = Duration::from_millis(self.sync_retry_delay.max(1));
++                            if request_due(&mut self.header_requests, missing.clone(), Instant::now(), retry) {
++                                let requires_sync = vec![missing];
+                                 let addresses = self.committee
+                                 .others_primaries(&self.name)
+                                 .iter()
+@@ -385,6 +411,17 @@
+                         .expect("Failed to measure time")
+                         .as_millis();
+
++                    // Keep outstanding requests through late replies. A directly
++                    // delivered body can also complete a pending repair.
++                    let delay = Duration::from_millis(self.sync_retry_delay.max(1));
++                    let stale: Vec<_> = self.header_requests.iter()
++                        .filter(|(_, sent)| sent.elapsed() >= delay)
++                        .map(|(id, _)| id.clone()).collect();
++                    for id in stale {
++                        if matches!(self.store.read(id.to_vec()).await, Ok(Some(_))) {
++                            self.header_requests.remove(&id);
++                        }
++                    }
+                     let mut retry = Vec::new();
+                     for (digest, (_, timestamp)) in &self.parent_requests {
+                         if timestamp + (self.sync_retry_delay as u128) < now {
+@@ -419,7 +456,6 @@
+                 self.pending.retain(|_, (r, _)| r > &mut gc_round);
+                 self.batch_requests.retain(|_, r| r > &mut gc_round);
+                 self.parent_requests.retain(|_, (r, _)| r > &mut gc_round);
+-                self.header_requests.retain(|_, (r, _)| r > &mut gc_round);
+             }
+         }
+     }
+--- a/primary/src/synchronizer.rs
++++ b/primary/src/synchronizer.rs
+@@ -232,6 +232,7 @@
+
+     pub async fn get_all_headers_for_proposal(
+         &mut self,
++        origin: PublicKey,
+         proposal: Proposal,
+         stop_height: Height,
+     ) -> DagResult<Vec<Header>> {
+@@ -248,7 +249,13 @@
+
+         // Otherwise we have the header and all of its ancestors
+         let mut current_height = proposal.height;
++        let mut expected = proposal_digest;
+         while current_height > stop_height {
++            // A repair can come from any peer. Only a connected chain from
++            // the exact certified tip can contribute to this lane's output.
++            if header.id != expected || header.author != origin || header.height != current_height {
++                return Err(DagError::MalformedHeader(expected));
++            }
+             let parent_digest = header.parent.clone();
+             if current_height == stop_height + 1 {
+                 ancestors.push(header);
+@@ -260,7 +267,8 @@
+             };
+             ancestors.push(header);
+             header = parent_header;
+-            current_height = header.height();
++            current_height -= 1;
++            expected = parent_digest;
+         }
+
+         Ok(ancestors)
+--- a/primary/src/proposer.rs
++++ b/primary/src/proposer.rs
+@@ -138,7 +138,8 @@
+
+             tokio::select! {
+                 // Receive own certificate from core (we are the author)
+-                Some(parent) = self.rx_core.recv() => {
++                parent = self.rx_core.recv() => {
++                    let Some(parent) = parent else { return };
+                     if parent.height < self.height {
+                         continue;
+                     }
+@@ -155,8 +156,9 @@
+                 //     self.payload_size += digest.size();
+                 //     self.digests.push((digest, worker_id));
+                 // }
+-                () = &mut timer => {
+-                    // Nothing to do.
++                () = &mut timer, if !timer.is_elapsed() => {
++                    // Expiry cannot authorize a child. Poll this deadline only
++                    // once, then wait for a parent to reset it after sending.
+                 }
+             }
+         }

@@ -12,8 +12,10 @@ from collections import deque
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 import time
 import sys
@@ -179,7 +181,45 @@ def origin_stages(ledger, protocol, origin, run_id):
     return report
 
 
-def write_ledger(path, ledger):
+class OutputJournal:
+    """Bound the full observer's live output rows while retaining every ordinal.
+
+    The origin timing join only needs the submitting replica's rows. Store
+    the complete stream, including other origins, in ledger order in a
+    private temporary file. No identities are reconstructed at freeze time.
+    """
+    PAGE = 1024
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pending = []
+        self.count = 0
+
+    def append(self, output):
+        if output["output_index"] != self.count:
+            raise ValueError("noncontiguous Autobahn output journal")
+        self.pending.append(output)
+        self.count += 1
+        if len(self.pending) == self.PAGE:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        if self.count > len(self.pending):
+            self.stream.write(",")
+        self.stream.write(json.dumps(self.pending, separators=(",", ":"))[1:-1])
+        self.pending.clear()
+
+    def copy_to(self, out, expected):
+        if self.count != expected:
+            raise ValueError("Autobahn output journal differs from materialized count")
+        self.flush()
+        self.stream.seek(0)
+        shutil.copyfileobj(self.stream, out, length=256 * 1024)
+
+
+def write_ledger(path, ledger, output_journal=None):
     """Cap temporary serialization memory without changing any ledger rows."""
     with path.open("w", encoding="utf-8") as out:
         out.write("{")
@@ -187,6 +227,11 @@ def write_ledger(path, ledger):
             if index:
                 out.write(",")
             out.write(json.dumps(key) + ":")
+            if key == "outputs" and output_journal is not None:
+                out.write("[")
+                output_journal.copy_to(out, ledger["compact_receipt"]["output_count"])
+                out.write("]")
+                continue
             if not isinstance(value, list):
                 out.write(json.dumps(value, separators=(",", ":")))
                 continue
@@ -199,7 +244,7 @@ def write_ledger(path, ledger):
         out.write("}\n")
 
 
-def collect(args):
+def collect(args, *, output_journal=None):
     now = lambda: max(0,(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-args.epoch_ns)//1000)
     deadline = args.warmup_us+args.duration_us+args.drain_us
     count = (args.warmup_us+args.duration_us)*args.rate//1_000_000
@@ -207,14 +252,15 @@ def collect(args):
     origins=[int(v) for v in args.honest_origins.split(',')] if getattr(args,'honest_origins',None) else []
     if global_rate is not None:
         from compact_campaign import origin_plan, arrival_offset_us
-        if args.warmup_us!=0:raise ValueError('global arrival profile requires zero offered warmup')
         population=[int(v) for v in args.planned_counts.split(',')]
-        plan=origin_plan(global_rate,args.duration_us,len(population),origins)
+        plan=origin_plan(global_rate,args.warmup_us+args.duration_us,len(population),origins)
         if args.origin in origins:count=plan['counts'][args.origin]
     def scheduled(sequence):
         return arrival_offset_us(plan,args.origin,sequence) if global_rate is not None and args.origin in origins else sequence*1_000_000//args.rate
     admission_end=args.warmup_us+args.duration_us if global_rate is not None else deadline
     detailed=getattr(args,"cohort_observer","full")=="full"
+    if output_journal is not None and not detailed:
+        raise ValueError("only full observers record Autobahn output rows")
     planned=getattr(args,"planned_counts",None)
     counts=[int(value) for value in planned.split(",")] if planned else [0]*args.origin+[count]
     if args.origin>=len(counts) or counts[args.origin]!=count:raise ValueError("Origin finite plan differs from arrival schedule")
@@ -399,7 +445,10 @@ def collect(args):
                     if detailed:
                         output={"request_id":identity,"origin":origin,"sequence":sequence,"useful_bytes":useful,
                                 "output_index":ordinal,"exact_batch_id":digest,"materialized_us":materialized}
-                        ledger["outputs"].append(output)
+                        if output_journal is not None:
+                            output_journal.append(output)
+                        if output_journal is None or (trace and origin == args.origin):
+                            ledger["outputs"].append(output)
                     if origin==args.origin and detailed:
                         row=requests.get(identity)
                         if row is None:raise ValueError("native output absent from own finite manifest")
@@ -442,8 +491,10 @@ def collect(args):
         ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
         ledger["origin_stages"].update(primary_roles(
             args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline, ledger["observed_us"]))
-    write_ledger(args.output, ledger)
-    return ledger
+    write_ledger(args.output, ledger, output_journal)
+    # In journal mode the on-disk ledger is authoritative. Never hand off
+    # the origin-only timing join as if it were the full output stream.
+    return ledger if output_journal is None else None
 
 
 def main():
@@ -457,6 +508,11 @@ def main():
     p.add_argument('--honest-origins')
     p.add_argument('--stage-protocol', choices=('autobahn', 'autobahn-blips'))
     p.add_argument('--stage-run-id')
-    args=p.parse_args();collect(args)
+    args=p.parse_args()
+    if args.cohort_observer == "full":
+        with tempfile.TemporaryFile("w+", encoding="utf-8", dir=args.output.parent) as stream:
+            collect(args, output_journal=OutputJournal(stream))
+    else:
+        collect(args)
 
 if __name__=="__main__":main()

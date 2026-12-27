@@ -54,12 +54,21 @@ def _signature_label(protocol, rows):
         mode = next(iter(modes), 'off')
         labels = (['compact VOTE'] if True in compact else []) + ([mode] if mode != 'off' else [])
         return f" ({', '.join(labels)}, experimental)" if labels else ''
+    if protocol == 'commit-moonshot':
+        modes = {r.get('dissemination', 'unspecified') for r in observed}
+        if len(modes) > 1:
+            raise ValueError('cannot draw one Moonshot curve across dissemination profiles')
+        return ' (' + next(iter(modes)) + ')' if modes else ''
+    if protocol == 'raptr' and observed and 'qs_poll_ms' in observed[0]:
+        return f" (QS {observed[0]['qs_poll_ms']} ms)"
     if protocol == 'simpleit-mempool':
         modes = {(r.get('signature_mode','native'),r.get('threshold_lanes_only',False)) for r in observed}
         if len(modes)>1:
             raise ValueError('cannot draw one Simple-IT curve across different signature scopes')
         mode, lanes = next(iter(modes), ('native',False))
-        return '' if mode=='native' else (' (lane BLS)' if lanes else ' (lane and ordering BLS)')
+        if mode == 'simpleit-mempool-author-v1':
+            return ' (author-collected lane BLS)'
+        return ' (signature-free, mTLS)' if mode=='native' else (' (lane BLS)' if lanes else ' (lane and ordering BLS)')
     if protocol not in ('autobahn', 'autobahn-blips'):
         return ''
     from baselines import autobahn_threshold as auth
@@ -71,7 +80,7 @@ def _signature_label(protocol, rows):
         raise ValueError('cannot draw one Autobahn curve across different signature modes')
     mode = next(iter(modes), 'ed25519')
     return {'ed25519': '', auth.COMPACT_MODE: ' (compact BLS)',
-            auth.LEGACY_DUAL_MODE: ' + threshold BLS'}[mode] + (' (fast path off)' if fast=={False} else '')
+            auth.LEGACY_DUAL_MODE: ' + threshold BLS'}[mode] + (' (fast path off)' if fast=={False} else ' (fast path on)')
 
 
 def _scale(groups, endpoint, scale):
@@ -222,7 +231,7 @@ def _figure(plt, rows, groups, panels, title, note, scale, *, achieved=False):
         handles.append(Line2D([], [], color=color, marker=marker, ms=10 if marker == '*' else 5, lw=1.3,
                               label=f'{label} ({short})' if single else label))
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(.013, 1-.63/height),
-               ncol=min(3, len(protocols)) if any(len(p)==4 for p in protocols) else len(protocols), frameon=False, handlelength=1.45, columnspacing=1.25, fontsize=8.6)
+               ncol=min(len(protocols), 3), frameon=False, handlelength=1.45, columnspacing=1.25, fontsize=8.6)
     for axs, case in zip(axes, cases):
         selected = [g for g in groups if g['case'] == case and g['rate'] is not None]
         label = case.replace('-', '\n').capitalize()
@@ -253,6 +262,14 @@ def render(state, directory, *, endpoint='admission', scale='auto', formats=('pd
     if not rows:
         return {'status': 'no_data', 'files': []}
     groups = results.grouped(rows)
+    # Plot actual window outputs, including earlier submissions completed
+    # inside the measured window. Latency stays on the measured cohort.
+    for g in groups:
+        if g.get('warmup_s') and g['measured_trials']:
+            if g.get('window_all_origin_tps') is None:
+                raise ValueError('missing warmup carry-in for window throughput')
+            for suffix in ('', '_min', '_max'):
+                g['goodput_tps' + suffix] = g['window_all_origin_tps' + suffix]
     scale = _scale(groups, endpoint, scale)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -265,7 +282,7 @@ def render(state, directory, *, endpoint='admission', scale='auto', formats=('pd
         ('performance', f'{start} to verified origin output',
          [('goodput_tps', 'Window output (tx/s)')] +
          [(endpoint + '_' + q + '_ms', f'{q} latency (ms)') for q in results.QUANTILES],
-         'Arrows mark censored lower bounds. Latencies include drain.'),
+         'Arrows mark censoring. Output includes carry-in. Latencies include drain and exclude warmup.'),
         ('coverage', 'Admission, completion and network activity',
          [('admission_tps', 'Window admission (tx/s)'), ('completion_fraction', 'Complete by drain (%)'),
           ('traffic_mbps_per_replica', 'Writes per validator (Mbit/s)'),

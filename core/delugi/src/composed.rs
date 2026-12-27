@@ -68,6 +68,8 @@ pub struct MaterializedBatch {
     pub payload: Vec<u8>,
 }
 
+type RequestMetadata = Option<(Id, u64, usize)>;
+
 pub struct Node {
     pub id: Id,
     pub ordering: Replica,
@@ -85,7 +87,11 @@ pub struct Node {
     pub output_observed_us: Vec<u64>,
     pub batch_observed_us: Vec<u64>,
     output_clock: Option<Instant>,
-    output_receipt_observer: Option<Box<dyn Fn(&Transaction, &mut dyn FnMut()) + Send>>,
+    output_receipt_observer:
+        Option<Box<dyn Fn(&Transaction, RequestMetadata, &mut dyn FnMut()) + Send>>,
+    // Only the sustained workload retains identities, for one effect drain.
+    workload_instance: Option<Digest>,
+    request_metadata: Vec<RequestMetadata>,
     committee: Committee,
     key: Keypair,
     availability: AvailabilityConfig,
@@ -118,7 +124,22 @@ impl Node {
         &mut self,
         observer: impl Fn(&Transaction, &mut dyn FnMut()) + Send + 'static,
     ) {
-        self.output_receipt_observer = Some(Box::new(observer));
+        self.output_receipt_observer = Some(Box::new(move |tx, _, append| observer(tx, append)));
+    }
+
+    pub(crate) fn track_workload(&mut self, instance: Digest) {
+        self.workload_instance = Some(instance);
+    }
+    pub(crate) fn observe_workload_receipts(
+        &mut self,
+        observer: impl Fn(RequestMetadata, &mut dyn FnMut()) + Send + 'static,
+    ) {
+        self.output_receipt_observer = Some(Box::new(move |_, metadata, append| {
+            observer(metadata, append)
+        }));
+    }
+    pub(crate) fn take_workload_metadata(&mut self) -> Vec<RequestMetadata> {
+        std::mem::take(&mut self.request_metadata)
     }
     pub fn observe_output_from(&mut self, clock: Instant) -> Result<(), String> {
         if !self.executed.is_empty() || !self.materialized_batches.is_empty() {
@@ -174,6 +195,8 @@ impl Node {
             batch_observed_us: Vec::new(),
             output_clock: None,
             output_receipt_observer: None,
+            workload_instance: None,
+            request_metadata: Vec::new(),
             committee,
             key,
             availability,
@@ -810,12 +833,20 @@ impl Node {
                                     .push(clock.elapsed().as_micros() as u64);
                             }
                         };
+                        // Bind content to the exact accepted ID, before the
+                        // eligibility latch. Duplicate/no-op IDs emit no row.
+                        let metadata = self
+                            .workload_instance
+                            .and_then(|instance| crate::workload::identify(instance, &tx));
                         if let Some(observer) = &self.output_receipt_observer {
-                            observer(&tx, &mut append);
+                            observer(&tx, metadata, &mut append);
                         } else {
                             append();
                         }
                         assert!(appended, "output observer omitted application append");
+                        if self.workload_instance.is_some() {
+                            self.request_metadata.push(metadata);
+                        }
                     }
                     if let Some(clock) = self.output_clock {
                         self.batch_observed_us
@@ -1470,8 +1501,9 @@ mod tests {
                 r.admitted.insert(0);
                 r.mark_ready(0);
             }
-            node.observe_output_receipts(move |tx, append| {
-                if let Some((origin, seq, bytes)) = workload::identify(instance, tx) {
+            node.track_workload(instance);
+            node.observe_workload_receipts(move |metadata, append| {
+                if let Some((origin, seq, bytes)) = metadata {
                     if origin == 0 && seq < 3 && bytes == 8 {
                         let mut membership = receipt.lock().unwrap();
                         append();
@@ -1517,6 +1549,10 @@ mod tests {
         assert_eq!(full.executed, compact.executed);
         assert_eq!(full.materialized_batches, compact.materialized_batches);
         assert_eq!(full.executed.len(), 3);
+        let expected = vec![Some((0, 0, 8)), Some((0, 1, 8)), None];
+        assert_eq!(full.take_workload_metadata(), expected);
+        assert_eq!(compact.take_workload_metadata(), expected);
+        assert!(full.take_workload_metadata().is_empty());
         assert_eq!(full.materialized_batches.len(), 3);
         assert_eq!(full.output_observed_us.len(), 3);
         assert!(compact.output_observed_us.is_empty());

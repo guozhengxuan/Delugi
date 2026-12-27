@@ -20,6 +20,7 @@ from pathlib import Path
 import uuid
 
 from alibaba_bandwidth_quotas import METER
+import aliyun_policy
 
 
 # Only the supervised Fabric worker can open a monitored lease. A saved
@@ -35,15 +36,28 @@ N50_POLICY = {'stop_fen': 33_500, 'stop_seconds': 2400}
 # Separate opt-in so saved 40-minute authorizations retain their exact clock.
 N31_EXTENDED_POLICY = dict(N50_POLICY, stop_seconds=3300)
 N50_CEILING_FEN = 35_000
+# Only the six scheduled counterpart trials may use this larger envelope.
+# Keep the same 55-minute deadline and CNY 15 cleanup allowance.
+N31_SIX_CEILING_FEN = 50_000
+N31_SIX_POLICY = {'stop_fen': N31_SIX_CEILING_FEN - 1_500, 'stop_seconds': 3300}
+# The six missing cells use a separate authorization on the closed series.
+# Bind the ordered workload, including the protocol profiles, and retain
+# CNY 182.42 of headroom before the independent stop.
+N31_MISSING_SIX_CEILING_FEN = 60_000
+N31_MISSING_SIX_POLICY = {'stop_fen': N31_MISSING_SIX_CEILING_FEN - 1_500, 'stop_seconds': 3300}
+N31_MISSING_SIX_MAX_OPENING_FEN = N31_MISSING_SIX_POLICY['stop_fen'] - 18_242
+N31_MISSING_SIX_PLAN_SHA256 = 'b4654ef6dd2930355e58d72a8b30cefc137820ef7ae5fb944b8e03bd9f1327af'
 REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1': 0.75,
                         'ap-northeast-1': 0.70, 'ap-northeast-2': 0.80}
 
 
 def pooled_policy(policy, nodes=None):
     """Check a regional policy, or its eligibility for a complete fleet."""
+    if aliyun_policy.valid(policy, nodes):
+        return True
     if not isinstance(policy, dict) or any(type(v) is not int for v in policy.values()):
         return False
-    if policy == N31_EXTENDED_POLICY:
+    if policy in (N31_EXTENDED_POLICY, N31_SIX_POLICY, N31_MISSING_SIX_POLICY):
         return nodes in (None, 31)
     return policy == N50_POLICY and (nodes is None or nodes in POOLED_LAYOUTS)
 
@@ -131,10 +145,19 @@ def _shared_budget(plan):
                 or plan['lifetime_hours'] != 1 or options['cny_per_gb'] > 0.80):
             raise ValueError('invalid one-hour monitored traffic policy')
         if pooled_policy(policy):
-            # Five equal 7,000-fen shares. Each rate is a ceiling checked
-            # against the live hourly ECS + disk quote before launch.
+            # Regional shares of the authorization. Keep the original CNY 70
+            # shares except for the two separately bound six-trial runs.
             allocation = {'ecs.g9i.xlarge': (19, 51, 1.85),
                           'ecs.g9i.2xlarge': (39, 31, 3.85)}.get(plan.get('instance_type'))
+            if policy in (N31_SIX_POLICY, N31_MISSING_SIX_POLICY):
+                if plan.get('instance_type') != 'ecs.g9i.2xlarge' or plan['internet_max_bandwidth_out'] != 1000:
+                    raise ValueError('six-trial lease requires 8 vCPUs and 1000 Mbps')
+                if (policy == N31_MISSING_SIX_POLICY and plan['maximum_instances'] !=
+                        (7 if plan['region'] == 'eu-central-1' else 6)):
+                    raise ValueError('missing-six lease requires seven in Frankfurt and six elsewhere')
+                allocation = (39, 81 if policy == N31_MISSING_SIX_POLICY else 61, 3.85)
+            if aliyun_policy.valid(policy):
+                allocation = aliyun_policy.allocation(policy, plan['region'], plan.get('instance_type'))
             if (not any(pooled_policy(policy, n) and plan['maximum_instances'] in sizes
                         for n, sizes in POOLED_LAYOUTS.items())
                     or options['eips_per_package'] != 2

@@ -92,13 +92,23 @@ def stream_tail(stream):
 def _raptr_errors(root, replica, nonce, binding):
     """Extract only whitelisted fields. This is not a verified receipt."""
     try:
-        size, raw = _read(root, f"replicas/node-{replica}/final.json", whole=True)
+        pending = False
+        try:
+            size, raw = _read(root, f"replicas/node-{replica}/final.json", whole=True)
+        except FileNotFoundError:
+            # A crash during trace export can leave only the signed failure
+            # marker. Never substitute it for an existing terminal receipt.
+            pending = True
+            size, raw = _read(root, f"replicas/node-{replica}/final.pending.json", whole=True)
         final = json.loads(raw)
         body = final["body"]
         if (final["signer"] != replica or body["id"] != replica or body["run_id"] != nonce * 2
-                or body["configuration_sha256"] != binding or body["status"] not in ("failed", "completed")):
+                or body["configuration_sha256"] != binding or body["status"] not in ("failed", "completed")
+                or (pending and body["status"] != "failed")):
             return None
         fields = {"status": body["status"], "verified": False}
+        if pending:
+            fields["provisional_receipt"] = True
         for phase, keys in {
             "output_snapshot": ("published_transactions", "pending_transactions", "pending_payload_bytes",
                                 "published_sections", "pending_slices", "resolved_pending_slices"),
@@ -111,6 +121,16 @@ def _raptr_errors(root, replica, nonce, binding):
                         if type(snapshot.get(k)) is int and 0 <= snapshot[k] < 2**64}
             if counters:
                 fields[phase] = counters
+        admission = body.get("batch_admission")
+        if isinstance(admission, dict) and isinstance(admission.get("peers"), list):
+            def safe_counts(row, keys):
+                return {k: row[k] for k in keys if isinstance(row, dict)
+                        and type(row.get(k)) is int and 0 <= row[k] < 2**64}
+            admission_fields = safe_counts(admission, ("per_peer_pending_bytes", "per_peer_pending_frames", "local_waits"))
+            admission_fields["peers"] = [safe_counts(peer, (
+                "waiting_bytes", "waiting_frames", "peak_bytes", "peak_frames", "deferred",
+                "resumed", "refused", "refused_payload_bytes")) for peer in admission["peers"][:50]]
+            fields["batch_admission"] = admission_fields
         for label, value in (("error", body.get("error")),
                              ("async_transport.terminal_error", body.get("async_transport", {}).get("terminal_error")),
                              ("counts.ingress_error", body.get("counts", {}).get("ingress_error"))):
@@ -212,21 +232,111 @@ def stopped(summary, nonce):
             and not summary.get("cleanup_error"))
 
 
-def confirm_cleanup(result, replicas, network):
-    """Called only after the caller has confirmed every owned process group."""
-    if (sys.exc_info()[0] is not None or result.get("status") != "failed" or not replicas
-            or not isinstance(network, dict) or not isinstance(network.get("cleanup"), dict)
-            or any(result.get(key) for key in ("cleanup_errors", "network_cleanup_error",
-                                                "cleanup_acceptance_error", "network_shaping_cleanup_error"))
+TRIAL_PROTOCOLS = frozenset(("delugi", "raptr", "commit-moonshot", "simpleit-mempool",
+                             "autobahn", "mysticeti-c"))
+CLEANUP_ERRORS = ("cleanup_errors", "network_cleanup_error", "cleanup_acceptance_error",
+                  "network_shaping_cleanup_error", "deployment_cleanup_error")
+
+
+def _restored(network, hosts):
+    if (not isinstance(network, dict) or not isinstance(network.get("cleanup"), dict)
             or network.get("echo_cleanup_errors")):
-        return
+        return False
     cleanup = network["cleanup"]
     if network.get("backend") in ("observed-provider-wan-v1", "observed-gcp-vpc-wan-v1"):
-        if network.get("synthetic_network_changes") is not False or cleanup != {"synthetic_network_changes": False}:
-            return
-    elif (set(cleanup) != set(replicas) or any(
-            not isinstance(row, dict) or row.get("phase") != "cleared"
-            or not isinstance(row.get("cleanup"), dict) or row["cleanup"].get("restored_default") is not True
-            for row in cleanup.values())):
+        return (network.get("synthetic_network_changes") is False
+                and set(cleanup) == {"synthetic_network_changes"}
+                and cleanup["synthetic_network_changes"] is False)
+    return (len(cleanup) == len(hosts) and set(map(str, cleanup)) == set(map(str, hosts))
+            and all(isinstance(row, dict) and row.get("phase") == "cleared"
+                    and isinstance(row.get("cleanup"), dict) and row["cleanup"].get("restored_default") is True
+                    for row in cleanup.values()))
+
+
+def _isolation(result, protocol, phase):
+    # Host indices are integers at collection and strings on replay.
+    selected = {key: result[key] for key in ("trial_cleanup", "network", "network_shaping",
+                "network_shaping_cleanup", "cleanup", "deployment_cleanup", "nonce",
+                "process_failures", "supervisor_failures") if key in result}
+    selected["protocol"], selected["phase"] = protocol, phase
+    normalized = json.loads(json.dumps(selected, allow_nan=False))
+    digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(schema=1, protocol=protocol, phase=phase, cleanup_sha256=digest)
+
+
+def _finished_supervisors(result, protocol, nodes):
+    """A reaped timeout/abort is not a native crash.
+
+    remote_native.rpc emits "finished" only after checking the worker nonce
+    and owned_group_cleanup.group_empty, including 124/125 and nonzero exits.
+    Require the matching terminal receipts, never termination requests.
+    """
+    supervisors = result.get("supervisor_failures", {})
+    if not isinstance(supervisors, dict):
+        return False
+    if not supervisors:
+        return True
+    cleanup = result.get("cleanup")
+    if (protocol not in ("commit-moonshot", "simpleit-mempool", "mysticeti-c", "autobahn")
+            or not isinstance(cleanup, dict) or len(cleanup) != nodes
+            or set(map(str, cleanup)) != {str(i) for i in range(nodes)}):
+        return False
+    recorded = {}
+    for i, row in cleanup.items():
+        if (not isinstance(row, dict) or row.get("state") != "finished" or row.get("error")
+                or type(row.get("exit_code")) is not int
+                or (protocol == "commit-moonshot" and row.get("key_removed") is not True)):
+            return False
+        if row["exit_code"]:
+            recorded[str(i)] = row["exit_code"]
+    return (len(recorded) == len(supervisors)
+            and all(type(code) is int and code == recorded.get(str(i)) for i, code in supervisors.items()))
+
+
+def confirmed(result, protocol, nodes):
+    """Require the adapter's explicit terminal evidence, including network restoration."""
+    proof = result.get("trial_cleanup")
+    marker = result.get("trial_isolation")
+    if (not isinstance(marker, dict) or protocol not in TRIAL_PROTOCOLS or not isinstance(proof, dict)
+            or result.get("protocol", protocol) != protocol
+            or any(result.get(k) for k in (*CLEANUP_ERRORS, "startup_failure", "supervisor_errors"))
+            or proof.get("processes_stopped") is not True or proof.get("network_restored") is not True
+            or proof.get("hosts") != list(range(nodes)) or any(type(i) is not int for i in proof["hosts"])):
+        return False
+    phase = marker.get("phase")
+    if phase not in ("workload", "verification", "postprocess"):
+        return False
+    if phase == "postprocess":
+        if result.get("status") == "failed" and result.get("failure_kind") != "controller_postprocess":
+            return False
+    elif result.get("status") != "failed":
+        return False
+    network = result.get("network", result.get("network_shaping"))
+    return (_restored(network, proof["hosts"]) and _finished_supervisors(result, protocol, nodes)
+            and marker == _isolation(result, protocol, phase))
+
+
+def confirm_cleanup(result, replicas, network, *, protocol=None, phase=None):
+    """Called only after the adapter has confirmed every owned process group.
+
+    Existing callers authorize native exits only. The explicit phase is for
+    started trials where the adapter has also excluded setup/control failures.
+    """
+    if sys.exc_info()[0] is not None or not replicas or any(result.get(key) for key in CLEANUP_ERRORS):
         return
-    result["trial_cleanup"] = {"hosts": sorted(replicas), "processes_stopped": True, "network_restored": True}
+    hosts = sorted(replicas)
+    if not _restored(network, hosts):
+        return
+    if phase == "postprocess":
+        if result.get("status") not in ("completed", "passed"):
+            return
+    elif result.get("status") != "failed":
+        return
+    if protocol is not None or phase is not None:
+        if protocol not in TRIAL_PROTOCOLS or phase not in ("workload", "verification", "postprocess"):
+            return
+        if "network" not in result and "network_shaping" not in result:
+            result["network"] = network
+    result["trial_cleanup"] = {"hosts": hosts, "processes_stopped": True, "network_restored": True}
+    if protocol is not None:
+        result["trial_isolation"] = _isolation(result, protocol, phase)

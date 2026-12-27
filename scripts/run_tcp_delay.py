@@ -555,7 +555,8 @@ def main():
     parser.add_argument("--causal-trace", action="store_true",
                         help="collect bounded sustained stage events after quiescence")
     parser.add_argument("--trace-stride", type=int, default=1)
-    parser.add_argument("--trace-max-events", type=int, default=200000)
+    parser.add_argument("--trace-max-events", type=int, default=200000,
+                        help="Delugi causal trace buffer hint. Full pages spill to temporary storage.")
     parser.add_argument("--scenario", choices=("all", "finite", "sustained"), default="all")
     args = parser.parse_args()
     run_network.resolve_ordering_arguments(args)
@@ -600,6 +601,8 @@ def main():
         if not args.archived_build_manifest:
             manifest["binary_git_head"] = manifest["harness_git_head"]
         sources += [ROOT / name for name in ("scripts/run_tcp_delay.py", "scripts/run_network.py", "scripts/run_sustained.py", "scripts/network_delay.py", "scripts/timing_calibration.py", "scripts/spec_provenance.py", "scripts/shared_core_conformance.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py", "scripts/latency_decomposition.py", "scripts/delugi_trace.py", "scripts/evaluation_parameters.py", "tests/tcp_delay_test.py")]
+        sources += [ROOT / "scripts" / name for name in
+                    ("delugi_origin.py", "delugi_trace_index.py", "stage_summary.py", "role_summary.py")]
         for source in sources:
             relative, data = source.relative_to(ROOT), source.read_bytes()
             destination = output / "snapshot" / relative

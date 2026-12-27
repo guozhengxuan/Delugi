@@ -99,8 +99,32 @@ async fn check_repair(path: &str) {
         tx_output,
         synchronizer,
         genesis: Certificate::genesis(&committee),
-        repair_delay: Some(RETRY),
+        repair_delay: RETRY,
     };
+
+    // A correct tip digest cannot excuse a disconnected parent at the
+    // boundary between two separately committed cuts.
+    let detached = Header::new(member(32), 2, vec![vec![6]], Digest([42; 32])).await;
+    store_body(&mut store, &detached).await;
+    let mut state = State::new(committer.genesis.clone());
+    state
+        .last_executed
+        .insert(detached.author, (1, Digest([21; 32])));
+    state.dag.entry(2).or_default().insert(
+        detached.author,
+        (certificate(&detached).digest(), certificate(&detached)),
+    );
+    let proposals = match cut(2, &[&detached]) {
+        ConsensusMessage::Commit { proposals, .. } => proposals,
+        _ => unreachable!(),
+    };
+    assert!(committer
+        .execute_commit_proposals(&mut state, 2, &proposals)
+        .await
+        .is_err());
+    assert!(matches!(state.blocker, Some((2, _, "parent_mismatch"))));
+    assert_eq!(state.last_executed[&detached.author].0, 1);
+    assert!(output.is_empty());
 
     // Lane 24 is entirely absent. The other three bodies are already local.
     let a1 = Header::new(member(24), 1, vec![vec![1]], Digest::default()).await;
@@ -206,7 +230,7 @@ fn repair_fanout_is_rate_limited_per_digest() {
     use crate::header_waiter::request_due;
     let mut sent = HashMap::new();
     let start = Instant::now();
-    let delay = Some(RETRY);
+    let delay = RETRY;
     let a = Digest([1; 32]);
     let b = Digest([2; 32]);
     assert!(request_due(&mut sent, a.clone(), start, delay));
@@ -219,5 +243,5 @@ fn repair_fanout_is_rate_limited_per_digest() {
     ));
     assert!(request_due(&mut sent, a.clone(), start + RETRY, delay));
     assert!(!request_due(&mut sent, a, start + RETRY, delay));
-    assert!(!request_due(&mut sent, b, start + RETRY * 2, None));
+    assert!(request_due(&mut sent, b, start + RETRY * 2, delay));
 }

@@ -50,12 +50,34 @@ def _bounds(idx):
     return low, low + (1 << shift) - 1
 
 
+class _Histogram:
+    """Maintain exact totals and extrema with at most one counter per timing bin."""
+    def __init__(self):
+        self.count = self.total = self.maximum = 0
+        self.minimum = 2**64
+        self.bins = Counter()
+
+    def add(self, ns):
+        if not _uint(ns):
+            raise ValueError('expected at least one nonnegative elapsed duration')
+        self.count += 1
+        self.total += ns
+        self.minimum = min(self.minimum, ns)
+        self.maximum = max(self.maximum, ns)
+        self.bins[_index(ns)] += 1
+
+    def encode(self):
+        if not self.count:
+            raise ValueError('expected at least one nonnegative elapsed duration')
+        return [self.count, self.total, self.minimum, self.maximum,
+                *(v for pair in sorted(self.bins.items()) for v in pair)]
+
+
 def encode(samples):
-    if not samples or not all(map(_uint, samples)):
-        raise ValueError('expected at least one nonnegative elapsed duration')
-    bins = Counter(map(_index, samples))
-    return [len(samples), sum(samples), min(samples), max(samples),
-            *(v for pair in sorted(bins.items()) for v in pair)]
+    histogram = _Histogram()
+    for ns in samples:
+        histogram.add(ns)
+    return histogram.encode()
 
 
 def delugi_spans(trace, start):
@@ -63,7 +85,7 @@ def delugi_spans(trace, start):
     stride, width = trace.get('detail_stride', 1), trace.get('detail_width', 1)
     if not (_uint(stride) and _uint(width) and 0 < width <= stride):
         raise ValueError('invalid Delugi span sampling')
-    values = defaultdict(list)
+    values = defaultdict(_Histogram)
     for event in trace['events']:
         if event['event'] not in ('proposal_verify', 'input_construct'):
             continue
@@ -80,8 +102,8 @@ def delugi_spans(trace, start):
         else:
             # input_membership has the same endpoints. Never count it again.
             label = PROPOSER
-        values[label].append((b-a)*1000)
-    return dict(role_timing={k: encode(v) for k, v in values.items()},
+        values[label].add((b-a)*1000)
+    return dict(role_timing={k: v.encode() for k, v in values.items()},
                 role_sampling=dict(detail_stride=stride, detail_width=width))
 
 

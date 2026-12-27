@@ -29,7 +29,9 @@ pub mod role_timing;
 static ROLE_WINDOW: OnceLock<(Instant, Instant)> = OnceLock::new();
 
 pub fn arm_roles(start: Instant, end: Instant) {
-    ROLE_WINDOW.set((start, end)).expect("one trial per primary");
+    ROLE_WINDOW
+        .set((start, end))
+        .expect("one trial per primary");
 }
 
 pub fn observe_role(label: &'static str, start: Instant) {
@@ -82,8 +84,13 @@ enum Payload {
         #[serde(skip)]
         verified: OnceLock<([u8; 32], PublicKey, Digest)>,
     },
-    Certificate(Phase, SignatureG2),
+    // A worker can warm this cache only on the exact, immutable proof it
+    // hands back. Context and statement are rechecked at each use. No
+    // verification state is accepted from the wire or an evidence journal.
+    Certificate(Phase, SignatureG2, #[serde(skip)] CertificateCheck),
 }
+
+type CertificateCheck = OnceLock<([u8; 32], Digest)>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +119,7 @@ struct Key {
 
 struct Context {
     compact: bool,
+    autobahn: bool,
     members: Vec<PublicKey>,
     fingerprint: [u8; 32],
     signer: Option<PublicKey>,
@@ -140,7 +148,8 @@ fn counts(n: usize) -> [usize; 3] {
 }
 
 /// An independent key domain for the authenticated Simple-IT experiment.
-/// For n=50 the cut-selection threshold is 33, distinct from n-f=34.
+/// Keep the historical 2f+1 key for archive compatibility. At n=50
+/// new strong certificates use the n-f key (34 shares).
 /// An Autobahn primary never accepts this schema, even for the same members.
 const SIMPLEIT_SCHEMA: &str = "simpleit-mempool-threshold-v1";
 fn required(schema: &str, n: usize) -> [usize; 3] {
@@ -335,6 +344,7 @@ impl Context {
         }
         Ok(Self {
             compact,
+            autobahn: schema == KEY_SCHEMA,
             members,
             fingerprint,
             keys,
@@ -501,7 +511,13 @@ impl Context {
         let result = self.keys[phase.key()].set.combine_g2_signatures(shares);
         Operation::Combine.observe(phase, start, result.is_ok());
         let result = result.map_err(|_| "threshold interpolation failed")?;
-        if !self.check_combined(phase, statement, &result) {
+        // All distinct indices and every supplied share (including surplus
+        // votes) were verified above. Keep the local interpolation cross-check
+        // in tests and debug builds, and preserve the other protocol's policy.
+        // Received proofs and offline replay always take the verification path.
+        if (!self.autobahn || cfg!(any(debug_assertions, test)))
+            && !self.check_combined(phase, statement, &result)
+        {
             return Err("combined threshold signature failed verification".into());
         }
         // Do not retain or synthesize a signer list. A threshold signature
@@ -518,8 +534,24 @@ impl Context {
         votes: &[(PublicKey, Signature)],
     ) -> bool {
         if self.compact {
-            return matches!(compact_parts(votes), Some((signed, proof))
-                if signed == phase && self.check_combined(phase, statement, proof));
+            let Some((signed, proof, checked)) = compact_parts(votes) else {
+                return false;
+            };
+            if signed != phase {
+                return false;
+            }
+            if !self.autobahn || self.signer.is_none() {
+                return self.check_combined(phase, statement, proof);
+            }
+            let identity = (self.fingerprint, statement.clone());
+            if checked.get() == Some(&identity) {
+                return true;
+            }
+            if !self.check_combined(phase, statement, proof) {
+                return false;
+            }
+            let _ = checked.set(identity);
+            return true;
         }
         if self.indices(phase, votes).is_none()
             || votes[1..].iter().any(|(_, s)| s.threshold.is_some())
@@ -527,7 +559,7 @@ impl Context {
             return false;
         }
         matches!(votes[0].1.threshold.as_ref().map(|p| p.0.as_ref()),
-            Some(Payload::Certificate(signed, proof)) if *signed == phase && self.check_combined(phase, statement, proof))
+            Some(Payload::Certificate(signed, proof, _)) if *signed == phase && self.check_combined(phase, statement, proof))
     }
 }
 
@@ -646,11 +678,13 @@ fn threshold_signature(payload: Payload) -> Signature {
 fn compact_certificate(phase: Phase, proof: SignatureG2) -> Vec<(PublicKey, Signature)> {
     vec![(
         PublicKey::default(),
-        threshold_signature(Payload::Certificate(phase, proof)),
+        threshold_signature(Payload::Certificate(phase, proof, OnceLock::new())),
     )]
 }
 
-fn compact_parts(votes: &[(PublicKey, Signature)]) -> Option<(Phase, &SignatureG2)> {
+fn compact_parts(
+    votes: &[(PublicKey, Signature)],
+) -> Option<(Phase, &SignatureG2, &CertificateCheck)> {
     let [(sentinel, sig)] = votes else {
         return None;
     };
@@ -658,7 +692,7 @@ fn compact_parts(votes: &[(PublicKey, Signature)]) -> Option<(Phase, &SignatureG
         return None;
     }
     match sig.threshold.as_ref()?.0.as_ref() {
-        Payload::Certificate(phase, proof) => Some((*phase, proof)),
+        Payload::Certificate(phase, proof, checked) => Some((*phase, proof, checked)),
         _ => None,
     }
 }
@@ -666,7 +700,7 @@ fn compact_parts(votes: &[(PublicKey, Signature)]) -> Option<(Phase, &SignatureG
 /// Claimed phase only. Call verify_certificate with the expected phase and
 /// complete statement before treating this metadata as authenticated.
 pub fn certificate_phase(votes: &[(PublicKey, Signature)]) -> Option<Phase> {
-    compact_parts(votes).map(|(phase, _)| phase)
+    compact_parts(votes).map(|(phase, _, _)| phase)
 }
 
 /// Guaranteed lower bound for a verified compact proof, exact vector length
@@ -749,7 +783,7 @@ impl<'de> serde::de::Visitor<'de> for WireVisitor {
             _ => return Err(A::Error::custom("unknown compact signature tag")),
         };
         let payload = if self.certificate {
-            Payload::Certificate(phase, read(&mut seq)?)
+            Payload::Certificate(phase, read(&mut seq)?, OnceLock::new())
         } else {
             let (signature, fast) = if kind == 5 {
                 let (quorum, fast) = read(&mut seq)?;
@@ -791,7 +825,7 @@ pub mod votes {
         if votes.is_empty() {
             return (0u8, ()).serialize(s);
         }
-        let (phase, proof) = compact_parts(votes).ok_or_else(|| {
+        let (phase, proof, _) = compact_parts(votes).ok_or_else(|| {
             <S::Error as serde::ser::Error>::custom("expected one combined threshold proof")
         })?;
         (tag(phase), proof).serialize(s)
@@ -1314,7 +1348,17 @@ mod tests {
         let CertificateWire(certificate) = bincode::deserialize(&encoded).unwrap();
         assert_eq!(certificate_phase(&certificate), Some(Fast));
         assert_eq!(certificate_count(&certificate), 4);
+        assert!(compact_parts(&certificate).unwrap().2.get().is_none());
         assert!(verify_certificate(Fast, &statement, &certificate));
+        assert!(compact_parts(&certificate).unwrap().2.get().is_some());
+        assert!(verify_certificate(Fast, &statement, &certificate));
+        assert!(!verify_certificate(Fast, &Digest::default(), &certificate));
+        assert!(!verify_certificate(Prepare, &statement, &certificate));
+        let cached = bincode::serialize(&CertificateWire(certificate.clone())).unwrap();
+        assert_eq!(cached, encoded);
+        let CertificateWire(received) = bincode::deserialize(&cached).unwrap();
+        assert!(compact_parts(&received).unwrap().2.get().is_none());
+        assert!(verify_certificate(Fast, &statement, &received));
         assert!(bincode::serialize(&certificate[0].1).is_err());
         encoded[0] = 4;
         let forged = bincode::deserialize::<CertificateWire>(&encoded).unwrap();

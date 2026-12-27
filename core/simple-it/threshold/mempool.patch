@@ -17,7 +17,7 @@
 +++ b/primary/Cargo.toml
 @@ -6,6 +6,7 @@
  edition = "2018"
- 
+
  [dependencies]
 +bls = { package = "autobahn-crypto", path = "../../../../autobahn/profiles/normal/crypto" }
  once_cell = "=1.21.3"
@@ -27,7 +27,7 @@
 +++ b/primary/src/aggregators.rs
 @@ -11,6 +11,7 @@
  use std::collections::{HashMap, HashSet};
- 
+
  pub struct VoteAggregator {
 +    shares: HashMap<Digest, crate::auth::LaneVotes>,
      weights: HashMap<Digest, Stake>,
@@ -68,7 +68,7 @@
 +    proof: crate::auth::Ballot,
      voters: Vec<PublicKey>,
  }
- 
+
 @@ -69,6 +78,7 @@
      weight: Stake,
      used: HashSet<PublicKey>,
@@ -76,7 +76,7 @@
 +    proof: crate::auth::Ballot,
      cut_id: Option<Digest>,
  }
- 
+
 @@ -78,6 +88,7 @@
              weight: 0,
              used: HashSet::new(),
@@ -88,7 +88,7 @@
 @@ -99,7 +110,9 @@
          ensure!(self.used.insert(author), DagError::AuthorityReuse(author));
          self.weight += committee.stake(&author);
- 
+
 -        if self.weight >= committee.quorum_threshold() {
 +        let quorum = self.weight >= committee.quorum_threshold();
 +        self.proof.append(&decide.proof, author, true, decide.round, &decide.id, quorum)?;
@@ -129,15 +129,6 @@
                  else {certificate.unwrap().verify(&committee).unwrap();}
 --- a/primary/src/core.rs
 +++ b/primary/src/core.rs
-@@ -103,7 +103,7 @@
- 
-     batch_votes: BatchVotes,
-     current_proposal_tips: HashMap<PublicKey, Proposal>,
--    cut_vote_aggregators: HashMap<Digest, CutVoteAggregator>,
-+    cut_vote_aggregators: HashMap<(u64, Digest), CutVoteAggregator>,
-     timeouts_aggregators: HashMap<u64, TimeoutAggregator>,
-     timeout_accept_aggregators: HashMap<u64, TimeoutAcceptAggregator>,
-     cut_proposals: HashMap<Digest, CutProposal>,
 @@ -187,6 +187,7 @@
  impl Core {
      #[allow(clippy::too_many_arguments)]
@@ -155,25 +146,75 @@
                  cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
                  consensus_cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
                  already_proposed_slots: HashSet::new(),
-@@ -437,13 +438,14 @@
-     async fn process_cut_vote(&mut self, vote: CutVote) -> DagResult<()> {
-         vote.verify(&self.committee)?;
- 
--        if !self.cut_vote_aggregators.contains_key(&vote.cut_id) {
-+        let key = (vote.round, vote.cut_id.clone());
-+        if !self.cut_vote_aggregators.contains_key(&key) {
-             self.cut_vote_aggregators
--                .entry(vote.cut_id.clone())
-+                .entry(key.clone())
-                 .or_insert_with(CutVoteAggregator::new);
+@@ -322,7 +323,11 @@
+         });
+     }
+
+-    async fn process_own_header(&mut self, header: Header) -> DagResult<()> {
++    async fn process_own_header(&mut self, mut header: Header) -> DagResult<()> {
++        if crate::auth::author_collected() {
++            ensure!(header.author == self.name, DagError::InvalidHeaderId);
++            self.batch_votes.attach_parent(&mut header)?;
++        }
+         //println!("Received own header");
+
+         // Indicate that we haven't sent a cert yet for this header
+@@ -374,6 +379,15 @@
+             );
          }
- 
--        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&vote.cut_id) {
-+        if let Some(aggregator) = self.cut_vote_aggregators.get_mut(&key) {
-             if let Some(certificate) = aggregator.append(&vote, &self.committee)? {
-                 let addresses = self
-                     .committee
-@@ -469,6 +471,7 @@
+
++        // Direct headers have passed Header::verify, including the exact
++        // parent witness. Repairs alone never enter the voting path.
++        if let Some(proof) = header.parent_proof.clone() {
++            self.learn_lane(Certificate {
++                origin: header.author, height: header.height - 1,
++                header_id: header.parent.clone(), proof,
++            }).await?;
++        }
++
+         // Store the header since we have the parents (recursively).
+         let bytes = bincode::serialize(&header).expect("Failed to serialize header");
+         self.store.write(header.digest().to_vec(), bytes).await;
+@@ -401,6 +415,17 @@
+             .insert(header.author)
+         {
+             let vote = Vote::new(&header, &self.name).await;
++            if crate::auth::author_collected() {
++                if header.author == self.name {
++                    return self.process_vote(vote).await;
++                }
++                let address = self.committee.primary(&header.author)
++                    .map_err(|_| DagError::UnknownAuthority(header.author))?.primary_to_primary;
++                let bytes = bincode::serialize(&PrimaryMessage::Vote(vote))?;
++                let handler = self.network.send(address, Bytes::from(bytes)).await;
++                self.cancel_handlers.entry(header.height).or_default().push(handler);
++                return Ok(());
++            }
+             let addresses = self
+                 .committee
+                 .others_primaries(&self.name)
+@@ -421,6 +446,20 @@
+     }
+
+     async fn process_vote(&mut self, vote: Vote) -> DagResult<()> {
++        if crate::auth::author_collected() {
++            let current = &self.current_proposal_tips[&self.name];
++            ensure!(vote.origin == self.name, DagError::InvalidHeaderId);
++            // A quorum is sufficient to start the next header. Remaining
++            // shares can arrive later and must never reopen an old ballot.
++            if vote.height < current.height {
++                return Ok(());
++            }
++            ensure!(vote.height == current.height && vote.id == current.header_digest,
++                DagError::InvalidHeaderId);
++            if self.sent_cert_to_proposer {
++                return Ok(());
++            }
++        }
+         self.sanitize_vote(&vote)?;
+         let (certificate, retry) = self.batch_votes.record(&vote, &self.committee, self.name)?;
+         if let Some(certificate) = certificate {
+@@ -470,6 +509,7 @@
      async fn process_cut_proposal(&mut self, proposal: CutProposal) -> DagResult<()> {
          let mut queue = VecDeque::from([proposal]);
          while let Some(proposal) = queue.pop_front() {
@@ -181,7 +222,31 @@
              proposal.verify(&self.committee)?;
              self.batch_votes.check_cut(&proposal.tips)?;
              let round = proposal.round;
-@@ -499,6 +502,10 @@
+@@ -485,10 +525,7 @@
+             let parent_known = self.safe_cut_parent(round, &proposal.parent_cut);
+
+             if !parent_known {
+-                self.pending_cut_children
+-                    .entry(proposal.parent_cut.clone())
+-                    .or_default()
+-                    .push(proposal);
++                self.batch_votes.defer_child(&mut self.pending_cut_children, proposal)?;
+                 continue;
+             }
+
+@@ -497,9 +534,22 @@
+                 continue;
+             }
+
++            if crate::auth::author_collected() {
++                // Verify all non-genesis tips before recording the proposal.
++                // A voter can recover a proof withheld by a lane author.
++                let proofs = proposal.verify_lane_proofs(|k, tip, proof|
++                    self.batch_votes.known(k, tip, proof))?;
++                for certificate in proofs {
++                    self.learn_lane(certificate).await?;
++                }
++            }
              // Parent and leader checks passed. Include any wait for local
              // batch-vote support in the consensus stage, even for our own cut.
              if crate::evaluation::enabled() {
@@ -192,7 +257,7 @@
                  self.accepted_cut_us.insert(cut_id, crate::evaluation::now());
              }
              let cut_id = self.record_cut_proposal(proposal);
-@@ -526,14 +533,20 @@
+@@ -527,14 +577,20 @@
          {
              return Ok(());
          }
@@ -213,18 +278,44 @@
                  round,
                  cut_id: cut_id.clone(),
                  author: self.name,
-@@ -591,6 +604,8 @@
- 
+@@ -590,10 +646,25 @@
+         Ok(())
+     }
+
++    async fn learn_lane(&mut self, certificate: Certificate) -> DagResult<()> {
++        if self.batch_votes.remember_verified(&certificate)? {
++            let _ = self.tx_committer_cert.send(certificate).await;
++        }
++        Ok(())
++    }
++
      #[async_recursion]
      async fn process_certificate(&mut self, certificate: Certificate) -> DagResult<()> {
 +        certificate.proof.lane(certificate.origin, certificate.height,
 +            &certificate.header_id, certificate.origin == self.name)?;
          // Feed committer with certificates so commit decisions are backed by certified headers.
-         let _ = self.tx_committer_cert.send(certificate.clone()).await;
- 
+-        let _ = self.tx_committer_cert.send(certificate.clone()).await;
++        if crate::auth::author_collected() {
++            ensure!(certificate.origin == self.name, DagError::InvalidHeaderId);
++            self.learn_lane(certificate.clone()).await?;
++            self.sent_cert_to_proposer = true;
++        } else {
++            let _ = self.tx_committer_cert.send(certificate.clone()).await;
++        }
+
+         // Store the certificate.
+         // let bytes = bincode::serialize(&certificate).expect("Failed to serialize certificate");
+@@ -620,6 +691,7 @@
+             proposer: self.name,
+             parent_cut,
+             tips: self.current_cut(),
++            lane_proofs: self.batch_votes.proofs(),
+         }
+     }
+
 --- a/primary/src/evaluation.rs
 +++ b/primary/src/evaluation.rs
-@@ -35,6 +35,10 @@
+@@ -35,6 +35,12 @@
      arm_path: PathBuf,
      native_key: PathBuf,
      #[serde(default)]
@@ -232,10 +323,12 @@
 +    #[serde(default)]
 +    threshold_lanes_only: bool,
 +    #[serde(default)]
++    author_collected: bool,
++    #[serde(default)]
      payload_fault: Option<PayloadFault>,
  }
  #[derive(Clone, Deserialize, Serialize)]
-@@ -181,7 +185,7 @@
+@@ -181,7 +187,7 @@
      json!({"name":path.file_name().unwrap().to_str().unwrap(),"bytes":bytes,"sha256":hex::encode(hash.finalize())})
  }
 
@@ -244,14 +337,14 @@
      if !enabled() {
          return;
      }
-@@ -248,7 +252,15 @@
+@@ -248,7 +254,15 @@
      let epoch = arm["epoch_us"].as_u64().unwrap();
      assert!(epoch > now(), "arm epoch must be in the future");
      network::eval_tls::arm_traffic(epoch, epoch + cfg.duration_ms * 1000);
 -    wait(epoch);
 +    let start = std::time::Instant::now() + Duration::from_micros(epoch.saturating_sub(now()));
 +    bls::threshold::arm_roles(start, start + Duration::from_millis(cfg.duration_ms + cfg.drain_ms));
-+    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref(), cfg.threshold_lanes_only);
++    crate::auth::check_mode(cfg.threshold_public_sha256.as_deref(), cfg.threshold_lanes_only, cfg.author_collected);
 +    // Only after the controller has observed readiness. Reuse the authenticated
 +    // connections without moving the workload epoch or waiting for any peer.
 +    let preconnect_us = now();
@@ -261,7 +354,7 @@
      let counts: Vec<_> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
      let output = BufWriter::new(new_file(&cfg.directory.join("output.jsonl")));
      let state = Arc::new(Mutex::new(State {
-@@ -271,6 +283,14 @@
+@@ -271,6 +285,14 @@
          fault_events: Vec::new(),
          attacker_headers: 0,
      }));
@@ -276,7 +369,7 @@
      assert!(STATE.set(state.clone()).is_ok());
      let arrivals = state.clone();
      let plan = cfg.clone();
-@@ -331,6 +351,7 @@
+@@ -331,6 +353,7 @@
          let mut s = state.lock().unwrap();
          s.frozen = true;
          let freeze = now();
@@ -284,7 +377,7 @@
          s.decisions.finish();
          s.output.flush().unwrap();
          s.output.get_ref().sync_all().unwrap();
-@@ -362,11 +383,15 @@
+@@ -362,11 +385,15 @@
          requests.flush().unwrap();
          requests.get_ref().sync_all().unwrap();
          let [offered, admitted, rejected, cancelled, completed, _] = populations;
@@ -302,7 +395,7 @@
              "decision_evidence":s.decisions.descriptor(file_record(cfg.directory.join("decisions.jsonl")), "simpleit-mempool"),
              "payload_fault":{"configuration":cfg.payload_fault,"events":s.fault_events},
              "files":[file_record(cfg.directory.join("requests.jsonl")),file_record(cfg.directory.join("output.jsonl"))]});
-@@ -703,6 +728,17 @@
+@@ -703,6 +730,17 @@
          let begin = traffic["sample_start_us"].as_u64().unwrap();
          let finish = traffic["sample_end_us"].as_u64().unwrap();
          assert!(begin >= deadline && finish >= begin);
@@ -320,40 +413,78 @@
          for (window, total) in [
              ("window_written_bytes", "written_bytes"),
              ("window_read_bytes", "read_bytes"),
-@@ -728,7 +764,13 @@
+@@ -728,8 +766,15 @@
          assert!(!path.is_symlink() && fs::metadata(&path).unwrap().len() <= cfg.journal_limit_bytes);
          assert_eq!(evidence["format"], "simpleit-native-decisions-v1");
          assert_eq!(evidence["variant"], "simpleit-mempool");
 -        assert_eq!(evidence["file"], file_record(path));
+-    }
 +        assert_eq!(evidence["file"], file_record(path.clone()));
 +        if let Some(hash) = &cfg.threshold_public_sha256 {
-+            crate::auth::replay(&directory, hash, &cfg.members, cfg.threshold_lanes_only);
-+            journal(path, cfg.journal_limit_bytes, crate::auth::verify_event);
++            crate::auth::replay(&directory, hash, &cfg.members, cfg.threshold_lanes_only, cfg.author_collected);
++            journal(path, cfg.journal_limit_bytes, |e| crate::auth::verify_event(e, &cfg.members));
 +        }
 +    } else {
-+        assert!(cfg.threshold_public_sha256.is_none());
-     }
++        assert!(cfg.threshold_public_sha256.is_none() && !cfg.author_collected);
++    }
++    assert!(!cfg.author_collected || (cfg.threshold_lanes_only && cfg.threshold_public_sha256.is_some()));
      let counts: Vec<u64> = (0..cfg.members.len()).map(|i| count(&cfg, i)).collect();
      let mut rows = Vec::new();
+     let mut populations = [0u64; 5];
+@@ -839,6 +884,7 @@
+                 .deserialize(&raw)
+                 .unwrap();
+             assert_eq!(bincode::serialize(&header).unwrap(), raw);
++            header.verify_parent_proof().expect("invalid lane ancestry proof");
+             assert_eq!(header.digest(), header.id);
+             assert_eq!(value["header"], hex::encode(header.id.as_ref()));
+             assert!(cfg.members.contains(&hex::encode(header.author.as_ref())));
 --- a/primary/src/lib.rs
 +++ b/primary/src/lib.rs
-@@ -26,4 +26,5 @@
- 
+@@ -26,5 +26,6 @@
+
  pub mod evaluation;
  mod decision_journal;
 +pub mod auth;
  mod mempool_eligibility;
+ mod mempool_ingress;
 --- a/primary/src/messages.rs
 +++ b/primary/src/messages.rs
-@@ -255,6 +255,7 @@
- 
+@@ -19,6 +19,9 @@
+     pub author: PublicKey,
+     pub height: Height,
+     pub payload: Vec<Transaction>,
++    // Keep the final parent and id fields contiguous for native receipt replay.
++    #[serde(default, with = "crate::auth::author_wire")]
++    pub parent_proof: Option<crate::auth::Certificate>,
+     pub parent: Digest,
+     pub id: Digest,
+ }
+@@ -34,6 +37,7 @@
+             author,
+             height,
+             payload,
++            parent_proof: None,
+             parent,
+             id: Digest::default(),
+         };
+@@ -46,6 +50,7 @@
+             self.height > 0 && (self.height == 1) == (self.parent == Digest::default()),
+             DagError::MalformedHeader(self.id.clone())
+         );
++        self.verify_parent_proof()?;
+         // Ensure the header id is well formed.
+         ensure!(self.digest() == self.id, DagError::InvalidHeaderId);
+
+@@ -262,6 +267,7 @@
+
  #[derive(Clone, Serialize, Deserialize)]
  pub struct Vote {
 +    pub proof: crate::auth::Lane,
      pub id: Digest,
      pub height: Height,
      pub origin: PublicKey,
-@@ -264,6 +265,7 @@
+@@ -271,6 +277,7 @@
  impl Vote {
      pub async fn new(header: &Header, author: &PublicKey) -> Self {
          Self {
@@ -361,7 +492,7 @@
              id: header.id.clone(),
              height: header.height(),
              origin: header.author,
-@@ -277,6 +279,7 @@
+@@ -284,6 +291,7 @@
              committee.stake(&self.author) > 0,
              DagError::UnknownAuthority(self.author)
          );
@@ -369,7 +500,7 @@
          Ok(())
      }
  }
-@@ -375,6 +378,8 @@
+@@ -382,6 +390,8 @@
  // Commit message in the protocol
  #[derive(Clone, Serialize, Deserialize)]
  pub struct Decide {
@@ -378,7 +509,7 @@
      pub id: Digest,
      pub round: Round,
      pub origin: PublicKey,
-@@ -389,6 +394,7 @@
+@@ -396,6 +406,7 @@
          author: &PublicKey,
      ) -> Self {
          Self {
@@ -386,7 +517,7 @@
              id: header_id,
              round,
              origin: *origin,
-@@ -402,6 +408,8 @@
+@@ -409,6 +420,8 @@
              committee.stake(&self.author) > 0,
              DagError::UnknownAuthority(self.author)
          );
@@ -395,15 +526,15 @@
          Ok(())
      }
  }
-@@ -469,6 +477,7 @@
- 
+@@ -476,6 +489,7 @@
+
  #[derive(Clone, Serialize, Deserialize, Default)]
  pub struct Certificate {
 +    pub proof: crate::auth::Certificate,
      pub header_id: Digest,
      pub height: Height,
      pub origin: PublicKey,
-@@ -483,6 +492,7 @@
+@@ -490,6 +504,7 @@
                  header_id: Digest::default(),
                  height: 0,
                  origin: *pk,
@@ -411,7 +542,7 @@
              })
              .collect()
      }
-@@ -505,6 +515,7 @@
+@@ -512,6 +527,7 @@
                          header_id: Digest::default(),
                          height: 0,
                          origin: *pk,
@@ -419,8 +550,19 @@
                      },
                  )
              })
-@@ -785,6 +796,8 @@
- 
+@@ -746,6 +762,10 @@
+     pub proposer: PublicKey,
+     pub parent_cut: Digest,
+     pub tips: Cut,
++    // The ordinary cut digest already binds all (origin, height, digest)
++    // triples, independently of the transferable proof encoding.
++    #[serde(default, with = "crate::auth::author_wire")]
++    pub lane_proofs: BTreeMap<PublicKey, crate::auth::Certificate>,
+ }
+
+ impl CutProposal {
+@@ -792,6 +812,8 @@
+
  #[derive(Clone, Serialize, Deserialize, Default, Debug)]
  pub struct CutVote {
 +    #[serde(with = "crate::auth::ordering_wire")]
@@ -428,7 +570,7 @@
      pub round: u64,
      pub cut_id: Digest,
      pub author: PublicKey,
-@@ -796,6 +809,7 @@
+@@ -803,6 +825,7 @@
              committee.stake(&self.author) > 0,
              DagError::UnknownAuthority(self.author)
          );
@@ -436,8 +578,8 @@
          Ok(())
      }
  }
-@@ -812,6 +826,8 @@
- 
+@@ -819,6 +842,8 @@
+
  #[derive(Clone, Serialize, Deserialize, Default, Debug)]
  pub struct CutCertificate {
 +    #[serde(with = "crate::auth::ordering_wire")]
@@ -445,7 +587,7 @@
      pub round: u64,
      pub cut_id: Digest,
      pub votes: Vec<PublicKey>,
-@@ -831,6 +847,7 @@
+@@ -838,6 +863,7 @@
              weight >= committee.quorum_threshold(),
              DagError::CertificateRequiresQuorum
          );
@@ -458,7 +600,9 @@
 +}
 --- a/primary/src/primary.rs
 +++ b/primary/src/primary.rs
-@@ -123,7 +123,4 @@
+@@ -121,11 +121,8 @@
+
+         // Write the parameters to the logs.
          // NOTE: These log entries are needed to compute performance.
 -        crate::evaluation::start(name);
 -        crate::evaluation::decision_event(|| serde_json::json!({
@@ -468,25 +612,39 @@
 +        crate::auth::start(&committee, name);
 +        let (release, gate) = tokio::sync::watch::channel(false);
          parameters.log();
-@@ -140,3 +137,3 @@
+
+         // Atomic variable use to synchronizer all tasks with the latest consensus round. This is only
+@@ -138,15 +135,18 @@
+             .expect("Our public key or worker id is not in the committee")
+             .primary_to_primary;
          address.set_ip("0.0.0.0".parse().unwrap());
 -        NetworkReceiver::spawn(
 +        NetworkReceiver::spawn_gated(
              address,
-@@ -144,2 +141,3 @@
+             /* handler */
              PrimaryReceiverHandler {
++                name,
+                 tx_repairs: tx_sync_headers.clone(),
 +                lane_verifier: crate::auth::LaneVerifier::for_primary(&committee),
                  tx_primary_messages,
-@@ -148,2 +146,3 @@
+                 tx_cert_requests,
+                 tx_header_requests,
              },
 +            gate.clone(),
          );
-@@ -156,3 +155,3 @@
+
+         // Spawn the network receiver listening to messages from our workers.
+@@ -155,14 +155,23 @@
+             .expect("Our public key or worker id is not in the committee")
+             .worker_to_primary;
          address.set_ip("0.0.0.0".parse().unwrap());
 -        NetworkReceiver::spawn(
 +        NetworkReceiver::spawn_gated(
              address,
-@@ -163,3 +162,12 @@
+             /* handler */
+             WorkerReceiverHandler {
+                 tx_our_digests,
+                 tx_others_digests,
              },
 -        );
 +            gate,
@@ -500,20 +658,48 @@
 +        }));
 +        release.send_replace(true);
 
-@@ -189,2 +197,3 @@
+         // The `Synchronizer` provides auxiliary methods helping to `Core` to sync.
+         let synchronizer = Synchronizer::new(
+@@ -188,6 +197,7 @@
+
+         // The `Core` receives and handles headers, votes, and certificates from the other primaries.
          Core::spawn(
 +            network,
              name,
-@@ -227,2 +236,3 @@
-             parameters.gc_depth,
-+            parameters.sync_retry_delay,
-             rx_mempool,
-@@ -309,2 +319,3 @@
+             committee.clone(),
+             store.clone(),
+@@ -309,7 +319,9 @@
+ /// Defines how the network receiver handles incoming primary messages.
+ #[derive(Clone)]
  struct PrimaryReceiverHandler {
++    name: PublicKey,
+     tx_repairs: Sender<crate::header_waiter::WaiterMessage>,
 +    lane_verifier: Option<crate::auth::LaneVerifier>,
      tx_primary_messages: Sender<PrimaryMessage>,
-@@ -338,2 +349,11 @@
-         if let Some(author) = direct_author { network::eval_tls::require_peer(author.as_ref())?; }
+     tx_cert_requests: Sender<(Vec<Digest>, PublicKey)>,
+     tx_header_requests: Sender<(Vec<Digest>, PublicKey)>,
+@@ -324,7 +336,7 @@
+         // Deserialize and parse the message.
+         let message: PrimaryMessage = bincode::deserialize(&serialized).map_err(DagError::SerializationError)?;
+         use crate::mempool_ingress::{route, Route};
+-        match route(&message, false, false) {
++        match route(&message, bls::threshold::enabled(), crate::auth::ordering_enabled()) {
+             Route::Direct(author) => network::eval_tls::require_peer(author.as_ref())?,
+             Route::Repair => {
+                 if let PrimaryMessage::Header(header, true) = message {
+@@ -335,6 +347,24 @@
+             Route::Ignore => return Ok(()),
+             Route::VerifyProof => (), // Core verifies the lane or cut proof before using it.
+         }
++        if crate::auth::author_collected() {
++            // Only the designated collector verifies incoming shares. Standalone
++            // certificates cannot unlock a proposer or advance a remote tip.
++            match &message {
++                PrimaryMessage::Vote(v) if v.origin != self.name => return Ok(()),
++                PrimaryMessage::Certificate(_) => return Ok(()),
++                _ => (),
++            }
++        }
 +        drop(serialized);
 +        // Bind the peer on the TLS task before moving any vote to a worker.
 +        let message = match (&self.lane_verifier, message) {
@@ -523,193 +709,35 @@
 +            },
 +            (_, other) => other,
 +        };
-         if let PrimaryMessage::Header(header,true)=&message {
---- a/primary/src/proposer.rs
-+++ b/primary/src/proposer.rs
-@@ -140,3 +140,4 @@
-                 // Receive own certificate from core (we are the author)
--                Some(parent) = self.rx_core.recv() => {
-+                parent = self.rx_core.recv() => {
-+                    let Some(parent) = parent else { return };
-                     if parent.height < self.height {
-@@ -157,4 +158,5 @@
-                 // }
--                () = &mut timer => {
--                    // Nothing to do.
-+                () = &mut timer, if !timer.is_elapsed() => {
-+                    // Expiry cannot authorize a child. Poll this deadline only
-+                    // once, then wait for a parent to reset it after sending.
-                 }
---- a/primary/src/committer.rs
-+++ b/primary/src/committer.rs
-@@ -13,2 +13,7 @@
- use log::info;
-+use tokio::time::{Duration, Instant};
-+
-+#[cfg(test)]
-+#[path = "../../../../threshold/repair_tests.rs"]
-+mod repair_tests;
- use std::borrow::BorrowMut;
-@@ -32,2 +37,3 @@
-     pending_commits: HashMap<Slot, ConsensusMessage>,
-+    blocker: Option<(Slot, Digest, &'static str)>,
- }
-@@ -35,2 +41,10 @@
- impl State {
-+    fn blocked(&mut self, round: Slot, digest: &Digest, reason: &'static str) {
-+        let next = (round, digest.clone(), reason);
-+        if self.blocker.as_ref() != Some(&next) {
-+            info!("event=commit_blocked round={} tip={:?} reason={}", round, digest, reason);
-+            self.blocker = Some(next);
-+        }
-+    }
-+
-     fn new(genesis: Vec<Certificate>) -> Self {
-@@ -46,2 +60,3 @@
-             pending_commits: HashMap::new(),
-+            blocker: None,
-         }
-@@ -52,2 +67,3 @@
-     gc_depth: Height,
-+    repair_delay: Option<Duration>,
-     rx_mempool: Receiver<Certificate>,
-@@ -65,2 +81,3 @@
-         gc_depth: Height,
-+        sync_retry_delay: u64,
-         rx_mempool: Receiver<Certificate>,
-@@ -80,2 +97,4 @@
-                 gc_depth,
-+                repair_delay: bls::threshold::enabled()
-+                    .then(|| Duration::from_millis(sync_retry_delay.max(1))),
-                 rx_mempool,
-@@ -105,8 +124,18 @@
-                 .map(|(_,c)|c.header_id==proposal.header_digest).unwrap_or(false);
--            if !matching { return Err(DagError::MalformedHeader(proposal.header_digest.clone())); }
-+            if !matching {
-+                if self.repair_delay.is_some() {
-+                    state.blocked(round, &proposal.header_digest, "certificate");
-+                }
-+                return Err(DagError::MalformedHeader(proposal.header_digest.clone()));
-+            }
-             let stop = *state.last_executed_heights.get(pk).unwrap_or(&0);
-             if proposal.height>stop {
--                prepared.extend(self.synchronizer.get_all_headers_for_proposal(proposal.clone(),stop).await?);
--            }
--        }
-+                let chain = self.synchronizer.get_all_headers_for_proposal(proposal.clone(),stop).await;
-+                if chain.is_err() && self.repair_delay.is_some() {
-+                    state.blocked(round, &proposal.header_digest, "header_chain");
-+                }
-+                prepared.extend(chain?);
-+            }
-+        }
-+        state.blocker = None;
-         prepared.sort_by_key(|header|(header.height,header.author,header.id.clone()));
-@@ -185,2 +214,5 @@
-                 state.pending_commits.remove(&round);
-+            } else {
-+                // No later cut can pass the oldest unexpanded cut.
-+                break;
-             }
-@@ -192,5 +224,21 @@
-         let mut state = State::new(self.genesis.clone());
-+        // A repaired body arrives in the store without a certificate or
-+        // commit notification. Recheck only while waiting on a header chain.
-+        let mut retry_at = None;
-
-         loop {
-+            let retry = match (self.repair_delay, &state.blocker) {
-+                (Some(delay), Some((_, _, "header_chain"))) => {
-+                    Some(*retry_at.get_or_insert_with(|| Instant::now() + delay))
-+                }
-+                _ => {
-+                    retry_at = None;
-+                    None
-+                }
-+            };
-             tokio::select! {
-+                _ = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => {
-+                    retry_at = None;
-+                    self.process_pending_commits(&mut state).await;
-+                }
-                 Some(_) = self.rx_mempool.recv() => {},
---- a/primary/src/header_waiter.rs
-+++ b/primary/src/header_waiter.rs
-@@ -69,3 +69,3 @@
-     //same, but for special parents
--    header_requests: HashMap<Digest, (Height, u128)>,
-+    header_requests: HashMap<Digest, Instant>,
-     /// Keeps the digests of the all tx batches for which we sent a sync request,
-@@ -76,2 +76,19 @@
-     pending: HashMap<Digest, (Height, Sender<()>)>,
-+}
-+
-+// A committed tip has already passed the certificate gate. Only a fresh
-+// request from an unresolved lookup can trigger another bounded fan-out.
-+pub(crate) fn request_due(
-+    sent: &mut HashMap<Digest, Instant>,
-+    digest: Digest,
-+    now: Instant,
-+    retry: Option<Duration>,
-+) -> bool {
-+    if let Some(last) = sent.get(&digest) {
-+        if retry.map_or(true, |delay| now.duration_since(*last) < delay) {
-+            return false;
-+        }
-+    }
-+    sent.insert(digest, now);
-+    true
- }
-@@ -210,14 +227,6 @@
-                         WaiterMessage::SyncHeader(missing) => {
--                            let now = SystemTime::now()
--                            .duration_since(UNIX_EPOCH)
--                            .expect("Failed to measure time")
--                            .as_millis();
--
--                            let mut requires_sync = Vec::new();
--                            self.header_requests.entry(missing.clone()).or_insert_with(|| {
--                                requires_sync.push(missing);
--                                (0, now)
--                            });
--
--                            if !requires_sync.is_empty() {
-+                            let retry = bls::threshold::enabled()
-+                                .then(|| Duration::from_millis(self.sync_retry_delay.max(1)));
-+                            if request_due(&mut self.header_requests, missing.clone(), Instant::now(), retry) {
-+                                let requires_sync = vec![missing];
-                                 let addresses = self.committee
-@@ -387,2 +396,6 @@
-
-+                    if bls::threshold::enabled() {
-+                        let delay = Duration::from_millis(self.sync_retry_delay.max(1));
-+                        self.header_requests.retain(|_, sent| sent.elapsed() < delay);
-+                    }
-                     let mut retry = Vec::new();
-@@ -421,3 +434,6 @@
-                 self.parent_requests.retain(|_, (r, _)| r > &mut gc_round);
--                self.header_requests.retain(|_, (r, _)| r > &mut gc_round);
-+                // The original SyncHeader entries used height zero.
-+                if !bls::threshold::enabled() {
-+                    self.header_requests.clear();
-+                }
-             }
+         match message {
+             PrimaryMessage::CertificatesRequest(missing, requestor) => self
+                 .tx_cert_requests
 --- a/network/src/eval_tls.rs
 +++ b/network/src/eval_tls.rs
-@@ -28,3 +28,3 @@
+@@ -26,7 +26,7 @@
+ static READ: AtomicU64 = AtomicU64::new(0);
+ static WINDOW_WRITTEN: AtomicU64 = AtomicU64::new(0);
  static WINDOW_READ: AtomicU64 = AtomicU64::new(0);
 -fn clock_us() -> u64 {
 +pub(crate) fn clock_us() -> u64 {
      let mut t = libc::timespec {
+         tv_sec: 0,
+         tv_nsec: 0,
 --- a/network/src/receiver.rs
 +++ b/network/src/receiver.rs
-@@ -9,3 +9,4 @@
+@@ -7,7 +7,8 @@
+ use log::{debug, info, warn};
+ use std::error::Error;
  use std::net::SocketAddr;
 -use tokio::net::{TcpListener, TcpStream};
 +use tokio::net::{TcpListener, TcpSocket, TcpStream};
 +use tokio::sync::watch;
  use tokio_util::codec::{Framed, LengthDelimitedCodec};
-@@ -40,5 +41,23 @@
+
+ #[cfg(test)]
+@@ -38,18 +39,31 @@
+ impl<Handler: MessageHandler> Receiver<Handler> {
+     /// Spawn a new network receiver handling connections from any incoming peer.
      pub fn spawn(address: SocketAddr, handler: Handler) {
 +        Self::spawn_gated(address, handler, watch::channel(true).1);
 +    }
@@ -734,7 +762,7 @@
          });
 +        address
      }
-@@ -46,8 +65,3 @@
+
      /// Main loop responsible to accept incoming connections and spawn a new runner to handle it.
 -    async fn run(&self) {
 -        //println!("receiver address {}", self.address.clone().to_string());
@@ -744,27 +772,39 @@
 -
 +    async fn run(&self, listener: TcpListener, gate: watch::Receiver<bool>) {
          debug!("Listening on {}", self.address);
-@@ -62,3 +76,3 @@
+         loop {
+             let (socket, peer) = match listener.accept().await {
+@@ -60,18 +74,23 @@
+                 }
+             };
              info!("Incoming connection established with {}", peer);
 -            Self::spawn_runner(socket, peer, self.handler.clone()).await;
 +            Self::spawn_runner(socket, peer, self.handler.clone(), gate.clone()).await;
          }
-@@ -68,3 +82,5 @@
+     }
+
+     /// Spawn a new runner to handle a specific TCP connection. It receives messages and process them
      /// using the provided handler.
 -    async fn spawn_runner(socket: TcpStream, peer: SocketAddr, handler: Handler) {
 +    async fn spawn_runner(
 +        socket: TcpStream, peer: SocketAddr, handler: Handler, mut gate: watch::Receiver<bool>,
 +    ) {
          tokio::spawn(async move {
-@@ -74,2 +90,5 @@
+             let (socket, authenticated) = match crate::eval_tls::accept(socket).await {
+                 Ok(value) => value,
+                 Err(error) => { warn!("Authenticated channel rejected: {}", error); return; }
              };
 +            if gate.wait_for(|open| *open).await.is_err() {
 +                return;
 +            }
              crate::eval_tls::PEER.scope(authenticated, async move {
+             let transport = Framed::new(socket, LengthDelimitedCodec::new());
+             let (mut writer, mut reader) = transport.split();
 --- a/network/src/reliable_sender.rs
 +++ b/network/src/reliable_sender.rs
-@@ -52,6 +52,20 @@
+@@ -50,10 +50,24 @@
+     }
+
      /// Helper function to spawn a new connection.
 -    fn spawn_connection(address: SocketAddr) -> Sender<InnerMessage> {
 +    fn spawn_connection(
@@ -787,12 +827,20 @@
 +        slot.insert(Self::spawn_connection(address, Some(tx)));
 +        rx
      }
-@@ -63,3 +77,3 @@
+
+     /// Reliably send a message to a specific address.
+@@ -61,7 +75,7 @@
+         let (sender, receiver) = oneshot::channel();
+         self.connections
              .entry(address)
 -            .or_insert_with(|| Self::spawn_connection(address))
 +            .or_insert_with(|| Self::spawn_connection(address, None))
              .send(InnerMessage {
-@@ -125,3 +139,7 @@
+                 data,
+                 cancel_handler: sender,
+@@ -123,7 +137,11 @@
+ }
+
  impl Connection {
 -    fn spawn(address: SocketAddr, receiver: Receiver<InnerMessage>) {
 +    fn spawn(
@@ -801,25 +849,37 @@
 +        first_connect: Option<oneshot::Sender<u64>>,
 +    ) {
          tokio::spawn(async move {
-@@ -133,3 +151,3 @@
+             Self {
+                 address,
+@@ -131,18 +149,21 @@
+                 retry_delay: 200,
+                 buffer: VecDeque::new(),
              }
 -            .run()
 +            .run(first_connect)
              .await;
-@@ -139,3 +157,3 @@
+         });
+     }
+
      /// Main loop trying to connect to the peer and transmit messages.
 -    async fn run(&mut self) {
 +    async fn run(&mut self, mut first_connect: Option<oneshot::Sender<u64>>) {
          let mut delay = self.retry_delay;
-@@ -145,2 +163,5 @@
+         let mut retry = 0;
+         loop {
+             match crate::eval_tls::connect(self.address).await {
                  Ok(stream) => {
 +                    if let Some(tx) = first_connect.take() {
 +                        let _ = tx.send(crate::eval_tls::clock_us());
 +                    }
                      info!("Outgoing connection established with {}", self.address);
+
+                     // Reset the delay.
 --- a/network/src/tests/receiver_tests.rs
 +++ b/network/src/tests/receiver_tests.rs
-@@ -48 +48,56 @@
+@@ -46,3 +46,58 @@
+     let received = message.unwrap();
+     assert_eq!(received, sent);
  }
 +
 +#[tokio::test]
@@ -876,3 +936,124 @@
 +    let reply = tokio::time::timeout(Duration::from_secs(2), ack).await.unwrap().unwrap();
 +    assert_eq!(reply, Bytes::from("Ack"));
 +}
+--- a/primary/src/mempool_eligibility.rs
++++ b/primary/src/mempool_eligibility.rs
+@@ -12,6 +12,9 @@
+ #[derive(Default)]
+ struct Lane {
+     selected: Proposal,
++    // Verified strong statements indexed by height. Remote shares never
++    // populate this cache. Retain older tips for out-of-order proposals.
++    certified: BTreeMap<Height, Certificate>,
+     // One ballot per height. Each authenticated author gets one choice
+     // at that height. The ballot keeps separate counts for distinct hashes.
+     ballots: BTreeMap<Height, VoteAggregator>,
+@@ -62,6 +65,9 @@
+             .get_mut(&vote.origin)
+             .ok_or(DagError::UnknownAuthority(vote.origin))?;
+         let h = vote.height;
++        if crate::auth::author_collected() {
++            ensure!(vote.origin == own, DagError::InvalidHeaderId);
++        }
+         ensure!(
+             h > 0 && vote.id != Digest::default(),
+             DagError::InvalidHeaderId
+@@ -81,6 +87,13 @@
+         );
+         let ballot = lane.ballots.entry(h).or_insert_with(VoteAggregator::new);
+         let certificate = ballot.append(vote, committee, vote.origin != own)?;
++        if crate::auth::author_collected() {
++            // Selection is driven by the checked group proof only.
++            if certificate.is_some() {
++                lane.ballots.remove(&h);
++            }
++            return Ok((certificate, false));
++        }
+         let count = ballot.weight_for(&vote.id);
+         if count == self.select && h > lane.selected.height {
+             lane.selected = Proposal {
+@@ -102,6 +115,72 @@
+         ))
+     }
+
++    /// Called after validation of a parent proof, local interpolation or
++    /// validation of the complete proof vector carried by an accepted cut.
++    pub(crate) fn remember_verified(&mut self, cert: &Certificate) -> DagResult<bool> {
++        let lane = self.lanes.get_mut(&cert.origin)
++            .ok_or(DagError::UnknownAuthority(cert.origin))?;
++        let h = cert.height;
++        ensure!(h > 0 && cert.header_id != Digest::default(), DagError::InvalidHeaderId);
++        if let Some(old) = lane.certified.get(&h) {
++            ensure!(old.header_id == cert.header_id, DagError::InvalidHeaderId);
++            return Ok(false);
++        }
++        if h > lane.selected.height {
++            lane.selected = Proposal { height: h, header_digest: cert.header_id.clone() };
++            let floor = h.saturating_sub(self.depth);
++            while lane.certified.first_key_value().is_some_and(|(&k, _)| k < floor) {
++                lane.certified.pop_first();
++            }
++        }
++        if h >= lane.selected.height.saturating_sub(self.depth) {
++            lane.certified.insert(h, cert.clone());
++        }
++        Ok(true)
++    }
++
++    pub(crate) fn known(&self, key: &PublicKey, tip: &Proposal, proof: &crate::auth::Certificate) -> bool {
++        self.lanes.get(key).and_then(|l| l.certified.get(&tip.height))
++            .is_some_and(|c| c.header_id == tip.header_digest && c.proof.identical(proof))
++    }
++
++    /// The shared proposer still consumes the original parent id. Attach
++    /// the exact locally certified witness at broadcast time.
++    pub(crate) fn attach_parent(&self, header: &mut crate::messages::Header) -> DagResult<()> {
++        ensure!(header.height > 0 && header.parent_proof.is_none(), DagError::InvalidHeaderId);
++        if header.height == 1 {
++            ensure!(header.parent == Digest::default(), DagError::InvalidHeaderId);
++            return Ok(());
++        }
++        let parent = self.lanes.get(&header.author)
++            .and_then(|lane| lane.certified.get(&(header.height - 1)))
++            .ok_or(DagError::InvalidHeaderId)?;
++        ensure!(parent.header_id == header.parent, DagError::InvalidHeaderId);
++        header.parent_proof = Some(parent.proof.clone());
++        Ok(())
++    }
++
++    pub(crate) fn proofs(&self) -> BTreeMap<PublicKey, crate::auth::Certificate> {
++        self.lanes.iter().filter_map(|(k, l)| {
++            l.certified.get(&l.selected.height).map(|c| (*k, c.proof.clone()))
++        }).collect()
++    }
++
++    /// Timeout advancement can retry every queued child together. A malformed
++    /// witness must be rejected on ingress, before it can interrupt that retry.
++    /// Learn nothing here. The parent and proofs are checked again on release.
++    pub(crate) fn defer_child(
++        &self,
++        children: &mut std::collections::HashMap<Digest, Vec<crate::messages::CutProposal>>,
++        proposal: crate::messages::CutProposal,
++    ) -> DagResult<()> {
++        if crate::auth::author_collected() {
++            proposal.verify_lane_proofs(|k, tip, proof| self.known(k, tip, proof))?;
++        }
++        children.entry(proposal.parent_cut.clone()).or_default().push(proposal);
++        Ok(())
++    }
++
+     pub(crate) fn current_cut(&self) -> Cut {
+         self.lanes
+             .iter()
+@@ -121,6 +200,11 @@
+
+     fn supported(&self, tips: &Cut) -> bool {
+         tips.iter().all(|(origin, tip)| {
++            if crate::auth::author_collected() {
++                // A quorum certificate implies both selection and f+1 support.
++                return tip.height == 0 || self.lanes[origin].certified.get(&tip.height)
++                    .is_some_and(|c| c.header_id == tip.header_digest);
++            }
+             tip.height == 0
+                 || self.lanes[origin]
+                     .ballots

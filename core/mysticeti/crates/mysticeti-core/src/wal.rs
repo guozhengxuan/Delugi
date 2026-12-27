@@ -157,6 +157,27 @@ fn offset(p: u64) -> u64 {
     p & MAP_MASK
 }
 
+// A short vectored write is valid even for a regular file. Finish its tail
+// without emitting another header, padding or a second copy of the prefix.
+fn write_record(out: &mut impl Write, parts: &[IoSlice<'_>]) -> io::Result<()> {
+    let mut done = loop {
+        match out.write_vectored(parts) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            result => break result?,
+        }
+    };
+    for part in parts {
+        if done < part.len() {
+            out.write_all(&part[done..])?;
+            done = 0;
+        } else {
+            done -= part.len();
+        }
+    }
+    Ok(())
+}
+
 impl WalWriter {
     pub fn write(&mut self, tag: Tag, b: &[u8]) -> io::Result<WalPosition> {
         self.writev(tag, &[IoSlice::new(b)])
@@ -167,7 +188,7 @@ impl WalWriter {
         let len = v_len as u64 + HEADER_LEN_BYTES;
         assert!(len <= MAP_SIZE, "Wal entry too big, {len} < {MAP_SIZE}");
         let mut buffs = vec![];
-        let mut written_expected = 0usize;
+        let mut start = self.pos;
         tracing::trace!(
             "pos={}, len={}, self.pos + len - 1={}, a(pos)={}, a(pos+len)={}",
             self.pos,
@@ -180,10 +201,9 @@ impl WalWriter {
             let extra_len = offset(self.pos + len - 1) - self.pos;
             let extra = &ZERO_MAP[0..(extra_len as usize)];
             buffs.push(IoSlice::new(extra));
-            written_expected += extra.len();
-            self.pos += extra_len;
-            debug_assert_eq!(offset(self.pos), self.pos);
-            debug_assert_eq!(offset(self.pos), offset(self.pos + len - 1));
+            start += extra_len;
+            debug_assert_eq!(offset(start), start);
+            debug_assert_eq!(offset(start), offset(start + len - 1));
         }
         let mut crc = crc32fast::Hasher::new();
         for slice in v {
@@ -194,11 +214,9 @@ impl WalWriter {
         let header = header.to_le_bytes();
         buffs.push(IoSlice::new(&header));
         buffs.extend_from_slice(v);
-        written_expected += len as usize;
-        let written = self.file.write_vectored(&buffs)?;
-        assert_eq!(written, written_expected);
-        let position = WalPosition { start: self.pos };
-        self.pos += len;
+        write_record(&mut self.file, &buffs)?;
+        let position = WalPosition { start };
+        self.pos = start + len;
         Ok(position)
     }
 
@@ -397,12 +415,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_and_short_record_writes_preserve_framing() {
+        #[derive(Default)]
+        struct Short(bool, Vec<u8>);
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = bytes.len().min(2);
+                self.1.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Short::default();
+        let parts = [
+            IoSlice::new(b"pad"),
+            IoSlice::new(b"head"),
+            IoSlice::new(b"payload"),
+        ];
+        write_record(&mut sink, &parts).unwrap();
+        assert_eq!(sink.1, b"padheadpayload");
+        assert_eq!(
+            write_record(&mut &mut [][..], &parts).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
     fn test_wal() {
         let temp = tempdir::TempDir::new("test_wal").unwrap();
         let file = temp.path().join("wal");
         let (mut writer, reader) = wal(&file).unwrap();
         let one = [1u8; 1024];
-        let two = [2u8; (MAP_SIZE - HEADER_LEN_BYTES) as usize];
+        let two = vec![2u8; (MAP_SIZE - HEADER_LEN_BYTES) as usize];
         let three = [3u8; 15];
         let four = [4u8; 18];
         let one_tag = 5;

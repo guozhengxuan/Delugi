@@ -27,12 +27,23 @@ class RaptrMempoolPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.config({'network_pipeline':invalid})
 
+    def test_qs_verification_lane_cap_requires_separate_dispatch(self):
+        mode = dict(parallel_verification=True, max_qs_verification_lanes=4)
+        self.assertEqual(self.config({'network_pipeline': mode})['network_pipeline'], mode)
+        for enabled, limit in ((False, 2), (True, 0), (True, 257), (True, True)):
+            with self.assertRaises(ValueError):
+                self.config({'network_pipeline': dict(parallel_verification=enabled,
+                                                      max_qs_verification_lanes=limit)})
+
     def test_output_verification_controls_preserve_implicit_default_and_validate_types(self):
         self.assertNotIn('output_verification', self.config())
         for parallel in (False, True):
             policy = {'parallel': parallel, 'min_batch_txns': 64}
             self.assertEqual(self.config({'output_verification': policy})['output_verification'], policy)
+            policy.update(verify_on_ingest=True, prioritize_publication=parallel)
+            self.assertEqual(self.config({'output_verification': policy})['output_verification'], policy)
         for policy in (None, {'parallel': 1}, {'parallel': 'false'}, {'min_batch_txns': True},
+                       {'prioritize_publication': 1}, {'prioritize_publication': 'true'},
                        {'min_batch_txns': 0}, {'min_batch_txns': 1_000_001}, {'workers': 12}):
             with self.assertRaises(ValueError):
                 raptr_options({'output_verification': policy})

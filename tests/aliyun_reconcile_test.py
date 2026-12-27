@@ -93,6 +93,37 @@ class Reconcile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed'):
             bills.verify(dict(binding, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
 
+    def test_eip_charge_must_match_closed_lease_and_account(self):
+        import hashlib
+        overview = config.read(self.root/'overview.json')
+        ip = next(r for r in overview['rows'] if r['ProductCode']=='eip')
+        ip.update(PretaxGrossAmount='0.06', PretaxAmount='0.06')
+        cloud.save(self.root/'overview.json', overview)
+        with self.assertRaises(ValueError):
+            self.record()
+        root = self.full/'state/monitored-run/testbeds/31/trial'
+        root.mkdir(parents=True)
+        lease = dict(closed=True, plan=dict(region='ap-northeast-2'),
+                     shared_network=dict(groups=[dict(eips=[dict(id='eip-test')])]))
+        cloud.save(root/'lease-4.json', lease)
+        item = dict(resource_sha256=hashlib.sha256(b'eip-test').hexdigest(), bill_cny='0.06')
+        group = dict(fleet='complete', region='ap-northeast-2', items=[item], bill_cny='0.06')
+        for altered in ([group,group], [dict(group, region='eu-west-1')], [dict(group, bill_cny='0.03')],
+                        [dict(group, items=[dict(item, resource_sha256='f'*64)])]):
+            cloud.save(self.root/'eip-groups.json', altered)
+            with self.assertRaises(ValueError):
+                self.record()
+        cloud.save(self.root/'eip-groups.json', [group])
+        data = self.record()
+        self.assertEqual(data['opening_fen'], 1341)
+        self.assertEqual(data['entries'][-1]['eip_cny'], '0.06')
+        self.assertEqual(data['account_posted_cny'], '43.40')
+        binding = bills.write(self.root/'new.json', data)
+        self.assertEqual(bills.verify(binding), data)
+        cloud.save(root/'lease-4.json', dict(lease, closed=False))
+        with self.assertRaises(ValueError):
+            bills.verify(binding)
+
     def test_missing_repeated_or_misordered_groups(self):
         with self.assertRaises(ValueError):
             bills.reconcile(self.root, self.fleets)

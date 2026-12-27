@@ -5,17 +5,12 @@ use crate::worker::WorkerMessage;
 use bytes::Bytes;
 use futures::future::try_join_all;
 use network::ReliableSender;
-use tokio::sync::mpsc::channel;
+
 
 #[tokio::test]
-async fn wait_for_quorum() {
-    let (tx_message, rx_message) = channel(1);
-    let (tx_batch, mut rx_batch) = channel(1);
+async fn collect_acknowledgements() {
     let (myself, _) = keys().pop().unwrap();
     let committee = committee_with_base_port(7_000);
-
-    // Spawn a `QuorumWaiter` instance.
-    QuorumWaiter::spawn(committee.clone(), /* stake */ 1, rx_message, tx_batch);
 
     // Make a batch.
     let message = WorkerMessage::Batch(batch());
@@ -38,17 +33,13 @@ async fn wait_for_quorum() {
     let bytes = Bytes::from(serialized.clone());
     let handlers = ReliableSender::new().broadcast(addresses, bytes).await;
 
-    // Forward the batch along with the handlers to the `QuorumWaiter`.
-    let message = QuorumWaiterMessage {
-        batch: serialized.clone(),
-        handlers: names.into_iter().zip(handlers.into_iter()).collect(),
-    };
-    tx_message.send(message).await.unwrap();
-
-    // Wait for the `QuorumWaiter` to gather enough acknowledgements and output the batch.
-    let output = rx_batch.recv().await.unwrap();
-    assert_eq!(output, serialized);
-
+    // BLIP's QuorumWaiter has no output channel. Exercise individual
+    // receipt futures and check that the acknowledged weight is sufficient.
+    let mut weight = committee.stake(&myself);
+    for (name, handler) in names.into_iter().zip(handlers) {
+        weight += QuorumWaiter::waiter(handler, committee.stake(&name)).await;
+    }
+    assert!(weight >= committee.quorum_threshold());
     // Ensure the other listeners correctly received the batch.
     assert!(try_join_all(listener_handles).await.is_ok());
 }

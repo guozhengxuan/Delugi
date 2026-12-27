@@ -27,6 +27,23 @@ from spec_provenance import N50_PROFILE, n50_ordering, require_n50_review, valid
 from spec_provenance import RECOVERY_MODES, add_spec_arguments, archive_current_spec as archive_spec, verify_spec_unchanged, scheduling_provenance
 
 
+def observer_runtime_ms(config, drain_seconds, *, remote, accounting):
+    """Bound native lifetime separately from ingress, drain and offline replay."""
+    from evidence_progress import evidence_timeout_s
+    load = config["sustained"]
+    window_ms = load["warmup_ms"] + load["measurement_ms"] + math.ceil(1000 * drain_seconds)
+    if not remote or not accounting or config["observer_mode"] != "full":
+        return window_ms + (325_000 if remote else 25_000)
+    # Each full observer exports the *committee's* output, not just its own
+    # input share. Allow for startup, final prefix queries and signed receipts.
+    # The Rust process rejects lifetimes over 3,700 seconds. Do not silently
+    # shorten the configured measurement to make a run fit.
+    if window_ms + 325_000 > 3_700_000:
+        raise ValueError("measurement and remote observer exceed native lifetime")
+    population = sum(observer_receipts.configured_counts(config).values())
+    return min(3_700_000, window_ms + 240_000 + evidence_timeout_s(population) * 1_000)
+
+
 def remote_load_schedule(start_records, replicas, now_monotonic_ns):
     """Map one future controller epoch through bounded remote clock samples.
 
@@ -321,6 +338,51 @@ def validate_workload_manifests(ledgers, config):
                 raise AssertionError("request ledger does not match its finite manifest recipe")
 
 
+def _matched_window(database, cohort, duration_us, warmup_us, useful_bytes):
+    """Match the replica reducer's scheduled-cohort window after signed replay."""
+    from cohort_metrics import window_stability
+    interval = duration_us / 1_000_000
+    window = cohort['window']
+    def measured(origin):
+        ledger = database.ledgers[origin]
+        return database.db.execute(
+            "SELECT scheduled,admitted,done,rejected FROM requests WHERE origin=? AND scheduled>=? AND scheduled<?",
+            (origin, ledger["window_start_us"], ledger["window_end_us"]))
+    origins = [r['origin'] for r in cohort['origins']]
+    stability = window_stability(database.ledgers, origins, measured)
+    fields = ('scheduled','admitted','completed','rejected','outputs_during_measurement')
+    pre = dict.fromkeys(fields, 0)
+    for row in cohort['origins']:
+        origin = row['origin']
+        ledger = database.ledgers[origin]
+        start, end = ledger['window_start_us'], ledger['window_end_us']
+        counts = database.db.execute(
+            "SELECT count(*),count(admitted),count(done),count(rejected),"
+            "count(CASE WHEN done>=? AND done<? THEN 1 END) FROM requests WHERE origin=? AND scheduled<?",
+            (start, end, origin, start)).fetchone()
+        for field,value in zip(fields, counts):
+            pre[field] += value
+        if ((row['completed'] != row['admitted'] or counts[1] != counts[2])
+                and ledger['observed_us'] < end + 5_000_000):
+            raise ValueError('premature replica-local censoring')
+        row['window_completion_count'] -= counts[4]
+        row['window_u_out_bytes'] -= counts[4] * useful_bytes
+    completed = sum(row['window_completion_count'] for row in cohort['origins'])
+    if (completed + pre['outputs_during_measurement'] != window['completion_count']
+            or completed != sum(s['completed'] for s in stability['intervals'])
+            or completed + stability['samples'][-1]['pending_admitted'] != cohort['admitted']):
+        raise ValueError('measured Delugi cohort differs from signed output window')
+    cohort.update(warmup=dict(pre, duration_us=warmup_us), measurement_us=duration_us,
+                  unadmitted=cohort['scheduled']-cohort['admitted'],
+                  admitted_unfinished=cohort['admitted']-cohort['completed'])
+    window.update(stability=stability, admission_count=cohort['admitted'], admission_tps=cohort['admitted']/interval,
+                  completion_count=completed, unique_completion_tps=completed/interval, u_out_bytes=completed*useful_bytes,
+                  useful_goodput_bytes_per_second=completed*useful_bytes/interval,
+                  offered_tps=cohort['scheduled']/interval, pending_at_start=0,
+                  pending_at_end=stability['samples'][-1]['pending_admitted'], carried_in_completion_count=0,
+                  membership='scheduled during measurement, excluding warmup carry-over')
+
+
 def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds,
               transaction_size=512, batch_ms=10, bound_ms=250, drain_seconds=30,
               ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None, ordering_mode=None,
@@ -384,7 +446,6 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
     config = {"instance": list(os.urandom(32)), "addresses": addresses[:nodes], "control_addresses": addresses[nodes:],
               "control_token": os.urandom(32).hex(), **keys, "bound_ms": bound_ms,
               "chunk_capacity": 64, "workload_rounds": 4, "silent": 0 if silent_first_leader else None,
-              "max_runtime_ms": int((warmup_seconds + measurement_seconds + drain_seconds + (325 if deployment else 25)) * 1000),
               "sustained": {"rate_per_replica": math.ceil(total_rate / len(origins)), "total_rate": total_rate,
                             "transaction_bytes": transaction_size,
                             "useful_bytes": useful_bytes, "origins": origins,
@@ -396,12 +457,18 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
               "causal_trace":causal_trace}
     config["transport"] = transport
     config["measure_costs"] = measure_costs
+    adaptive = (cohort_accounting and cohort_observer == 'full' and global_arrivals
+                and drain_seconds == 5 and faulty is None)
     if global_arrivals:
         config["sustained"]["global_arrivals"] = True
+    if adaptive:
+        config["sustained"]["local_drain_ms"] = 5_000
     config.update(storage_options(directory, storage_profile))
     if cohort_observer not in ("full", "compact"):
         raise ValueError("cohort observer must be full or compact")
     config["observer_mode"] = cohort_observer
+    config["max_runtime_ms"] = observer_runtime_ms(config, drain_seconds,
+                                                    remote=deployment is not None, accounting=cohort_accounting)
     if resource_profile is not None or nodes > 7:
         config["resource_profile"] = resource_profile or ("complete-64mib-n50-v1" if nodes==50 else "complete-32mib-n31-v1")
     if fault_replica is not None:
@@ -541,7 +608,9 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         result["comparison"]["replicas"] = nodes
         result["comparison"]["protocol_bound_ms"] = bound_ms
         drain_started = time.monotonic()
-        deadline = final_deadline
+        # The controller deadline only guards a hung replica. Healthy
+        # matched sweeps use each host's monotonic window end and timer.
+        deadline = final_deadline + (10 if adaptive else 0)
         while time.monotonic() < deadline:
             controller.check()
             snapshots = snapshots_now()
@@ -549,7 +618,14 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             generated = sum(s["load"]["inserted"] for s in snapshots.values()) + sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
             if pause_done and len(snapshots) == nodes and all(snapshots[i]["executed_count"] == generated and arrivals_drained(snapshots[i]) for i in origins):
                 break
+            if adaptive and len(snapshots) == nodes and all(snapshots[i]['quiesced'] for i in origins):
+                break
             time.sleep(min(.1, max(0, deadline-time.monotonic())))
+        else:
+            if adaptive:
+                raise TimeoutError("replica-local drain did not quiesce")
+        if adaptive:
+            result['drain_policy'] = 'all_complete_or_replica_local_5000ms'
         result["drain_seconds"] = time.monotonic() - drain_started
         advance_fault()
         result["collection_deadline_controller_monotonic_ns"] = round(final_deadline * 1e9)
@@ -624,20 +700,28 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         # Both observer modes authenticate the same bounded finite receipts.
         parallel_archive = deployment is not None and nodes in (31, 50)
         stage_collection = causal_trace is not None and cohort_accounting and cohort_observer == 'full'
-        adaptive = (cohort_accounting and cohort_observer == 'full' and global_arrivals
-                    and drain_seconds == 5 and warmup_seconds == 0 and faulty is None)
         local_shards = adaptive and hasattr(deployment, 'evidence_shards')
+
+        def collect_receipts():
+            return observer_receipts.collect(
+                controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
+                cohort_observer, workers=nodes if parallel_archive else 1)
+
         if local_shards:
-            result['shards'] = deployment.evidence_shards(origins, snapshots, frozen_at)
+            # Only frozen observers are queried here. The controller reads
+            # signed bitmaps over the tunnels while each guest fetches its own
+            # detailed pages over loopback. Join both before stopping validators.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                receipts = pool.submit(collect_receipts)
+                result['shards'] = deployment.evidence_shards(origins, snapshots, frozen_at)
+                receipt_archive, receipt_index = receipts.result()
         elif stage_collection and hasattr(deployment, 'origin_stages'):
             result['origin_stages'] = deployment.origin_stages(origins, snapshots, warmup_seconds, measurement_seconds)
         elif causal_trace is not None:
             from latency_decomposition import collect
             result['causal_trace'] = collect(controller, range(nodes), directory/'causal-traces')
-        if cohort_accounting or cohort_observer == "compact":
-            receipt_archive, receipt_index = observer_receipts.collect(
-                controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
-                cohort_observer, workers=nodes if parallel_archive else 1)
+        if not local_shards and (cohort_accounting or cohort_observer == "compact"):
+            receipt_archive, receipt_index = collect_receipts()
         if cohort_accounting and cohort_observer == "full" and not local_shards:
             archive = collect_sharded(controller, snapshots, directory / "cohorts", warmup_seconds,
                                       measurement_seconds, frozen_at=frozen_at, workers=8 if parallel_archive else 1)
@@ -688,10 +772,14 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             database = CohortDatabase(directory / "cohort.sqlite", archive.ledgers)
             try:
                 database.ingest(archive.rows)
-                if adaptive and deployment is None:
+                if adaptive:
                     from delugi_origin import cap_local_drain
                     result['outputs_after_drain_limit'] = cap_local_drain(database)
                 result["cohort"] = database.summarize(correct_replicas=origins, deadline_ms=deadline_ms)
+                if adaptive and warmup_seconds:
+                    result['warmup_us'] = round(warmup_seconds*1_000_000)
+                    _matched_window(database, result['cohort'], round(measurement_seconds*1_000_000),
+                                    result['warmup_us'], useful_bytes)
                 completed_mean_ms = database.completed_mean_ms
                 result["cohort_output_exclusions"] = database.output_exclusions
             finally:
@@ -699,15 +787,17 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             if stage_collection:
                 from stage_summary import merge
                 from delugi_origin import reduce_origin
+                from latency_decomposition import collected_trace
                 if 'origin_stages' not in result:
                     result['origin_stages'] = []
                     for i in origins:
                         ledger = archive.ledgers[i]
-                        trace = json.loads((directory/'causal-traces'/f'replica-{i}.json').read_text())
-                        result['origin_stages'].append(reduce_origin(
-                            i, ledger['manifest']['body']['instance'], ledger['window_start_us'],
-                            ledger['window_end_us'], trace, archive.rows(i, 'requests'), archive.rows(i, 'outputs'),
-                            cutoff=database.ledgers[i]['observed_us']))
+                        path = directory/'causal-traces'/f'replica-{i}.json'
+                        with collected_trace(path, result['causal_trace']['files'][i]['sha256']) as trace:
+                            result['origin_stages'].append(reduce_origin(
+                                i, ledger['manifest']['body']['instance'], ledger['window_start_us'],
+                                ledger['window_end_us'], trace, archive.rows(i, 'requests'), archive.rows(i, 'outputs'),
+                                cutoff=database.ledgers[i]['observed_us']))
                 result['stage_run_id'] = bytes(config['instance']).hex()
                 merge(result['origin_stages'], 'delugi', result['stage_run_id'], origins, expected=result['cohort'])
             result["cohort_database"] = {"path": str(database.path), "sha256": sha_file(database.path),
@@ -843,7 +933,8 @@ def main():
     parser.add_argument("--measure-costs", action="store_true", help="enable optional crypto/proof resource counters; use paired runs to quantify observer overhead")
     parser.add_argument("--causal-trace", action="store_true", help="collect bounded stage events after quiescence, locally or remotely")
     parser.add_argument("--trace-stride", type=int, default=64)
-    parser.add_argument("--trace-max-events", type=int, default=100000)
+    parser.add_argument("--trace-max-events", type=int, default=100000,
+                        help="Delugi causal trace buffer hint. Full pages spill to temporary storage.")
     parser.add_argument("--transaction-size", type=int, help="legacy actual encoded transaction size; includes 60 bytes of ID, workload identity and encoding")
     parser.add_argument("--useful-bytes", type=int, help="useful application bytes per request (default472); independent of native encoding")
     parser.add_argument("--warmup", type=float, default=10)
@@ -918,6 +1009,8 @@ def main():
         from shared_core_conformance import source_inventory
         sources += [ROOT / "scripts/shared_core_conformance.py", ROOT / "scripts/latency_decomposition.py", ROOT / "scripts/delugi_trace.py"]
         sources += [ROOT / "scripts/stage_summary.py", ROOT / "scripts/delugi_origin.py",
+                    ROOT / "scripts/evidence_progress.py", ROOT / "scripts/replica_evidence.py",
+                    ROOT / "scripts/delugi_trace_index.py",
                     ROOT / "scripts/role_summary.py"]
         sources = sorted(set(sources) | {ROOT / name for name in source_inventory(ROOT)})
         for source in sources:

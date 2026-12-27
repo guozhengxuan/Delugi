@@ -125,10 +125,10 @@ impl Committer {
                 // Store the commit message if all proposals are ready to be processed
                 state.log.insert(slot, commit_message);
 
-                while state.log.contains_key(&(state.last_executed_slot + 1)) {
-                    let current_commit_message = state.log.get(&(state.last_executed_slot + 1)).unwrap();
+                // Retain out-of-order commits only until their predecessors execute.
+                while let Some(current_commit_message) = state.log.remove(&(state.last_executed_slot + 1)) {
                     debug!("Currently executing slot {:?}", state.last_executed_slot + 1);
-                    match current_commit_message {
+                    match &current_commit_message {
                         ConsensusMessage::Commit { slot: _, view: _, qc: _, proposals } => {
                             let mut evidence = crate::commit_evidence::Capture::begin();
                             for (pk, proposal) in proposals {
@@ -167,7 +167,7 @@ impl Committer {
                                 }
                             }
                             if let Some(evidence) = evidence {
-                                evidence.finish(state.last_executed_slot + 1, current_commit_message)
+                                evidence.finish(state.last_executed_slot + 1, &current_commit_message)
                                     .expect("write native slot proof");
                             }
                             network::observer::complete_slot(state.last_executed_slot+1);

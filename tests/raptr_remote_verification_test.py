@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,37 @@ import common_sustained_remote as remote
 
 
 class RaptrVerification(unittest.TestCase):
+    def test_failed_host_cancels_stuck_peers_without_repolling(self):
+        hosts = [dict(replica=i) for i in range(31)]
+        arrived = Barrier(len(hosts), timeout=5)
+        visits = []
+
+        def check(host):
+            visits.append(host['replica'])
+            arrived.wait()
+            if host['replica'] == 21:
+                raise RuntimeError('native replica exited')
+            return None  # The rest would have kept waiting for the full deadline.
+
+        with self.assertRaisesRegex(RuntimeError, '21: .*native replica exited'):
+            remote._poll_raptr(hosts, check, 'readiness', timeout=5, interval=.2)
+        self.assertEqual(sorted(visits), list(range(31)))
+
+    def test_polling_keeps_a_deadline_and_requires_every_response(self):
+        hosts = [dict(replica=i) for i in range(4)]
+        visits = []
+
+        def check(host):
+            i = host['replica']
+            visits.append(i)
+            return None if i == 2 and visits.count(i) == 1 else i
+
+        replies = remote._poll_raptr(hosts, check, 'completion', timeout=1, interval=.001)
+        self.assertEqual(replies, {i:i for i in range(4)})
+        self.assertEqual(sorted(visits), [0, 1, 2, 2, 3])
+        with self.assertRaisesRegex(RuntimeError, 'completion deadline'):
+            remote._poll_raptr(hosts, lambda _: None, 'completion', timeout=.01, interval=1)
+
     def test_failure_report_survives_cleanup_and_never_copies_remote_output(self):
         resolved = {'nodes': 4, 'case': 'healthy', 'effective': {
             'total_honest_input_tps': 50000, 'duration': {'measure_s': 30, 'drain_s': 5},

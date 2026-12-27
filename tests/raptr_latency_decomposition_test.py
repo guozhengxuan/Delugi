@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import raptr_latency_decomposition as d
@@ -11,6 +12,17 @@ import raptr_latency_decomposition as d
 
 def event(name, at, **fields):
     return {'event': name, 'at_us': at, **fields}
+
+
+def spooled(trace, **changes):
+    """The signed file is still one JSON object, with newline-framed events."""
+    metadata = dict(trace)
+    events = metadata.pop('events')
+    encode = lambda value: json.dumps(value, separators=(',', ':')).encode()
+    body = b',\n'.join(map(encode, events))
+    metadata.update(event_count=len(events), spool=dict(bytes=len(body), backpressure_count=3, backpressure_us=10))
+    metadata.update(changes)
+    return encode(metadata)[:-1] + b',"events":[\n' + body + (b'\n' if events else b'') + b']}\n'
 
 
 class RaptrDecomposition(unittest.TestCase):
@@ -214,6 +226,81 @@ class RaptrDecomposition(unittest.TestCase):
             trace_path.write_text(json.dumps(trace))
             self.refresh(node, auth)
             with self.assertRaisesRegex(ValueError, 'role timing histogram'):
+                self.analyze_fixture(path, node, auth)
+
+    def test_streamed_replay_above_memory_hint_matches_original_boundaries(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            original = self.analyze_fixture(path, node, auth)
+            trace_path = node/'latency-trace.json'
+            trace = json.loads(trace_path.read_text())
+            trace['events'] = [event('batch_stored', 2**64-1, batch=self.key),
+                               *reversed(self.events * 30)]
+            trace_path.write_bytes(spooled(trace))
+            with self.assertRaisesRegex(ValueError, 'receipt-bound'):
+                self.analyze_fixture(path, node, auth)
+            self.refresh(node, auth)
+            result = self.analyze_fixture(path, node, auth)
+            spool = result['origin_stages'][0].pop('trace_spool')
+            self.assertEqual((spool['event_count'], spool['max_events'], spool['backpressure_count']), (181, 100, 3))
+            for field in ('covered', 'stages', 'origin_stages', 'availability_quorum', 'serial_quorum_cohort'):
+                self.assertEqual(result[field], original[field])
+
+    def test_framing_counts_and_legacy_ceiling_survive_refreshed_descriptor(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            target = node/'latency-trace.json'
+            trace = json.loads(target.read_text())
+            valid = spooled(trace)
+            cases = [spooled(trace, event_count=n) for n in (True, -1, 5, 7)]
+            cases += [
+                spooled(trace, dropped=1),
+                spooled(trace, spool=dict(bytes=0, backpressure_count=1, backpressure_us=10)),
+                valid.replace(b',\n', b'\n', 1),
+                valid[:-1], valid+b'\n',
+                json.dumps(dict(trace, events=trace['events']*20)).encode(),
+                json.dumps(json.loads(valid)).encode(),
+            ]
+            for i, raw in enumerate(cases):
+                with self.subTest(case=i):
+                    target.write_bytes(raw)
+                    self.refresh(node, auth)
+                    with self.assertRaises(ValueError):
+                        self.analyze_fixture(path, node, auth)
+            target.write_bytes(valid)
+            self.refresh(node, auth)
+            with patch.object(d.raptr_trace, 'FILE_LIMIT', len(valid)-1), self.assertRaises(ValueError):
+                self.analyze_fixture(path, node, auth)
+
+    def test_empty_partial_and_changed_replay(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            target = node/'latency-trace.json'
+            trace = json.loads(target.read_text())
+            config = json.loads(path.read_text())
+            target.write_bytes(spooled(trace))
+            record = d.native.file_record(target)
+            def read():
+                return d.raptr_trace.read(target, config, d.native.sha256(path), 0, record)
+            with self.assertRaisesRegex(ValueError, 'partially'):
+                with read() as doc:
+                    next(doc['events'])
+            record['sha256'] = '00'*32
+            with self.assertRaisesRegex(ValueError, 'receipt-bound'):
+                with read() as doc:
+                    list(doc['events'])
+            target.write_bytes(spooled(dict(trace, events=[])))
+            self.refresh(node, auth)
+            result = self.analyze_fixture(path, node, auth)
+            self.assertEqual((result['completed'], result['covered']), (2, 0))
+
+    def test_disk_credit_index_rejects_repeated_own_transaction(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            target = node/'output.jsonl'
+            target.write_bytes(target.read_bytes()*2)
+            self.refresh(node, auth)
+            with self.assertRaisesRegex(ValueError, 'duplicate credited output'):
                 self.analyze_fixture(path, node, auth)
 
     def test_serial_quorum_split_has_its_own_identical_request_cohort(self):

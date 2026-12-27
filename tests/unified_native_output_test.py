@@ -154,7 +154,7 @@ class UnifiedNativeEvidence(unittest.TestCase):
             self.assertEqual(config["committee_sha256"], remote.prep.sha(directory / "committee.json"))
             proof = {"schema": "autobahn-verified-output-v1", "profile": protocol,
                      "replicas": [{"id": 0, "transactions": 1, "output_sha256": "a"*64,
-                                   "complete_slots": 1, "fast_slots": 1, "slow_slots": 0}]}
+                                   "complete_slots": 1, "fast_slots": 1, "slow_slots": 0, "slot_cuts": ["a"*64]}]}
             return SimpleNamespace(stdout=json.dumps(proof))
 
         with patch.object(subprocess, "run", side_effect=verify):

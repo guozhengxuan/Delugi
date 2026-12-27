@@ -63,8 +63,63 @@ impl OwnedTasks {
     }
 }
 
+/// Shared by the live commit reader and the signed local pressure replay.
+#[derive(Clone)]
+pub(crate) struct CommittedFetch {
+    pub(crate) manager: Arc<dyn TPayloadManager>,
+    pub(crate) materializer: Materializer,
+    pub(crate) sink: Arc<dyn NativeCommitSink>,
+    pub(crate) materialization_delay: Duration,
+}
+
+impl CommittedFetch {
+    pub(crate) async fn finish(
+        &self,
+        committed: CommittedPayload,
+        voters: Option<BitVec>,
+        reservation: delugi_raptr_core::Reservation,
+    ) -> Result<()> {
+        let payload = committed.payload.inner;
+        let count = payload.as_raptr_payload().num_txns();
+        let block = Block::new_for_dag(
+            0,
+            0,
+            0,
+            Vec::new(),
+            payload,
+            Author::ZERO,
+            Vec::new(),
+            HashValue::zero(),
+            BitVec::with_num_bits(8),
+            Vec::new(),
+        );
+        let (transactions, _) = self
+            .manager
+            .get_transactions(&block, voters)
+            .await
+            .map_err(|error| anyhow!("native payload retrieval: {error:?}"))?;
+        anyhow::ensure!(
+            transactions.len() == count,
+            "native fetch transaction count mismatch"
+        );
+        // Native mempool notification precedes the added ordered application.
+        self.sink.native_commit(&transactions).await?;
+        if !self.materialization_delay.is_zero() {
+            self.materializer.delay_started(transactions.len())?;
+            shared_runtime_async::time::sleep(self.materialization_delay).await;
+            self.materializer.delay_finished(transactions.len())?;
+        }
+        self.materializer.resolve(reservation, transactions)
+    }
+}
+
+struct CommitGroup {
+    payloads: Vec<CommittedPayload>,
+    voters: Option<BitVec>,
+}
+
 pub struct NativeDissemination {
-    epoch: u64,
+    commits: tokio::sync::mpsc::Sender<CommitGroup>,
     node_id: usize,
     payload_client: Arc<dyn UserPayloadClient>,
     config: ConsensusConfig,
@@ -73,10 +128,6 @@ pub struct NativeDissemination {
     provider: Arc<dyn TOptQSPullParamsProvider>,
     authors: Arc<Vec<Author>>,
     status: NativeSender,
-    materializer: Materializer,
-    sink: Arc<dyn NativeCommitSink>,
-    tasks: OwnedTasks,
-    materialization_delay: Duration,
     batch_policy: BatchPolicy,
 }
 
@@ -102,6 +153,7 @@ impl NativeDissemination {
             node_id < authors.len(),
             "invalid dissemination identity/task bound"
         );
+        materializer.check_live_capacity()?;
         let authors = Arc::new(authors);
         let tasks = OwnedTasks::new(task_group);
         let module_id = module_network.module_id();
@@ -184,9 +236,58 @@ impl NativeDissemination {
                 }
             }
         });
+        // One ordered metadata reader, with room for one further native
+        // notification. No per-callback waiter tasks can accumulate. Keep the
+        // consensus event loop independent of ordinary retrieval latency.
+        let (commits, mut pending) = tokio::sync::mpsc::channel::<CommitGroup>(1);
+        let manager = payload_manager.clone();
+        let worker_status = status.clone();
+        let worker_authors = authors.clone();
+        let workers = tasks.clone();
+        tasks.spawn(async move {
+            let status = worker_status;
+            let tasks = workers;
+            let fetcher = CommittedFetch {
+                manager: manager.clone(),
+                materializer: materializer.clone(),
+                sink,
+                materialization_delay,
+            };
+            while let Some(CommitGroup { payloads, voters }) = pending.recv().await {
+                // Same QS notification and per-payload fetches as the pinned
+                // raptr_manager. One callback may contain a whole ancestor chain.
+                manager.notify_commit(
+                    aptos_infallible::duration_since_epoch()
+                        .saturating_sub(Duration::from_secs(1))
+                        .as_micros() as u64,
+                    payloads.iter().map(|p| p.payload.inner.clone()).collect(),
+                );
+                let result = materializer
+                    .start_group(
+                        payloads,
+                        |committed| describe(epoch, &worker_authors, committed),
+                        |committed, reservation| {
+                            let fetch = fetcher.clone();
+                            let status = status.clone();
+                            let voters = voters.clone();
+                            tasks.spawn(async move {
+                                let result = fetch.finish(committed, voters, reservation).await;
+                                if let Err(error) = result {
+                                    status.fail(error);
+                                }
+                            });
+                        },
+                    )
+                    .await;
+                if let Err(error) = result {
+                    status.fail(error);
+                    return;
+                }
+            }
+        });
         Ok((
             Self {
-                epoch,
+                commits,
                 node_id,
                 payload_client,
                 config,
@@ -195,10 +296,6 @@ impl NativeDissemination {
                 provider,
                 authors,
                 status,
-                materializer,
-                sink,
-                tasks: tasks.clone(),
-                materialization_delay,
                 batch_policy,
             },
             tasks,
@@ -228,15 +325,25 @@ impl DisseminationLayer for NativeDissemination {
                 }
                 BatchPolicy::WithoutAuthorExclusion => parameters.exclude_authors.clear(),
                 BatchPolicy::ProofsOnly => {
-                    parameters.exclude_authors.extend(self.authors.iter().copied());
+                    parameters
+                        .exclude_authors
+                        .extend(self.authors.iter().copied());
                 }
             }
         }
         raptr::latency::record(|| raptr::latency::EventKind::ProposalPullStarted {
             round,
             minimum_batch_age_us: optqs.as_ref().map(|params| params.minimum_batch_age_usecs),
-            excluded_authors: self.authors.iter().enumerate()
-                .filter_map(|(i, a)| optqs.as_ref().filter(|p| p.exclude_authors.contains(a)).map(|_| i))
+            excluded_authors: self
+                .authors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    optqs
+                        .as_ref()
+                        .filter(|p| p.exclude_authors.contains(a))
+                        .map(|_| i)
+                })
                 .collect(),
         });
         let payload = self
@@ -291,87 +398,14 @@ impl DisseminationLayer for NativeDissemination {
         _: u64,
         voters: Option<BitVec>,
     ) {
-        // Reservations are synchronous in the core's original commit order.
-        let mut reservations = Vec::with_capacity(payloads.len());
-        for payload in &payloads {
-            let reservation = describe(self.epoch, &self.authors, payload)
-                .and_then(|slice| self.materializer.reserve(slice));
-            match reservation {
-                Ok(value) => reservations.push(value),
-                Err(error) => {
-                    self.status.fail(error);
-                    reservations.push(None);
-                }
-            }
+        if self
+            .commits
+            .send(CommitGroup { payloads, voters })
+            .await
+            .is_err()
+        {
+            self.status.fail("native commit reader closed");
         }
-        let manager = self.payload_manager.clone();
-        let materializer = self.materializer.clone();
-        let sink = self.sink.clone();
-        let status = self.status.clone();
-        let tasks = self.tasks.clone();
-        let materialization_delay = self.materialization_delay;
-        self.tasks.spawn(async move {
-            let payloads: Vec<_> = payloads
-                .into_iter()
-                .map(|value| value.payload.inner)
-                .collect();
-            manager.notify_commit(
-                aptos_infallible::duration_since_epoch()
-                    .saturating_sub(Duration::from_secs(1))
-                    .as_micros() as u64,
-                payloads.clone(),
-            );
-            for (payload, reservation) in payloads.into_iter().zip(reservations) {
-                let count = payload.as_raptr_payload().num_txns();
-                let block = Block::new_for_dag(
-                    0,
-                    0,
-                    0,
-                    Vec::new(),
-                    payload,
-                    Author::ZERO,
-                    Vec::new(),
-                    HashValue::zero(),
-                    BitVec::with_num_bits(8),
-                    Vec::new(),
-                );
-                let manager = manager.clone();
-                let materializer = materializer.clone();
-                let sink = sink.clone();
-                let status = status.clone();
-                let voters = voters.clone();
-                tasks.spawn(async move {
-                    let result: Result<()> = async {
-                        let (transactions, _) = manager
-                            .get_transactions(&block, voters)
-                            .await
-                            .map_err(|error| anyhow!("native payload retrieval: {error:?}"))?;
-                        anyhow::ensure!(
-                            transactions.len() == count,
-                            "native fetch transaction count mismatch"
-                        );
-                        // Preserve native unordered commit notifications before
-                        // the added application materializer publishes its FIFO.
-                        sink.native_commit(&transactions).await?;
-                        // Explicit application-only control; native fetch, custody,
-                        // votes and pool notifications remain unchanged.
-                        if !materialization_delay.is_zero() {
-                            materializer.delay_started(transactions.len())?;
-                            shared_runtime_async::time::sleep(materialization_delay).await;
-                            materializer.delay_finished(transactions.len())?;
-                        }
-                        if let Some(reservation) = reservation {
-                            materializer.resolve(reservation, transactions)?;
-                        }
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        status.fail(error);
-                    }
-                });
-            }
-        });
     }
     fn check_payload(&self, payload: &types::Payload) -> Result<(), BitVec> {
         self.payload_manager

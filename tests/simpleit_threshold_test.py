@@ -42,6 +42,24 @@ class SimpleITThreshold(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inputs"):
                 build.simpleit_threshold(package, native)
 
+    def test_repair_header_admission_and_proposer_rules_are_shared(self):
+        package = ROOT / "core/simple-it"
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "source"
+            subprocess.run([sys.executable, "-B", package / "evidence/materialize.py",
+                            "--source", package / "mempool", "--variant", "simpleit-mempool",
+                            "--output", out], capture_output=True, check=True)
+            native = out / "workspace"
+            primary = native / "primary/src"
+            shared = ("mempool_ingress", "committer", "header_waiter", "synchronizer",
+                      "mempool_repair_tests", "proposer")
+            standalone = {name: (primary / f"{name}.rs").read_bytes() for name in shared}
+            self.assertNotIn(b"bls::", b"".join(standalone.values()))
+            build.simpleit_threshold(package, native)
+            for name, source in standalone.items():
+                with self.subTest(module=name):
+                    self.assertEqual((primary / f"{name}.rs").read_bytes(), source)
+
     def test_dispersed_cannot_be_labelled_as_the_threshold_mempool(self):
         with self.assertRaisesRegex(ValueError, "Mempool"):
             runner.prepare(None, "simpleit-dispersed", ".", threshold_signatures=True)

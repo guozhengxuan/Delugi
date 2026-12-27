@@ -29,12 +29,6 @@
       "unchanged": false
     },
     {
-      "path": "native/README.md",
-      "sha256": "f530227d99f14b80014935718c3d09f681aeac2f884c0134a7b4d6aee36e1bec",
-      "pinned_sha256": "f530227d99f14b80014935718c3d09f681aeac2f884c0134a7b4d6aee36e1bec",
-      "unchanged": true
-    },
-    {
       "path": "native/benches/crypto_bench.rs",
       "sha256": "52fc17d8f0d8c905fdac5ef7c8a7c3e7774ed9cf5c57190f84d856397e25d6d7",
       "pinned_sha256": "52fc17d8f0d8c905fdac5ef7c8a7c3e7774ed9cf5c57190f84d856397e25d6d7",
@@ -198,7 +192,7 @@
     },
     {
       "path": "native/src/raptr/types/common.rs",
-      "sha256": "f53433e90d6eb53bf53b4c76071fc65c12f11e46f938b6428c24f5bc49f508ac",
+      "sha256": "f7074899116b93ea3d9ac0866ff06fb669ec99226a7e6a96b5819e5ffe5dbd4d",
       "pinned_sha256": "88666a5ed35da0c26346424771817b43b5ce540eabba242e2d0063fdae268d3c",
       "unchanged": false
     },

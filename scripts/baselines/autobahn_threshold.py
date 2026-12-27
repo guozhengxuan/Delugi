@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -31,7 +32,8 @@ def mode(enabled):
 
 
 def clean_environment(env=None):
-    return {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith(PREFIX)}
+    return {k: v for k, v in (os.environ if env is None else env).items()
+            if not k.startswith(PREFIX) and k != "DELUGI_AUTOBAHN_PRECONNECT"}
 
 
 def authority(name):
@@ -106,6 +108,25 @@ def check_proof(proof, key_hash):
             or (enabled and proof.get("qc_signer_identities_available") is not False)
             or proof.get("threshold_public_sha256") != key_hash):
         raise ValueError("Autobahn typed proof signature mode or public keys differ")
+
+
+def check_slot_cuts(verified, replicas):
+    """Compare every overlapping native prefix, including unmaterialized slots."""
+    if not verified or [row.get("id") for row in verified] != list(replicas):
+        raise ValueError("wrong Autobahn cut projection replicas")
+    for row in verified:
+        cuts = row.get("slot_cuts")
+        if (not isinstance(cuts, list) or not cuts or len(cuts) != row.get("complete_slots")
+                or any(not isinstance(cut, str) or not re.fullmatch(r"[0-9a-f]{64}", cut) for cut in cuts)):
+            raise ValueError(f"invalid native cut projection for replica {row['id']}")
+    longest = max(verified, key=lambda row: len(row["slot_cuts"]))
+    for row in verified:
+        for slot, (actual, expected) in enumerate(zip(row["slot_cuts"], longest["slot_cuts"]), 1):
+            if actual != expected:
+                raise ValueError(f"conflicting native cuts at slot {slot} on replicas "
+                                 f"{longest['id']} and {row['id']}")
+    return {"verified": True, "common_slots": min(len(row["slot_cuts"]) for row in verified),
+            "longest_prefix": len(longest["slot_cuts"])}
 
 
 def check_fast_path(verified, use_fast_path, phases=None):

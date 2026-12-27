@@ -45,6 +45,20 @@ def settings(value, nodes, protocol="autobahn"):
     if protocol == 'simpleit-mempool':
         from baselines import simpleit_remote
         result.update(simpleit_remote.mempool_controls(value))
+    if 'preconnect' in value:
+        if protocol != 'autobahn' or type(value['preconnect']) is not bool:
+            raise ValueError('preconnect requires the integrated Autobahn profile and a boolean')
+        result['preconnect'] = value['preconnect']
+    if 'discard_prefix_s' in value:
+        if (protocol not in ('simpleit-mempool', 'mysticeti')
+                or value.get('population_profile') != 'compact-n10-n50-v1'
+                or value.get('case', 'healthy') != 'healthy' or value.get('drain') != 5
+                or value.get('faulty') or value.get('omit_replica') is not None
+                or value.get('pause_replica') is not None
+                or type(value.get('duration')) is not int or type(value['discard_prefix_s']) is not int
+                or not 0 < value['discard_prefix_s'] < value['duration']):
+            raise ValueError('invalid native measured cohort prefix')
+        result['discard_prefix_s'] = value['discard_prefix_s']
     if set(value) - set(result): raise ValueError("unsupported native placement setting")
     result.update(value)
     if protocol == "mysticeti":
@@ -54,8 +68,11 @@ def settings(value, nodes, protocol="autobahn"):
     if compact:
         if type(nodes) is not int or nodes not in compact_campaign.COMMITTEE_RANGE or protocol not in ('mysticeti','autobahn','autobahn-blips','simpleit-mempool','simpleit-dispersed'):
             raise ValueError('compact native placement requires 4..50 validators and a supported implementation')
-        if (result['warmup']!=0 or not 0<result['duration']<=60 or not 0<=result['drain']<=15
-                or result['rate']>(500_000 if protocol in ('autobahn','simpleit-mempool') else 80_000) or result['useful_bytes']>4096):
+        if result['warmup'] != 0 and (protocol != 'autobahn' or type(result['warmup']) is not int
+                or result['warmup'] < 0 or result['case'] != 'healthy' or result['drain'] != 5):
+            raise ValueError('invalid compact warmup')
+        if (not 0<result['duration']<=60-result['warmup'] or not 0<=result['drain']<=15
+                or result['rate']>(500_000 if protocol in ('autobahn','simpleit-mempool','mysticeti') else 80_000) or result['useful_bytes']>4096):
             raise ValueError('compact native workload envelope exceeded')
     elif nodes < 4 or nodes > 31 or (nodes - 1) % 3: raise ValueError("expected n=3f+1 in 4..31")
     if any(type(result[k]) is not int or result[k] <= 0 for k in ("rate", "useful_bytes", "bound_ms", "batch_ms", "batch_bytes", "tokio_workers")):
@@ -97,10 +114,12 @@ def settings(value, nodes, protocol="autobahn"):
     if result["omit_replica"] is not None:rates[result["omit_replica"]]=result["attacker_rate"]
     counts = [int((result["warmup"] + result["duration"])*1e6)*rate//1000000 for rate in rates]
     if compact:
-        plan=compact_campaign.origin_plan(result['rate'],round(result['duration']*1e6),nodes,correct)
+        plan=compact_campaign.origin_plan(result['rate'],round((result['duration']+result['warmup'])*1e6),nodes,correct)
         counts=plan['counts']
         if result['omit_replica'] is not None:
             counts[result['omit_replica']]=round(result['duration']*1e6)*result['attacker_rate']//1000000
+    if protocol == 'mysticeti' and max(counts) > 5_000_000:
+        raise ValueError('Mysticeti receipt exceeds 5,000,000 requests per origin')
     return {**result, "correct": correct, "rates": rates, "counts": counts}
 
 
@@ -218,12 +237,18 @@ def launches(protocol, root, replica, binaries, cfg, python, epoch_ns):
             env.update(BENCHMARK_POPULATION_PROFILE='compact-n10-n50-v1',BENCHMARK_GLOBAL_RATE=str(cfg['rate']),
                 BENCHMARK_HONEST_ORIGINS=','.join(map(str,cfg['correct'])),BENCHMARK_MEMBER_COUNT=str(len(cfg['rates'])))
         if "replay" in binaries:
+            if (cfg.get('population_profile') == 'compact-n10-n50-v1' and cfg['case'] == 'healthy'
+                    and cfg['drain'] == 5 and not cfg['faulty'] and cfg['omit_replica'] is None
+                    and cfg['pause_replica'] is None):
+                env['BENCHMARK_DRAIN_DIR'] = str(root/'observer')
             env.update(BENCHMARK_COHORT_OBSERVER="full", BENCHMARK_RECEIPT_DIR=str(root/"observer"),
                 BENCHMARK_RECEIPT_REQUEST=str(root/"receipt-request"),
                 BENCHMARK_RECEIPT_COUNTS=",".join(map(str,cfg["counts"])),
                 BENCHMARK_RECEIPT_ORIGIN=str(i), BENCHMARK_RECEIPT_USEFUL_BYTES=str(cfg["useful_bytes"]))
         return [("validator",[binaries["mysticeti"],"run","--authority",str(i),"--committee-path",str(fixture/"genesis/committee.yaml"),"--public-config-path",str(fixture/"genesis/public-config.yaml"),"--private-config-path",str(fixture/"genesis"/f"private-config-{i}.yaml"),"--client-parameters-path",str(fixture/f"client-{i}.yaml")],env)]
     if protocol.startswith("autobahn"):
+        if cfg.get("preconnect"):
+            env["DELUGI_AUTOBAHN_PRECONNECT"] = "1"
         env.update(BENCHMARK_EPOCH_NS=str(epoch_ns),BENCHMARK_WARMUP_US=str(int(cfg["warmup"]*1e6)),BENCHMARK_DURATION_US=str(int(cfg["duration"]*1e6)))
         env["BENCHMARK_DRAIN_US"]=str(int(cfg["drain"]*1e6))
         base=[binaries["node"],"-vv","run","--keys",str(fixture/f"key-{i}.json"),"--committee",str(fixture/"committee.json"),"--parameters",str(fixture/"parameters.json")]

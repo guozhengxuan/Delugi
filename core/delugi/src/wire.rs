@@ -1030,6 +1030,27 @@ mod tests {
     }
 
     #[test]
+    fn reader_preverification_reuses_only_the_exact_signed_batch_header() {
+        let c = committee();
+        let mut source = crate::batch::BatchStore::new(c.clone(), 64).unwrap();
+        let mut record = source.produce(&fixture_key(0), 0, vec![1; 1024]).unwrap();
+        let bytes = c
+            .encode(&crate::composed::Message::Batch(record.clone()))
+            .unwrap();
+        let receiver = committee();
+        crate::batch::preverify_header(&receiver.clone(), &bytes);
+        assert_eq!(strict_calls(&receiver), 1);
+        crate::batch::verify_record(&receiver, &record).unwrap();
+        assert_eq!(strict_calls(&receiver), 1);
+        record.payload[0] ^= 1;
+        assert!(crate::batch::verify_record(&receiver, &record).is_err());
+        record.payload[0] ^= 1;
+        record.header.signature[0] ^= 1;
+        assert!(crate::batch::verify_record(&receiver, &record).is_err());
+        assert_eq!(cache_stats(&receiver).0, 1);
+    }
+
+    #[test]
     fn cache_requires_first_strict_check_and_shares_successes_across_clones() {
         let committee = committee();
         let valid = statement(&committee, Kind::Vote);

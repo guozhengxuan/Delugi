@@ -13,7 +13,7 @@ WAN_ECHO_WORKERS = 50
 
 
 def observed_wan(settings):
-    """An explicit provider-capped WAN is measured, never treated as netem."""
+    """Measure a WAN with an explicit fleet cap and no injected delay."""
     mode = (settings or {}).get('mode', 'controlled')
     if mode not in ('controlled', 'observed-wan-v1'):
         raise ValueError('unknown network execution mode')
@@ -62,6 +62,13 @@ class NativeNetwork(RemoteDeployment):
                     settings=self.inventory['netem'], observed_rtt=measured,
                     synthetic_network_changes=False, bandwidth_calibrated=False,
                     bandwidth_scope='declared provider public-egress cap; includes overlay overhead and host traffic')
+                if any(h.get('egress_policy') == 'gcp-cross-region-htb' for h in self.hosts.values()):
+                    if not all(h.get('egress_policy') == 'gcp-cross-region-htb' for h in self.hosts.values()):
+                        raise ValueError('mixed observed WAN cap policies')
+                    self.network_evidence.update(backend='observed-gcp-vpc-wan-v1',
+                        bandwidth_scope='one physical HTB class per sender across cross-region VPC peer IPs '
+                                        'including WireGuard overhead, excluding local peers and controller SSH',
+                        fleet_shaper='preconfigured', qualification='see fleet bandwidth report')
                 return self.network_evidence
             finally:
                 self.stop_echoes(echoes)

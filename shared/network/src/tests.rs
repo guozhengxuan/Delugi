@@ -43,9 +43,11 @@ impl Accounting<Layer> for PayloadAccounting {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct TestPolicy {
     local: Id,
+    isolate: bool,
+    split: bool,
 }
 impl TestPolicy {
     fn tag(bytes: &[u8]) -> u8 {
@@ -57,6 +59,15 @@ impl Authentication for TestPolicy {
     type Accounting = PayloadAccounting;
     fn valid_local_identity(&self, id: Id, members: usize) -> bool {
         self.local == id && id < members as u32 && members == 4
+    }
+    fn independent_inbox_routes(&self) -> bool {
+        self.isolate
+    }
+    fn streams_per_peer(&self) -> usize {
+        if self.split { 2 } else { 1 }
+    }
+    fn stream_for(&self, layer: Layer, _: &[u8]) -> usize {
+        usize::from(self.split && layer == Layer::Dissemination)
     }
     fn max_wire_bytes(&self) -> usize {
         1024
@@ -170,7 +181,7 @@ type PendingFrame = super::PendingFrame<TestPolicy>;
 type PeerCounters = super::PeerCounters<Layer>;
 type TransportSnapshot = super::TransportSnapshot<Layer>;
 fn committee() -> TestPolicy {
-    TestPolicy { local: 0 }
+    TestPolicy::default()
 }
 mod wire {
     pub fn fixture_key(_: u32) -> u8 {
@@ -283,6 +294,22 @@ fn mailbox_transport(
         handles: vec![],
     };
     (transport, receivers)
+}
+
+#[test]
+fn headroom_tracks_in_flight_bytes_per_peer() {
+    let (mut sender, receivers) = mailbox_transport(8, 2300);
+    assert!(sender.has_peer_headroom(1, 2).unwrap());
+    sender.send_or_defer(1, Layer::Ordering, vec![7; 512]).unwrap();
+    let in_flight = receivers[&1].recv().unwrap();
+    assert!(!sender.has_peer_headroom(1, 2).unwrap());
+    assert!(sender.has_peer_headroom(1, 1).unwrap());
+    assert!(sender.has_peer_headroom(2, 2).unwrap());
+    assert!(sender.has_peer_headroom(0, 2).is_err());
+    drop(in_flight);
+    assert!(sender.has_peer_headroom(1, usize::MAX).unwrap());
+    assert_eq!(sender.snapshot().resource_exhaustions, 0);
+    assert_eq!(sender.sequences[&(1, 0)], 1);
 }
 
 #[test]
@@ -497,12 +524,12 @@ fn independent_policy_uses_shared_pipeline_and_exact_accounting() {
     .unwrap();
     let mut sender = Transport::bind(
         0,
-        TestPolicy { local: 0 },
+        TestPolicy::default(),
         addresses.clone(),
         settings.clone(),
     )
     .unwrap();
-    let mut receiver = Transport::bind(1, TestPolicy { local: 1 }, addresses, settings).unwrap();
+    let mut receiver = Transport::bind(1, TestPolicy { local: 1, ..Default::default() }, addresses, settings).unwrap();
     for sequence in 1..=32 {
         sender
             .send_or_defer(1, Layer::Dissemination, vec![sequence])
@@ -540,6 +567,29 @@ fn independent_policy_uses_shared_pipeline_and_exact_accounting() {
         b.peers[&0].written_categories.transport_overhead_bytes,
         32 * 21
     );
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[test]
+fn preconnect_opens_an_idle_stream_without_sending_a_frame() {
+    let listeners: Vec<_> = (0..4)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    drop(listeners);
+    let mut receiver = Transport::bind(1, TestPolicy { local: 1, ..Default::default() }, addresses.clone(), Default::default()).unwrap();
+    let config: TransportConfig = serde_json::from_str(r#"{"preconnect":true}"#).unwrap();
+    let mut sender = Transport::bind(0, TestPolicy::default(), addresses,
+                                     config.apply(Default::default()).unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sender.snapshot().peers[&1].established_connections == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let stats = sender.snapshot();
+    assert_eq!(stats.peers[&1].written_categories.total_written_bytes, 0);
+    assert_eq!(stats.peers[&1].outstanding_frames, 0);
     sender.shutdown();
     receiver.shutdown();
 }
@@ -591,4 +641,91 @@ fn transport_rejects_typos_units_and_unbounded_deadlines() {
         let config: TransportConfig = serde_json::from_value(value).unwrap();
         assert!(config.apply(TransportSettings::default()).is_err());
     }
+}
+
+#[test]
+fn full_route_does_not_block_other_streams_or_break_reconnect_fifo() {
+    let listeners: Vec<_> = (0..4)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let dest = addresses[1];
+    drop(listeners);
+    let policy = TestPolicy { local: 1, isolate: true, split: true };
+    let mut receiver = Transport::bind(
+        1,
+        policy.clone(),
+        addresses,
+        TransportSettings {
+            max_inbox_bytes: 1024,
+            inbox_capacity: 4,
+            ..Default::default()
+        },
+    ).unwrap();
+    let connect = || {
+        let stream = TcpStream::connect(dest).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+    };
+    let send = |socket: &mut TcpStream, from, seq, layer, size| {
+        let frame = policy.encode_frame(from, 1, seq, layer, vec![7; size]).unwrap();
+        socket.write_all(&frame.bytes).unwrap();
+        frame.auth
+    };
+    let ack = |socket: &mut TcpStream, frame: &FrameMeta<Layer>| {
+        let mut bytes = [0; 21];
+        socket.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, policy.encode_ack(1, frame).as_slice());
+    };
+    let mut batch = connect();
+    let first = send(&mut batch, 0, 2, Layer::Dissemination, 960);
+    ack(&mut batch, &first);
+    let waiting = send(&mut batch, 0, 4, Layer::Dissemination, 256);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while receiver.snapshot().peers[&0].backpressure.as_ref().unwrap().inbox_blocked_frames == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut reconnect = connect();
+    send(&mut reconnect, 0, 4, Layer::Dissemination, 256);
+    // Both a distinct stream at sender 0 and a different sender still fit.
+    let mut control = connect();
+    let same = send(&mut control, 0, 1, Layer::Ordering, 32);
+    ack(&mut control, &same);
+    let mut other = connect();
+    let independent = send(&mut other, 2, 1, Layer::Ordering, 32);
+    ack(&mut other, &independent);
+    assert_eq!(receiver.snapshot().inbox_payload_bytes, 1024);
+    for stream in [&mut batch, &mut reconnect] {
+        stream.set_nonblocking(true).unwrap();
+        assert_eq!(stream.peek(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        stream.set_nonblocking(false).unwrap();
+    }
+    assert_eq!(receiver.try_recv().unwrap().sequence, 2);
+    ack(&mut batch, &waiting);
+    ack(&mut reconnect, &waiting);
+    for (peer, seq) in [(0, 1), (2, 1), (0, 4)] {
+        let item = receiver.try_recv().unwrap();
+        assert_eq!((item.from, item.sequence), (peer, seq));
+    }
+    assert!(receiver.try_recv().is_err());
+    let snap = receiver.snapshot();
+    assert_eq!(snap.peers[&0].duplicate_frames, 1);
+    assert_eq!(snap.peers[&0].layers[&Layer::Dissemination].accepted_frames, 2);
+    let pressure = snap.peers[&0].backpressure.as_ref().unwrap();
+    assert_eq!(pressure.inbox_blocked_frames, 1);
+    assert!(pressure.maximum_inbox_wait_us > 0);
+    assert_eq!(snap.maximum_inbox_payload_bytes, 1024);
+    assert_eq!(snap.inbox_payload_bytes, 0);
+    // Shutdown must interrupt a reader waiting on the byte budget.
+    let last = send(&mut batch, 0, 6, Layer::Dissemination, 1024);
+    ack(&mut batch, &last);
+    send(&mut batch, 0, 8, Layer::Dissemination, 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while receiver.snapshot().peers[&0].backpressure.as_ref().unwrap().inbox_blocked_frames < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    receiver.shutdown();
+    assert_eq!(receiver.snapshot().read_buffer_bytes, 0);
 }

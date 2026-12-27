@@ -221,6 +221,8 @@ def verify_unified(path, record, profile, root, *, installed_common=False):
         requirements = {'delugi-core': 'rocksdb-records', 'raptr-qs': 'rocksdb-backend'}
     elif profile.startswith(('autobahn', 'simpleit-')):
         requirements = {roles['node']: 'benchmark'}
+    elif profile == 'commit-moonshot':
+        requirements = {'delugi-moonshot': 'simpleit-lanes'}
     else:
         requirements = {}
     if any(feature not in features.get(package, ()) for package, feature in requirements.items()):

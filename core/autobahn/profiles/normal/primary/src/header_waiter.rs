@@ -162,7 +162,7 @@ impl HeaderWaiter {
             tokio::select! {
                 Some(message) = self.rx_synchronizer.recv() => {
                     match message {
-                        WaiterMessage::SyncBatches(missing, header, force_sync) => {
+                        WaiterMessage::SyncBatches(missing, header, _force_sync) => {
                             debug!("Synching the payload of {}", header);
                             let header_id = header.id.clone();
                             let round = header.height;
@@ -187,7 +187,9 @@ impl HeaderWaiter {
                             let fut = Self::waiter(wait_for, header, rx_cancel);
                             waiting.push(fut);
 
-                            if force_sync {
+                            // The first announcement uses sync=false. Waiting for
+                            // a second announcement would strand this pending header.
+                            {
                                 // Ensure we didn't already send a sync request for these parents.
                                 let mut requires_sync = HashMap::new();
                                 for (digest, worker_id) in missing.into_iter() {

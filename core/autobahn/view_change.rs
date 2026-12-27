@@ -2,7 +2,96 @@
 //! Autobahn §5.3, §5.4 and Appendix A.1. Slots and views start at one in the artifact.
 use super::*;
 
+// Every lane starts at height one. Compact the contiguous prefix only, so a
+// reordered header may still receive its first vote but never a second vote.
+#[derive(Default)]
+pub(super) struct LaneVotes(HashMap<PublicKey, (Height, HashSet<Height>)>);
+
+impl LaneVotes {
+    pub(super) fn record(&mut self, author: PublicKey, height: Height) -> bool {
+        let (through, later) = self.0.entry(author).or_default();
+        if height <= *through {
+            return false;
+        }
+        if height != *through + 1 {
+            return later.insert(height);
+        }
+        *through = height;
+        while let Some(next) = through.checked_add(1) {
+            if !later.remove(&next) {
+                break;
+            }
+            *through = next;
+        }
+        true
+    }
+}
+
+fn reap_completed(handlers: &mut HashMap<Height, Vec<CancelHandler>>) {
+    // These ACKs have no application payload. Never cancel a live message
+    // merely because another lane advanced its height.
+    handlers.retain(|_, pending| {
+        pending.retain_mut(|rx| {
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        !pending.is_empty()
+    });
+}
+
+fn retire_slot_entries<K, V>(entries: &mut HashMap<(Slot, K), V>, slot: Slot) {
+    entries.retain(|(s, _), _| *s != slot);
+}
+
 impl Core {
+    pub(super) fn reap_acks(&mut self) {
+        // The artifact's retired HotStuff feedback channel has no producer.
+        // Delivery acknowledgement is independent of lane height or the
+        // existence of new decisions. Do not expire unresolved sends by age.
+        reap_completed(&mut self.cancel_handlers);
+        reap_completed(&mut self.consensus_cancel_handlers);
+    }
+
+    pub(super) fn retire_decided_slot(&mut self, slot: Slot) {
+        // Commits can arrive out of order, even within a pipeline stripe.
+        // Keep the decision and its authentication for tickets and repair.
+        debug_assert!(self.committed_slots.contains_key(&slot));
+        retire_slot_entries(&mut self.consensus_instances, slot);
+        retire_slot_entries(&mut self.qc_makers, slot);
+        retire_slot_entries(&mut self.tc_makers, slot);
+        self.consensus_cancel_handlers.remove(&slot);
+        self.views.remove(&slot);
+    }
+
+    async fn answer_timeout(&mut self, slot: Slot, recipient: PublicKey) -> DagResult<()> {
+        if let (Some(decision), Some((author, sig))) =
+            (self.committed_slots.get(&slot), self.commit_auth.get(&slot))
+        {
+            // Replay the original signed request, not a newly signed cut or
+            // an unauthenticated wrapper. The ordinary receiver verifies both
+            // the original signature and the native commit certificate.
+            let request = ConsensusRequest {
+                author: *author,
+                sig: sig.clone(),
+                message: transform_commitQC(decision.clone()),
+            };
+            self.relay_decision(recipient, request).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn answer_pending_timeouts(&mut self, slot: Slot) -> DagResult<()> {
+        // A timeout may reach us immediately before the leader's last commit.
+        if let Some(waiters) = self.commit_waiters.remove(&slot) {
+            for recipient in waiters {
+                self.answer_timeout(slot, recipient).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn current_view(&self, slot: Slot) -> View {
         self.views.get(&slot).copied().unwrap_or(1)
     }
@@ -35,6 +124,9 @@ impl Core {
             return;
         }
         self.views.insert(slot, view);
+        // A certified view supersedes earlier timeout reports. Avoid a full
+        // round of redundant repair replies after a successful view change.
+        self.commit_waiters.remove(&slot);
         self.timers.remove(&(slot, old));
         self.tc_makers.remove(&(slot, old));
         if self.timers.insert((slot, view)) {
@@ -159,10 +251,23 @@ impl Core {
 
     pub(super) async fn handle_timeout(&mut self, timeout: &Timeout) -> DagResult<()> {
         let (slot, view) = (timeout.slot, timeout.view);
-        if view < self.current_view(slot) || self.committed_slots.contains_key(&slot) {
+        if self.committed_slots.contains_key(&slot) {
+            if timeout.author != self.name {
+                timeout.verify(&self.committee)?;
+                self.answer_timeout(slot, timeout.author).await?;
+            }
+            return Ok(());
+        }
+        if view < self.current_view(slot) {
             return Ok(());
         }
         timeout.verify(&self.committee)?;
+        if timeout.author != self.name {
+            self.commit_waiters
+                .entry(slot)
+                .or_default()
+                .insert(timeout.author);
+        }
         let maker = self
             .tc_makers
             .entry((slot, view))
@@ -219,3 +324,7 @@ impl Core {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;

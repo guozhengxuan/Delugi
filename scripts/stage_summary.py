@@ -110,6 +110,25 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
         excluded.update(ex)
     if remaining:
         raise ValueError('missing latency stage origins')
+    blocks = {}
+    # Older signed rows lack a selection boundary. An observer with no
+    # proposer turns can still supply a zero count in such a replay.
+    available = [r['proposer_block_commit'] for r in reports if 'proposer_block_commit' in r]
+    if available and len(available) != len(reports):
+        if any(e != dict(blocks=0, sum_us=0) for e in available):
+            raise ValueError('incomplete Moonshot proposers')
+    elif available:
+        if protocol != 'commit-moonshot':
+            raise ValueError('unexpected proposer timings')
+        entries = [r['proposer_block_commit'] for r in reports]
+        if any(not isinstance(e,dict) or not _uint(e.get('blocks')) or not _uint(e.get('sum_us'))
+               or (not e['blocks'] and e['sum_us']) for e in entries):
+            raise ValueError('invalid Moonshot block timings')
+        count = sum(e['blocks'] for e in entries)
+        total = sum(e['sum_us'] for e in entries)
+        blocks['proposer_block_commit'] = dict(blocks=count, sum_us=total,
+            mean_ms=total/count/1000 if count else None,
+            endpoint='Proposer first signed block during measurement to its own verified commit, including empty committed blocks')
     if output and any('output_sums_us' not in r for r in reports):
         raise ValueError('incomplete Raptr output stage coverage')
     if expected is not None and any(counts[k] != expected[k] for k in COUNTS[:3]):
@@ -125,7 +144,7 @@ def merge(reports, protocol, run_id, replicas, *, expected=None):
         return x / counts['covered'] / 1000 if counts['covered'] else None
     from role_summary import aggregate
     roles = aggregate(protocol, reports)
-    return dict(**counts, excluded=dict(excluded), total_us=sum(sums.values()),
+    return dict(**counts, **blocks, excluded=dict(excluded), total_us=sum(sums.values()),
                 **({'output_stages': [dict(stage=k, sum_us=output[k], mean_ms=mean(output[k]))
                                       for k in RAPTR_OUTPUT]} if output else {}),
                 **({'role_timing': roles} if roles is not None else {}),

@@ -156,6 +156,9 @@ impl BatchMaker {
 
     /// Main loop receiving incoming transactions and creating batches.
     async fn run(&mut self) {
+        if std::env::var("DELUGI_AUTOBAHN_PRECONNECT").as_deref() == Ok("1") {
+            self.network.preconnect(self.workers_addresses.iter().map(|(_, address)| *address));
+        }
         let timer = sleep(Duration::from_millis(self.max_batch_delay));
         tokio::pin!(timer);
         

@@ -90,6 +90,26 @@ pub fn verify_record(committee: &Committee, record: &Record) -> Result<(), Strin
     Ok(())
 }
 
+/// Speculative reader-side verification only. BATCH has the first enum tag
+/// and begins with a signed fixed-shape header. Limit speculative parsing to
+/// the header prefix; never allocate a second payload or trust an unsigned tag.
+pub(crate) fn preverify_header(committee: &Committee, payload: &[u8]) {
+    use bincode::Options;
+    let Some(bytes) = payload.strip_prefix(&0u32.to_le_bytes()) else {
+        return;
+    };
+    let prefix = &bytes[..bytes.len().min(512)];
+    if let Ok(header) = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_little_endian()
+        .with_limit(512)
+        .allow_trailing_bytes()
+        .deserialize::<Signed<BatchHeader>>(prefix)
+    {
+        let _ = verify_header(committee, &header);
+    }
+}
+
 fn verify_header(committee: &Committee, header: &Signed<BatchHeader>) -> Result<(), String> {
     let h = &header.body;
     if h.context != committee.context
@@ -208,6 +228,26 @@ impl BatchStore {
     pub fn check_storage_health(&self) -> Result<(), String> {
         self.records.check_health()
     }
+    /// Group consecutive authenticated BATCH writes without exposing any
+    /// record to the protocol. Normal receive still performs all checks and
+    /// advances custody separately, in original mailbox order.
+    pub(crate) fn prepare_drain<'a>(
+        &mut self,
+        records: impl Iterator<Item = &'a Record>,
+    ) -> Result<(), String> {
+        let mut unique = BTreeMap::new();
+        for record in records {
+            if verify_record(&self.committee, record).is_err() {
+                continue;
+            }
+            let key = (record.header.body.producer, record_digest(record));
+            if !self.records.contains_key(&key) {
+                unique.entry(key).or_insert(record);
+            }
+        }
+        self.records.prewrite(unique)
+    }
+
     pub fn record_count(&self) -> usize {
         self.records.len()
     }
@@ -862,6 +902,35 @@ mod tests {
         assert_eq!(receiver.storage_snapshot().writes.attempts, 4);
         assert_eq!(receiver.custody_count(), 1);
     }
+    #[test]
+    fn grouped_disk_write_preserves_validation_order_custody_and_fail_stop() {
+        let (source, records) = populated();
+        let mut receiver = store();
+        receiver.records.fail_once_after(2);
+        let mut bad = records[2].clone();
+        bad.payload[0] ^= 1;
+        receiver
+            .prepare_drain([&records[0], &records[0], &bad, &records[1]].into_iter())
+            .unwrap();
+        assert_eq!(
+            receiver.storage_snapshot().writes.completed_write_batches,
+            1
+        );
+        assert_eq!(receiver.storage_snapshot().writes.completed_writes, 2);
+        assert_eq!(receiver.record_count(), 0);
+        assert!(!receiver.holds(&at(&source, 0), &at(&source, 2)));
+        assert!(receiver.receive(records[0].clone()).unwrap());
+        assert!(!receiver.receive(records[0].clone()).unwrap());
+        assert!(receiver.receive(bad).is_err());
+        assert!(receiver.receive(records[1].clone()).unwrap());
+        assert!(receiver.holds(&at(&source, 0), &at(&source, 2)));
+        assert_eq!(receiver.storage_snapshot().writes.attempts, 2);
+        assert!(receiver.prepare_drain(records[2..4].iter()).is_err());
+        assert!(receiver.check_storage_health().is_err());
+        assert_eq!(receiver.record_count(), 2);
+        assert!(!receiver.holds(&at(&source, 0), &at(&source, 4)));
+    }
+
     #[test]
     fn memory_profile_keeps_explicit_isolated_fork_clone() {
         let (source, _) = populated();

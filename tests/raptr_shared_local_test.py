@@ -23,6 +23,28 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, 'unused_addresses', return_value=[f'127.0.0.1:{9000+i}' for i in range(4)]):
             return runner.make_config(self.root, case, **options)
 
+    def test_resource_guard_uses_one_snapshot_and_checks_every_group_identity(self):
+        log = self.root / 'log'
+        log.touch()
+        children = []
+        for pid in (51, 52):
+            child = object.__new__(runner.Child)
+            child.process = SimpleNamespace(pid=pid, poll=lambda: None)
+            child.owned = runner.ownership.OwnedGroup(child.process)
+            child.stdout = child.stderr = SimpleNamespace(name=str(log))
+            children.append(child)
+        rows = [dict(pid=pid, group=group, start='initial', rss_bytes=10)
+                for pid, group in [(51, 51), (52, 52), (53, 51), (54, 54)]]
+        with patch.object(runner.ownership, 'process_table', return_value=rows) as table:
+            sample = runner.resource_sample(children, self.root, 30, 100)
+            self.assertEqual(sample['owned_rss_bytes'], 30)
+            table.assert_called_once_with()
+            with self.assertRaisesRegex(RuntimeError, '30 > 29 bytes'):
+                runner.resource_sample(children, self.root, 29, 100)
+            rows[1]['start'] = 'reused'
+            with self.assertRaisesRegex(runner.ownership.OwnershipError, 'identity changed'):
+                runner.resource_sample(children, self.root, 30, 100)
+
     def rows(self, name, values):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -334,6 +356,13 @@ common-node={path="../../../node"}
                'consensus':{},'quorum_store':{}}
         runner.validate_effective_profile(value,config,'a'*64,'b'*64)
         self.assertEqual(runner.validate_config(config,'healthy'),[0,1,2,3])
+        value.update(available_cpus=8,tokio_workers=4,rayon_workers=4)
+        runner.validate_effective_profile(value,config,'a'*64,'b'*64)
+        config['scheduling']={'rayon_workers':3}
+        with self.assertRaisesRegex(ValueError, 'effective native'):
+            runner.validate_effective_profile(value,config,'a'*64,'b'*64)
+        value.update(rayon_workers=3)
+        runner.validate_effective_profile(value,config,'a'*64,'b'*64)
 
     def test_failed_or_unpinned_build_cannot_be_used(self):
         binary,stamp=self.build_fixture()

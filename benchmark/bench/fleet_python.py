@@ -11,6 +11,8 @@ import deployment_prepare as prep
 # Let apt finish the versioned interpreter and stdlib updates along with
 # network dependencies. Do not disable OS updates or change the Python minor.
 INSTALL = """import os, subprocess, sys
+if 'gcp' in sys.argv[2:]:
+    raise ValueError('GCP requires the approved offline package archive')
 env = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
 packages = ['wireguard-tools', 'iputils-ping', 'iproute2', 'libssl3']
 env['LC_ALL'] = 'C'
@@ -44,17 +46,18 @@ def requires_alignment(nodes, plans):
     return True
 
 
-def verify(hosts, directory, nonce, *, nodes, recheck=False):
+def verify(hosts, directory, nonce, *, nodes, recheck=False, unprivileged=False):
     from common_sustained_remote import all_ok
 
     if not re.fullmatch('[0-9a-f]{32}', nonce):
         raise ValueError('invalid testbed Python nonce')
     # A partial 50-host fleet must never pass as a complete 31-host fleet.
-    if (nodes not in cloud.POOLED_LAYOUTS or len(hosts) != nodes
+    allowed = range(4, 51) if unprivileged else cloud.POOLED_LAYOUTS
+    if (nodes not in allowed or len(hosts) != nodes
             or any(type(h.get('replica')) is not int for h in hosts)
             or {h['replica'] for h in hosts} != set(range(nodes))):
         raise ValueError('incomplete monitored Python fleet')
-    prefix = '/opt/delugi-python-' + nonce
+    prefix = ('/tmp' if unprivileged else '/opt') + '/delugi-python-' + nonce
     binary = prefix + '/bin/python3'
     initial = directory / 'python-installed.json'
     previous = read(initial) if recheck else None

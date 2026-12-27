@@ -221,7 +221,11 @@ class OwnedGroup:
         self.isolated = True
 
     def members(self):
-        rows = [row for row in process_table() if row["group"] == self.group]
+        return self.observed_members(process_table())
+
+    def observed_members(self, snapshot):
+        """Validate a sampling snapshot. Signalling always takes a fresh one."""
+        rows = [row for row in snapshot if row["group"] == self.group]
         if self.empty and rows:
             raise OwnershipError("Previously empty build process group was reused")
         for row in rows:

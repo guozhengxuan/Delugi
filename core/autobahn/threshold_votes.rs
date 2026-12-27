@@ -2,6 +2,7 @@
 //! transport IDs (the leader fills the cut after using those IDs as map keys).
 //! Each BLS phase separately binds the completed, order-independent cut.
 use super::{Certificate, ConsensusMessage, Header, Proposal, Timeout, Vote, QC};
+use crate::core::crypto_pool::cpu;
 use crate::error::{DagError, DagResult};
 use config::Committee;
 use crypto::{
@@ -78,12 +79,16 @@ impl Certificate {
         availability(&self.author, self.height, &self.header_digest)
     }
 
-    pub(crate) fn seal_availability(&mut self) -> DagResult<()> {
-        if threshold::enabled() {
+    pub(crate) async fn seal_availability(mut self) -> DagResult<Self> {
+        if !threshold::enabled() {
+            return Ok(self);
+        }
+        cpu(move || {
             threshold::combine(Phase::Availability, &self.statement(), &mut self.votes)
                 .map_err(|_| DagError::CertificateRequiresQuorum)?;
-        }
-        Ok(())
+            Ok(self)
+        })
+        .await
     }
 
     pub(crate) fn verify_availability(&self) -> DagResult<()> {
@@ -206,13 +211,18 @@ impl ConsensusMessage {
         Ok(())
     }
 
-    pub(crate) fn seal_cut(&self, qc: &mut QC, fast: bool) -> DagResult<()> {
-        if threshold::enabled() {
-            let phase = if fast { Phase::Fast } else { self.phase() };
-            threshold::combine(phase, &self.cut(), &mut qc.votes)
-                .map_err(|_| DagError::InvalidQCTicket)?;
+    pub(crate) async fn seal_cut(&self, mut qc: QC, fast: bool) -> DagResult<QC> {
+        if !threshold::enabled() {
+            return Ok(qc);
         }
-        Ok(())
+        let phase = if fast { Phase::Fast } else { self.phase() };
+        let cut = self.cut();
+        cpu(move || {
+            threshold::combine(phase, &cut, &mut qc.votes)
+                .map_err(|_| DagError::InvalidQCTicket)?;
+            Ok(qc)
+        })
+        .await
     }
 
     /// Consumers check the phase against the native QC id as well.

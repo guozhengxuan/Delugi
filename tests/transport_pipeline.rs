@@ -316,8 +316,9 @@ fn fixture(settings: TransportSettings, tamper: TamperOnce) -> (Transport, Trans
 
 fn settings(window: usize, outbox: usize) -> TransportSettings {
     TransportSettings {
-        max_inflight_frames: window,
-        outbox_capacity: outbox,
+        // Delugi splits both limits evenly over its two writer queues.
+        max_inflight_frames: 2 * window,
+        outbox_capacity: 2 * outbox,
         io_timeout: Duration::from_millis(50),
         reconnect_delay: Duration::from_millis(5),
         ..TransportSettings::default()
@@ -328,26 +329,24 @@ fn payload(sequence: u64) -> Vec<u8> {
     vec![sequence as u8; 64]
 }
 
-fn layer(sequence: u64) -> Layer {
-    if sequence % 2 == 0 {
-        Layer::Dissemination
-    } else {
-        Layer::Ordering
-    }
+// Replay and ACK assertions below are per stream. Ordering owns odd
+// sequence numbers and dissemination owns even ones.
+fn ordering_seq(index: u64) -> u64 {
+    2 * index - 1
 }
 
 fn send(sender: &mut Transport, sequence: u64) {
     assert_eq!(
-        sender.send(1, layer(sequence), payload(sequence)).unwrap(),
-        sequence
+        sender.send(1, Layer::Ordering, payload(sequence)).unwrap(),
+        ordering_seq(sequence)
     );
 }
 
 fn receive(receiver: &Transport, sequence: u64) {
     let received = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(received.from, 0);
-    assert_eq!(received.sequence, sequence);
-    assert_eq!(received.layer, layer(sequence));
+    assert_eq!(received.sequence, ordering_seq(sequence));
+    assert_eq!(received.layer, Layer::Ordering);
     assert_eq!(received.payload, payload(sequence));
 }
 
@@ -404,9 +403,9 @@ fn blocked_acks_keep_the_window_and_outbox_bounded() {
     }
     let mut next_sequence = 4;
     loop {
-        match sender.send(1, layer(next_sequence), payload(next_sequence)) {
+        match sender.send(1, Layer::Ordering, payload(next_sequence)) {
             Ok(sequence) => {
-                assert_eq!(sequence, next_sequence);
+                assert_eq!(sequence, ordering_seq(next_sequence));
                 next_sequence += 1;
                 assert!(
                     next_sequence <= 7,
@@ -451,7 +450,7 @@ fn blocked_acks_keep_the_window_and_outbox_bounded() {
 fn byte_window_limits_large_frames_independently_of_frame_count() {
     let byte_limit = MAX_FRAME_BYTES + 4;
     let mut config = settings(4, 8);
-    config.max_inflight_bytes = byte_limit;
+    config.max_inflight_bytes = 2 * byte_limit;
     let (mut sender, receiver, gate) = fixture(config, TamperOnce::Neither);
     let large_payload = vec![37; 700 * 1024];
     for _ in 0..3 {
@@ -460,17 +459,17 @@ fn byte_window_limits_large_frames_independently_of_frame_count() {
             .unwrap();
     }
     let first = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(first.sequence, 1);
+    assert_eq!(first.sequence, 2);
     assert_eq!(first.payload, large_payload);
     assert_eq!(gate.ack_count(), 0);
     assert_eq!(sender.snapshot().peers[&1].inflight_frames, 1);
     gate.release(1);
     let second = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(second.sequence, 2);
+    assert_eq!(second.sequence, 4);
     assert_eq!(second.payload, large_payload);
     gate.release(usize::MAX);
     let third = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(third.sequence, 3);
+    assert_eq!(third.sequence, 6);
     assert_eq!(third.payload, large_payload);
     wait_for("large-frame ACKs", || {
         sender.snapshot().peers[&1].outstanding_frames == 0
@@ -710,4 +709,34 @@ fn shutdown_interrupts_reader_blocked_by_full_receive_mailbox() {
     assert_eq!(acknowledged(&sender), 1);
     assert_eq!(sender.snapshot().peers[&1].outstanding_frames, 2);
     sender.shutdown();
+}
+
+#[test]
+#[ignore = "requires permission to bind localhost TCP sockets"]
+fn ordering_can_progress_with_a_full_dissemination_window() {
+    let (mut sender, receiver, gate) = fixture(settings(1, 4), TamperOnce::Neither);
+    for i in 1..=2 {
+        assert_eq!(
+            sender.send(1, Layer::Dissemination, payload(i)).unwrap(),
+            2 * i
+        );
+    }
+    let bulk = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (bulk.sequence, bulk.layer, bulk.payload),
+        (2, Layer::Dissemination, payload(1))
+    );
+    assert!(receiver.try_recv().is_err());
+    send(&mut sender, 1);
+    receive(&receiver, 1);
+    assert_eq!(gate.ack_count(), 0);
+    assert_eq!(sender.snapshot().peers[&1].inflight_frames, 2);
+    gate.release(usize::MAX);
+    let next = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (next.sequence, next.layer, next.payload),
+        (4, Layer::Dissemination, payload(2))
+    );
+    wait_for("both streams acknowledged", || acknowledged(&sender) == 3);
+    assert!(receiver.try_recv().is_err());
 }

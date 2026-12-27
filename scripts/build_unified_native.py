@@ -266,6 +266,12 @@ def configure(workspace, upstream, variants):
     for member in member_paths:
         dest = member / "Cargo.toml"
         text = raptr_paths(strip_workspace(dest.read_text()), member, upstream)
+        if member == workspace / "core/moonshot":
+            # The root workspace omits the upstream profiles. Reuse the
+            # namespaced Autobahn crate in the unified native workspace.
+            text += ('\n[features]\nsimpleit-lanes = ["dep:bls"]\n'
+                     '[dependencies.bls]\npackage = "autobahn-crypto"\n'
+                     'path = "../autobahn/profiles/normal/crypto"\noptional = true\n')
         if member == workspace / "shared/runtime-async":
             text = text.replace('rayon = "=1.9.0"', 'rayon = { workspace = true }')
         for section in [tomllib.loads(text), *tomllib.loads(text).get("target", {}).values()]:
@@ -342,13 +348,12 @@ def prepare(work, upstream, simpleit_checkout, sources):
                 variants[profile] = dest
             before = {k: tree(v) for k, v in variants.items()}
             author = json.loads((workspace / "core/autobahn/PROFILES.json").read_bytes())["profiles"]
-            overlays = {"node/Cargo.toml", "primary/src/committer.rs", "primary/src/lib.rs"}
             for profile, variant in (("autobahn", "normal"), ("autobahn-blips", "blips")):
                 base = dict(author[variant]["base_files_before_port_overlays"],
                             **author[variant]["recovery_overlays_sha256"])
                 base.update(author[variant].get("threshold_overlays_sha256", {}))
-                if (base.keys() != before[profile].keys()
-                        or any(base[n] != before[profile][n] for n in base if n not in overlays)):
+                base.update(author[variant].get("port_overlays_sha256", {}))
+                if base != before[profile]:
                     raise ValueError(f"unrecognized native source change in {profile}")
             configure(workspace, upstream, variants)
             identity = {"format": "delugi-unified-source-v1", "input_key": key, "raptr_archive_sha256": RAPTR_ARCHIVE_SHA,
@@ -558,6 +563,7 @@ def run(args):
         workspace, identity = prepare(work, upstream, simpleit_repo, sources)
         config_hashes = cargo_configs(workspace, env)
         features = [name + "-native/benchmark" for name in NATIVE]
+        features.append("delugi-moonshot/simpleit-lanes")
         proc = subprocess.run([*cargo, "metadata", "--format-version", "1", "--filter-platform", host,
                                "--features", ",".join(features), *flags],
                               cwd=workspace, env=env, check=True, stdout=subprocess.PIPE)

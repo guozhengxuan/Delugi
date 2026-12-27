@@ -12,7 +12,6 @@ import csv
 import hashlib
 import itertools
 import json
-import os
 import re
 import subprocess
 import tarfile
@@ -27,6 +26,7 @@ import deployment_prepare as prep
 import remote_native
 import load_refinement
 import refinement_budget
+import trial_storage
 
 KIND='delugi-compact-execution-v1'
 NATIVE={'mysticeti-c':'mysticeti','autobahn':'autobahn','simpleit-mempool':'simpleit-mempool','simpleit-dispersed':'simpleit-dispersed'}
@@ -42,8 +42,8 @@ def check_lease_window(plan, nodes, leases, remaining, *, observed_wan=False, ba
     config = plan['config']
     count = sum(t['nodes']==nodes for t in plan['trials'])
     if 'refinement' in config:
-        count += config['refinement']['max_points'] * len(config['protocols']) * config['repeats']
-    seconds = config['duration']['measure_s'] + config['duration']['drain_s']
+        count += load_refinement.trial_limit(config)
+    seconds = sum(config['duration'][k] for k in ('measure_s','drain_s')) + config['duration'].get('warmup_s',0)
     required = max(count*seconds, (count-1)*seconds + remaining) + bandwidth_probe_s
     if any(lease['lifetime_hours']*3600 < required for lease in leases):
         raise ValueError(f'lease too short for {count} possible n={nodes} trials and remaining-time guard '
@@ -69,6 +69,84 @@ def read(path):
     return json.loads(path.read_text())
 
 
+# Preserve the public single-file bound for legacy readers and tests.
+MAX_TRIAL_RESULT_BYTES = trial_storage.FILE_BYTES
+_result_size = trial_storage.regular_size
+_read_result_object = trial_storage.read
+
+
+class TCPBindingError(ValueError):
+    """The result is intact but the accompanying TCP observation changed."""
+
+
+def read_trial_result(path, expected_sha256):
+    """Use the same immutable pair on dispatch, resume and standalone plotting."""
+    result = _read_result_object(path, expected_sha256)
+    if 'tcp_window_sha256' in result:
+        if 'tcp_window' in result:
+            raise ValueError('ambiguous TCP evidence')
+        try:
+            result['tcp_window'] = _read_result_object(
+                Path(path).with_name('tcp-window.json'), result.pop('tcp_window_sha256'))
+        except (ValueError, OSError) as error:
+            raise TCPBindingError('TCP window evidence missing or changed') from error
+    return result
+
+
+def _save_trial_result(path, result):
+    # Large-committee traces dominate even failed results. Store the exact
+    # trace once, under a fixed name (never a path supplied by the reply).
+    path = Path(path)
+    if 'tcp_window_sha256' in result:
+        raise ValueError('unexpected external TCP binding from adapter')
+    trace = result.get('tcp_window')
+    if isinstance(trace, dict) and len(trace.get('hosts', [])) > 8:
+        sidecar = path.with_name('tcp-window.json')
+        if sidecar.is_symlink():
+            raise ValueError('linked TCP evidence')
+        if sidecar.exists():
+            _result_size(sidecar.lstat())
+            digest = prep.sha(sidecar)
+            if _read_result_object(sidecar, digest) != json.loads(json.dumps(trace, allow_nan=False)):
+                raise ValueError('conflicting TCP evidence')
+        else:
+            trial_storage.write(sidecar, trace)
+            _result_size(sidecar.lstat())
+            digest = prep.sha(sidecar)
+        result = dict(result, tcp_window_sha256=digest)
+        del result['tcp_window']
+    trial_storage.write(path, result)
+
+
+def _store_or_fail(path, result, protocol, nodes):
+    """A capacity failure after confirmed isolation costs one measurement only.
+
+    Never downgrade a changed binding, unsafe path, missing receipt, unknown
+    process, failed TCP restoration or I/O error. The normal replay and
+    environment checks still run on the saved failure before the next trial.
+    """
+    import failure_logs
+    try:
+        _save_trial_result(path, result)
+        return result
+    except trial_storage.CapacityError:
+        if not failure_logs.confirmed(result, protocol, nodes):
+            raise
+        if result.get('failure_kind') == 'raptr_round_shortfall':
+            raise  # requires its complete certified output on replay
+        keep = ('trial_cleanup', 'trial_isolation', 'nonce', 'protocol', 'network',
+                'network_shaping', 'network_shaping_cleanup', 'cleanup', 'deployment_cleanup',
+                'process_failures', 'supervisor_failures', 'failure_logs', 'completion',
+                'cpu_resources', 'tcp_window')
+        failed = {k:result[k] for k in keep if k in result}
+        failed.update(status='failed', failure_kind='controller_postprocess',
+                      error='Trial evidence exceeded the controller storage budget')
+        if not failure_logs.confirmed(failed, protocol, nodes):
+            raise
+        _save_trial_result(path, failed)
+        return failed
+
+
 def file_binding(path):
     path=Path(path).expanduser().resolve()
     return {'path':str(path),'sha256':prep.sha(path)}
@@ -80,6 +158,15 @@ def native_settings(resolved):
         'warmup':0,'duration':e['duration']['measure_s'],'drain':e['duration']['drain_s'],'bound_ms':e['timing']['Delta_ms'],
         'population_profile':adapters.NATIVE,'faulty':e['faulty_identities'],
         'network':{'delay_ms':e['network']['added_one_way_delay_ms'],'rate_mbps':e['network']['validator_egress_mbps']}}
+    # Native finite plans run continuously. Slice only after local verification.
+    if e['duration'].get('warmup_s'):
+        if p == 'autobahn':
+            result['warmup'] = e['duration']['warmup_s']
+        else:
+            result['discard_prefix_s'] = e['duration']['warmup_s']
+            result['duration'] += result['discard_prefix_s']
+    if e.get('preconnect') and p == 'autobahn':
+        result['preconnect'] = True
     if p.startswith('simpleit'):
         result.update(case=case,batch_bytes=e['batching']['useful_bytes_target'],
                       round_timeout_multiplier=e['timing']['round_timeout_multiplier'])
@@ -98,6 +185,13 @@ def native_settings(resolved):
     if 'startup_seconds' in e:result['startup_seconds']=e['startup_seconds']
     remote_native.native.settings({k:v for k,v in result.items() if k!='network'},n,NATIVE_ROLES[p])
     return result
+
+
+def validate_resolved(arms):
+    """Preflight every concrete rate before a lease can be acquired."""
+    for arm in arms:
+        if arm['protocol'] in (*NATIVE, 'autobahn-blips'):
+            native_settings(arm)
 
 
 def validate_artifacts(config,catalog):
@@ -141,13 +235,25 @@ def validate_artifacts(config,catalog):
                 'local_verifier':{key:file_binding(value) for key,value in verifier.items()}}
         elif 'unified_archive' in item:
             import unified_publication
-            contract.fields(item, ('unified_archive','sha256'), 'unified native archive')
+            lanes = (p == 'commit-moonshot' and
+                     config.get('protocol_options',{}).get(p,{}).get('dissemination')=='simpleit')
+            fields = ('unified_archive','sha256') + (('lane_dealer',) if lanes else ())
+            contract.fields(item, fields, 'unified native archive')
             verified = unified_publication.validate(item['unified_archive'], p)
             if verified['sha256'] != item['sha256']:
                 raise ValueError('unified publication hash changed')
             release_receipts.add(verified['pin']['receipt_sha256'])
             bindings[p] = {'archive':file_binding(item['unified_archive'])}
+            if lanes:
+                import moonshot_remote
+                moonshot_remote.checked_lane_dealer(item['lane_dealer'])
+                bindings[p]['lane_dealer'] = {key:file_binding(value) for key,value in item['lane_dealer'].items()}
         else:
+            if config.get('host_vcpus') == 8:
+                raise ValueError('8-vCPU campaigns require one unified Linux build receipt')
+            if p == 'mysticeti-c' and (config.get('duration', {}).get('warmup_s')
+                    or max(config.get('total_honest_input_tps') or [0]) > 80_000):
+                raise ValueError('warmed or high-rate Mysticeti-C requires a unified Linux publication')
             if config.get('protocol_options',{}).get(p,{}).get('threshold_signatures'):
                 raise ValueError('threshold signatures require a unified Linux publication')
             if p not in NATIVE:
@@ -177,7 +283,7 @@ def validate_artifacts(config,catalog):
 
 def validate_authorization(plan,authorization):
     if plan['config'].get('host_vcpus') == 8:
-        raise ValueError('use the monitored multi-region controller for CPU trials')
+        raise ValueError('eight-vCPU workloads require the resource-bound Fabric controller')
     contract.fields(authorization,('schema','kind','plan_sha256','catalog','fleets'),'execution authorization')
     if authorization['schema']!=1 or authorization['kind']!=KIND or authorization['plan_sha256']!=plan['plan_sha256']:
         raise ValueError('execution authorization must bind this exact campaign plan')
@@ -209,11 +315,7 @@ def validate_authorization(plan,authorization):
             state=ledger._load()
             if state['authorization_sha256']!=selected['campaign_budget']['authorization_sha256']:raise ValueError('campaign spending evidence differs')
         leases[key]=file_binding(fleet['lease_plan'])
-    adapters.resolve_plan(plan)
-    for p in (*NATIVE, 'autobahn-blips'):
-        if p in plan['config']['protocols']:
-            for n in plan['config']['committees']:
-                for case in ['healthy',*plan['config']['fault_cases']]:native_settings(adapters.resolve(plan['config'],p,n,plan['config']['total_honest_input_tps'][0],case))
+    validate_resolved(adapters.resolve_plan(plan))
     return {'catalog':file_binding(authorization['catalog']),'artifacts':bindings,'leases':leases,
         'runtime':{p:prep.sha(prep.ROOT/p) for p in remote_native.RUNTIME_FILES}}
 
@@ -286,7 +388,18 @@ def trial_row(trial, plan):
            'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
     if 'trial_vcpus' in trial:
         row['trial_vcpus'] = trial['trial_vcpus']
-    if 'schedule' in config:
+    if config.get('host_vcpus') == 8:
+        row['profile_sha256'] = contract.digest(config)
+        row['host_vcpus'] = 8
+        opts = config['protocol_options'][trial['protocol']]
+        if trial['protocol'] == 'raptr':
+            row['qs_poll_ms'] = opts.get('quorum_store', {}).get('batch_generation_poll_interval_ms', 150)
+        if trial['protocol'] == 'commit-moonshot':
+            row['dissemination'] = opts.get('dissemination', 'local')
+        row['heavy_trace'] = bool(opts.get('causal_trace') or opts.get('latency_trace'))
+    if config['duration'].get('warmup_s'):
+        row['warmup_s'] = config['duration']['warmup_s']
+    if 'schedule' in config or config.get('host_vcpus') == 8:
         policy = trial.get('tcp_window', config.get('tcp_window'))
         if policy is not None:
             row['tcp_window'] = dict(policy)
@@ -300,12 +413,18 @@ def dispatch_order(plan, state, n, state_path):
     yield from (t for t in base if t['case']=='healthy')
     if 'refinement' in plan['config']:
         decisions = state['refinements']
-        if str(n) not in decisions:
-            decisions[str(n)] = load_refinement.decide(plan, state['rows'], n)
-            aliyun_bench.save(state_path, state)
-        for trial in load_refinement.supplemental(plan, decisions[str(n)]):
-            if trial['id'] not in done:
-                yield trial
+        while True:
+            decision = load_refinement.decide(plan, state['rows'], n)
+            if decision != decisions.get(str(n)):
+                decisions[str(n)] = decision
+                aliyun_bench.save(state_path, state)
+            pending = [t for t in load_refinement.supplemental(plan, decision) if t['id'] not in done]
+            if not pending:
+                break
+            yield from pending
+            if not load_refinement.per_protocol(plan['config']):
+                break
+            done.update(t['id'] for t in pending)
     yield from (t for t in base if t['case']!='healthy')
 
 
@@ -327,6 +446,13 @@ def bandwidth_evidence(plan, state, output):
         if test['passed'] is True:
             import wan_bandwidth
             wan_bandwidth.verify_pass(test)
+            if test['options'].get('diagnostic_only'):
+                if (state.get('source') != 'delugi-gcp-run-v1'
+                        or claim.get('diagnostic_only') is not True
+                        or claim.get('inventory_sha256') != test['inventory_sha256']
+                        or set(test.get('gcp_egress', {})) != {str(i) for i in range(n)}
+                        or len(test.get('timing', [])) != test['required_streams']):
+                    raise ValueError('missing or inconsistent GCP diagnostic evidence')
             passed.add(str(n))
         evidence.append({k:test[k] for k in
             ('nodes','passed','target_mbps','options','hosts','errors','inventory_sha256')})
@@ -337,22 +463,90 @@ def bandwidth_evidence(plan, state, output):
     return evidence
 
 
-def isolated_replica_failure(result, nodes):
-    """A native exit is local to its trial only after every host has been reclaimed."""
+def _verified_raptr_shortfall(result, nodes):
+    """Accept only an authenticated, finite run that failed the round-four gate."""
+    import failure_logs
+    import replica_evidence
+    nonce = result.get('nonce')
+    drain = result.get('adaptive_drain')
+    progress = result.get('raptr_progress')
+    reports = result.get('replica_evidence')
+    if (not isinstance(nonce, str) or not re.fullmatch('[0-9a-f]{32}', nonce)
+            or not isinstance(drain, dict) or drain.get('errors') != {}
+            or not isinstance(progress, dict) or not isinstance(reports, list) or len(reports) != nodes
+            or result.get('correct_replicas') != list(range(nodes))
+            or any(k in result for k in ('process_failures', 'supervisor_failures', 'reduction', 'cohort'))):
+        return False
+    rounds = progress.get('highest_round')
+    ids = {str(i) for i in range(nodes)}
+    if (not isinstance(rounds, dict) or set(rounds) != ids
+            or any(type(r) is not int or r < 0 for r in rounds.values())):
+        return False
+    stalled = [i for i in range(nodes) if rounds[str(i)] < 4]
+    if not stalled or progress.get('below_round_four') != stalled:
+        return False
+    # Replica indices are integers in memory and strings in the saved result.
+    evidence = []
+    for key in ('authentication', 'completion', 'cleanup'):
+        entries = result.get(key)
+        if (not isinstance(entries, dict) or len(entries) != nodes or set(map(str, entries)) != ids
+                or not all(isinstance(v, dict) for v in entries.values())):
+            return False
+        evidence.append({str(i): v for i, v in entries.items()})
+    auth, completion, cleanup = evidence
+    proof = {'status': 'failed'}
+    failure_logs.confirm_cleanup(proof, result['cleanup'], result.get('network'))
+    if 'trial_cleanup' not in proof:
+        return False
+    for i, report in enumerate(reports):
+        certificate, stop = auth[str(i)], cleanup[str(i)]
+        receipt = certificate.get('receipt_sha256')
+        if (certificate.get('verified') is not True or type(certificate.get('signer')) is not int
+                or certificate['signer'] != i or not isinstance(receipt, str) or not re.fullmatch('[0-9a-f]{64}', receipt)
+                or not isinstance(report, dict) or report.get('binding') != receipt
+                or report.get('protocol') != 'raptr' or report.get('run') != nonce * 2
+                or type(report.get('origin')) is not int or report['origin'] != i
+                or not isinstance(report.get('prefix'), list) or certificate.get('sections') != len(report['prefix'])
+                or report.get('sha256') != replica_evidence.fingerprint({k:v for k,v in report.items() if k != 'sha256'})
+                or completion[str(i)] != stop or not failure_logs.stopped(stop, nonce)
+                or stop['exit_code'] != 0 or stop.get('status') != 'completed' or stop.get('aborted') is not False
+                or stop.get('cleanup_confirmed') is not True or stop.get('error')):
+            return False
+        warmup = report.get('warmup', {})
+        for field, signed in (('scheduled','planned'), ('admitted','admitted'), ('completed','origin_completed')):
+            if (not isinstance(warmup, dict) or type(report.get(field)) is not int
+                    or type(warmup.get(field, 0)) is not int or type(certificate.get(signed)) is not int
+                    or replica_evidence.full_count(report, field) != certificate[signed]):
+                return False
+    return True
+
+
+def isolated_replica_failure(result, nodes, *, protocol=None, case=None):
+    """Accept only a reclaimed trial. Legacy exits retain their narrower rules."""
+    import failure_logs
     if result.get('status') != 'failed' or any(result.get(k) for k in (
-            'cleanup_errors', 'network_cleanup_error', 'network_shaping_cleanup_error',
-            'cleanup_acceptance_error', 'verification_failures', 'supervisor_errors')):
+            *failure_logs.CLEANUP_ERRORS, 'startup_failure', 'supervisor_errors')):
         return False
     proof = result.get('trial_cleanup')
-    exits = result.get('process_failures')
     if (not isinstance(proof, dict) or proof.get('processes_stopped') is not True
             or proof.get('network_restored') is not True or proof.get('hosts') != list(range(nodes))
-            or any(type(i) is not int for i in proof['hosts'])
-            or not isinstance(exits, dict) or not exits):
+            or any(type(i) is not int for i in proof['hosts'])):
+        return False
+    marked = 'trial_isolation' in result
+    if marked and not failure_logs.confirmed(result, protocol, nodes):
+        return False
+    if result.get('verification_failures') and not marked:
+        return False
+    if result.get('failure_kind') == 'raptr_round_shortfall':
+        return (not result.get('verification_failures') and protocol == 'raptr' and case == 'healthy'
+                and _verified_raptr_shortfall(result, nodes))
+    exits = result.get('process_failures', {})
+    if not isinstance(exits, dict) or (not marked and not exits):
         return False
     ids = {str(i) for i in range(nodes)}
     supervisors = result.get('supervisor_failures', {})
-    if not isinstance(supervisors, dict) or not set(map(str, supervisors)) <= set(map(str, exits)):
+    if not marked and (not isinstance(supervisors, dict)
+                       or not set(map(str, supervisors)) <= set(map(str, exits))):
         return False
     return all(str(i) in ids and type(code) is int and code != 0 for i, code in exits.items())
 
@@ -370,22 +564,24 @@ def check_progress(plan, state, output):
                 or row.get('trial_vcpus') != target.get('trial_vcpus')
                 or any(row.get(k)!=v for k,v in target.items() if v is not None)):
             raise ValueError('unexpected or duplicate persisted trial')
+        if (row.get('host_vcpus') == 8 and row.get('status') in sweep_results.SUCCESS
+                and row.get('build_binding_sha256') != sweep_results.build_digest(state, row['protocol'])):
+            raise ValueError('saved build digest differs from campaign')
         if row.get('result'):
             path = output/'trials'/row['trial_id']/'result.json'
-            if path.is_symlink() or prep.sha(path) != row['result']['sha256']:
-                raise ValueError('saved trial result changed')
-            saved = json.loads(path.read_bytes())
-            if saved.get('status') == 'failed' and not isolated_replica_failure(saved, row['nodes']):
+            saved = read_trial_result(path, row['result']['sha256'])
+            if saved.get('status') == 'failed' and not isolated_replica_failure(
+                    saved, row['nodes'], protocol=row['protocol'], case=row['case']):
                 raise ValueError('missing confirmed isolation of replica failure')
             if saved.get('status') in (*sweep_results.SUCCESS, 'failed'):
                 check_trial_environment(plan, state, saved, row)
                 if 'schedule' in plan['config']:
                     controls = output/'resolved'/(row['trial_id'] + '.json')
                     if (controls.is_symlink() or not controls.is_file()
-                            or json.loads(controls.read_bytes())['effective'].get('tcp_window') != target.get('tcp_window')):
+                            or read(controls)['effective'].get('tcp_window') != target.get('tcp_window')):
                         raise ValueError('resolved TCP setting differs from plan')
                     if 'trial_vcpus' in row:
-                        check_cpu_controls(plan, row, json.loads(controls.read_bytes()))
+                        check_cpu_controls(plan, row, read(controls))
                 if saved.get('status') in sweep_results.SUCCESS:
                     sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
@@ -411,15 +607,44 @@ def check_cpu_controls(plan, row, resolved):
 
 def check_trial_environment(plan, state, result, row):
     import cpu_pilot
-    if result.get('status') in ('passed','completed'):
+    if result.get('status') in ('passed','completed') or 'trial_isolation' in result:
         cpu_pilot.check(plan, row, result)
     import tcp_window
     local = state.get('source') in ('uniform-loopback-v1', 'unshaped-loopback-v1')
     policy = plan['config'].get('tcp_window')
-    if 'schedule' in plan['config']:
+    if 'schedule' in plan['config'] and row.get('phase') != 'refined':
         trial = next(t for t in plan['trials'] if t['id'] == row['trial_id'])
         policy = contract.trial_config(plan['config'], trial).get('tcp_window')
     tcp_window.check(result.get('tcp_window'), policy, row['nodes'], local)
+
+
+def _analyze_trial(plan, state, result, row, effective, directory):
+    """Only ordinary evidence errors *after* isolation may fail one cell."""
+    import failure_logs
+    import sqlite3
+    import sweep_results
+    from stage_summary import trial_summary
+
+    if result['status'] not in sweep_results.SUCCESS:
+        return result, None
+    # Misapplied treatments, identity drift or failed TCP restoration must
+    # stop the sweep even if the adapter successfully reaped its processes.
+    check_trial_environment(plan, state, result, row)
+    sweep_results.check_controls(result, row, effective)
+    protocol = row['protocol']
+    if ('origin_stages' in result and 'nonce' in result
+            and result.get('stage_run_id') != result['nonce'] * (2 if protocol == 'raptr' else 1)):
+        raise ValueError('stage report and remote trial nonce differ')
+    try:
+        trial_summary(result, protocol, row['nodes'], effective)
+        enriched = sweep_results.with_output_gaps(result, directory)
+        return enriched, sweep_results.metrics(enriched, row)
+    except (ValueError, KeyError, TypeError, ArithmeticError, sqlite3.DatabaseError) as error:
+        if (not failure_logs.confirmed(result, protocol, row['nodes'])
+                or result['trial_isolation']['phase'] != 'postprocess'):
+            raise
+        return dict(result, status='failed', failure_kind='controller_postprocess',
+                    error='trial evidence processing failed (' + type(error).__name__ + ')'), None
 
 
 def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None):
@@ -430,16 +655,16 @@ def run_published(resolved, published, output, catalog, mode='controlled', *, lo
 
     if resolved.get('requested', {}).get('tcp_window') != resolved['effective'].get('tcp_window'):
         raise ValueError('resolved TCP setting differs from plan')
-    if 'tcp_window' not in resolved['effective']:
-        return run()
-    import tcp_window
-    hosts = published.get('inventory', published)['hosts']
-    if len(hosts) != resolved['nodes']:
-        raise ValueError('TCP window policy requires the entire committee')
-    result, report = tcp_window.observe(resolved['effective']['tcp_window'], hosts, run)
-    result['tcp_window'] = report
-    aliyun_bench.save(Path(output) / 'result.json', result)
-    return result
+    if 'tcp_window' in resolved['effective']:
+        import tcp_window
+        hosts = published.get('inventory', published)['hosts']
+        if len(hosts) != resolved['nodes']:
+            raise ValueError('TCP window policy requires the entire committee')
+        result, report = tcp_window.observe(resolved['effective']['tcp_window'], hosts, run)
+        result['tcp_window'] = report
+    else:
+        result = run()
+    return _store_or_fail(Path(output) / 'result.json', result, resolved['protocol'], resolved['nodes'])
 
 
 def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts):
@@ -452,6 +677,8 @@ def _run_published(resolved, published, output, catalog, mode, *, log_sample_hos
         return common.run_raptr(resolved,published,output,network_mode=mode,**logs)
     if p=='commit-moonshot':
         import moonshot_remote
+        if resolved['effective'].get('dissemination')=='simpleit':
+            published=dict(published,lane_dealer=catalog[p]['lane_dealer'])
         return moonshot_remote.run(resolved,published,output,network_mode=mode)
     values = native_settings(resolved)
     if mode!='controlled':
@@ -563,13 +790,17 @@ class Backend:
 
 
 def execute(plan,authorization,output,*,backend_factory=Backend,validate=validate_authorization,minimum_remaining_s=1800,
-            refinement_meter=None):
+            refinement_meter=None, trial_admission=None):
     import sweep_results
     contract.validate_plan(plan);bindings=validate(plan,authorization)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True,mode=0o700)
     identity={'plan_sha256':plan['plan_sha256'],'authorization_sha256':contract.digest(authorization),'bindings':bindings}
+    policy = None
+    if trial_admission is not None:
+        identity['trial_budget'] = trial_admission.binding
+        policy = trial_admission.binding['monitored_budget']
     if refinement_meter is not None:
-        identity['refinement_budget'] = refinement_budget.policy(plan, minimum_remaining_s)
+        identity['refinement_budget'] = refinement_budget.policy(plan, minimum_remaining_s, policy)
     testbeds = authorization.get('settings', {}).get('testbeds', {})
     required = {str(n):testbeds[str(n)]['bandwidth_test'] for n in plan['config']['committees']
                 if 'bandwidth_test' in testbeds.get(str(n), {})}
@@ -637,7 +868,11 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         checks = state.setdefault('bandwidth_checks', [])
                         path = output/'network'/f'bandwidth-{n}-{len(checks)}.json'
                         aliyun_bench.save(path, report)
-                        checks.append({'nodes':n, 'passed':report['passed'], **file_binding(path)})
+                        claim = {'nodes':n, 'passed':report['passed'], **file_binding(path)}
+                        if required[str(n)].get('diagnostic_only'):
+                            claim.update(diagnostic_only=True,
+                                         inventory_sha256=contract.digest(backend.inventories[n]))
+                        checks.append(claim)
                         state['fleets'][str(n)] = {'state':'active'}
                         aliyun_bench.save(state_path, state)
                         bandwidth_evidence(plan, state, output)
@@ -646,18 +881,22 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                     for trial in itertools.chain((first,),pending):
                         rate=trial['total_honest_input_tps'] or fault_rate(state['rows'],plan['config'],n)
                         row=dict(trial_row(trial,plan),rate=rate)
+                        if row.get('host_vcpus') == 8:
+                            row['build_binding_sha256'] = sweep_results.build_digest(state, row['protocol'])
                         measure_cost = refinement_meter is not None and row['phase'] == 'coarse'
                         skip = None
                         if refinement_meter is not None and row['phase'] == 'refined':
                             admissions = state['refinement_admissions']
-                            if str(rate) not in admissions:
-                                previous = next(reversed(admissions.values()))['sample'] if admissions else None
+                            key = refinement_budget.key(plan, row['protocol'], rate)
+                            if key not in admissions:
+                                previous = max((a['sample'] for a in admissions.values()),
+                                               key=lambda a: a['sequence'], default=None)
                                 reading = refinement_budget.sample(refinement_meter(), previous)
-                                admissions[str(rate)] = refinement_budget.project(
+                                admissions[key] = refinement_budget.project(
                                     plan, state['rows'], rate, reading, int(backend.remaining(n) * 1000),
-                                    identity['refinement_budget'])
+                                    identity['refinement_budget'], row['protocol'])
                                 aliyun_bench.save(state_path, state)
-                            skip = admissions[str(rate)]['reason']
+                            skip = admissions[key]['reason']
                         if skip:
                             row.update(status='not_run', error=skip)
                         elif backend.remaining(n)<minimum_remaining_s:
@@ -665,6 +904,16 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         elif rate is None:
                             row.update(status='not_run',error='no shared accepted healthy input rate; fault cell retained')
                         else:
+                            if trial_admission is not None:
+                                decision = trial_admission(row, backend.remaining(n))
+                                row['admission'] = decision
+                                if decision['admitted'] is not True:
+                                    # No trial was dispatched. Release in the normal finally
+                                    # block and preserve this and later cells as not_run.
+                                    row.update(status='not_run', error=decision['reason'])
+                                    state['rows'].append(row)
+                                    aliyun_bench.save(state_path,state)
+                                    raise TimeoutError(decision['reason'])
                             contract.validate_plan(plan)
                             controls=contract.trial_config(plan['config'],trial)
                             resolved=adapters.resolve(controls,trial['protocol'],n,rate,trial['case'])
@@ -679,21 +928,23 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             if measure_cost:
                                 previous = state['rows'][-1]['meter']['after'] if state['rows'] else None
                                 before = refinement_budget.sample(refinement_meter(), previous)
-                            result=backend.run(resolved,directory)
-                            path=directory/'result.json'
-                            if result['status'] in ('completed','passed'):
-                                check_trial_environment(plan, state, result, row)
-                                sweep_results.check_controls(result,row,resolved['effective'])
-                                from stage_summary import trial_summary
-                                trial_summary(result, row['protocol'], n, resolved['effective'])
-                                enriched=sweep_results.with_output_gaps(result,directory)
-                                if enriched is not result or not path.exists():
-                                    aliyun_bench.save(path,enriched)
-                                result=enriched
-                            elif not path.exists():
-                                aliyun_bench.save(path,result)
-                            row.update(status=result['status'],error=result.get('error'),result=file_binding(path))
-                            row['metrics']=sweep_results.metrics(result,row)
+                            observed = backend.run(resolved, directory)
+                            path = directory / 'result.json'
+                            result, metrics = _analyze_trial(plan, state, observed, row, resolved['effective'], directory)
+                            if path.is_symlink():
+                                raise ValueError('linked trial result')
+                            if result is not observed and path.exists():
+                                # Never overwrite a conflicting adapter result.
+                                _result_size(path.lstat())
+                                if read_trial_result(path, prep.sha(path)) != json.loads(json.dumps(observed, allow_nan=False)):
+                                    raise RuntimeError('observed trial result differs from the saved result')
+                            if result is not observed or not path.exists():
+                                result = _store_or_fail(path, result, row['protocol'], n)
+                                if result['status'] == 'failed':
+                                    metrics = None
+                            _result_size(path.lstat())
+                            row.update(status=result['status'], error=result.get('error'),
+                                       result=file_binding(path), metrics=metrics)
                         state['rows'].append(row);state['active_trial']=None
                         # A lost post-trial poll stops the sweep, but the verified result
                         # must keep its actual status when failure handling saves the rows.
@@ -701,16 +952,14 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             row['meter'] = dict(before=before, after=refinement_budget.sample(refinement_meter(), before))
                         aliyun_bench.save(state_path,state);table(state['rows'],output/'results.csv')
                         if row['status'] == 'failed':
-                            # Keep failures visible in reports, never retry the same cell.
-                            # Only a persisted native exit with complete cleanup evidence
-                            # permits reuse. Lease and meter checks still run per trial.
-                            if not isolated_replica_failure(result, n) or path.is_symlink():
+                            # Verify both the terminal proof and the hash-bound failure on disk.
+                            context = dict(protocol=row['protocol'], case=row['case'])
+                            if not isolated_replica_failure(result, n, **context):
                                 raise RuntimeError('trial failed; bounded sweep stopped and evidence retained')
-                            saved = read(path)
-                            if (not isolated_replica_failure(saved, n)
-                                    or saved['process_failures'] != {str(i): c for i, c in result['process_failures'].items()}
-                                    or saved.get('tcp_window') != result.get('tcp_window')):
-                                raise RuntimeError('failed trial evidence differs from the observed exit')
+                            saved = read_trial_result(path, row['result']['sha256'])
+                            if (not isolated_replica_failure(saved, n, **context)
+                                    or saved != json.loads(json.dumps(result, allow_nan=False))):
+                                raise RuntimeError('failed trial evidence differs from the observed failure')
                             check_trial_environment(plan, state, saved, row)
                         elif row['status'] not in ('completed', 'passed', 'not_run'):
                             raise RuntimeError('unexpected trial status')

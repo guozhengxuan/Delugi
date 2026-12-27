@@ -25,7 +25,7 @@ Delugi allows at most 25,000 tx/s per honest origin. Native spool, trace
 and resource bounds still apply.
 The example establishes neither sustained capacity nor an approved cloud budget.
 
-For these five protocols, `bench.drain: 5` selects adaptive drain on healthy
+For these five protocols and Mysticeti-C, `bench.drain: 5` selects adaptive drain on healthy
 compact sweeps. The full offered window always runs. The controller requests
 early stop only after admission has closed and every origin has completed
 all admitted requests. A missing vote leaves the local five-second deadline
@@ -71,11 +71,63 @@ fab decompose --campaign "$RUN" --output "$RUN/figures"
 `fab plot` includes the same decomposition when any retained trial has stage
 summaries. `fab decompose` also retains the older raw Delugi and Raptr inputs.
 Keep the complete observer enabled. Delugi needs `node.protocol_options.delugi.causal_trace`
-with `detail_stride=1` and an event limit. Raptr needs
-`node.protocol_options.raptr.latency_trace.max_events`. The example sets both
-limits to 250,000 per replica. Exhausting a trace invalidates that analysis.
-Rebuild and republish the unified binaries and Python runtime together.
+with `detail_stride=1`. In configured Delugi runs, `max_events` now controls buffering.
+An unchanged value of 250,000 supports traces longer than 250,000 events.
+Raptr uses `node.protocol_options.raptr.latency_trace.max_events` as a buffer hint
+too. Incomplete traces invalidate the analysis.
+Rebuild and republish the unified binaries and Python runtime together after changing the recorder.
 Historical results without summaries appear as unavailable.
+
+### Delugi trace storage
+
+Replicas timestamp protocol events to connect each request to its exact batch,
+ordering decision, prefix release and local payload delivery. Event volume
+depends on batching, peer count, round progress and retries. Transaction rate
+alone cannot predict it.
+
+The configured recorder queues batches in memory (at most 1,024 events per batch,
+with a buffer budget capped at 8,192 events). A background writer stores complete
+pages and their checksums in anonymous temporary files alongside the replica
+store, or in the system temporary directory for memory-only runs. Closing the
+process removes those files. The separate standalone `DELUGI_CAUSAL_TRACE_DIR`
+debug dump retains its explicit lifetime limit.
+
+After quiescence, each guest writes a private copy of its pages for verification
+after validator shutdown. The controller pins the trace digest at collection.
+The verifier checks page continuity, run identity, totals and the digest, then
+uses a temporary SQLite index for stage lookup. Signed workload verification
+is unchanged. Any missing, corrupted or dropped events still fail the trial.
+Keep room on disk for the writer, guest copy, index and workload evidence.
+The trace spool does not bound the size of transaction ledgers.
+
+Each Delugi `origin_stages` entry includes `trace_storage`. Its `bytes` counts
+encoded event data in the recorder, excluding the index and guest copy.
+When the writer cannot keep up, the producer waits instead of discarding
+events. Inspect `backpressure_count` and `backpressure_us` for possible
+interference with latency. Storage exhaustion, slow collection or the normal
+campaign deadlines can still stop a run.
+
+### Raptr trace storage
+
+Raptr timestamps events on the replica's monotonic clock and sends batches
+to a background writer. The recorder caps its buffer budget at 8,192 events
+and flushes a batch at 1,024 events or sooner for large payloads. The writer
+uses an anonymous file in the result directory. During export the spool and
+the final archive coexist. Reserve disk space for both plus the other journals.
+
+The signed receipt binds one JSON document, `latency-trace.json`. New documents
+include `event_count` and frame each event on its own line. Replay checks
+the count, digest, replica, clock and configuration. The stage reducer uses
+temporary SQLite indexes for timestamps and output credits. Older documents
+retain their original count and size checks.
+
+Inspect `trace_spool` on each Raptr `origin_stages` entry for `event_count`,
+`bytes`, `dropped`, `backpressure_count` and `backpressure_us`. Slow storage
+can stall producers. A write failure or an incomplete trace fails verification.
+The per-record limit (64 MiB), trace file limit (12 GiB) and the campaign's
+combined evidence transfer limit still apply.
+
+### Stage boundaries
 
 Each submitting replica measures admission through its first eligible verified
 output on one monotonic clock. The boundaries below are local to that origin.
@@ -234,8 +286,8 @@ their original scopes.
 | Setting | Meaning |
 | --- | --- |
 | `bench.protocols`, `bench.nodes` | Select implementations and committees. All eight support 4 and 10. At 50, Commit Moonshot uses the experimental 34-vote extension below. Delugi recovery requires a reviewed specification and runtime for the selected size. |
-| `bench.rate` | Distinct increasing aggregate rates from 1 to 500,000 tx/s for the five protocols above. Sweeps including other protocols retain the 80,000 tx/s limit. The generator distributes arrivals across honest origins. |
-| `bench.runs`, `duration`, `drain` | 1–10 repeats per cell, 1–60 measurement seconds, 0–15 drain seconds. Five seconds selects adaptive drain on supported healthy sweeps. No offered warmup. |
+| `bench.rate` | Distinct increasing aggregate rates from 1 to 500,000 tx/s for the five protocols above and Mysticeti-C. Sweeps including other protocols retain the 80,000 tx/s limit. The generator distributes arrivals across honest origins. |
+| `bench.runs`, `warmup`, `duration`, `drain` | 1–10 repeats per cell, optional offered warmup, 1–60 measurement seconds, 0–15 drain seconds. Five seconds selects adaptive drain on supported healthy sweeps. The measured cohort excludes warmup admissions. |
 | `bench.tx_size` | 1–4,096 useful bytes per transaction before protocol-specific envelopes and signatures. |
 | `node.Delta_ms` | Common delay bound Δ. Each adapter retains its own timeout formulas. |
 | `node.delay_ms`, `egress_mbps` | Added one-way delay and aggregate egress per validator for controlled links. Set added delay to zero for observed WAN. |
@@ -520,8 +572,8 @@ them. Keep results from different modes in separate series.
 
 ### How the extra points are chosen
 
-Remove `bench.refinement` for an entirely fixed grid. With at least two
-initial rates, the example permits one adaptive pass per committee.
+Remove `bench.refinement` for an entirely fixed grid. The default scope is
+`shared`. With at least two initial rates, it permits one adaptive pass per committee.
 
 1. Finish every healthy coarse trial. For each protocol take the median
    measured output tx/s over repeats at each rate. Drain contributes no
@@ -547,6 +599,60 @@ Fault trials, if requested, run separately after refinement. Set a shared
 fault. Moonshot supports a withheld first leader and excludes missing-data
 trials. For local Mysticeti trials use the uniform replay below to omit its
 first leader from launch.
+
+### Independent curves and the 31-host pilot
+
+These two previews run offline from `benchmark/`.
+
+```sh
+fab plan --workload-only --params parameters.n31-missing-six.example.json
+fab plan --workload-only --params parameters.n31-protocol-refinement.example.json \
+  --refine-scope protocol --refine-points 2
+```
+
+The first file schedules exactly six missing healthy measurements. It covers
+Delugi and Mysticeti-C at 35,000 aggregate tx/s, then Mysticeti-C, Raptr,
+Autobahn and Delugi at 50,000. The second file is an independent example for
+a fresh study. It schedules 24 coarse trials across six protocols, including
+some previously measured cells, and allows up to 12 additional trials. Neither
+preview creates a lease or authorizes spending.
+
+Set `bench.refinement` to
+`{"scope":"protocol","max_points":2,"min_step_tps":5000,"min_slope_drop":0.1}`
+to refine each protocol independently. A complete grid or a sparse healthy
+schedule with consistent settings can supply the coarse points. A curve needs
+two or more distinct rates, all repeats and consistent in-window completion
+counts. A failed coarse trial skips that curve. Missing or contradictory
+evidence blocks replay.
+
+For each protocol, use the shared rule's clipped slopes and bisect the
+interval with the largest drop if it meets the threshold. The first midpoint
+is measured only for that protocol. With two points allowed, wait for the
+first round to finish. Compare the lower half's slope with the original
+preceding slope. Bisect the lower half if the drop is already large enough,
+otherwise bisect the upper half. Respect the minimum spacing on both sides
+of each midpoint and skip the second if its first trial failed. Record each
+round in `state.json`. Existing metering, time and lease checks apply to
+each extra group. The monitored 50-host example retains shared refinement.
+
+### Checking Mysticeti-C locally
+
+From the repository root, use the unified release receipt and an unused
+private directory outside the checkout. The command creates temporary signing
+keys and large WALs. Keep the directory private.
+
+```sh
+python3 scripts/qualify_mysticeti_local.py --source-build-receipt "$RECEIPT" \
+  --output "$NEW_RUN" --nodes 31 --rate 35000 --useful-bytes 25 \
+  --warmup 15 --duration 30 --delta-ms 2000 --jobs 5
+```
+
+The runner starts one process per replica, freezes receipts, then replays each
+signed WAL and checks common block prefixes across replicas. The five-second
+drain can end early only when all origins are ready. Use `--full-drain` to
+exercise the fallback deadline. Read `summary.json` for scheduled, admitted,
+in-window and final completions. Loopback shares one machine and omits WAN
+shaping. Keep these checks separate from remote latency and throughput curves.
 
 ### Budget-aware refinement
 
@@ -763,14 +869,41 @@ stdout and stderr in role logs. The result records sizes, hashes and missing
 files. The Raptr error summary is diagnostic, never a verified receipt.
 Failed compact runs skip the full journal download.
 
-The controller can proceed to the next cell on the same fleet after a
-confirmed replica exit, complete process cleanup and network restoration
-on every host, including any TCP idle policy. The failed cell stays failed
-and receives no automatic retry or goodput credit. The normal budget,
-meter, lease and cancellation checks still apply. Uncertain cleanup,
-controller errors and verification failures stop the sweep. A finished
-sweep containing replica failures reports `completed_with_failures` and
-lists `failed_trials`. Fabric reports failure after the sweep closes.
+A failed trial contributes no performance metrics and gets no automatic
+retry. The next trial can run on the same fleet once the controller verifies
+process termination and network restoration on every host, including any
+TCP policy. It checks the saved failure receipt again before continuing.
+This covers isolated workload, verification and postprocessing failures.
+Ambiguous dispatch, missing cleanup, changed evidence, control mismatches,
+unrecoverable storage errors and expired safety limits still stop the run.
+The meter, lease and cancellation checks apply before each new trial.
+A sweep with failed trials reports `completed_with_failures` and lists
+`failed_trials`. Fabric reports failure after the sweep closes.
+
+### Large trial results
+
+Read trial results with `campaign_execute.read_trial_result(path, sha256)`
+or `fab logs`. Preserve each complete trial directory when moving the
+results. The reader accepts legacy files. For matching ordered digest
+prefixes, the controller stores the longest sequence once and each
+replica's exact length. It reconstructs the reports without changing the
+signed receipt bindings, counters or latency observations. Divergent
+prefixes are never merged by this encoding.
+
+Logical results and TCP traces larger than 128 MiB use ordered 32 MiB
+parts, each named and checked by SHA-256. The trial hash binds the
+manifest. The controller publishes the manifest last. A logical document
+has a 1 GiB encoded limit. If that limit is reached after verified isolation,
+the controller records a compact failure with no score. A failure to record
+or authenticate the isolation evidence stops the campaign. The separate
+16 MiB configuration limit remains unchanged.
+
+For Raptr, the `qs_batch_*` fields count initial Quorum Store batches
+over the full run. Deferred frames are either resumed or still waiting
+at freeze. Peak bytes and frames are maxima for a single sender-peer
+queue. Refusals describe overload before transmission. Report these
+separately from injected loss, measured wire traffic and verified outputs.
+Historical results without these counters leave them absent.
 
 Traced Raptr summaries retain the four intervals from commit to verified
 output for each origin in `output_sums_us`. They cover payload retrieval

@@ -9,38 +9,166 @@ from __future__ import annotations
 import delugi_trace as dt
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
+from itertools import chain
 import json
 import math
+import os
+import time
 from pathlib import Path
 
 from cohort_metrics import identity
-from cohort_store import ShardedArchive
+from cohort_store import ShardedArchive, confined_open
 
 STAGES = ("Batch formation", "Await execution proposal", "Agreement",
           "Contiguous prefix wait", "Payload wait", "Application append")
 
 
-def read_trace(controller, replica):
-    document, offset, metadata = None, 0, None
+TRACE_PAGE_EVENTS = 1024
+TRACE_PAGE_BYTES = 16 * 1024**2  # Same bound as the control channel.
+
+
+def _live_pages(controller, replica):
+    offset = 0
+    finish_deadline = time.monotonic() + 90
     while True:
-        page = controller.request(replica, 'causal_trace', offset=offset, limit=1024)['reply']['data']
+        record = controller.request(replica, 'causal_trace', offset=offset, limit=TRACE_PAGE_EVENTS)
+        # Non-streaming guest controllers otherwise retain every response.
+        commands = getattr(controller, 'commands', None)
+        if commands and commands[-1] is record:
+            commands.pop()
+        page = record['reply']['data']
+        if page == {'finishing': True}:
+            if offset or time.monotonic() >= finish_deadline:
+                raise TimeoutError('causal writer did not seal before collection')
+            time.sleep(.02)
+            continue
+        yield page
+        offset = page['next_offset']
+        if offset is None:
+            return
+
+
+def _checked_pages(pages, replica, *, instance=None, settings=None):
+    """Check continuity on every path. Guest replay also requires a complete, run-bound trace."""
+    offset, metadata, counts = 0, None, Counter()
+    for page in pages:
         fixed = {k: v for k, v in page.items() if k not in ('events', 'offset', 'next_offset')}
-        if (page['replica'] != replica or page['offset'] != offset or
+        if (type(page['replica']) is not int or page['replica'] != replica
+                or type(page['offset']) is not int or page['offset'] != offset
+                or type(page['total']) is not int or type(page['dropped']) is not int or
                 (metadata is not None and fixed != metadata)):
             raise ValueError('causal trace changed during frozen collection')
         metadata = fixed
-        if document is None:
-            document = {**fixed, 'events': []}
-        document['events'].extend(page['events'])
-        end = offset+len(page['events'])
+        events = page['events']
+        if not isinstance(events, list) or len(events) > TRACE_PAGE_EVENTS:
+            raise ValueError('oversized or malformed trace page')
+        end = offset + len(events)
         expected_next = end if end < page['total'] else None
-        if end > page['total'] or page['next_offset'] != expected_next or (expected_next is not None and end == offset):
+        if (end > page['total'] or page['next_offset'] != expected_next
+                or (expected_next is not None and (type(page['next_offset']) is not int or end == offset))):
             raise ValueError('noncontiguous trace page')
-        if expected_next is None:
-            break
-        offset = expected_next
-    return document
+        if instance is not None:
+            declared = fixed.get('counts')
+            if (fixed.get('schema') not in (dt.CURRENT, dt.LEGACY)
+                    or fixed['dropped'] != 0 or fixed['run_error'] is not None
+                    or not isinstance(declared, dict) or declared.get('run_context') != 1
+                    or any(type(v) is not int or v <= 0 for v in declared.values())
+                    or sum(declared.values()) != fixed['total']
+                    or any(type(fixed.get(k)) is not int or fixed[k] != settings[k]
+                           for k in ('detail_stride', 'max_events'))):
+                raise ValueError('incomplete or mismatched Delugi trace metadata')
+            for event in events:
+                name = event['event']
+                if name not in declared or counts[name] >= declared[name]:
+                    raise ValueError('unexpected causal event count')
+                counts[name] += 1
+                if name == 'run_context' and event['detail']['instance'] != instance:
+                    raise ValueError('Delugi trace and cohort belong to different runs')
+        offset = end
+        yield page
+    if metadata is None or offset != metadata['total']:
+        raise ValueError('truncated causal trace')
+    if instance is not None and dict(counts) != metadata['counts']:
+        raise ValueError('incomplete causal event counts')
+
+
+def _stream(pages):
+    first_page = next(pages)
+    events = chain.from_iterable(p['events'] for p in chain((first_page,), pages))
+    return {**{k: v for k, v in first_page.items() if k not in ('events', 'offset', 'next_offset')},
+            'events': events}
+
+
+def trace_stream(controller, replica, instance=None):
+    return _stream(_checked_pages(_live_pages(controller, replica), replica, instance=instance,
+                                  settings=controller.config['causal_trace'] if instance is not None else None))
+
+
+def read_trace(controller, replica):
+    """Compatibility API for callers that explicitly need a materialized document."""
+    trace = trace_stream(controller, replica)
+    trace['events'] = list(trace['events'])
+    return trace
+
+
+def _encode(value):
+    return json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
+
+
+@contextmanager
+def _private_output(path):
+    target = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+    try:
+        with target:
+            yield target
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def spool_trace(controller, replica, path):
+    """Freeze private pages once. The controller retains the digest independently."""
+    config = controller.config
+    digest = hashlib.sha256()
+    with _private_output(path) as target:
+        for page in _checked_pages(_live_pages(controller, replica), replica,
+                                   instance=config['instance'], settings=config['causal_trace']):
+            line = _encode(page) + b'\n'
+            if len(line) > TRACE_PAGE_BYTES:
+                raise ValueError('causal trace page exceeds byte bound')
+            digest.update(line)
+            target.write(line)
+        target.write(_encode({'sha256': digest.hexdigest()}) + b'\n')
+    return digest.hexdigest()
+
+
+@contextmanager
+def replay_trace(path, replica, config):
+    """Require a full single pass including the hash trailer, even for a partial consumer."""
+    digest = hashlib.sha256()
+    with confined_open(path.parent, path.name) as source:
+        def pages():
+            while True:
+                line = source.readline(TRACE_PAGE_BYTES + 1)
+                if len(line) > TRACE_PAGE_BYTES or not line.endswith(b'\n'):
+                    raise ValueError('oversized or truncated causal trace page')
+                digest.update(line)
+                page = json.loads(line)
+                yield page
+                if page['next_offset'] is None:
+                    break
+            expected = _encode({'sha256': digest.hexdigest()}) + b'\n'
+            if source.read(len(expected) + 1) != expected:
+                raise ValueError('causal trace digest or length mismatch')
+
+        trace = _stream(_checked_pages(pages(), replica, instance=config['instance'],
+                                       settings=config['causal_trace']))
+        yield trace
+        if next(trace['events'], None) is not None:
+            raise ValueError('incomplete causal trace replay')
+        trace['sha256'] = digest.hexdigest()
 
 
 def collect(controller, replicas, directory):
@@ -49,15 +177,88 @@ def collect(controller, replicas, directory):
     directory.mkdir(parents=True, exist_ok=False)
     files = []
     for replica in replicas:
-        document = read_trace(controller, replica)
         path = directory/f'replica-{replica}.json'
-        raw = json.dumps(document, separators=(',', ':')).encode()+b'\n'
-        path.write_bytes(raw)
+        digest = hashlib.sha256()
+        with _private_output(path) as target:
+            def write(data):
+                digest.update(data)
+                target.write(data)
+            for page in _checked_pages(_live_pages(controller, replica), replica):
+                if page['offset'] == 0:
+                    metadata = {k: v for k, v in page.items() if k not in ('offset', 'next_offset', 'events')}
+                    write(_encode(metadata)[:-1] + b',"events":[')
+                else:
+                    write(b',')
+                write(_encode(page['events'])[1:-1])
+            write(b']}\n')
         files.append({'replica': replica, 'path': str(path.resolve()),
-                      'sha256': hashlib.sha256(raw).hexdigest(), 'events': len(document['events']),
-                      'dropped': document['dropped']})
+                      'sha256': digest.hexdigest(), 'events': metadata['total'],
+                      'dropped': metadata['dropped']})
     return {'files': files, 'complete': all(f['dropped'] == 0 for f in files),
             'collection_boundary': 'protocol quiescence, after the measured endpoint'}
+
+
+@contextmanager
+def collected_trace(path, sha256):
+    """Stream the compact JSON emitted by collect(), including older single-line exports.
+
+    These files have an ASCII metadata object followed by the final events array.
+    Use the standard JSON decoder for each event, including nested or escaped values.
+    """
+    path = Path(path)
+    with confined_open(path.parent, path.name) as source:
+        digest = hashlib.sha256()
+        decoder = json.JSONDecoder()
+        buffer = ''
+
+        def read(size):
+            raw = source.read(size)
+            digest.update(raw)
+            return raw.decode('ascii')
+
+        def refill():
+            nonlocal buffer
+            block = read(64 * 1024)
+            if not block or len(buffer) >= TRACE_PAGE_BYTES:
+                raise ValueError('oversized or truncated causal trace record')
+            buffer += block
+
+        delimiter = ',"events":['
+        while delimiter not in buffer:
+            refill()
+        header, buffer = buffer.split(delimiter, 1)
+        trace = json.loads(header + '}')
+        if type(trace.get('total')) is not int or trace['total'] < 0:
+            raise ValueError('invalid causal trace population')
+
+        def events():
+            nonlocal buffer
+            cursor = 0
+            for ordinal in range(trace['total']):
+                if ordinal:
+                    if cursor == len(buffer):
+                        buffer, cursor = '', 0
+                        refill()
+                    if buffer[cursor] != ',':
+                        raise ValueError('missing causal trace event delimiter')
+                    cursor += 1
+                while True:
+                    try:
+                        value, cursor = decoder.raw_decode(buffer, cursor)
+                        break
+                    except json.JSONDecodeError:
+                        buffer, cursor = buffer[cursor:], 0
+                        refill()
+                if not isinstance(value, dict):
+                    raise ValueError('invalid causal trace event')
+                yield value
+            if buffer[cursor:] + read(4) != ']}\n' or digest.hexdigest() != sha256:
+                raise ValueError('causal trace digest or length mismatch')
+
+        trace['events'] = events()
+        yield trace
+        if next(trace['events'], None) is not None:
+            raise ValueError('incomplete causal trace replay')
 
 
 def first(events, name, round=None):
@@ -131,8 +332,58 @@ def leader_rows(replica, rounds, current=False):
     return rows
 
 
+@contextmanager
+def _analysis_trace(path):
+    """Stream controller exports and bound legacy whole-document decoding."""
+    with confined_open(path.parent, path.name) as source:
+        prefix = source.read(64*1024)
+        has_stream = b',"events":[' in prefix and b'"total":' in prefix.split(b',"events":[')[0]
+        if not has_stream:
+            raw = prefix + source.read(TRACE_PAGE_BYTES+1-len(prefix))
+            if len(raw) > TRACE_PAGE_BYTES:
+                raise ValueError('oversized legacy document, use a bounded trace export')
+            trace = json.loads(raw)
+            trace.setdefault('total', len(trace['events']))
+            yield trace, hashlib.sha256(raw).hexdigest()
+            return
+        digest = hashlib.sha256(prefix)
+        for block in iter(lambda: source.read(1024*1024), b''):
+            digest.update(block)
+    with collected_trace(path, digest.hexdigest()) as trace:
+        yield trace, digest.hexdigest()
+
+
+def _leader_events(events, replica, rounds, timers):
+    for e in events:
+        name = e['event']
+        if name in ('main_timer_arm', 'main_timer_expiry', 'catchup_timer_arm',
+                    'catchup_timer_expiry', 'no_cer', 'history_ready', 'prefix_advance'):
+            timers.append({'replica': replica, **e})
+        if name in ('admission', 'history_quorum', 'input_fixed', 'history_build', 'direct_commit',
+                    'history_report_received', 'history_ready') or (
+                name in ('ordering_outbox', 'dissemination_outbox') and
+                e['detail'].get('kind') in ('PROPOSE', 'HISTORY3', 'REPORT')):
+            rounds.setdefault(e['round'], []).append(e)
+        yield e
+
+
+def _eligible(request, output, legacy):
+    # Presence in the common application log alone never proves admission.
+    if 'materialized_us' not in request:
+        if not legacy:
+            raise ValueError('current receipt lacks materialization eligibility')
+        return output is not None and request.get('admitted_us') is not None and request.get('rejected_us') is None
+    if request['materialized_us'] is None:
+        return False
+    if (output is None or request.get('admitted_us') is None or request.get('rejected_us') is not None
+            or request['materialized_us'] != output['materialized_us']
+            or request['origin'] != output['origin']):
+        raise ValueError('eligible request and materialized output disagree')
+    return True
+
+
 def analyze(cohorts, traces, *, allow_unbound_legacy=False):
-    from role_summary import aggregate, delugi_spans
+    from role_summary import aggregate
     roles = []
     archive = ShardedArchive(cohorts)
     sums = [0]*len(STAGES)
@@ -140,41 +391,67 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
     excluded = Counter()
     by_replica, leaders, timers, source_files, history_generation = {}, [], [], [], []
     schedule_sum = 0
+    from delugi_trace_index import TraceIndex
     for replica, ledger in archive.ledgers.items():
-        requests = list(archive.rows(replica, 'requests'))
-        # Fully consume shard iterators: their terminal hash checks must execute.
-        outputs = list(archive.rows(replica, 'outputs'))
         file = Path(traces)/f'replica-{replica}.json'
-        if not requests and not file.is_file():
+        # Never retain other origins' outputs on this replica. Preserve the
+        # first exact ID in log order and exhaust streams for shard hashing.
+        own = {}
+        for output in archive.rows(replica, 'outputs'):
+            if output['origin'] == replica:
+                own.setdefault(identity(output['id']), output)
+        requests = archive.rows(replica, 'requests')
+        if not file.is_file() and next(requests, None) is None:
             continue
-        raw = file.read_bytes()
-        trace = json.loads(raw)
-        if trace.get('schema') not in (dt.LEGACY, dt.CURRENT) or trace.get('replica') != replica:
-            raise ValueError('trace schema/replica mismatch')
-        if trace.get('dropped') != 0 or trace.get('run_error') is not None:
-            raise ValueError('incomplete or failed causal trace')
-        context = first(trace['events'], 'run_context')
-        if context is None and not allow_unbound_legacy:
-            raise ValueError('trace lacks run binding; legacy traces require an explicit override')
-        if context is not None and context['detail']['instance'] != ledger['manifest']['body']['instance']:
-            raise ValueError('trace and request cohort belong to different runs')
-        source_files.append({'path': str(file.resolve()), 'sha256': hashlib.sha256(raw).hexdigest(),
-                             'events': len(trace['events']), 'dropped': trace['dropped'],
-                             'run_bound': context is not None})
-        if context is not None:
-            roles.append(dict(replica=replica, **delugi_spans(trace, ledger['window_start_us'])))
-        if not requests:
-            continue
-        rounds, sealed, materialized = {}, {}, {}
-        for event in sorted(trace['events'], key=lambda e: e['at_us']):
-            rounds.setdefault(event['round'], []).append(event)
-            if event['event'] == 'batch_sealed':
-                sealed.setdefault(identity(event['detail']['exact_batch_id']), event)
-            if event['event'] == 'batch_materialized':
-                materialized.setdefault(identity(event['detail']['exact_batch_id']), event)
-            if event['event'] in ('main_timer_arm', 'main_timer_expiry', 'catchup_timer_arm',
-                                   'catchup_timer_expiry', 'no_cer', 'history_ready', 'prefix_advance'):
-                timers.append({'replica': replica, **event})
+        with _analysis_trace(file) as (trace, digest):
+            if trace.get('replica') != replica:
+                raise ValueError('trace schema/replica mismatch')
+            legacy = trace.get('schema') == dt.LEGACY
+            rounds = {}
+            events = _leader_events(trace['events'], replica, rounds, timers)
+            with TraceIndex(dict(trace, events=events), ledger['window_start_us'],
+                            allow_unbound_legacy=allow_unbound_legacy and legacy) as index:
+                if index.context is not None:
+                    if index.context['detail']['instance'] != ledger['manifest']['body']['instance']:
+                        raise ValueError('trace and request cohort belong to different runs')
+                    roles.append(dict(replica=replica, **index.spans))
+                source_files.append({'path': str(file.resolve()), 'sha256': digest,
+                                     'events': trace['total'], 'dropped': trace['dropped'],
+                                     'run_bound': index.context is not None})
+                counts = Counter()
+                seen = set()
+                for request in requests:
+                    key = identity(request['id'])
+                    if request['origin'] != replica or key in seen:
+                        raise ValueError('wrong or repeated Delugi request')
+                    seen.add(key)
+                    if not ledger['window_start_us'] <= request['scheduled_us'] < ledger['window_end_us']:
+                        continue
+                    scheduled += 1
+                    counts['scheduled'] += 1
+                    output = own.get(key)
+                    if not _eligible(request, output, legacy):
+                        excluded['unfinished_or_rejected'] += 1
+                        continue
+                    completed += 1
+                    counts['completed'] += 1
+                    batch = identity(output['exact_batch_id'])
+                    if batch not in index.sealed or batch not in index.materialized:
+                        excluded['missing_exact_batch_boundary'] += 1
+                        continue
+                    try:
+                        stages = request_stages(request, output, index.sealed[batch],
+                                                index.materialized[batch], index.rounds)
+                    except ValueError as error:
+                        excluded[str(error)] += 1
+                        continue
+                    covered += 1
+                    counts['covered'] += 1
+                    sums = [a+b for a, b in zip(sums, stages)]
+                    schedule_sum += request['admitted_us']-request['scheduled_us']
+                by_replica[str(replica)] = dict(counts)
+        for events in rounds.values():
+            events.sort(key=lambda e: e['at_us'])
         leaders.extend(leader_rows(replica, rounds, dt.entry_observations(trace)))
         for r, events in rounds.items():
             ready = first(events, 'history_ready')
@@ -184,33 +461,6 @@ def analyze(cohorts, traces, *, allow_unbound_legacy=False):
                 history_generation.append({'replica':replica,'horizon':r,
                     'generation_ms':(sent['at_us']-ready['at_us'])/1000,
                     'encoded_message_bytes':sent['detail'].get('encoded_message_bytes')})
-        own = {identity(o['id']): o for o in outputs if o['origin'] == replica}
-        counts = Counter()
-        for request in requests:
-            if not ledger['window_start_us'] <= request['scheduled_us'] < ledger['window_end_us']:
-                continue
-            scheduled += 1
-            counts['scheduled'] += 1
-            output = own.get(identity(request['id']))
-            if output is None or request['admitted_us'] is None or request.get('rejected_us') is not None:
-                excluded['unfinished_or_rejected'] += 1
-                continue
-            completed += 1
-            counts['completed'] += 1
-            batch = identity(output['exact_batch_id'])
-            if batch not in sealed or batch not in materialized:
-                excluded['missing_exact_batch_boundary'] += 1
-                continue
-            try:
-                stages = request_stages(request, output, sealed[batch], materialized[batch], rounds)
-            except ValueError as error:
-                excluded[str(error)] += 1
-                continue
-            covered += 1
-            counts['covered'] += 1
-            sums = [a+b for a, b in zip(sums, stages)]
-            schedule_sum += request['admitted_us']-request['scheduled_us']
-        by_replica[str(replica)] = dict(counts)
     role_timing = aggregate('delugi', roles) if len(roles) == len(archive.ledgers) else None
     return {'schema': 'delugi-latency-decomposition-v1', 'scheduled': scheduled,
             **({'role_timing': role_timing} if role_timing and role_timing['operations'] else {}),

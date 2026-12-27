@@ -28,6 +28,21 @@ def encoded(transactions):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_healthy_fast_path_and_inline_control_are_explicit(self):
+        parser = runner.argument_parser()
+        defaults = parser.parse_args([])
+        self.assertIsNone(defaults.bls_workers)
+        self.assertFalse(defaults.preconnect)
+        options = ["--preconnect", "--threshold-signatures", "--bound-ms", "2000",
+                   "--fast-path-timeout-ms", "250"]
+        fast = parser.parse_args(options + ["--fast-path", "--bls-workers", "7"])
+        self.assertTrue(fast.preconnect and fast.use_fast_path)
+        self.assertEqual(fast.bls_workers, 7)
+        self.assertEqual(runner.autobahn_fast_path_timeout(fast.bound_ms, fast.fast_path_timeout_ms), 250)
+        slow = parser.parse_args(options + ["--no-fast-path", "--bls-workers", "0"])
+        self.assertFalse(slow.use_fast_path)
+        self.assertEqual(slow.bls_workers, 0)
+
     def test_view_timer_override_keeps_network_bound_and_fast_grace(self):
         parser = runner.argument_parser()
         for bound in (100, 1000):
@@ -130,6 +145,61 @@ class NativeBatchTests(unittest.TestCase):
             cohort.write_ledger(path,ledger)
             self.assertEqual(json.loads(path.read_bytes()),ledger)
 
+    def test_output_journal_preserves_every_row_and_exact_ledger_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for count in (0, 1, 1024, 1025, 4096, 8200):
+                with self.subTest(count=count), tempfile.TemporaryFile("w+", encoding="utf-8") as f:
+                    journal = cohort.OutputJournal(f)
+                    outputs = []
+                    for i in range(count):
+                        row = dict(request_id=f"{i%31}:{i//31}:a", origin=i%31,
+                                   output_index=i, materialized_us=i//120, exact_batch_id="abc")
+                        outputs.append(row)
+                        journal.append(row)
+                        self.assertLess(len(journal.pending), journal.PAGE)
+                    ledger = dict(outputs=outputs, requests=[], compact_receipt={"output_count":count})
+                    cohort.write_ledger(root/"full", ledger)
+                    cohort.write_ledger(root/"stream", dict(ledger, outputs=[]), journal)
+                    self.assertEqual((root/"stream").read_bytes(), (root/"full").read_bytes())
+                    with self.assertRaisesRegex(ValueError, "noncontiguous"):
+                        journal.append({"output_index": count+1})
+                    with self.assertRaisesRegex(ValueError, "materialized count"):
+                        journal.copy_to(f, count+1)
+
+    def test_spooled_materializer_joins_only_own_stages_and_retains_peer_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root/"worker-0"
+            worker.mkdir()
+            (root/"primary").mkdir()
+            raw = encoded([cohort.application_payload(i, 0, 25) for i in (1, 0)])
+            digest = hashlib.sha512(raw).digest()[:32].hex()
+            (worker/f"batch-{digest}.bin").write_bytes(raw)
+            (worker/"available.jsonl").write_text(json.dumps(
+                dict(digest=digest, sealed_us=3, available_us=5))+"\n")
+            rows = [dict(event="header", slot=1, height=1, author="a", header_id="h",
+                         parent_id="h0", batches=[digest]),
+                    dict(event="complete", slot=1, accepted_us=4, committed_us=5, ordered_us=5)]
+            (root/"primary/slots.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+            args = SimpleNamespace(origin=0, rate=10000, planned_counts="1,1", useful_bytes=25,
+                address="127.0.0.1:1", epoch_ns=0, warmup_us=0, duration_us=100, drain_us=0,
+                workers=1, observer_dir=root, stage_run_id="test", stage_protocol="autobahn",
+                output=root/"ledger.json")
+            for spool in (False, True):
+                with patch.object(cohort.threading.Thread, "start", lambda thread: thread.run()), \
+                        patch.object(cohort.socket, "create_connection"), \
+                        patch.object(cohort.time, "clock_gettime_ns", side_effect=range(1000, 130000, 1000)), \
+                        patch.object(cohort.time, "thread_time_ns", return_value=0), \
+                        patch.object(cohort.time, "sleep"), tempfile.TemporaryFile("w+", encoding="utf-8") as f:
+                    cohort.collect(args, output_journal=cohort.OutputJournal(f) if spool else None)
+                if not spool:
+                    expected = args.output.read_bytes()
+                self.assertEqual(args.output.read_bytes(), expected)
+                ledger = json.loads(expected)
+                self.assertEqual([r["origin"] for r in ledger["outputs"]], [1, 0])
+                self.assertEqual(ledger["origin_stages"]["covered"], 1)
+
     def test_bursty_journal_is_verified_once_and_repeated_batches_remain_eligible(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -229,6 +299,11 @@ class NativeBatchTests(unittest.TestCase):
                         self.assertEqual(verifier.replay("stub", root, 0, ledger)[0]["transactions"], emitted)
                         if mode == "full":
                             self.assertEqual([row["materialized_us"] for row in ledger["outputs"]], times[:emitted])
+                            original = args.output.read_bytes()
+                            ticks = iter([0, *times])
+                            with tempfile.TemporaryFile("w+", encoding="utf-8") as spool:
+                                self.assertIsNone(cohort.collect(args, output_journal=cohort.OutputJournal(spool)))
+                            self.assertEqual(args.output.read_bytes(), original)
                         if emitted == 2:
                             self.assertEqual(ledger["partial_header_batches"], [ids[1]])
                             for bad in ([], None, 1, [ids[0]], [ids[2]], ids[1:3]):

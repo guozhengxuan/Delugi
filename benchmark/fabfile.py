@@ -10,7 +10,8 @@ SWEEP = {
     'nodes': 'Committee size or comma-separated sizes, e.g. 7,10,50.',
     'rate': 'Increasing comma-separated aggregate tx/s, e.g. 500,2000,8000.',
     'tx_size': 'Useful bytes per transaction (1 to 4096).',
-    'refine_points': 'Maximum extra shared rates per committee (0 for only the supplied grid).',
+    'refine_points': 'Maximum extra rates per committee, or per protocol in protocol mode (0 disables).',
+    'refine_scope': 'shared or protocol. Protocol mode allows up to two extra rates per curve.',
 }
 FLEETS = {'nodes': 'Target only these committee sizes, e.g. 7,10. Omit for all saved sizes.'}
 
@@ -19,11 +20,21 @@ def show(value):
     print(json.dumps(value,indent=2,sort_keys=True))
 
 
+def _select(params, protocols, nodes, rate, tx_size, refine_points, refine_scope, duration, warmup):
+    from bench.config import _number
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
+    if warmup is not None:
+        selected['bench']['warmup'] = _number(warmup, 'warmup')
+    if duration is not None:
+        selected['bench']['duration'] = _number(duration, 'duration')
+    return selected
+
+
 @task(help={**SWEEP, 'workload_only': 'Resolve workloads without reading deployment settings or leases.'})
 def plan(ctx, settings='settings.json', params='parameters.json', output=None, protocols=None,
-         nodes=None, rate=None, tx_size=None, refine_points=None, workload_only=False):
+         nodes=None, rate=None, tx_size=None, refine_points=None, workload_only=False, refine_scope=None, duration=None, warmup=None):
     """Validate and resolve all parameters offline; no SDK/SSH/provisioning."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = _select(params, protocols, nodes, rate, tx_size, refine_points, refine_scope, duration, warmup)
     if workload_only:
         from bench.config import campaign, adapters, parameters
         planned = campaign.create_plan(parameters(selected))
@@ -31,6 +42,12 @@ def plan(ctx, settings='settings.json', params='parameters.json', output=None, p
                       no_cloud_calls=True, no_ssh=True, workload_only=True)
     else:
         result = Bench(settings, selected).describe()
+    from evidence_progress import limits
+    from campaign_execute import validate_resolved
+    validate_resolved(result['resolved'])
+    cfg = result['plan']['config']
+    seconds = cfg['duration']['warmup_s'] + cfg['duration']['measure_s']
+    result['evidence_limits_by_rate'] = {str(r):limits(r * seconds) for r in cfg['total_honest_input_tps']}
     if output:
         from pathlib import Path
         path=Path(output)
@@ -46,28 +63,30 @@ def plan(ctx, settings='settings.json', params='parameters.json', output=None, p
 
 @task(help=SWEEP.copy())
 def create(ctx, settings='settings.json', params='parameters.json', protocols=None,
-           nodes=None, rate=None, tx_size=None, refine_points=None):
+           nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Create or reuse the saved, budgeted testbed and authenticated host inventory."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
-    show(Bench(settings, selected).lifecycle('create'))
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
+    bench = Bench(settings, selected)
+    show(bench.lifecycle('create'))
 
 
 @task(help=SWEEP.copy())
 def install(ctx, settings='settings.json', params='parameters.json', protocols=None,
-            nodes=None, rate=None, tx_size=None, refine_points=None):
+            nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Verify and publish selected pinned artifacts once to the saved testbed."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
-    show(Bench(settings, selected).install())
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
+    bench = Bench(settings, selected)
+    show(bench.install())
 
 
 @task(help=SWEEP.copy())
 def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=False,
-          protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
+          protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Execute local sweep diagnostics from verified binaries, with no cloud calls."""
     from run_sweep import local as execute, plan_for
     if not unshaped_loopback:
         raise ValueError('local diagnostics require explicit --unshaped-loopback')
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
     result=execute(plan_for(selected),manifest,output)
     show(result)
     if result['status'] in ('failed','interrupted'):
@@ -76,22 +95,26 @@ def local(ctx, manifest, output, params='parameters.json', unshaped_loopback=Fal
 
 @task(help={**SWEEP, 'log_sample_hosts': 'Keep optional process logs from K hosts per healthy trial. Default all. Zero keeps only required evidence and control logs.'})
 def remote(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
-           nodes=None, rate=None, tx_size=None, refine_points=None, log_sample_hosts=None):
+           nodes=None, rate=None, tx_size=None, refine_points=None, log_sample_hosts=None, refine_scope=None):
     """Create/reuse, publish, run, verify and collect the entire selected matrix."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
-    result=Bench(settings,selected).remote(name, log_sample_hosts=log_sample_hosts);show(result)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
+    bench = Bench(settings, selected)
+    result=bench.remote(name, log_sample_hosts=log_sample_hosts);show(result)
     if result['status'] in ('failed','interrupted','completed_with_failures'):
         raise RuntimeError('benchmark contains failures, see retained run directory')
 
 
-@task
-def monitored(ctx, authorization, settings='settings.json', params='parameters.json', check_only=False):
+@task(help=SWEEP.copy())
+def monitored(ctx, authorization, settings='settings.json', params='parameters.json', check_only=False,
+              protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None, duration=None, warmup=None):
     """Run a single monitored lease, or validate its budget offline with --check-only."""
     from bench.config import read
     from bench.monitored import supervise, validate
+    if any(value is not None for value in (protocols, nodes, rate, tx_size, refine_points, refine_scope, duration, warmup)):
+        params = _select(params, protocols, nodes, rate, tx_size, refine_points, refine_scope, duration, warmup)
+    bench = Bench(settings, params)
     approval = read(authorization)
     if check_only:
-        bench = Bench(settings, params)
         plans = validate(bench, approval)
         if bench.settings.root.exists():
             raise FileExistsError(bench.settings.root)
@@ -108,27 +131,27 @@ def monitored(ctx, authorization, settings='settings.json', params='parameters.j
 
 @task(help=SWEEP.copy())
 def logs(ctx, settings='settings.json', params='parameters.json', name=None, protocols=None,
-         nodes=None, rate=None, tx_size=None, refine_points=None):
+         nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Parse hash-checked downloaded logs into CSV/JSON/text (Narwhal style)."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
     show(Bench(settings,selected).logs(name))
 
 
 @task(help=SWEEP.copy())
 def download(ctx, settings='settings.json', params='parameters.json', name=None, output=None,
-             protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
+             protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Bundle downloaded raw logs and results; never re-execute a trial."""
     from bench.logs import LogParser
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
     show(LogParser(Bench(settings,selected).run_directory(name)).download(output))
 
 
 @task(help=SWEEP.copy())
 def plot(ctx, settings='settings.json', params='parameters.json', name=None, endpoint='admission', scale='auto',
-         protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
+         protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, refine_scope=None):
     """Plot every selected healthy/fault case, including censoring and failures."""
     from bench.plot import render
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points, refine_scope)
     from bench.logs import LogParser
     directory = Bench(settings,selected).run_directory(name)
     parser = LogParser(directory)

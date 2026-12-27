@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import gzip
 import hashlib
 import io
 import json
@@ -156,6 +157,65 @@ class BuilderTests(unittest.TestCase):
         (Path(result['directory'])/'collection.json').write_text('{"plan_sha256":"changed"}')
         with self.assertRaisesRegex(ValueError,'selected plan'):
             build.execute(self.settings,'collect')
+
+    def test_export_and_collect_pin_compressed_and_legacy_releases(self):
+        import campaign_execute
+        self.assertEqual(set(worker.NATIVE_PROFILES), set(campaign_execute.NATIVE_ROLES))
+        plan = controller.make_plan(self.inventory, self.commit, dedicated=True)
+        for suffix in ('.tar.gz', '.tar'):
+            root = self.root/('release'+suffix)
+            publication = root/'publication'
+            publication.mkdir(parents=True)
+            with self.subTest(suffix=suffix), patch.object(worker, 'root_for', return_value=root):
+                common = publication/'common-node.tar.gz'
+                common.write_bytes(gzip.compress(b'common'))
+                index = {'native': {}, 'common': {'sha256': worker.digest(common)}}
+                if suffix == '.tar.gz':
+                    index['native_suffix'] = suffix
+                for profile in worker.NATIVE_PROFILES:
+                    path = publication/(profile+suffix)
+                    payload = profile.encode()
+                    path.write_bytes(gzip.compress(payload) if suffix == '.tar.gz' else payload)
+                    index['native'][profile] = worker.digest(path)
+                worker.save(publication/'index.json', index)
+                worker.save(root/'status.json', dict(plan, status='completed', cleanup_confirmed=True,
+                                                     publication=index))
+                stream = io.BytesIO()
+                with patch.object(worker.sys, 'stdout', Mock(buffer=stream)):
+                    worker.export(plan['nonce'])
+                evidence = stream.getvalue()
+                self.connection.command.side_effect = lambda argv, **kw: kw['stdout'].write(evidence)
+                dest = self.root/('collected'+suffix)
+                controller.collect(plan, self.connection, dest)
+                for profile, sha in index['native'].items():
+                    self.assertEqual(worker.digest(dest/'files/publication'/(profile+suffix)), sha)
+
+                archive = publication/('mysticeti-c'+suffix)
+                with tarfile.open(fileobj=io.BytesIO(evidence)) as collection:
+                    pos = collection.getmember('publication/'+archive.name).offset_data + 2
+                evidence = evidence[:pos] + bytes([evidence[pos]^1]) + evidence[pos+1:]
+                bad = self.root/('bad'+suffix)
+                with self.assertRaisesRegex(ValueError, 'native publication changed'):
+                    controller.collect(plan, self.connection, bad)
+                self.assertFalse(bad.exists())
+                with archive.open('ab') as f:
+                    f.write(b'changed')
+                with self.assertRaisesRegex(ValueError, 'changed before export'):
+                    worker.export(plan['nonce'])
+
+    def test_archive_resolution_rejects_wrong_encoding_symlinks_and_paths(self):
+        index = {'native': dict.fromkeys(worker.NATIVE_PROFILES), 'native_suffix': '../../outside'}
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            worker.native_archives(self.root, index)
+        index['native_suffix'] = '.tar.gz'
+        first = self.root/(worker.NATIVE_PROFILES[0]+'.tar.gz')
+        first.write_bytes(b'raw')
+        with self.assertRaisesRegex(ValueError, 'encoding'):
+            worker.native_archives(self.root, index)
+        first.unlink()
+        first.symlink_to(self.root/'identity')
+        with self.assertRaisesRegex(ValueError, 'missing or ambiguous'):
+            worker.native_archives(self.root, index)
 
 
 class CompilerCacheTests(unittest.TestCase):

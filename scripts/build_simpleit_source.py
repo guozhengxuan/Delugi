@@ -47,7 +47,8 @@ def build(profile, output, native_target, cli_target, *, cargo_home=None, materi
     def include(path):
         files[path.relative_to(ROOT).as_posix()] = path
     if profile == "simpleit-mempool":
-        include(evidence / "native/mempool_eligibility.rs")
+        for filename in ("mempool_eligibility.rs", "mempool_ingress.rs", "mempool_repair_tests.rs"):
+            include(evidence / "native" / filename)
     for path in (index_path, Path(__file__).resolve(), ROOT/'scripts/counterpart_artifacts.py',
                  evidence/'materialize.py',
                  evidence/'sources.json', evidence/witness['patch'], evidence/'native/decision_journal.rs',

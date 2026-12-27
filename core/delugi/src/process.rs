@@ -118,6 +118,9 @@ pub struct SustainedConfig {
     /// shared with Raptr. Older signed workloads retain their original recipe.
     #[serde(default)]
     pub global_arrivals: bool,
+    /// Healthy matched sweeps quiesce on each replica's own load epoch.
+    #[serde(default)]
+    pub local_drain_ms: Option<u64>,
     pub transaction_bytes: usize,
     pub batch_ms: u64,
     pub warmup_ms: u64,
@@ -220,6 +223,12 @@ impl SustainedConfig {
             .map_or(true, |origins| origins.contains(&id))
     }
     fn validate(&self) -> Result<(), String> {
+        if self
+            .local_drain_ms
+            .is_some_and(|ms| !self.global_arrivals || ms != 5000)
+        {
+            return Err("matched local drain requires global arrivals and 5000 ms".into());
+        }
         if self.global_arrivals && self.total_rate.is_none() {
             return Err("global arrivals require an explicit total rate".into());
         }
@@ -1199,8 +1208,11 @@ impl Runtime {
         } else {
             0
         };
-        let mut request_contents = BTreeMap::new();
-        if let Some(config) = &self.config.sustained {
+        let request_contents = self.node.take_workload_metadata();
+        if self.config.sustained.is_some() {
+            if request_contents.len() != self.node.executed.len() - self.emitted_transactions {
+                return Err("application output identity count mismatch".into());
+            }
             for (index, batch) in self
                 .node
                 .materialized_batches
@@ -1225,21 +1237,6 @@ impl Runtime {
                         output_index: index + 1,
                     });
                 }
-                if let Ok(transactions) = wire::decode::<Vec<composed::Transaction>>(&batch.payload)
-                {
-                    for tx in transactions {
-                        let identity = workload::identify(self.config.instance, &tx).filter(
-                            |(origin, sequence, bytes)| {
-                                (*origin as usize) < self.config.addresses.len()
-                                    && config.is_origin(*origin)
-                                    && *sequence
-                                        < config.arrival_count(*origin, self.config.addresses.len())
-                                    && *bytes == config.useful_bytes()
-                            },
-                        );
-                        request_contents.entry((digest, tx.id)).or_insert(identity);
-                    }
-                }
             }
         }
         for (index, entry) in self
@@ -1263,9 +1260,17 @@ impl Runtime {
                 ));
             }
             self.load.pending.remove(&entry.transaction);
-            if self.config.sustained.is_some() {
-                if let Some(Some((origin, sequence, useful_bytes))) =
-                    request_contents.get(&(entry.batch_digest, entry.transaction))
+            if let Some(config) = &self.config.sustained {
+                if let Some((origin, sequence, useful_bytes)) = request_contents
+                    [index - self.emitted_transactions]
+                    .filter(|(origin, sequence, bytes)| {
+                        (*origin as usize) < self.config.addresses.len()
+                            && config.is_origin(*origin)
+                            && *sequence
+                                < config.arrival_count(*origin, self.config.addresses.len())
+                            && *bytes == config.useful_bytes()
+                    })
+                    .as_ref()
                 {
                     self.load.u_out_bytes += *useful_bytes as u64;
                     self.load.useful_output_count += 1;
@@ -1648,6 +1653,24 @@ impl Runtime {
         snapshot["protocol_counter_boundary"] = json!("accepted into bounded transport including deferred FIFO; actual writer enqueues are transport layer enqueued_* counters");
         snapshot
     }
+    fn quiesce(&mut self) -> Result<u64, String> {
+        if let Some(elapsed) = self.quiesced_at_us {
+            return Ok(elapsed);
+        }
+        if let Some(ingress) = &mut self.load.ingress {
+            ingress.stop();
+        }
+        self.active = false;
+        self.quiesced = true;
+        let elapsed = self.origin.elapsed().as_micros() as u64;
+        self.quiesced_at_us = Some(elapsed);
+        if let Some(trace) = &self.causal {
+            trace.seal();
+        }
+        self.log(json!({"event":"quiesced"}))?;
+        Ok(elapsed)
+    }
+
     fn load_tick(&mut self) -> Result<bool, String> {
         let Some(config) = self.config.sustained.clone() else {
             return Ok(false);
@@ -1668,6 +1691,15 @@ impl Runtime {
         if elapsed >= duration_us && self.load.window_end.is_none() {
             self.load.window_end = Some(self.compact_snapshot());
             self.log(json!({"event":"load_window_end"}))?;
+        }
+        if config
+            .local_drain_ms
+            .is_some_and(|ms| elapsed >= duration_us + ms * 1000)
+        {
+            // Never stop in the middle of an atomic handler. Its signed
+            // prefix remains intact. The reducer caps any crossing output.
+            self.quiesce()?;
+            return Ok(true);
         }
         let Some(ingress) = &self.load.ingress else {
             return Ok(false);
@@ -1800,22 +1832,21 @@ impl Runtime {
                         membership.lock().unwrap().seen_output = previous.clone();
                     }
                     let manifest = ingress.manifest.body.clone();
-                    self.node.observe_output_receipts(move |tx, append| {
-                        if let Some((origin, sequence, useful)) =
-                            workload::identify(manifest.instance, tx)
-                        {
-                            if origin == manifest.origin
-                                && sequence < manifest.count
-                                && useful == manifest.useful_bytes
-                            {
-                                let mut membership = membership.lock().unwrap();
-                                append();
-                                membership.materialized(sequence);
-                                return;
+                    self.node
+                        .observe_workload_receipts(move |metadata, append| {
+                            if let Some((origin, sequence, useful)) = metadata {
+                                if origin == manifest.origin
+                                    && sequence < manifest.count
+                                    && useful == manifest.useful_bytes
+                                {
+                                    let mut membership = membership.lock().unwrap();
+                                    append();
+                                    membership.materialized(sequence);
+                                    return;
+                                }
                             }
-                        }
-                        append();
-                    });
+                            append();
+                        });
                 }
                 self.log(json!({"event":"load_scheduled","start_unix_us":requested}))?;
                 Ok(json!({"start_unix_us":requested}))
@@ -2077,15 +2108,7 @@ impl Runtime {
                 )
             }
             "quiesce" => {
-                if let Some(ingress) = &mut self.load.ingress {
-                    ingress.stop();
-                }
-                self.active = false;
-                self.quiesced = true;
-                let elapsed_us = *self
-                    .quiesced_at_us
-                    .get_or_insert_with(|| self.origin.elapsed().as_micros() as u64);
-                self.log(json!({"event":"quiesced"}))?;
+                let elapsed_us = self.quiesce()?;
                 Ok(json!({"quiesced":true,"elapsed_us":elapsed_us}))
             }
             "stop" => {
@@ -2179,6 +2202,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     }
     let mut load = LoadMetrics::default();
     if let Some(sustained) = &config.sustained {
+        node.track_workload(config.instance);
         for id in 0..config.addresses.len() as Id {
             if sustained.is_origin(id) {
                 load.materialized_ids.insert(
@@ -2230,7 +2254,15 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
         .config
         .causal_trace
         .as_ref()
-        .map(|settings| CausalTrace::configured(rt.origin, rt.wall_origin, id, settings))
+        .map(|settings| {
+            CausalTrace::configured(
+                rt.origin,
+                rt.wall_origin,
+                id,
+                settings,
+                rt.config.storage_directory.as_deref(),
+            )
+        })
         .transpose()?;
     let trace = configured_trace.or_else(|| causal_output.as_ref().map(|(trace, _)| trace.clone()));
     if let Some(trace) = trace {
@@ -2280,7 +2312,8 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                     break;
                 }
             }
-            // Fair one-message turns, with command and timer checks every turn.
+            // Fair turns, with command and timer checks between bounded
+            // drains. Only consecutive disk-backed BATCH frames may coalesce.
             let receive_eligible =
                 rt.active || rt.started || rt.quiesced || rt.config.silent == Some(id);
             let mut logical_received = if receive_eligible {
@@ -2328,12 +2361,71 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                     }
                 }
             } // Pre-start packets stay in the bounded transport mailbox.
-            if let Some(LogicalReceived {
-                frame: received,
-                logical_limit,
-                member_index,
-                member_count,
-            }) = logical_received
+              // No batching timer. Consume at most eight immediately available
+              // BATCH frames (~2 MiB payload), never crossing another layer,
+              // ordering member, OBS or repair. A malformed message is still
+              // dispatched and rejected via the ordinary peer-input path.
+            let mut following = Vec::new();
+            let mut decoded = None;
+            let is_batch = |f: &Received| {
+                f.layer == Layer::Dissemination
+                    && f.payload.len() <= crate::batch::MAX_BATCH_PAYLOAD + 512
+                    && f.payload.starts_with(&0u32.to_le_bytes())
+            };
+            if rt.active
+                && rt.config.silent != Some(id)
+                && rt.config.storage_profile == StorageProfile::SharedRocksdbWritten
+                && logical_received
+                    .as_ref()
+                    .is_some_and(|r| is_batch(&r.frame))
+            {
+                while following.len() < 7 {
+                    let Ok(frame) = rt.transport.try_recv() else {
+                        break;
+                    };
+                    if !is_batch(&frame) {
+                        pending_received = Some(frame);
+                        break;
+                    }
+                    let message = rt.committee.decode::<composed::Message>(&frame.payload);
+                    following.push((
+                        LogicalReceived {
+                            frame,
+                            logical_limit: rt.committee.max_wire_bytes(),
+                            member_index: 0,
+                            member_count: 1,
+                        },
+                        Some(message),
+                    ));
+                }
+                if !following.is_empty() {
+                    decoded = Some(
+                        rt.committee
+                            .decode(&logical_received.as_ref().unwrap().frame.payload),
+                    );
+                    let messages = decoded
+                        .iter()
+                        .chain(following.iter().filter_map(|(_, m)| m.as_ref()));
+                    rt.node
+                        .store
+                        .prepare_drain(messages.filter_map(|r| match r {
+                            Ok(composed::Message::Batch(record)) => Some(record),
+                            _ => None,
+                        }))?;
+                }
+            }
+            for (
+                LogicalReceived {
+                    frame: received,
+                    logical_limit,
+                    member_index,
+                    member_count,
+                },
+                decoded,
+            ) in logical_received
+                .map(|r| (r, decoded))
+                .into_iter()
+                .chain(following)
             {
                 work = true;
                 if rt.active && rt.config.silent != Some(id) {
@@ -2356,7 +2448,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                                 }
                                 rt.node.receive_ordering(now, m)
                             }),
-                        Layer::Dissemination => rt.committee.decode(&received.payload)
+                        Layer::Dissemination => decoded.unwrap_or_else(||rt.committee.decode(&received.payload))
                             .and_then(|m| {
                                 if let Some(trace) = &rt.causal {
                                     let (kind, round, signer) = causal::dissemination_key(&m);
@@ -3243,6 +3335,7 @@ mod tests {
             rate_per_replica: 1000,
             total_rate: None,
             global_arrivals: false,
+            local_drain_ms: None,
             transaction_bytes: 512,
             batch_ms: 10,
             warmup_ms: 10_000,

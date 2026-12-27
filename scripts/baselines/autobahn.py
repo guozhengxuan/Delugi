@@ -92,6 +92,10 @@ def argument_parser():
     p.add_argument('--population-profile',choices=('compact-n10-n50-v1',))
     p.add_argument("--workers",type=int,choices=[1],default=1,help="One native worker per validator in current application adapter")
     p.add_argument("--tokio-workers",type=int,default=2)
+    p.add_argument("--bls-workers", type=int, choices=range(9),
+                   help="Bound concurrent BLS ingress jobs per primary (default CPUs minus one, clamped to 1..7, 0 inline)")
+    p.add_argument("--preconnect", action="store_true",
+                   help="Start primary and worker broadcast TCP connections before first use")
     p.add_argument("--faulty-replica",type=int,action="append",default=[])
     p.add_argument("--pause-replica",type=int);p.add_argument("--pause-after",type=float,default=1)
     p.add_argument("--pause-seconds",type=float,default=0.5)
@@ -110,6 +114,10 @@ def view_timeout_ms(args):
 
 def main():
     p=argument_parser();args=p.parse_args()
+    if args.bls_workers is not None and not args.threshold_signatures:
+        p.error("--bls-workers requires --threshold-signatures")
+    if args.preconnect and not args.counterpart_receipt:
+        p.error("--preconnect requires an in-tree source build receipt")
     if args.threshold_signatures and not args.counterpart_receipt:
         p.error("threshold signatures require a verified in-tree Autobahn build receipt")
     if args.replay_uniform_delay_ms is not None and args.local_replay!='uniform':
@@ -242,6 +250,7 @@ def main():
             (output/"typed-archive.json").write_text(json.dumps({"schema":"autobahn-native-output-v1","profile":profile,
                    "correct":correct,"committee_sha256":common["committee_sha256"]},indent=2)+"\n")
             manifest["effective_parameters"]={"signature_mode":manifest["signature_mode"],
+                "preconnect":args.preconnect, "bls_workers_requested":args.bls_workers,
                 "aggregate_offered_tx_s":args.rate,"useful_transaction_bytes":args.useful_bytes,
                 "encoded_transaction_bytes":args.useful_bytes+40,"batch_size_bytes":args.batch_bytes,
                 "max_batch_delay_ms":args.ingress_batch_ms,"header_size_bytes":parameters["header_size"],
@@ -269,6 +278,7 @@ def main():
         worker_peers={i:committee.json["authorities"][key.name]["workers"][0]["worker_to_worker"] for i,key in enumerate(keys)}
         env=threshold.clean_environment();env.update(TOKIO_WORKER_THREADS=str(args.tokio_workers),RUST_LOG="info",BENCHMARK_EPOCH_NS=str(epoch),BENCHMARK_WARMUP_US=str(int(args.warmup*1e6)),BENCHMARK_DURATION_US=str(int(args.duration*1e6)))
         env["BENCHMARK_DRAIN_US"]=str(int(args.drain*1e6))
+        env["DELUGI_AUTOBAHN_PRECONNECT"]="1" if args.preconnect else "0"
         def launch(command,name,environment):
             stream=(output/(name+".log")).open("wb");streams.append(stream)
             manifest["commands"].append({"argv":command,"log":name+".log"})
@@ -285,6 +295,8 @@ def main():
                     local={key:value for key,value in local.items() if not key.startswith("BENCHMARK_FAULT_")}
                     if args.threshold_signatures:
                         local.update(threshold.primary_environment(output,private_dir,keys[index].name,output/f"observer-{index}"))
+                        if args.bls_workers is not None:
+                            local[threshold.PREFIX + "WORKERS"] = str(args.bls_workers)
                 command=base+["--store",str(output/f"store-{index}-{role}"),*tail]
                 if bundle:
                     role_config="primary-config.json" if role=="primary" else "worker-config.json"

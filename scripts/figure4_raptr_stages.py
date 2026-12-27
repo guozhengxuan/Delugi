@@ -12,6 +12,7 @@ from pathlib import Path
 import statistics
 
 import raptr_latency_decomposition as stages
+import raptr_trace
 import run_raptr_shared_local as native
 from run_raptr_sustained import bound_files, journal
 
@@ -65,6 +66,22 @@ def link_comparison(path, stage, nominal_ms):
     return dict(mean_configured_ms=nominal, mean_excess_ms=path["mean_ms"][stage] - nominal)
 
 
+def _capture_leader_events(db, events):
+    """Save only the extra Figure 4 observations in the per-replica temp DB."""
+    db.execute('CREATE TABLE leader(at BLOB, event TEXT)')
+    for event in events:
+        if event['event'] in stages.DELTA_EVENTS:
+            stamp = stages.timestamp(event['at_us']).to_bytes(8, 'big')
+            db.execute('INSERT INTO leader VALUES (?,?)', (stamp, json.dumps(event)))
+        yield event
+
+
+def _leader_events(db):
+    # Observer lock acquisition can reorder concurrent events in the file.
+    for event, in db.execute('SELECT event FROM leader ORDER BY at, rowid'):
+        yield json.loads(event)
+
+
 class Leaders:
     """Pair each emission with the unique payload selected at that replica and round."""
     def __init__(self, one_way_ms=None):
@@ -87,17 +104,16 @@ class Leaders:
         self.broadcasts = {}
         self.votes = {}
 
-    def add(self, events, replica):
+    def add(self, db, replica):
         selected = {}
-        for event in events:
+        for event in _leader_events(db):
             if event["event"] == "proposal_payload_selected":
                 if event["round"] in selected:
                     raise ValueError("ambiguous leader selection")
                 selected[event["round"]] = event
         # Other replicas' batch ingress is irrelevant to this leader's selections.
         local = {stages.batch_key(b) for e in selected.values() for b in e["batches"]}
-        # Observer lock acquisition can reorder concurrent events in the file.
-        for event in sorted(events, key=lambda e: e["at_us"]):
+        for event in _leader_events(db):
             kind, at = event["event"], event["at_us"]
             if kind == "batch_broadcast":
                 self.broadcasts.setdefault((replica, stages.batch_key(event["batch"])), at)
@@ -202,10 +218,13 @@ class Leaders:
                              for name in LEADER_STAGES})
 
 
-def credits(directory, origin):
-    """Keep only own first credits, discarding potentially large remote payloads."""
+def credits(directory, origin, db=None, max_bytes=4*1024**3):
+    """Use the temporary DB during replay. Preserve the standalone mapping API."""
+    outputs = journal(directory / "output.jsonl", max_rows=900_000, max_bytes=max_bytes)
+    if db is not None:
+        return raptr_trace.Credits(db, outputs, origin)
     own = {}
-    for output in journal(directory / "output.jsonl", max_rows=900_000):
+    for output in outputs:
         for batch in output.pop("batches"):
             for tx in batch.pop("transactions"):
                 if tx["own_credit"]:
@@ -303,54 +322,51 @@ def analyze(root):
                 or body["configuration_sha256"] != digest or body["run_id"] != config["run_id"]
                 or body["status"] != "completed" or body.get("error") is not None):
             raise ValueError("failed or mismatched signed receipt")
-        trace = native.bounded_json(directory / "latency-trace.json", limit=1024**3)
-        if (trace["replica"] != origin or trace["clock"] != "CLOCK_MONOTONIC"
-                or trace["schema"] != "raptr-latency-trace-v1" or trace["run_id"] != config["run_id"]
-                or trace["configuration_sha256"] != digest or trace["max_events"] != limit
-                or trace["dropped"] != 0 or len(trace["events"]) > limit):
-            raise ValueError("incomplete or mismatched latency trace")
-        indexed = stages.indexes(trace["events"])
-        if "adapter_profile" in trace:
-            profiles.append(trace["adapter_profile"]["measurements"])
-        leaders.add(trace["events"], origin)
-        own = credits(directory, origin)
-        for request in journal(directory / "requests.jsonl", max_line=16384):
-            match = own.pop(request["request_id"], None)
-            if match is not None:
-                sequence, output, batch = match
-                if (sequence != request["sequence"] or output["append_us"] != request["first_materialized_us"]
-                        or output["event"] != request["first_materialized_event"]
-                        or request["admitted_us"] is None):
-                    raise ValueError("origin request and output disagree")
-            elif request["first_materialized_us"] is not None:
-                raise ValueError("missing origin credit")
-            if request["admitted_us"] is None:
-                not_admitted += 1
-                continue
-            at = stages.timestamp(request["admitted_us"]) - epoch
-            if at < 0:
-                raise ValueError("admission before load")
-            if at >= end * US:
-                late += 1
-                continue
-            counts = pre if at < split * US else post
-            counts["admitted"] += 1
-            if match is None:
-                continue
-            counts["completed"] += 1
-            try:
-                values, _, _ = stages.request_stages(request, output, batch, indexed)
-            except ValueError as exc:
-                counts["excluded", str(exc)] += 1
-                continue
-            counts["covered"] += 1
-            counts.update(dict(zip(stages.STAGES, values, strict=True)))
-            stored = request["admitted_us"] + values[0]
-            validated = stored + values[1]
-            counts["leader", stages.block_key(output["block"]), stages.batch_key(batch["key"]),
-                   stored, validated, origin, validated + values[2]] += 1
-        if own:
-            raise ValueError("origin credits outside request cohort")
+        with raptr_trace.storage() as db:
+            path = directory / "latency-trace.json"
+            with raptr_trace.read(path, config, digest, origin, files[str(path)], legacy_limit=1024**3) as trace:
+                indexed = stages.indexes(_capture_leader_events(db, trace["events"]), db)
+            if "adapter_profile" in trace:
+                profiles.append(trace["adapter_profile"]["measurements"])
+            leaders.add(db, origin)
+            own = credits(directory, origin, db, config.get("limits", {}).get("max_journal_bytes", 4*1024**3))
+            for request in journal(directory / "requests.jsonl", max_line=16384):
+                match = own.take(request["request_id"])
+                if match is not None:
+                    sequence, output, batch = match
+                    if (sequence != request["sequence"] or output["append_us"] != request["first_materialized_us"]
+                            or output["event"] != request["first_materialized_event"]
+                            or request["admitted_us"] is None):
+                        raise ValueError("origin request and output disagree")
+                elif request["first_materialized_us"] is not None:
+                    raise ValueError("missing origin credit")
+                if request["admitted_us"] is None:
+                    not_admitted += 1
+                    continue
+                at = stages.timestamp(request["admitted_us"]) - epoch
+                if at < 0:
+                    raise ValueError("admission before load")
+                if at >= end * US:
+                    late += 1
+                    continue
+                counts = pre if at < split * US else post
+                counts["admitted"] += 1
+                if match is None:
+                    continue
+                counts["completed"] += 1
+                try:
+                    values, _, _ = stages.request_stages(request, output, batch, indexed)
+                except ValueError as exc:
+                    counts["excluded", str(exc)] += 1
+                    continue
+                counts["covered"] += 1
+                counts.update(dict(zip(stages.STAGES, values, strict=True)))
+                stored = request["admitted_us"] + values[0]
+                validated = stored + values[1]
+                counts["leader", stages.block_key(output["block"]), stages.batch_key(batch["key"]),
+                       stored, validated, origin, validated + values[2]] += 1
+            if own:
+                raise ValueError("origin credits outside request cohort")
     return dict(schema="figure4-raptr-stages-v1", run_id=config["run_id"],
                 configuration_sha256=digest, fault_at_s=split, loss=summary["loss"],
                 not_admitted=not_admitted, late_admissions=late,

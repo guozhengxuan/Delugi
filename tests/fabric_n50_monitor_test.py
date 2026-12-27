@@ -120,6 +120,23 @@ class FiftyHostMonitorTest(unittest.TestCase):
                                      plan=dict(plan_sha256=self.auth['plan_sha256'], config=dict(committees=[50])))
         self.enterContext(patch.object(monitored, 'Bench', return_value=self.bench))
 
+    def test_eight_vcpu_changes_sku_and_cpu_binding_together(self):
+        self.bench.plan['config']['host_vcpus'] = 8
+        with self.assertRaises(ValueError):
+            monitored.validate(self.bench, self.auth)
+        for path, plan in zip(self.paths, self.plans):
+            plan.update(instance_type='ecs.g9i.2xlarge', budget_cny=39, hourly_quote_cny=3.80)
+            plan['shared_bandwidth']['traffic_budget_cny'] = 31
+            cloud.save(path, plan)
+        with self.assertRaises(ValueError):
+            monitored.validate(self.bench, self.auth)
+        self.settings.data['resources'] = dict(cpus=list(range(8)), memory_bytes=32*2**30)
+        validated = monitored.validate(self.bench, self.auth)
+        self.assertEqual(sum(map(cloud.reservation_fen, validated)), 35000)
+        with self.assertRaises(ValueError):
+            cloud.validate_plan(dict(self.plans[0], hourly_quote_cny=3.86))
+        self.ctx.Process.assert_not_called()
+
     def test_exact_policy_ledger_and_no_standalone_launch(self):
         self.assertEqual(sum(map(cloud.reservation_fen, monitored.validate(self.bench, self.auth))), 35000)
         plan = self.plans[0]
@@ -206,8 +223,21 @@ class FiftyHostMonitorTest(unittest.TestCase):
             with patch.object(monitored, 'read', return_value=dict(fresh, **update)), \
                     self.assertRaisesRegex(RuntimeError, 'invalid'):
                 monitored.refinement_sample(self.root, lambda: True)
-        with patch.object(time, 'monotonic_ns', side_effect=[GB, 4*GB]), self.assertRaises(TimeoutError):
+        with patch.object(time, 'monotonic_ns', side_effect=[GB, 12*GB]), self.assertRaises(TimeoutError):
             monitored.refinement_sample(self.root, lambda: True)
+
+    def test_late_sample_charged_but_requires_timely_refresh_before_dispatch(self):
+        meter = monitored.FleetCost(self.plans)
+        meter.record(dict(self.row(1, 50, GB), delayed_replica=0), 50)
+        slow = meter.status(200)
+        self.assertGreater(slow['traffic_fen'], 0)
+        meter.record(self.row(2, 50, GB), 50)
+        fresh = meter.status(201)
+        self.assertEqual(fresh['traffic_fen'], slow['traffic_fen'])
+        with patch.object(monitored, 'read', side_effect=[slow, fresh]), \
+                patch.object(time, 'monotonic_ns', side_effect=[0, GB, GB, 5*GB, 5*GB]), \
+                patch.object(time, 'sleep'):
+            self.assertEqual(monitored.refinement_sample(self.root, lambda: True)['sequence'], 2)
 
     def test_changing_direction_never_nets_or_repeatedly_rounds(self):
         meter = monitored.FleetCost(self.plans)
@@ -354,6 +384,17 @@ class FiftyHostMonitorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'balanced'):
             monitored.validate(self.bench, self.auth)
 
+    def test_delayed_reply_that_crosses_stop_charged_before_another_poll(self):
+        rows = [self.row(i, i * 10) for i in range(1, 6)]
+        rows.append(dict(self.row(6, 50, 20 * GB), delayed_replica=13))
+        gate, meter = self.simulate(rows, RuntimeError, 'combined')
+        self.assertEqual(gate.set.call_count, 5)
+        self.assertEqual(meter.poll.call_count, 6)
+        final = read(self.root/'spend.json')
+        self.assertEqual(final['delayed_replica'], 13)
+        self.assertGreater(final['estimated_fen'], 33500)
+        self.assertEqual(read(self.root/'stop.json')['limit'], 'stop_fen')
+
     def test_early_region_over_limit_prevents_second_region(self):
         gate, meter = self.simulate([self.row(1, 10, 66*GB)], RuntimeError, 'combined')
         gate.set.assert_not_called()
@@ -426,7 +467,8 @@ class FiftyHostMonitorTest(unittest.TestCase):
         gate, meter = self.simulate(rows, TimeoutError, 'stale')
         self.assertEqual(gate.set.call_count, 5)
         self.assertEqual(meter.extend.call_count, 4)
-        self.assertEqual(meter.max_gap_s, 2.5)
+        self.assertEqual(meter.max_gap_s, 5)
+        self.assertEqual(meter.single_late_s, 2)
         self.assertEqual(read(self.root/'spend.json')['metered_hosts'], 50)
         self.assertTrue(read(self.root/'end.json')['cleanup_traffic_unobserved'])
 

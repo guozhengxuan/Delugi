@@ -769,8 +769,11 @@ impl Proposal {
                 if *view < 2 || *proposer != committee.leader(*view) || block.view != *view {
                     return Err("invalid fallback proposal view/leader".into());
                 }
-                if tc.view + 1 != *view {
+                if tc.view != *view - 1 {
                     return Err("fallback proposal TC must be from view - 1".into());
+                }
+                if lock_qc.view >= *view {
+                    return Err("fallback proposal lock must precede its view".into());
                 }
                 if block.parent_id != lock_qc.block_id {
                     return Err("fallback proposal block does not extend lock_qc".into());

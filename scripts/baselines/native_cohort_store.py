@@ -23,6 +23,31 @@ MAX_JOURNAL_RECORD = 4 * 1024 * 1024
 READ_CHUNK = 16 * 1024
 
 
+def _number(token, convert):
+    if len(token) > 128:
+        raise ValueError("native JSON numeric token exceeds envelope")
+    return convert(token)
+
+
+def _invalid_constant(token):
+    raise ValueError("invalid native JSON value")
+
+
+def _unique_row(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("duplicate native JSON field")
+    return row
+
+
+_ROW_DECODER = json.JSONDecoder(
+    parse_int=lambda token: _number(token, int),
+    parse_float=lambda token: _number(token, float),
+    parse_constant=_invalid_constant,
+    object_pairs_hook=_unique_row,
+)
+
+
 def native_arrival_offset(start, sequence):
     if start.get('global_rate',0):
         rate,k,rank=start['global_rate'],start['honest_origin_count'],start['origin_rank']
@@ -127,6 +152,8 @@ class JsonStream:
                 key = None
                 if char == "{":
                     key = self.string(keep, limit)
+                    if keep and key in result:
+                        raise ValueError("duplicate native JSON field")
                     self.expect(":")
                 item = self.value(keep, limit, depth + 1)
                 if keep:
@@ -147,6 +174,39 @@ class JsonStream:
             raise ValueError("invalid native JSON value")
         result = json.loads(token)
         return result if keep else None
+
+    def stream_row(self):
+        """Decode a bounded flat ledger row in C, retaining the general reader.
+
+        Autobahn writes one flat output per transaction on every host. A
+        character-by-character replay of this stream can dominate verification.
+        Only consume the candidate after parsing the entire object. In
+        particular a closing brace inside a string is not a row delimiter.
+        """
+        self.whitespace()
+        if self.peek() == "{":
+            start = self.position
+            end = self.buffer.find("}", start, start + MAX_ROW_BYTES)
+            if end < 0 and len(self.buffer) - start < MAX_ROW_BYTES:
+                # One extra bounded read avoids slow fallback on chunk splits.
+                # Leave the logical position and consumed byte count unchanged.
+                self.buffer = self.buffer[start:] + self.source.read(READ_CHUNK)
+                self.position = start = 0
+                end = self.buffer.find("}", start, MAX_ROW_BYTES)
+            if end >= 0:
+                candidate = self.buffer[start:end+1]
+                # Nested containers retain the streaming reader's depth guard.
+                if (candidate.isascii() and "[" not in candidate
+                        and candidate.find("{", 1) < 0):
+                    try:
+                        row = _ROW_DECODER.decode(candidate)
+                    except json.JSONDecodeError:
+                        pass  # Possibly a '}' in a quoted string.
+                    else:
+                        self.position = end + 1
+                        self.bytes += len(candidate)
+                        return row
+        return self.value()
 
     def ledger_items(self):
         """Yield (field,row) for streams and small required metadata only."""
@@ -170,7 +230,7 @@ class JsonStream:
                 self.whitespace()
                 if self.peek() != "]":
                     while True:
-                        row = self.value()
+                        row = self.stream_row()
                         if not isinstance(row, dict): raise ValueError("native ledger row must be an object")
                         yield key, row
                         self.whitespace()

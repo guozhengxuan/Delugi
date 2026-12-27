@@ -1,5 +1,8 @@
 //! Opt-in local causal diagnostics. This is never part of protocol state or wire.
-//! Events use one process-local monotonic origin; no event performs file I/O.
+//! Events use one process-local monotonic origin. Configured runs send full
+//! pages to a background writer. The standalone environment dump remains capped.
+mod spool;
+
 use crate::wire::{Id, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 const MAX_EVENTS: usize = 100_000;
@@ -18,6 +21,7 @@ const DETAIL_WIDTH: u64 = 8;
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub detail_stride: u64,
+    /// In-memory buffering hint for configured runs, not a lifetime event limit.
     pub max_events: usize,
 }
 impl Settings {
@@ -41,9 +45,24 @@ struct Event {
 
 #[derive(Default)]
 struct State {
+    // Environment-triggered one-shot dumps retain their explicit limit.
     events: Vec<Event>,
-    dropped: u64,
+    spool: Option<Box<spool::Spool>>,
+    sending: Option<usize>,
     counts: BTreeMap<&'static str, u64>,
+}
+
+impl State {
+    fn len(&self) -> usize {
+        self.sending
+            .unwrap_or_else(|| self.spool.as_ref().map_or(self.events.len(), |s| s.len()))
+    }
+
+    fn dropped(&self) -> u64 {
+        // The outstanding producer owns one in-flight event until send
+        // succeeds or the archive enters its sticky error state.
+        self.counts.values().sum::<u64>() - self.len() as u64 - u64::from(self.sending.is_some())
+    }
 }
 
 struct Shared {
@@ -54,6 +73,7 @@ struct Shared {
     stride: u64,
     cap: usize,
     state: Mutex<State>,
+    available: Condvar,
 }
 
 #[derive(Serialize)]
@@ -72,15 +92,33 @@ impl Trace {
         wall_origin_us: u64,
         replica: Id,
         settings: &Settings,
+        directory: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         settings.validate()?;
-        Self::new(
+        let trace = Self::new(
             origin,
             wall_origin_us,
             replica,
             settings.detail_stride,
             settings.max_events,
-        )
+        )?;
+        trace.0.state.lock().unwrap().spool =
+            Some(Box::new(spool::Spool::new(settings.max_events, directory)?));
+        Ok(trace)
+    }
+
+    fn producer(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0
+            .available
+            .wait_while(self.0.state.lock().unwrap(), |s| s.sending.is_some())
+            .unwrap()
+    }
+
+    /// Closing starts the writer's final flush and fsync asynchronously.
+    pub(crate) fn seal(&self) {
+        if let Some(spool) = &mut self.producer().spool {
+            spool.seal();
+        }
     }
 
     /// Called only after protocol quiescence by the bounded control collector.
@@ -88,20 +126,29 @@ impl Trace {
         if limit == 0 || limit > 1024 {
             return Err("trace page limit must be in 1..=1024".into());
         }
-        let state = self.0.state.lock().unwrap();
-        if offset > state.events.len() {
+        let mut state = self.producer();
+        if state.spool.as_ref().is_some_and(|s| s.finishing()) {
+            return Ok(json!({"finishing":true}));
+        }
+        let total = state.len();
+        if offset > total {
             return Err("trace offset exceeds events".into());
         }
-        let end = offset.saturating_add(limit).min(state.events.len());
-        Ok(
-            json!({"schema":"delugi-causal-trace-v2","replica":self.0.replica,
+        let end = offset.saturating_add(limit).min(total);
+        let events = match &mut state.spool {
+            Some(spool) => Value::Array(spool.read(offset, end)?),
+            None => json!(&state.events[offset..end]),
+        };
+        let end = offset + events.as_array().unwrap().len();
+        let mut page = json!({"schema":"delugi-causal-trace-v2","replica":self.0.replica,
             "clock":"microseconds from this replica's monotonic Runtime origin",
             "wall_origin_us":self.0.wall_origin_us,"host_clock_anchor":self.0.host_clock_anchor,"detail_stride":self.0.stride,
             "detail_width":DETAIL_WIDTH.min(self.0.stride),"max_events":self.0.cap,
-            "dropped":state.dropped,"counts":state.counts,"run_error":null,
-            "offset":offset,"total":state.events.len(),"events":&state.events[offset..end],
-            "next_offset":if end<state.events.len(){Some(end)}else{None}}),
-        )
+            "dropped":state.dropped(),"counts":state.counts,"run_error":null,
+            "offset":offset,"total":total,"spool":state.spool.as_ref().map(|s|s.stats()),
+            "next_offset":if end<total{Some(end)}else{None}});
+        page["events"] = events;
+        Ok(page)
     }
     pub(crate) fn from_environment(
         origin: Instant,
@@ -169,6 +216,7 @@ impl Trace {
             stride,
             cap,
             state: Mutex::new(State::default()),
+            available: Condvar::new(),
         })))
     }
 
@@ -214,24 +262,34 @@ impl Trace {
         start_us: Option<u64>,
         detail: Value,
     ) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.producer();
         *state.counts.entry(event).or_default() += 1;
-        if state.events.len() == self.0.cap {
-            state.dropped += 1;
-        } else {
-            state.events.push(Event {
-                at_us,
-                event,
-                round,
-                start_us,
-                detail,
-            });
+        let entry = Event {
+            at_us,
+            event,
+            round,
+            start_us,
+            detail,
+        };
+        if let Some(mut spool) = state.spool.take() {
+            // Move sole producer ownership out of the shared state. Neither
+            // channel backpressure nor a writer failure can hold this mutex.
+            state.sending = Some(spool.len());
+            drop(state);
+            spool.push(entry);
+            let mut state = self.0.state.lock().unwrap();
+            state.spool = Some(spool);
+            state.sending = None;
+            self.0.available.notify_all();
+        } else if state.events.len() < self.0.cap {
+            state.events.push(entry);
         }
     }
 
     pub(crate) fn summary(&self) -> Value {
         let state = self.0.state.lock().unwrap();
-        json!({"events":state.events.len(),"dropped":state.dropped,
+        json!({"events":state.len(),"dropped":state.dropped(),
+            "spool":state.spool.as_ref().map(|s|s.stats()),
             "max_events":self.0.cap,"detail_stride":self.0.stride,
             "detail_width":DETAIL_WIDTH.min(self.0.stride),"counts":state.counts})
     }
@@ -251,7 +309,7 @@ impl Trace {
             "clock":"microseconds from this replica's monotonic Runtime origin",
             "wall_origin_us":self.0.wall_origin_us,"host_clock_anchor":self.0.host_clock_anchor,"detail_stride":self.0.stride,
             "detail_width":DETAIL_WIDTH.min(self.0.stride),"max_events":self.0.cap,
-            "dropped":state.dropped,"counts":state.counts,"run_error":outcome.as_ref().err(),
+            "dropped":state.dropped(),"counts":state.counts,"run_error":outcome.as_ref().err(),
             "notes":["Core readiness and critical outbox events cover every round; detailed spans/dispatch/send events cover eight contiguous rounds per stride bucket.",
                 "For HISTORY3, round denotes its exact horizon h; next_proposal_round is h+3.",
                 "Transport enqueue is not socket write or remote delivery. Receive mailbox timestamps follow frame authentication.",
@@ -315,23 +373,25 @@ mod tests {
     }
 
     #[test]
-    fn configured_trace_pages_are_bounded_and_report_truncation() {
+    fn configured_trace_pages_survive_repeated_buffer_turnover() {
         let settings = Settings {
             detail_stride: 1,
             max_events: 2,
         };
-        let trace = Trace::configured(Instant::now(), 123, 2, &settings).unwrap();
+        let trace = Trace::configured(Instant::now(), 123, 2, &settings, None).unwrap();
         for round in 1..=3 {
             trace.mark("classified", round, json!({}));
         }
         let first = trace.page(0, 1).unwrap();
         let second = trace.page(1, 1).unwrap();
-        assert_eq!(first["total"], 2);
-        assert_eq!(first["dropped"], 1);
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["dropped"], 0);
         assert_eq!(first["next_offset"], 1);
         assert_eq!(second["events"][0]["round"], 2);
-        assert_eq!(second["next_offset"], Value::Null);
-        assert!(trace.page(3, 1).is_err());
+        assert_eq!(second["next_offset"], 2);
+        assert_eq!(trace.page(2, 1).unwrap()["events"][0]["round"], 3);
+        assert_eq!(trace.page(3, 1).unwrap()["next_offset"], Value::Null);
+        assert!(trace.page(4, 1).is_err());
         assert!(trace.page(0, 1025).is_err());
         assert!(Settings {
             detail_stride: 0,
@@ -345,6 +405,70 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn configured_trace_reads_cross_page_ranges_and_final_partial_page() {
+        let trace = Trace::configured(
+            Instant::now(),
+            0,
+            0,
+            &Settings {
+                detail_stride: 1,
+                max_events: 250_000,
+            },
+            None,
+        )
+        .unwrap();
+        for i in 0..20_003 {
+            trace.span("handler", i, i, json!({"id": i}));
+        }
+        let summary = trace.summary();
+        assert_eq!(summary["events"], 20_003);
+        assert_eq!(summary["dropped"], 0);
+        assert!(trace.0.state.lock().unwrap().events.is_empty());
+        for offset in [19_995, 1, 1023, 2048, 0, 20_003] {
+            let page = trace.page(offset, 1024).unwrap();
+            assert_eq!(page["total"], 20_003);
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1024.min(20_003 - offset));
+            for (i, e) in events.iter().enumerate() {
+                assert_eq!(e["start_us"], i + offset);
+                assert_eq!(e["detail"]["id"], i + offset);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "large trace stress test"]
+    fn configured_million_event_trace_has_no_lifetime_limit() {
+        let trace = Trace::configured(
+            Instant::now(),
+            0,
+            0,
+            &Settings {
+                detail_stride: 1,
+                max_events: 250_000,
+            },
+            None,
+        )
+        .unwrap();
+        const TOTAL: usize = 1_000_003;
+        for i in 0..TOTAL {
+            trace.mark("transport_enqueue", i as u64, json!({"kind":"BATCH"}));
+        }
+        for offset in (0..TOTAL).step_by(1024) {
+            let page = trace.page(offset, 1024).unwrap();
+            assert_eq!(page["total"], TOTAL);
+            assert_eq!(page["dropped"], 0);
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), (TOTAL - offset).min(1024));
+            for (i, e) in events.iter().enumerate() {
+                assert_eq!(e["round"], i + offset);
+                assert_eq!(e["detail"]["kind"], "BATCH");
+            }
+        }
+        println!("{}", trace.summary());
     }
 
     #[test]

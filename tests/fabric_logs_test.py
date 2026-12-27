@@ -10,6 +10,9 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'benchmark'))
 from bench.logs import LogParser,ParseError
 from bench.plot import render
 from bench import build
+import campaign_execute
+import compact_campaign
+import sweep_results
 
 
 class FabricLogs(unittest.TestCase):
@@ -29,6 +32,81 @@ class FabricLogs(unittest.TestCase):
 
     def save(self):
         (self.root/'state.json').write_text(json.dumps(self.state));(self.root/'plan.json').write_text(json.dumps(self.plan))
+
+    def warmed_sweep(self, protocol='raptr'):
+        options = (dict(quorum_store={'batch_generation_poll_interval_ms': 50})
+                   if protocol == 'raptr' else dict(dissemination='shared', forward_interval_ms=10))
+        duration = dict(warmup_s=15, measure_s=30, drain_s=5)
+        config = dict(duration=duration, useful_transaction_bytes=25, committees=[31],
+                      host_vcpus=8, protocol_options={protocol:options})
+        cell = dict(id='one', protocol=protocol, nodes=31, case='healthy', repeat=1,
+                    total_honest_input_tps=2000)
+        self.plan = dict(config=config, trials=[cell])
+        self.plan['plan_sha256'] = compact_campaign.digest(self.plan)
+        row = campaign_execute.trial_row(cell, self.plan)
+        archive = {'archive': {'sha256': 'a'*64}}
+        bindings = {'common': archive} if protocol == 'raptr' else {'artifacts': {protocol:archive}}
+        result = dict(status='completed', warmup_us=15_000_000,
+                      cohort=dict(scheduled=60000, admitted=60000, completed=60000,
+                                  measurement_us=30_000_000, warmup=dict(duration_us=15_000_000,
+                                      completed=30000, outputs_during_measurement=60),
+                                  window=dict(completion_count=59940, unique_completion_tps=1998)))
+        effective = dict(duration=duration, total_honest_input_tps=2000)
+        if protocol == 'raptr':
+            effective['node_options'] = options
+        else:
+            effective.update(options)
+            result['controls'] = dict(options, max_block_bytes=1048576)
+        self.resolved = self.root/'resolved/one.json'
+        self.resolved.parent.mkdir()
+        self.resolved.write_text(json.dumps(dict(requested=config, effective=effective)))
+        path = self.root/'trials/one/result.json'
+        path.write_text(json.dumps(result))
+        row.update(status='completed', build_binding_sha256='a'*64,
+                   result=dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+                   metrics=sweep_results.metrics(result, row))
+        self.state = dict(identity=dict(plan_sha256=self.plan['plan_sha256'], bindings=bindings),
+                          status='completed', rows=[row], sweep_schema=1)
+        self.save()
+        return row
+
+    def test_warmed_replay_checks_profile_build_and_retained_cohort(self):
+        row = self.warmed_sweep()
+        parser = LogParser(self.root)
+        self.assertIn('2000 / n/a / 2000.00', parser.result())
+        summary = json.loads(Path(parser.export()['summary']).read_text())
+        saved, = summary['rows']
+        self.assertEqual((saved['window_all_origin_tps'], saved['goodput_tps']), (2000,1998))
+        self.assertEqual(saved['drain_completion_count'], 60)
+        for field, altered in (('warmup_s', 10), ('host_vcpus', 4), ('heavy_trace', 0), ('qs_poll_ms', 150),
+                               ('profile_sha256', 'b'*64), ('build_binding_sha256', 'b'*64)):
+            with self.subTest(field=field):
+                self.assertEqual(saved[field], row[field])
+                original = row[field]
+                row[field] = altered
+                self.save()
+                with self.assertRaises(ParseError):
+                    LogParser(self.root)
+                row[field] = original
+        path = self.root/'trials/one/result.json'
+        result = json.loads(path.read_bytes())
+        result['cohort']['warmup']['duration_us'] = 10_000_000
+        path.write_text(json.dumps(result))
+        row['result']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.save()
+        with self.assertRaisesRegex(ParseError, 'warmup'):
+            LogParser(self.root)
+
+    def test_warmed_replay_checks_resolved_moonshot_controls(self):
+        self.warmed_sweep('commit-moonshot')
+        self.assertEqual(LogParser(self.root).rows[0]['dissemination'], 'shared')
+        resolved = json.loads(self.resolved.read_bytes())
+        for field, altered in (('duration', dict(warmup_s=0, measure_s=30)), ('dissemination', 'local')):
+            with self.subTest(field=field):
+                edited = dict(resolved, effective=dict(resolved['effective'], **{field: altered}))
+                self.resolved.write_text(json.dumps(edited))
+                with self.assertRaises(ParseError):
+                    LogParser(self.root)
 
     def test_censored_and_failed_runs_are_retained_and_rendered(self):
         parser=LogParser(self.root);out=parser.export()

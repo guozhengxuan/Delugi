@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 
 import run_raptr_shared_local as native
+import raptr_trace
 
 ENDPOINT = 'verified_contiguous_application_acceptance_v2'
 STAGES = ('Batch formation', 'Dissemination / inclusion', 'Consensus',
@@ -27,6 +28,37 @@ BATCH_BOUNDARIES = {'batch_broadcast', 'batch_received', 'batch_queued', 'proof_
 VOTE_BOUNDARIES = {'qc_vote_sent', 'qc_vote_received', 'cc_vote_sent', 'cc_vote_received'}
 DELTA_EVENTS = BATCH_BOUNDARIES | VOTE_BOUNDARIES | {
     'proposal_pull_started', 'proposal_payload_selected', 'proposal_emitted', 'restricted_broadcast'}
+INGEST_COUNTERS = (
+    'checked_batches', 'skipped_batches', 'failed_checks', 'evicted_batches',
+    'hit_batches', 'hit_transactions', 'miss_batches', 'miss_transactions',
+    'cached_payload_bytes', 'cached_transactions',
+)
+INGEST_HITS = ('early_hit_batches', 'early_hit_transactions', 'late_hit_batches', 'late_hit_transactions')
+
+
+def _ingest_counters(ingest):
+    if not isinstance(ingest, dict):
+        raise ValueError('invalid Raptr ingest verification counters')
+    counters = {name: native.uint(ingest[name], name)
+                for name in INGEST_COUNTERS + INGEST_HITS if name in ingest}
+    # Early hits are claimed at ordered release, including sections that
+    # may still be waiting for publication credit at freeze. Late hits are
+    # claimed by the publisher. Older receipts do not distinguish the two.
+    if any(k in counters for k in INGEST_HITS):
+        for unit in ('batches', 'transactions'):
+            early, late, total = ('early_hit_'+unit, 'late_hit_'+unit, 'hit_'+unit)
+            if (not {early, late, total} <= counters.keys()
+                    or counters[early] + counters[late] != counters[total]):
+                raise ValueError('inconsistent Raptr ingest cache hits')
+    return counters
+
+
+def _operation_totals(series, names):
+    """Keep the compact operation totals, excluding per-operation histograms."""
+    return {
+        name: {field: native.uint(series[name][field], field)
+               for field in ('count', 'sum_ns', 'max_ns')}
+        for name in names if name in series}
 
 
 def timestamp(value):
@@ -57,9 +89,18 @@ def section_key(section):
     raise ValueError('invalid native output section')
 
 
-def indexes(events):
-    batches, proposals, commits, payloads, prefixes = {}, {}, {}, {}, {}
-    for event in sorted(events, key=lambda e: timestamp(e['at_us'])):
+def indexes(events, db=None):
+    """First timestamps by exact identity, independent of the observer's arrival order."""
+    batches, proposals, commits, payloads, prefixes = (
+        {} if db is None else raptr_trace.Boundary(db, i) for i in range(5))
+    def record(table, key, at):
+        if db is None:
+            table[key] = min(at, table.get(key, at))
+        else:
+            table.record(key, at)
+
+    for event in events:
+        at = timestamp(event['at_us'])
         name = event.get('event')
         if name in DELTA_EVENTS:
             # Additional message boundaries share this archive with the original
@@ -98,9 +139,9 @@ def indexes(events):
         if name not in EVENTS:
             raise ValueError('unknown latency event')
         if name in ('batch_stored', 'availability_quorum'):
-            batches.setdefault((name, batch_key(event['batch'])), event['at_us'])
+            record(batches, (name, batch_key(event['batch'])), at)
         elif name == 'proposal_validated':
-            proposals.setdefault(block_key(event), event['at_us'])
+            record(proposals, block_key(event), at)
         elif name == 'committed':
             first, last = event['from_prefix'], event['to_prefix']
             if (type(first) is not int or type(last) is not int or not 0 <= first <= last <= 8
@@ -109,11 +150,12 @@ def indexes(events):
             sections = list(range(first, last))
             if event['include_proofs']:
                 sections.insert(0, -1)
+            block = block_key(event)
             for section in sections:
-                commits.setdefault((*block_key(event), section), event['at_us'])
+                record(commits, (*block, section), at)
         else:
             target = payloads if name == 'payload_ready' else prefixes
-            target.setdefault((*block_key(event), section_key(event['section'])), event['at_us'])
+            record(target, (*block_key(event), section_key(event['section'])), at)
     return batches, proposals, commits, payloads, prefixes
 
 
@@ -186,7 +228,7 @@ def authentication_map(authentication, correct_replicas):
     return authentication
 
 
-def analyze(config_path, replica_directory, correct_replicas, *, authentication):
+def analyze(config_path, replica_directory, correct_replicas, *, authentication, warmup_us=0):
     """Use the native verifier's per-replica result, then bind all parsed bytes."""
     from role_summary import aggregate
     from run_raptr_sustained import journal
@@ -240,91 +282,102 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
         profile = native.bounded_json(directory/'effective-profile.json')
         if profile.get('output_endpoint') != ENDPOINT:
             raise ValueError('archive uses a different application endpoint')
-        trace = native.bounded_json(directory/'latency-trace.json',
-                                    limit=min(1024**3, options['max_events']*1024+4096))
-        if (trace.get('schema') != 'raptr-latency-trace-v1' or trace.get('replica') != origin
-                or trace.get('run_id') != config['run_id'] or trace.get('configuration_sha256') != config_hash
-                or trace.get('clock') != 'CLOCK_MONOTONIC' or trace.get('max_events') != options['max_events']):
-            raise ValueError('trace and request cohort belong to different runs or clocks')
-        if trace.get('dropped') != 0 or len(trace['events']) > options['max_events']:
-            raise ValueError('incomplete or oversized latency trace')
-        indexed = indexes(trace['events'])
-        own = {}
-        for output in journal(directory/'output.jsonl', max_rows=900_000,
-                              max_bytes=config.get('limits', {}).get('max_journal_bytes', 4*1024**3)):
-            for batch in output['batches']:
-                for tx in batch['transactions']:
-                    if tx['own_credit']:
-                        if (tx['origin'] != origin or not tx['eligible'] or not tx['first_seen']
-                                or tx['request_id'] in own):
-                            raise ValueError('invalid or duplicate credited output')
-                        own[tx['request_id']] = (output, batch)
-        counts = Counter()
-        epoch = timestamp(body['epoch_us'])
-        end = epoch+config['measurement_duration_ms']*1000
-        for request in journal(directory/'requests.jsonl', max_line=16384):
-            if not epoch <= timestamp(request['planned_us']) < end:
-                continue
-            scheduled += 1; counts['scheduled'] += 1
-            admitted += request['admitted_us'] is not None
-            materialized = request['first_materialized_us']
-            if materialized is None:
-                if request['request_id'] in own:
-                    raise ValueError('credited output missing from request ledger')
-                excluded['unfinished_or_not_admitted'] += 1
-                summary.add(request['admitted_us'], None, [])
-                continue
-            if (request['admitted_us'] is None or request.get('rejected_us') is not None
-                    or request.get('cancelled_us') is not None):
-                raise ValueError('unadmitted request received output credit')
-            try:
-                output, batch = own.pop(request['request_id'])
-            except KeyError as error:
-                raise ValueError('completed request lacks credited output') from error
-            if (output['append_us'] != materialized or output['event'] != request['first_materialized_event']):
-                raise ValueError('request and output endpoints disagree')
-            completed += 1; counts['completed'] += 1
-            try:
-                stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed)
-            except ValueError as error:
-                excluded[str(error)] += 1
-                summary.add(request['admitted_us'], materialized, [], reason=str(error))
-                continue
-            summary.add_intervals(request['admitted_us'], materialized, stages)
-            covered += 1; counts['covered'] += 1
-            sums = [a+b for a, b in zip(sums, stages)]
-            schedule_sum += request['admitted_us']-request['planned_us']
-            journal_sum += diagnostic_journal
-            availability_counts[availability['status']] += 1
-            if availability['status'] == 'observed':
-                availability_sum += availability['duration_us']
-                availability_after += availability['after_proposal']
-            if availability['status'] != 'observed':
-                serial_excluded['availability_'+availability['status']] += 1
-            elif availability['after_proposal']:
-                serial_excluded['availability_after_execution_proposal'] += 1
-            else:
-                dissemination = availability['duration_us']
-                split = [stages[0], dissemination, stages[1]-dissemination, *stages[2:]]
-                if any(value < 0 for value in split) or sum(split) != sum(stages):
-                    raise ValueError('serial quorum stage sum mismatch')
-                serial_sums = [a+b for a, b in zip(serial_sums, split)]
-                serial_schedule_sum += request['admitted_us']-request['planned_us']
-                serial_covered += 1
-        if own:
-            raise ValueError('credited output outside scheduled cohort')
+        with raptr_trace.storage() as db:
+            with raptr_trace.read(directory/'latency-trace.json', config, config_hash, origin,
+                                  files['latency-trace.json']) as trace:
+                indexed = indexes(trace['events'], db)
+            outputs = journal(directory/'output.jsonl', max_rows=900_000,
+                              max_bytes=config.get('limits', {}).get('max_journal_bytes', 4*1024**3))
+            own = raptr_trace.Credits(db, outputs, origin)
+            counts = Counter()
+            epoch = timestamp(body['epoch_us'])
+            end = epoch+config['measurement_duration_ms']*1000
+            for request in journal(directory/'requests.jsonl', max_line=16384):
+                planned = timestamp(request['planned_us'])
+                if not epoch <= planned < end:
+                    continue
+                measured = planned >= epoch+warmup_us
+                if measured:
+                    scheduled += 1; counts['scheduled'] += 1
+                    admitted += request['admitted_us'] is not None
+                materialized = request['first_materialized_us']
+                match = own.take(request['request_id'])
+                if materialized is None:
+                    if match is not None:
+                        raise ValueError('credited output missing from request ledger')
+                    if not measured:
+                        continue
+                    excluded['unfinished_or_not_admitted'] += 1
+                    summary.add(request['admitted_us'], None, [])
+                    continue
+                if (request['admitted_us'] is None or request.get('rejected_us') is not None
+                        or request.get('cancelled_us') is not None):
+                    raise ValueError('unadmitted request received output credit')
+                if match is None:
+                    raise ValueError('completed request lacks credited output')
+                sequence, output, batch = match
+                if ((sequence is not None and sequence != request['sequence'])
+                        or output['append_us'] != materialized or output['event'] != request['first_materialized_event']):
+                    raise ValueError('request and output endpoints disagree')
+                if not measured:
+                    continue
+                completed += 1; counts['completed'] += 1
+                try:
+                    stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed)
+                except ValueError as error:
+                    excluded[str(error)] += 1
+                    summary.add(request['admitted_us'], materialized, [], reason=str(error))
+                    continue
+                summary.add_intervals(request['admitted_us'], materialized, stages)
+                covered += 1; counts['covered'] += 1
+                sums = [a+b for a, b in zip(sums, stages)]
+                schedule_sum += request['admitted_us']-request['planned_us']
+                journal_sum += diagnostic_journal
+                availability_counts[availability['status']] += 1
+                if availability['status'] == 'observed':
+                    availability_sum += availability['duration_us']
+                    availability_after += availability['after_proposal']
+                if availability['status'] != 'observed':
+                    serial_excluded['availability_'+availability['status']] += 1
+                elif availability['after_proposal']:
+                    serial_excluded['availability_after_execution_proposal'] += 1
+                else:
+                    dissemination = availability['duration_us']
+                    split = [stages[0], dissemination, stages[1]-dissemination, *stages[2:]]
+                    if any(value < 0 for value in split) or sum(split) != sum(stages):
+                        raise ValueError('serial quorum stage sum mismatch')
+                    serial_sums = [a+b for a, b in zip(serial_sums, split)]
+                    serial_schedule_sum += request['admitted_us']-request['planned_us']
+                    serial_covered += 1
+            if own:
+                raise ValueError('credited output outside scheduled cohort')
         per_origin[str(origin)] = dict(counts)
         report = summary.report()
+        if 'event_count' in trace:
+            report['trace_spool'] = {k: trace[k] for k in ('event_count', 'max_events', 'dropped')}
+            for field in ('backpressure_count', 'backpressure_us', 'bytes'):
+                if field in trace.get('spool', {}):
+                    report['trace_spool'][field] = trace['spool'][field]
         # Keep bounded operation totals alongside the transaction-weighted
         # stages. These wall times overlap and must never be added to latency.
-        profile = trace.get('adapter_profile') or {}
-        publication = profile.get('measurements', {}).get('publication', {})
+        measurements = (trace.get('adapter_profile') or {}).get('measurements', {})
+        publication = measurements.get('publication', {})
         if publication:
-            report['publication_operations'] = {
-                name: {field: native.uint(publication[name][field], field)
-                       for field in ('count', 'sum_ns', 'max_ns')}
-                for name in ('blocking_queue', 'identify', 'parallel_batch', 'serial_batch',
-                             'credit', 'construct', 'append') if name in publication}
+            report['publication_operations'] = _operation_totals(publication, (
+                'blocking_queue', 'identify', 'parallel_batch', 'serial_batch',
+                'credit', 'construct', 'append'))
+        # These are whole-replica diagnostics, including warmup and drain.
+        # Take cache counters from the verified receipt itself. Older archives
+        # may lack them and disabled speculative checks serialize as null.
+        ingest = body.get('ingest_verification')
+        if ingest is not None:
+            counters = _ingest_counters(ingest)
+            if counters:
+                report['ingest_verification'] = counters
+        operations = _operation_totals(measurements.get('ingest', {}), (
+            'queue', 'validation', 'parallel_batch', 'serial_batch'))
+        if operations:
+            report['ingest_operations'] = operations
         if 'role_timing' in trace:
             # The trace digest is in the authenticated receipt. These count
             # operations per replica, independently of transaction coverage.

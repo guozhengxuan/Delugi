@@ -81,7 +81,7 @@ def local_result(protocol, trial_directory):
         if 'origin_stages' in source:
             result.update(origin_stages=source['origin_stages'], stage_run_id=source['stage_run_id'])
             break
-    for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
+    for key in ('error', 'warmup_us', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
                 'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map',
                 'qc_signer_identities_available', 'use_fast_path'):
         if key in trial:
@@ -97,7 +97,7 @@ def local_result(protocol, trial_directory):
                               **moonshot_budget.recorded_dissemination(trial['controls'])}
     elif protocol == 'simpleit-mempool':
         run = trial.get('run', {})
-        for key in ('signature_mode','threshold_lanes_only','threshold_public_sha256','ordering_rbc','use_fast_path'):
+        for key in ('signature_mode','threshold_lanes_only','author_collected','threshold_public_sha256','ordering_rbc','use_fast_path'):
             if key in run:
                 result[key] = run[key]
     elif protocol.startswith('autobahn') and 'native_output_evidence' in trial:
@@ -148,6 +148,13 @@ def check_authentication(result, enabled, *, recorded_mode=None):
 def check_controls(result, row, options, *, recorded_mode=None):
     """Check signing, fast-path and proposal controls on live runs and replay."""
     p = row['protocol']
+    if row.get('warmup_s'):
+        cohort = result.get('reduction',result).get('cohort',{})
+        if (result.get('warmup_us') != row['warmup_s']*1_000_000
+                or cohort.get('warmup',{}).get('duration_us') != result.get('warmup_us')
+                or cohort.get('measurement_us') != row['duration_s']*1_000_000
+                or cohort.get('scheduled') != row['rate']*row['duration_s']):
+            raise ValueError('measured cohort differs from declared warmup or offered population')
     if p == 'delugi':
         from spec_provenance import PROPOSAL_COUNTERS, compression_profile, valid_proposal_counts
         from spec_provenance import compact_vote_profile
@@ -227,6 +234,7 @@ def check_controls(result, row, options, *, recorded_mode=None):
         if (recorded_mode not in (None,expected['signature_mode'])
                 or result.get('signature_mode','native') != expected['signature_mode']
                 or result.get('threshold_lanes_only',False) is not expected['threshold_lanes_only']
+                or result.get('author_collected',False) is not expected.get('author_collected',False)
                 or result.get('use_fast_path',False) is not False or result.get('ordering_rbc','opt-rbc')!='opt-rbc'):
             raise ValueError('Simple-IT mempool signature scope or ordering differs from requested policy')
         if not expected['threshold_signatures']:
@@ -240,7 +248,7 @@ def check_controls(result, row, options, *, recorded_mode=None):
                 or result.get('ordering_rbc')!='opt-rbc' or result.get('use_fast_path') is not False):
             raise ValueError('missing Simple-IT threshold deployment evidence')
         summary = summarize_threshold(counters['by_replica'], dict(nodes=row['nodes'],case=row['case'],
-                                     threshold_public_sha256=fingerprint,threshold_lanes_only=True))
+                                     threshold_public_sha256=fingerprint,**expected))
         if counters != summary:
             raise ValueError('Simple-IT threshold operation summary changed')
 
@@ -280,9 +288,13 @@ def with_output_gaps(result, trial_directory):
                     raise ValueError('origin stages differ from verified admission-to-output durations')
             first = previous = inside = None
             count = 0
-            for (stamp,) in db.execute(
-                    'SELECT done FROM requests WHERE origin=? AND admitted IS NOT NULL '
-                    'AND done>=? AND done<? ORDER BY done', (origin, start, end)):
+            sql = ('SELECT done FROM requests WHERE origin=? AND admitted IS NOT NULL '
+                   'AND done>=? AND done<? ')
+            args = (origin, start, end)
+            if result.get('warmup_us'):
+                sql += 'AND scheduled>=? AND scheduled<? '
+                args += (start, end)
+            for (stamp,) in db.execute(sql + 'ORDER BY done', args):
                 if first is None:
                     first = stamp
                 else:
@@ -311,7 +323,7 @@ def _traffic(result, protocol):
     ledger = result.get('traffic_ledger')
     if not ledger and protocol.startswith('simpleit-'):
         ledger = result.get('reduction', {}).get('traffic')
-    if not ledger or 'measurement_written_bytes' not in ledger:
+    if result.get('warmup_us') or not ledger or 'measurement_written_bytes' not in ledger:
         return campaign_traffic.normalize(protocol, result)
     measured = campaign_traffic.count(ledger['measurement_written_bytes'])
     total = ledger.get('whole_run_written_bytes')
@@ -349,6 +361,9 @@ def _gaps(result, reduced):
 
 
 def _actual_offered(result, reduced, protocol):
+    if result.get('warmup_us'):
+        # Full native receipts do not split attempts at the schedule boundary.
+        return None
     if protocol.startswith('simpleit-'):
         # Local reduction and remote typed-verifier receipts expose the same
         # populations for each honest origin. Preserve gaps in that evidence.
@@ -382,8 +397,51 @@ def _archive_bytes(result, protocol):
     return total
 
 
+def _raptr_admission(reports, nodes):
+    """Whole-run initial QS batch admission, including warmup and drain."""
+    if not any('batch_admission' in r for r in reports):
+        return {}  # older receipts
+    if len(reports) != nodes:
+        raise ValueError('incomplete Raptr admission reports')
+    from replica_evidence import fingerprint
+    sums = ('deferred', 'resumed', 'refused', 'refused_payload_bytes', 'waiting_frames', 'waiting_bytes')
+    maxima = ('peak_bytes', 'peak_frames')
+    counts = dict.fromkeys((*sums, *maxima, 'local_waits'), 0)
+
+    def counter(row, name):
+        value = row.get(name)
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError('invalid Raptr batch admission counter')
+        return value
+
+    for i, report in enumerate(reports):
+        a = report.get('batch_admission')
+        if (not isinstance(a, dict) or not isinstance(a.get('peers'), list)
+                or report.get('origin') != i or len(a['peers']) != nodes
+                or report.get('sha256') != fingerprint({k:v for k,v in report.items() if k != 'sha256'})):
+            raise ValueError('invalid Raptr admission report binding')
+        counts['local_waits'] += counter(a, 'local_waits')
+        frames = counter(a, 'per_peer_pending_frames')
+        size = counter(a, 'per_peer_pending_bytes')
+        for target, peer in enumerate(a['peers']):
+            if not isinstance(peer, dict):
+                raise ValueError('invalid Raptr peer admission report')
+            for key in sums:
+                counts[key] += counter(peer, key)
+            for key in maxima:
+                counts[key] = max(counts[key], counter(peer, key))
+            if (peer['deferred'] != peer['resumed'] + peer['waiting_frames']
+                    or not peer['waiting_frames'] <= peer['peak_frames'] <= frames
+                    or not peer['waiting_bytes'] <= peer['peak_bytes'] <= size
+                    or (i == target and any(peer[k] for k in (*sums, *maxima)))):
+                raise ValueError('inconsistent Raptr peer admission report')
+    return {'qs_batch_' + k:v for k,v in counts.items()}
+
+
 def metrics(result, row):
     """Extract campaign metrics from an already verified local or remote result."""
+    if result.get('status') in ('failed', 'interrupted', 'not_run'):
+        return None  # Unverified partial cohorts must not become measurements.
     reduced = result.get('reduction', result)
     cohort = reduced.get('cohort')
     if not cohort:
@@ -404,7 +462,13 @@ def metrics(result, row):
     offered = _actual_offered(result, reduced, row['protocol'])
     if offered is not None and (type(offered) is not int or not (admitted or 0) <= offered <= scheduled):
         raise ValueError('inconsistent actual offered population')
+    carry = cohort.get('warmup', {}).get('outputs_during_measurement', 0)
+    if type(carry) is not int or not 0 <= carry <= cohort.get('warmup', {}).get('completed', 0):
+        raise ValueError('invalid warmup output population')
+    window_count = window.get('completion_count')
     data = {
+        **(dict(carry_in_completion_count=carry, window_all_origin_tps=(window_count + carry) / duration)
+           if result.get('warmup_us') and duration and window_count is not None else {}),
         'scheduled': scheduled, 'admitted': admitted, 'completed': completed,
         'unfinished': scheduled - completed, 'rejected': cohort.get('rejected'),
         'unadmitted': scheduled - admitted if admitted is not None else None,
@@ -428,6 +492,8 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
+    if row['protocol'] == 'raptr':
+        data.update(_raptr_admission(result.get('replica_evidence', []), nodes))
     if 'replica_evidence_bytes' in result:
         drains = [campaign_traffic.count(o['drain_us']) for o in cohort['origins']]
         if len(drains) != nodes or not drains or max(drains) > 5_000_000:
@@ -438,7 +504,7 @@ def metrics(result, row):
     archived = _archive_bytes(result, row['protocol'])
     if archived is not None:
         data['evidence_archive_bytes'] = archived
-    for key in ('threshold_lanes_only','use_fast_path','ordering_rbc','log_sampling'):
+    for key in ('threshold_lanes_only','author_collected','use_fast_path','ordering_rbc','log_sampling'):
         if key in result:
             data[key]=result[key]
     if row['protocol'] == 'delugi' and result.get('compact_vote'):
@@ -453,6 +519,15 @@ def metrics(result, row):
             counters = result['proposal_compression_stats'][boundary]
             for name in ('logical_bytes', 'wire_bytes', 'written_bytes'):
                 data[f'proposal_{boundary}_{name}'] = counters[name]
+    if row['protocol'] == 'commit-moonshot' and 'controls' in result:
+        data['dissemination'] = result['controls'].get('dissemination', 'local')
+        signed = [r['proposer_block_commit'] for r in result.get('origin_stages',[]) if 'proposer_block_commit' in r]
+        if signed and (len(signed) == len(result['origin_stages']) or any(r['blocks'] for r in signed)):
+            if len(signed) != len(result['origin_stages']):
+                raise ValueError('incomplete proposer block counts')
+            blocks = sum(r['blocks'] for r in signed)
+            data['proposer_committed_blocks'] = blocks
+            data['proposer_block_commit_mean_ms'] = sum(r['sum_us'] for r in signed)/blocks/1000 if blocks else None
     if 'signature_mode' in result:
         data['signature_mode'] = result['signature_mode']
         data['native_qc_binds_lane_tip_map'] = result.get('native_qc_binds_lane_tip_map')
@@ -493,6 +568,20 @@ def metrics(result, row):
     return data
 
 
+def _sha(text):
+    return isinstance(text, str) and len(text) == 64 and all(c in '0123456789abcdef' for c in text)
+
+
+def build_digest(state, protocol):
+    bindings = state['identity'].get('bindings', {})
+    artifacts = bindings.get('artifacts', bindings)
+    role = 'common' if protocol in ('raptr', 'delugi') else protocol
+    archive = artifacts.get(role, {}).get('archive', {})
+    if not _sha(archive.get('sha256')):
+        raise ValueError('missing unified build binding for ' + role)
+    return archive['sha256']
+
+
 def trial_rows(state, plan=None):
     """Flatten both compact campaign state and previously exported Fabric rows."""
     plan = plan or {}
@@ -505,6 +594,19 @@ def trial_rows(state, plan=None):
         row = {k: raw.get(k) for k in defaults}
         row.update({k: v for k, v in raw.items() if k not in ('result', 'metrics')})
         row.update(raw.get('metrics') or {})
+        if row.get('host_vcpus') == 8 and row['status'] in SUCCESS:
+            if 'identity' in state:
+                digest = build_digest(state, row['protocol'])
+                if row.get('build_binding_sha256', digest) != digest:
+                    raise ValueError('trial build binding differs from campaign')
+                row['build_binding_sha256'] = digest
+            elif not _sha(row.get('build_binding_sha256')):
+                raise ValueError('missing archived build binding')
+        # Both counts cover the same intended-arrival cohort.
+        if (config.get('duration', {}).get('warmup_s') is not None
+                and row.get('measurement_completion_count') is not None
+                and row.get('completed') is not None):
+            row['drain_completion_count'] = row['completed'] - row['measurement_completion_count']
         if raw.get('result'):
             row['result_sha256'] = raw['result'].get('sha256')
         if row['repeat'] is None:
@@ -559,9 +661,17 @@ def grouped(rows):
     Failed and unrun attempts are counted separately from measured repeats.
     """
     groups = defaultdict(list)
+    # A multi-rate line is a single treatment even when no rate was repeated.
+    controls = {}
     dimensions = ('nodes', 'case', 'protocol', 'rate')
     for row in rows:
-        groups[row['nodes'], row['case'], series_key(row), row['rate']].append(row)
+        curve = row['nodes'], row['case'], series_key(row)
+        if row['status'] in SUCCESS:
+            spec = tuple(row.get(k) for k in ('profile_sha256','build_binding_sha256',
+                'warmup_s','host_vcpus','dissemination','qs_poll_ms','heavy_trace'))
+            if controls.setdefault(curve, spec) != spec:
+                raise ValueError('cannot draw a curve across different builds or workload profiles')
+        groups[(*curve, row['rate'])].append(row)
     output = []
     for key in sorted(groups, key=lambda k: (*k[:3], k[3] or 0)):
         attempts = groups[key]
@@ -581,7 +691,9 @@ def grouped(rows):
             raise ValueError('cannot pool trials with different signature modes')
         if any('signature_mode' in r for r in measured):
             item['signature_mode'] = next(iter(modes))
-        for field in ('threshold_lanes_only','use_fast_path','ordering_rbc',
+        for field in ('warmup_s','dissemination','profile_sha256','build_binding_sha256',
+                      'qs_poll_ms','heavy_trace','host_vcpus',
+                      'threshold_lanes_only','author_collected','use_fast_path','ordering_rbc',
                       'proposal_compression','proposal_compression_role',
                       'compact_vote','compact_vote_role','compact_vote_proof_sha256'):
             if any(field in r for r in measured):
@@ -598,7 +710,7 @@ def grouped(rows):
                     failed_trials=sum(r['status'] in ('failed', 'interrupted') for r in attempts),
                     unrun_trials=sum(r['status'] == 'not_run' for r in attempts),
                     partial_cohorts=sum((r.get('completed') or 0) < (r.get('scheduled') or 0) for r in measured))
-        for name in ('scheduled_tps', 'actual_offered_tps', 'admission_tps', 'goodput_tps',
+        for name in ('scheduled_tps', 'actual_offered_tps', 'admission_tps', 'goodput_tps', 'window_all_origin_tps',
                      'admission_fraction', 'completion_fraction', 'admitted_completion_fraction',
                      'traffic_mbps_per_replica', 'max_origin_output_gap_ms', 'max_inter_output_ms',
                      'latest_first_output_ms', 'max_matched_repair_ms', 'max_first_postresume_qc_ms'):
@@ -662,7 +774,8 @@ def export_reports(state, directory, *, plan=None):
                   rows=rows, by_rate=by_rate,
                   aggregation='Median and range across measured repeats. A censored percentile contributes only to a lower bound. No pooled quantiles.',
                   endpoints=ENDPOINTS,
-                  throughput='Unique own-origin outputs per second in the measurement window. Cohort completion includes drain.',
+                  throughput='window_all_origin_tps includes warmup outputs arriving during measurement. goodput_tps excludes carry-in in warmed trials. Neither includes drain.',
+                  latency_cohort='Scheduled during measurement, including drain completions and censored admissions.',
                   output_gap='Longest duration without own-origin output across origin-local measurement windows, including both edges. It also reflects sparse input.',
                   traffic='Measured sender writes divided by the declared window and committee size. See per-trial counter boundaries.')
     if plan and state.get('source') == 'uniform-loopback-v1':

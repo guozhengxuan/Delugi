@@ -158,6 +158,12 @@ pub enum Error {
     ConflictingBlock,
     ConflictingBatch,
     Capacity,
+    CapacityLimit {
+        field: &'static str,
+        pending: u64,
+        additional: u64,
+        limit: u64,
+    },
     UnknownTicket,
     AlreadyResolved,
     TransactionCount,
@@ -266,16 +272,25 @@ impl<T> OutputContract<T> {
         }
     }
 
+    /// An exact replay consumes no additional output capacity. Callers with
+    /// a bounded publication channel can check this before acquiring slots.
+    pub fn duplicate_reservation(&self, slice: &CommitSlice) -> Option<Reservation> {
+        self.entries
+            .iter()
+            .position(|entry| &entry.slice == slice)
+            .map(|index| Reservation {
+                ticket: Ticket(index),
+                duplicate: true,
+            })
+    }
+
     pub fn reserve(&mut self, slice: CommitSlice) -> Result<Reservation, Error> {
         if self.frozen {
             return Err(Error::Frozen);
         }
         slice.validate_shape()?;
-        if let Some(index) = self.entries.iter().position(|entry| entry.slice == slice) {
-            return Ok(Reservation {
-                ticket: Ticket(index),
-                duplicate: true,
-            });
+        if let Some(existing) = self.duplicate_reservation(&slice) {
+            return Ok(existing);
         }
         let first = slice
             .sub_blocks
@@ -358,10 +373,28 @@ impl<T> OutputContract<T> {
         self.published_transactions
             .checked_add(pending_transactions)
             .ok_or(Error::Capacity)?;
-        if pending_transactions > self.limits.max_pending_transactions
-            || pending_bytes > self.limits.max_pending_payload_bytes
-        {
-            return Err(Error::Capacity);
+        for (field, pending, additional, limit) in [
+            (
+                "max_pending_transactions",
+                self.pending_transactions,
+                transactions,
+                self.limits.max_pending_transactions,
+            ),
+            (
+                "max_pending_payload_bytes",
+                self.pending_bytes,
+                bytes,
+                self.limits.max_pending_payload_bytes,
+            ),
+        ] {
+            if additional > limit.saturating_sub(pending) {
+                return Err(Error::CapacityLimit {
+                    field,
+                    pending,
+                    additional,
+                    limit,
+                });
+            }
         }
         let sections = slice.canonical_sections()?;
         // Commit metadata only after every validation/budget check succeeds.

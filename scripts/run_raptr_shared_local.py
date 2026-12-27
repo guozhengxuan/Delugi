@@ -500,8 +500,8 @@ class Child:
             raise ValueError("pause did not span a positive observed interval")
         return observation
 
-    def check(self, allow_exit=False):
-        members = self.owned.members()
+    def check(self, allow_exit=False, *, snapshot=None):
+        members = self.owned.members() if snapshot is None else self.owned.observed_members(snapshot)
         for path in (Path(self.stdout.name), Path(self.stderr.name)):
             if path.stat().st_size > MAX_LOG:
                 raise RuntimeError("native process log exceeds declared envelope")
@@ -697,11 +697,16 @@ def sampled_run_bytes(output, disk_limit):
 
 
 def resource_sample(children, output, rss_limit, disk_limit):
-    rss = sum(child.check(allow_exit=True) for child in children)
-    size = sampled_run_bytes(output, disk_limit)
+    # Reading the entire host process table per child can span several
+    # seconds under load and sum RSS values from different shutdown phases.
+    snapshot = ownership.process_table()
+    observed = clock_us()
+    rss = sum(child.check(allow_exit=True, snapshot=snapshot) for child in children)
     if rss > rss_limit:
-        raise RuntimeError("owned children exceeded sampled aggregate RSS envelope")
-    return {"observed_us": clock_us(), "owned_rss_bytes": rss, "run_bytes": size}
+        raise RuntimeError(f"owned children exceeded sampled aggregate RSS envelope "
+                           f"at {observed} us: {rss} > {rss_limit} bytes")
+    size = sampled_run_bytes(output, disk_limit)
+    return {"observed_us": observed, "owned_rss_bytes": rss, "run_bytes": size}
 
 
 def await_completion(children, correct, deadline, output, *, rss_limit, disk_limit, observers=None):
@@ -905,14 +910,22 @@ def evidence_snapshot(config, correct):
 
 
 def validate_effective_profile(value, config, committee_hash, genesis_hash):
+    scheduling = config.get("scheduling") or {}
+    cpus = value.get("available_cpus")
+    modern = cpus is not None or any(k in scheduling for k in ("tokio_workers", "rayon_workers"))
+    if modern and (type(cpus) is not int or cpus < 1):
+        raise ValueError("invalid effective Raptr CPU count")
+    automatic = max(1, min(cpus // 2, 4)) if modern else 2
     expected = {"schema": 1, "profile": PROFILE, "native_policy_commit": PIN,
                 "configured_delta_ms": 100, "injected_delay_ms": 0,
                 "materialization_delay_ms": config["materialization_delay_ms"],
                 "payload_fault": config.get("payload_fault"),
                 "committee_sha256": committee_hash, "genesis_ledger_sha256": genesis_hash,
                 "limits": dict(DEFAULT_LIMITS, **config.get("limits", {})),
-                "tokio_workers": 2, "maximum_blocking_threads": 32,
+                "tokio_workers": scheduling.get("tokio_workers", automatic), "maximum_blocking_threads": 32,
                 "native_timer_multipliers": {"leader": 4.0, "partial_qc": 0.1, "fetch": 2.0, "round_sync": 15.0}}
+    if modern:
+        expected["rayon_workers"] = scheduling.get("rayon_workers", automatic)
     if any(value.get(key) != wanted for key, wanted in expected.items()):
         raise ValueError("effective native/shared service profile differs from requested local fixture")
     if not isinstance(value.get("consensus"), dict) or not isinstance(value.get("quorum_store"), dict):

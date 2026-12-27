@@ -1,5 +1,6 @@
 //! Simple-IT §5, p. 14. A lane's local certificate is distinct from
-//! eligibility for a proposal (2f+1) or a consensus vote (f+1).
+//! eligibility for a proposal (2f+1 in the original specialization)
+//! or a consensus vote (f+1). Our n=50 extension selects at n-f=34.
 use crate::aggregators::VoteAggregator;
 use crate::error::{DagError, DagResult};
 use crate::messages::{Certificate, Cut, Proposal, Vote};
@@ -37,7 +38,11 @@ impl BatchVotes {
                 .keys()
                 .map(|k| (*k, Lane::default()))
                 .collect(),
-            select: 2 * f + 1,
+            select: if committee.size() == 50 {
+                committee.quorum_threshold()
+            } else {
+                2 * f + 1
+            },
             support: f + 1,
             depth: depth.max(1),
             waiting: BTreeMap::new(),
@@ -206,7 +211,7 @@ mod tests {
 
     #[test]
     fn leader_and_follower_thresholds_are_independent_of_native_certificates() {
-        for (n, select, support) in [(4, 3, 2), (6, 3, 2), (10, 7, 4), (20, 13, 7), (50, 33, 17)] {
+        for (n, select, support) in [(4, 3, 2), (6, 3, 2), (10, 7, 4), (20, 13, 7), (50, 34, 17)] {
             let c = committee(n);
             for own in [key(0), key(1)] {
                 let mut votes = BatchVotes::new(&c, 8);

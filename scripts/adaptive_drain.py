@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
 
-PROTOCOLS = {'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn'}
+PROTOCOLS = {'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn', 'mysticeti-c'}
 
 
 def enabled(protocol, case, seconds):

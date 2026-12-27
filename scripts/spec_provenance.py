@@ -182,21 +182,26 @@ def recovery_timing(delta):
 
 def validate_recovery_committee(nodes, mode, resource_profile=None, transport=None):
     """Reject unsupported shapes and transport overrides before starting any processes."""
-    if mode not in RECOVERY_MODES or (nodes >= 4 and (nodes - 1) % 3 == 0):
+    if mode not in RECOVERY_MODES:
         return
-    if nodes != 50 or mode != PAPER_ORDERING_MODE:
-        raise ValueError("recovery requires n = 3f + 1 or the full n=50 recovery extension")
-    if resource_profile not in (None, N50_PROFILE):
-        raise ValueError("n=50 recovery requires the complete-64mib-n50-v1 resource profile")
-    # Mirror shared_network::bind_at, including the length prefix and auth budget.
-    body = 64 * 1024**2
+    if nodes < 4 or (nodes - 1) % 3:
+        if nodes != 50 or mode != PAPER_ORDERING_MODE:
+            raise ValueError("recovery requires n = 3f + 1 or the full n=50 recovery extension")
+        if resource_profile not in (None, N50_PROFILE):
+            raise ValueError("n=50 recovery requires the complete-64mib-n50-v1 resource profile")
+    if nodes not in (31,50):
+        return
+    # Mirror shared_network::bind_at. The two streams split the per-peer
+    # in-flight window but share one aggregate outstanding-byte budget.
+    body = (64 if nodes == 50 or resource_profile == N50_PROFILE else 32) * 1024**2
     frame = body + 512 + 8
-    minima = {"max_outstanding_bytes": 49 * frame, "max_inflight_bytes": frame,
+    minima = {"max_outstanding_bytes": (nodes-1) * frame, "max_inflight_bytes": 2 * frame,
               "max_read_buffer_bytes": frame - 4, "max_inbox_bytes": body,
-              "max_reader_connections": 49}
+              "max_reader_connections": 2*(nodes-1), "outbox_capacity": 2,
+              "max_inflight_frames": 2, "max_deferred_frames_per_peer": 2}
     for key, minimum in minima.items():
         if (transport or {}).get(key, minimum) < minimum:
-            raise ValueError(f"n=50 recovery requires transport.{key} >= {minimum}")
+            raise ValueError(f"n={nodes} recovery requires transport.{key} >= {minimum}")
 
 
 def require_n50_review(mode, manifest_sha256):

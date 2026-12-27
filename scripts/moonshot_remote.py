@@ -1,16 +1,18 @@
 """Commit Moonshot on an existing, receipt-bound unified Linux publication.
 
-Every validator creates its own private key. Only public keys, a common config,
-one origin's deterministic ingress and public evidence cross the SSH boundary.
-Each controller-collected host directory supports independent native replay.
+Every validator creates its own signing key. For Simple-IT lanes, a trusted
+controller dealer sends one threshold share per member via private SSH upload.
+The healthy compact path verifies full archives on their originating hosts.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import gzip
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -21,6 +23,7 @@ import uuid
 
 import deployment_prepare as prep
 import failure_logs
+import evidence_progress as evidence_policy
 import moonshot_budget
 import remote_native as native
 import remote_worker
@@ -37,7 +40,8 @@ ARCHIVE = "public-archive-index.json"
 REPLAY = "verified-native-archive"
 HELPER = "controller/scripts/moonshot_remote.py"
 STARTUP_SECONDS = 120
-REPLAY_SECONDS = 600
+PUBLIC = "threshold-public.json"
+PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
 def plan(resolved, published, network_mode):
@@ -45,16 +49,17 @@ def plan(resolved, published, network_mode):
     if resolved["protocol"] != PROFILE:
         raise ValueError("Moonshot deployment requires the Commit Moonshot profile")
     e = resolved["effective"]
-    if e["duration"].get("warmup_s", 0) != 0:
-        raise ValueError("Moonshot requires zero warmup")
+    warmup = e["duration"].get("warmup_s", 0)
     settings = local.controls(
-        resolved["nodes"], e["total_honest_input_tps"], e["duration"]["measure_s"] * 1000,
+        resolved["nodes"], e["total_honest_input_tps"], (warmup + e["duration"]["measure_s"]) * 1000,
         e["duration"]["drain_s"] * 1000, e["useful_transaction_bytes"], e["timing"]["Delta_ms"],
         case=resolved["case"], view_timeout_multiplier=e["timing"]["view_timeout_multiplier"],
         transport=e.get("transport"), max_wire_bytes=e["max_wire_bytes"],
         **moonshot_budget.native_limit(e["proposal_budget"]),
         **moonshot_budget.checked_dissemination(resolved),
     )
+    if warmup:
+        settings["warmup_us"] = warmup * 1_000_000
     if e.get("committee") != {k: settings[k] for k in ("nodes", "f", "quorum")}:
         raise ValueError("Moonshot quorum differs from the resolved committee")
     if (settings["allocation"] != resolved["allocation"] or settings["view_timeout_ms"] != e["timing"]["view_timeout_ms"]
@@ -68,6 +73,13 @@ def plan(resolved, published, network_mode):
         endpoints.append({"replica": host["replica"], "peer": [{"ip": ip, "port": int(port)}]})
     if len(hosts) != settings["nodes"] or len({row["peer"][0]["ip"] for row in endpoints}) != len(hosts):
         raise ValueError("one distinct advertised host required per Moonshot validator")
+    if settings.get("dissemination") == "simpleit":
+        for endpoint in endpoints:
+            peer = endpoint["peer"][0]
+            if (not any(ipaddress.IPv4Address(peer["ip"]) in subnet for subnet in PRIVATE_NETWORKS)
+                    or not 1024 <= peer["port"] <= 65535):
+                raise ValueError("Moonshot threshold lanes require private IPv4 peer endpoints")
+        settings["lanes"]["remote"] = True
     network = network_settings(e, network_mode)
     settings["network"] = {"bind": "advertised", "added_one_way_ms": network["delay_ms"],
                            "egress_mbps": network["rate_mbps"], "mode": network_mode}
@@ -77,6 +89,60 @@ def plan(resolved, published, network_mode):
                     evidence_envelope=runtime_evidence.envelope())
     native.validate_network(selected)
     return selected
+
+
+def checked_lane_dealer(binding):
+    """Verify the controller-side dealer against the same checkout as the published validators."""
+    if not isinstance(binding, dict) or set(binding) != {"binary", "build_receipt"}:
+        raise ValueError("Moonshot threshold lanes require a controller dealer binding")
+    binary, receipt = (Path(binding[key]) for key in ("binary", "build_receipt"))
+    if any(not path.is_absolute() or path.is_symlink() for path in (binary, receipt)):
+        raise ValueError("invalid Moonshot dealer or build receipt path")
+    digest = prep.sha(receipt)
+    products, record = local.verify_receipt(receipt, PROFILE)
+    if (record["format"] != unified_publication.artifacts.UNIFIED_FORMAT or record["profile"] != "release"
+            or "simpleit-lanes" not in record["compiled_features"].get("delugi-moonshot", ())
+            or binary.resolve(strict=True) != products["cli"] or prep.sha(receipt) != digest):
+        raise ValueError("expected a unified Moonshot dealer release with Simple-IT lanes")
+    return products["cli"], dict(receipt_sha256=digest, binary_sha256=record["artifacts"]["moonshot-node"]["sha256"])
+
+
+def distribute_lanes(binary, identity, members, settings, output, root, hosts, connections):
+    """Link a fresh dealer key set to the validators' own identities. Never persist shares in output."""
+    from common_sustained_remote import all_ok
+    if (len(members) != settings["nodes"] or len(set(members)) != len(members)
+            or any(not re.fullmatch("[0-9a-f]{64}", key) for key in members)
+            or [h["replica"] for h in hosts] != list(range(len(members)))):
+        raise ValueError("invalid Moonshot threshold membership")
+    with tempfile.TemporaryDirectory(prefix="moonshot-dealer-") as temporary:
+        committee = Path(temporary) / "members.json"
+        keys = Path(temporary) / "keys"
+        prep.json_file(committee, members)
+        if prep.sha(binary) != identity["binary_sha256"]:
+            raise ValueError("Moonshot dealer changed")
+        dealer = subprocess.run([str(binary), "--lane-dealer", str(keys), "--members", str(committee)],
+                                cwd=temporary, check=True, capture_output=True, timeout=90)
+        shares = [f"threshold-{member}.json" for member in members]
+        if (json.loads(dealer.stdout) != {"public_keys": members} or keys.is_symlink()
+                or {p.name for p in keys.iterdir()} != {PUBLIC, *shares}):
+            raise ValueError("unexpected Moonshot threshold dealer output")
+        bound = local.bind_lane_keys(keys, members, settings)
+        public = keys / PUBLIC
+        if set(json.loads(public.read_bytes())) != {"schema", "members", "availability", "quorum", "fast"}:
+            raise ValueError("unexpected Moonshot threshold public file")
+        destination = output / "keys"
+        destination.mkdir(mode=0o700)
+        shutil.copyfile(public, destination / PUBLIC)
+        if prep.sha(destination / PUBLIC) != bound["lanes"]["public_sha256"]:
+            raise ValueError("Moonshot threshold public file changed")
+
+        def provision(host):
+            i = host["replica"]
+            connections[i].upload(public, str(root / "keys" / PUBLIC))
+            connections[i].upload(keys / shares[i], str(root / "keys" / shares[i]))
+
+        all_ok(hosts, provision, "Moonshot threshold share installation")
+    return bound
 
 
 def public_member(root, request):
@@ -89,7 +155,9 @@ def public_member(root, request):
     with tempfile.TemporaryDirectory(dir=keys) as temporary:
         command = [request["host"]["binary"]["path"], "--protocol", PROFILE, "--keygen", temporary,
                    "--nodes", str(settings["nodes"])]
-        result = subprocess.run(command, cwd=root, capture_output=True, timeout=90, check=True)
+        env = os.environ.copy()
+        env.pop("MOONSHOT_SIMPLEIT_DEALER", None)
+        result = subprocess.run(command, cwd=root, capture_output=True, timeout=90, check=True, env=env)
         public = json.loads(result.stdout)["public_keys"][i]
         candidate = Path(temporary) / f"node-{i}.json"
         if (len(bytes.fromhex(public)) != 32 or candidate.is_symlink() or not candidate.is_file()
@@ -159,6 +227,9 @@ def rpc(request):
         native.publish_startup(root, "arm.json", arm)
         return {"arm": arm, "sha256": prep.sha(root / "arm.json")}
     if action == "verify":
+        lanes = request["settings"].get("dissemination") == "simpleit"
+        if lanes and not request.get("local_summary"):
+            raise ValueError("Moonshot threshold lanes require replica-local replay and aggregation")
         native.check_artifacts(request)
         state = native.rpc(request | {"action": "cleanup"})
         if state != {"state": "finished", "exit_code": 0}:
@@ -166,7 +237,7 @@ def rpc(request):
         index = archive_index(request, prep.sha(root / "arm.json"))
         native.publish_startup(root, ARCHIVE, index)
         verified = local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
-                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, REPLAY_SECONDS)
+                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, evidence_policy.replay_seconds(request["settings"]))
         if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
                 or set(verified["observers"]) != {str(i)}):
             raise ValueError("unexpected Moonshot replica replay identity")
@@ -188,6 +259,12 @@ def rpc(request):
                     or summary.get("verified_proof_summaries") is not True
                     or prep.sha(root/f"observer-{i}/evidence.json") != summary["evidence_sha256"]):
                 raise ValueError("Moonshot local replay identity or cleanup mismatch")
+            if lanes:
+                lane_hash = prep.sha(root/f"observer-{i}/lanes.bin")
+                if (lane_hash != evidence["traffic"]["lane_metrics"]["evidence_sha256"]
+                        or prep.sha(root/"keys"/PUBLIC) != request["settings"]["lanes"]["public_sha256"]):
+                    raise ValueError("Moonshot lane proof archive or dealer public file changed after replay")
+                evidence["lane_archive_sha256"] = lane_hash
             return dict(evidence, origin_stages=report, receipt=summary, index=index)
         return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout")), "origin_stages": report}
     raise ValueError("unexpected Moonshot control action")
@@ -196,7 +273,8 @@ def rpc(request):
 def export(request, stream):
     root = native.checked_root(request)
     i = request["host"]["replica"]
-    if request["protocol"] != PROFILE or i not in request["settings"]["active"]:
+    if (request["protocol"] != PROFILE or i not in request["settings"]["active"]
+            or request["settings"].get("dissemination") == "simpleit"):
         raise ValueError("unexpected Moonshot observer")
     with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as out:
         runtime_evidence.pack(root, evidence_names(i), out, ownership(request))
@@ -248,23 +326,49 @@ def install(connection, root, request, upload, runtime_sha):
     native.install_runtime(connection, python, root, upload, runtime_sha, timeout=90)
 
 
-def check_distribution_summary(settings, stages, traffic):
-    """Reconcile replica-local forwarding evidence before pooling the cohort."""
+def check_distribution_summary(settings, stages, traffic, *, warmup_admitted=0, signer=None, replay=None):
+    """Reconcile signed dissemination and inclusion evidence before pooling the cohort."""
+    lanes = settings.get("dissemination") == "simpleit"
+    if not lanes and ("simpleit_dissemination" in stages or "lane_metrics" in traffic
+                      or "lane_progress_at_cutoff" in traffic):
+        raise ValueError("unexpected Moonshot lane evidence")
     if settings.get("dissemination") != "shared":
         if "shared_dissemination" in stages or "forwarding" in traffic:
             raise ValueError("unexpected Moonshot dissemination evidence")
-        return
-    detail = stages.get("shared_dissemination")
-    stats = traffic.get("forwarding")
-    local.check_forwarding(stats, stages["admitted"], settings["workload_payload_bytes"])
+        if not lanes:
+            return
+    # Both dissemination modes run over the whole signed load, including the warmup prefix.
+    admitted = stages["admitted"] + warmup_admitted
+    detail = stages.get("simpleit_dissemination" if lanes else "shared_dissemination")
     fields = ("own_proposer", "other_proposer", "other_proposer_validated")
-    if (not isinstance(detail, dict) or detail.get("forwarding") != stats
+    if (not isinstance(detail, dict)
             or any(type(detail.get(k)) is not int or detail[k] < 0 for k in fields)
             or detail["own_proposer"] + detail["other_proposer"] != stages["completed"]
             or detail["other_proposer_validated"] > detail["other_proposer"]
             or stages["covered"] != stages.get("leader_path", {}).get("covered", 0)
-                                    + detail["other_proposer_validated"]
-            or stats.get("unsent_at_freeze") != stages["admitted"] - stats["sent_requests"]
+                                    + detail["other_proposer_validated"]):
+        raise ValueError("inconsistent Moonshot dissemination evidence")
+    if lanes:
+        metrics = traffic.get("lane_metrics")
+        local.check_lane_metrics(metrics, signer, settings["lanes"])
+        progress = traffic.get("lane_progress_at_cutoff")
+        counts = ("batched", "locally_certified", "unbatched", "batched_after_cutoff")
+        receipt = (replay or {}).get("receipt", {})
+        if ("forwarding" in detail or not isinstance(progress, dict)
+                or any(type(progress.get(k)) is not int or progress[k] < 0 for k in counts)
+                or progress["locally_certified"] > progress["batched"]
+                or progress["batched"] + progress["unbatched"] != admitted
+                or progress["batched_after_cutoff"] > progress["unbatched"]
+                or receipt.get("admitted") != admitted or receipt.get("blocks") != metrics["cuts"]
+                or receipt.get("unique_requests") != metrics["expanded"]
+                or not re.fullmatch("[0-9a-f]{64}", metrics.get("evidence_sha256", ""))
+                or replay.get("lane_archive_sha256") != metrics["evidence_sha256"]):
+            raise ValueError("inconsistent Moonshot lane replay or admission evidence")
+        return
+    stats = traffic.get("forwarding")
+    local.check_forwarding(stats, admitted, settings["workload_payload_bytes"])
+    if (detail.get("forwarding") != stats
+            or stats.get("unsent_at_freeze") != admitted - stats["sent_requests"]
             or stats.get("scheduled_payload_bytes") != stats["sent_requests"]
                 * settings["workload_payload_bytes"] * (settings["nodes"] - 1)):
         raise ValueError("inconsistent Moonshot dissemination evidence")
@@ -278,6 +382,9 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             return run(resolved, published, output, network_mode=network_mode, connection_factory=factory)
     selected = plan(resolved, published, network_mode)
     hosts, settings, run_id = selected["hosts"], selected["settings"], selected["run_id"]
+    lanes = settings.get("dissemination") == "simpleit"
+    if lanes:
+        dealer, selected["lane_dealer"] = checked_lane_dealer(published.get("lane_dealer"))
     active = [h for h in hosts if h["replica"] in settings["active"]]
     output = Path(output).resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -296,6 +403,8 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
     result = {"schema": 1, "status": "failed", "protocol": PROFILE, "nonce": selected["nonce"],
               "run_id": run_id, "controls": settings, "correct_replicas": settings["active"],
               "comparison_eligible": False, "plan_sha256": plan_hash}
+    policy = evidence_policy.limits(evidence_policy.population(settings))
+    result["evidence_limits"] = policy
     network = None
     stderr = {}
     exited_before_abort = None
@@ -305,7 +414,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         reply = connections[i].command(
             [native.interpreter(host), str(root / HELPER), "_rpc"],
             input=json.dumps(requests[i] | {"action": action} | extras), text=True, capture_output=True,
-            timeout=REPLAY_SECONDS + 30 if action == "verify" else 120 if action == "prepare" else 20)
+            timeout=policy["rpc_s"] + policy["finalize_s"] if action == "verify" else 120 if action == "prepare" else 20)
         return json.loads(reply.stdout)
 
     def prepare(host):
@@ -321,11 +430,17 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         members = [result["prepared"][i]["public_key"] for i in range(len(hosts))]
         if len(set(members)) != len(hosts) or any(len(bytes.fromhex(x)) != 32 for x in members):
             raise ValueError("invalid or duplicate Moonshot public keys")
+        if lanes:
+            settings = distribute_lanes(dealer, selected["lane_dealer"], members, settings, output,
+                                        root, hosts, connections)
+            result["controls"] = settings
+            for request in requests.values():
+                request["settings"] = settings
         config = local.native_configuration(settings, output, run_id, members,
             [h["advertised"] for h in hosts], ingress, relative_paths=True)
         prep.json_file(output / CONFIG, config)
         result["configuration_sha256"] = prep.sha(output / CONFIG)
-        limit = STARTUP_SECONDS + (config["duration_us"] + config["drain_us"]) // 1_000_000 + 300
+        limit = STARTUP_SECONDS + (config["duration_us"] + config["drain_us"]) // 1_000_000 + max(300, policy["finalize_s"])
 
         def deploy(host):
             i = host["replica"]
@@ -412,13 +527,18 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                 if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
                         or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
                     raise ValueError("Moonshot report differs from signed replay")
-                check_distribution_summary(settings, stages[i], auth[i]["traffic"])
+                check_distribution_summary(settings, stages[i], auth[i]["traffic"],
+                                           warmup_admitted=reports[i].get("warmup", {}).get("admitted", 0),
+                                           signer=members[i], replay=auth[i])
             cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
-                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages)
+                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages,
+                warmup_us=settings.get("warmup_us", 0))
             result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})
             result["agreement"] = cohort["agreement"]
             result["status"] = "completed"
             return result
+        if lanes:
+            raise ValueError("Moonshot threshold lanes require healthy adaptive drain")
         result["authentication"] = all_ok(active, lambda h: control(h, "verify"), "signed Moonshot replay")
 
         def collect(host):
@@ -428,7 +548,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             stream_path = output / f"evidence-{i}.stream.gz"
             with stream_path.open("xb") as stream:
                 connections[i].command([native.interpreter(host), str(root / HELPER), "_export"],
-                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=900)
+                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=max(900, policy["rpc_s"]))
             with gzip.open(stream_path, "rb") as stream:
                 record = runtime_evidence.unpack(stream, directory, expected_metadata=ownership(requests[i]),
                                                  max_files=len(evidence_names(i)))
@@ -492,9 +612,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             targets = set(result.get("supervisor_failures", {})) | set(errors)
             failure_logs.collect(output, result, targets or set(settings["active"]),
                                  local=("node.stderr", stderr.get))
-            if ("error" in result and not errors and set(clean) == set(range(len(hosts)))
-                    and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
-                            and row.get("key_removed") is True for row in clean.values())):
+        if (not errors and set(clean) == set(range(len(hosts)))
+                and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
+                        and row.get("key_removed") is True for row in clean.values())):
+            if "arms" in result:
+                phase = ("postprocess" if result["status"] == "completed" else
+                         "verification" if "resources" in result else "workload")
+                failure_logs.confirm_cleanup(result, clean, result.get("network"), protocol=PROFILE, phase=phase)
+            elif result.get("process_failures"):
                 failure_logs.confirm_cleanup(result, clean, result.get("network"))
         prep.json_file(output / "result.json", result)
     return result

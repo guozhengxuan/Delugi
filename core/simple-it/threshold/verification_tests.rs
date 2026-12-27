@@ -81,7 +81,7 @@ async fn delayed_parent() {
         .is_none());
 }
 
-fn exercise(n: usize) {
+fn exercise(n: usize, author: bool) {
     let path = env::temp_dir().join(format!("simpleit-votes-{:032x}", rand::random::<u128>()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     let dir = Fixture(path);
@@ -98,6 +98,7 @@ fn exercise(n: usize) {
             .env("SIMPLEIT_TEST_FIXTURE", &dir.0)
             .env("SIMPLEIT_TEST_N", n.to_string())
             .env("SIMPLEIT_TEST_ID", i.to_string())
+            .env("SIMPLEIT_TEST_AUTHOR", if author { "1" } else { "0" })
             .env_remove("DELUGI_AUTOBAHN_THRESHOLD_METRICS")
             .output()
             .unwrap();
@@ -108,7 +109,12 @@ fn exercise(n: usize) {
         );
         if i == 0 {
             let stdout = String::from_utf8(output.stdout).unwrap();
-            assert!(stdout.contains("lane_replay "));
+            let marker = if author {
+                "author_replay "
+            } else {
+                "lane_replay "
+            };
+            assert!(stdout.contains(marker));
             print!("{}", stdout);
         }
     }
@@ -117,13 +123,18 @@ fn exercise(n: usize) {
 #[test]
 #[ignore = "50-member release benchmark, run explicitly with --ignored --nocapture"]
 fn signed_fan_in_50() {
-    exercise(50);
+    exercise(50, false);
+}
+
+#[test]
+fn signed_author_collected_lanes_31() {
+    exercise(31, true);
 }
 
 #[test]
 fn signed_lanes() {
     let Some(dir) = env::var_os("SIMPLEIT_TEST_FIXTURE") else {
-        return exercise(5);
+        return exercise(5, false);
     };
     let dir = PathBuf::from(dir);
     let n: usize = env::var("SIMPLEIT_TEST_N").unwrap().parse().unwrap();
@@ -137,6 +148,13 @@ fn signed_lanes() {
     )
     .unwrap();
     LANES_ONLY.set(true).unwrap();
+    if env::var("SIMPLEIT_TEST_AUTHOR").as_deref() == Ok("1") {
+        install_profile(true, true);
+        return tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(author_lanes(&dir, n, me));
+    }
     if me != 0 {
         let votes: Vec<_> = (0..n)
             .map(|i| {
@@ -199,11 +217,189 @@ fn counters(dir: &Path) -> serde_json::Value {
     serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()["phases"].take()
 }
 
+async fn author_lanes(dir: &Path, n: usize, me: usize) {
+    use crate::messages::{Certificate as LaneCertificate, CutProposal, Header};
+
+    let first = Header::new(key(0), 1, vec![vec![42]], Id::default()).await;
+    let vote = Vote::new(&first, &key(me)).await;
+    let bytes = bincode::serialize(&vote).unwrap();
+    // A single strong share, with no weak share on the wire.
+    let fields = (
+        &vote.proof.1,
+        &vote.id,
+        vote.height,
+        vote.origin,
+        vote.author,
+    );
+    assert_eq!(bytes, bincode::serialize(&fields).unwrap());
+    fs::write(dir.join(me.to_string()), bytes).unwrap();
+    if me != 0 {
+        return;
+    }
+    let c = committee(n);
+    let q = c.quorum_threshold() as usize;
+    assert_eq!((n, c.f_num, q), (31, 10, 21));
+    first.verify(&c).unwrap();
+    let read = |i: usize| -> Vote {
+        bincode::deserialize(&fs::read(dir.join(i.to_string())).unwrap()).unwrap()
+    };
+    let mut lanes = BatchVotes::new(&c, 10);
+    let mut bad = read(1);
+    bad.verify(&c).unwrap();
+    assert!(lanes.record(&bad, &c, key(1)).is_err(), "wrong collector");
+    bad.author = key(2);
+    assert!(bad.verify(&c).is_err(), "relabelled signer");
+    let mut bad = read(1);
+    bad.origin = key(2);
+    assert!(bad.verify(&c).is_err(), "wrong lane");
+
+    for i in 0..q - 1 {
+        let v = read(i);
+        v.verify(&c).unwrap();
+        assert!(lanes.record(&v, &c, key(0)).unwrap().0.is_none());
+    }
+    assert!(
+        lanes.record(&read(1), &c, key(0)).is_err(),
+        "duplicate voter"
+    );
+    assert_eq!(lanes.current_cut()[&key(0)].height, 0);
+    assert!(lanes.proofs().is_empty());
+    let final_vote = read(q - 1);
+    final_vote.verify(&c).unwrap();
+    let cert = lanes.record(&final_vote, &c, key(0)).unwrap().0.unwrap();
+    let cert: LaneCertificate = bincode::deserialize(&bincode::serialize(&cert).unwrap()).unwrap();
+    assert_eq!(cert.header_id, first.id);
+    cert.proof.lane(key(0), 1, &first.id, true).unwrap();
+    assert!(lanes.remember_verified(&cert).unwrap());
+    assert!(!lanes.remember_verified(&cert).unwrap());
+    let mut conflict = cert.clone();
+    conflict.header_id = Id([99; 32]);
+    assert!(lanes.remember_verified(&conflict).is_err());
+    let mut child = Header::new(key(0), 2, vec![], first.id.clone()).await;
+    assert!(child.verify(&c).is_err(), "missing parent proof");
+    assert!(BatchVotes::new(&c, 10).attach_parent(&mut child).is_err());
+    let mut wrong_parent = Header::new(key(0), 2, vec![], Id([99; 32])).await;
+    assert!(lanes.attach_parent(&mut wrong_parent).is_err());
+    lanes.attach_parent(&mut child).unwrap();
+    assert!(lanes.attach_parent(&mut child).is_err());
+    let child: Header = bincode::deserialize(&bincode::serialize(&child).unwrap()).unwrap();
+    child.verify(&c).unwrap();
+    for (author, height, parent) in [
+        (key(1), 2, first.id.clone()),
+        (key(0), 3, first.id.clone()),
+        (key(0), 2, conflict.header_id),
+        (key(0), 1, Id::default()),
+    ] {
+        // Recompute the header ID so only the parent-proof check can fail.
+        let mut forged = Header::new(author, height, vec![], parent).await;
+        forged.parent_proof = child.parent_proof.clone();
+        assert!(forged.verify(&c).is_err());
+    }
+
+    let cut = CutProposal {
+        proposer: key(1),
+        round: 1,
+        tips: lanes.current_cut(),
+        lane_proofs: lanes.proofs(),
+        ..Default::default()
+    };
+    let cut: CutProposal = bincode::deserialize(&bincode::serialize(&cut).unwrap()).unwrap();
+    let mut remote = BatchVotes::new(&c, 10);
+    remote.check_cut(&cut.tips).unwrap();
+    assert!(!remote.ready_or_defer(1, 1, &cut.id(), &cut.tips));
+    // Malformed child witnesses must never enter a timeout-driven retry,
+    // even if the parent is unknown. Deferred proofs do not advance a lane.
+    let mut children = std::collections::HashMap::new();
+    let mut child_cut = cut.clone();
+    child_cut.round = 2;
+    let mut invalid = child_cut.clone();
+    invalid.lane_proofs.clear();
+    assert!(remote.defer_child(&mut children, invalid).is_err());
+    assert!(children.is_empty());
+    remote.defer_child(&mut children, child_cut.clone()).unwrap();
+    assert_eq!(remote.current_cut()[&key(0)].height, 0);
+    let mut invalid = child_cut.clone();
+    invalid.lane_proofs.insert(key(0), Certificate::default());
+    assert!(remote.defer_child(&mut children, invalid).is_err());
+    let waiting = &children[&child_cut.parent_cut];
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id(), child_cut.id());
+    let proofs = cut.verify_lane_proofs(|_, _, _| false).unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert!(remote.remember_verified(&proofs[0]).unwrap());
+    assert!(remote.ready_or_defer(1, 1, &cut.id(), &cut.tips));
+    let verify =
+        |p: &CutProposal| p.verify_lane_proofs(|k, tip, proof| remote.known(k, tip, proof));
+    assert!(verify(&cut).unwrap().is_empty(), "cached identical proof");
+    let mut bad = cut.clone();
+    bad.lane_proofs.clear();
+    assert!(verify(&bad).is_err());
+    bad.lane_proofs.insert(key(0), Certificate::default());
+    assert!(verify(&bad).is_err(), "cached tip with substituted proof");
+    let mut bad = cut.clone();
+    bad.lane_proofs.insert(key(1), cert.proof.clone());
+    assert!(verify(&bad).is_err(), "extra proof on genesis lane");
+    let mut bad = cut.clone();
+    bad.tips.get_mut(&key(0)).unwrap().height += 1;
+    assert!(verify(&bad).is_err(), "proof reused at a different height");
+    let members: Vec<_> = (0..n).map(|i| hex::encode(key(i).0)).collect();
+    verify_event(serde_json::json!({"event":"apply", "cuts":[cut]}), &members);
+
+    let counts = counters(dir);
+    assert_eq!(counts["prepare"]["sign"], 1);
+    assert_eq!(counts["prepare"]["combine"], 1);
+    assert!(counts["prepare"]["verify_share"].as_u64().unwrap() >= q as u64);
+    assert!(counts["prepare"]["verify_certificate"].as_u64().unwrap() > 0);
+    for phase in ["availability", "fast", "confirm"] {
+        let mut values = counts[phase].as_object().unwrap().values();
+        assert!(values.all(|v| v.as_u64() == Some(0)));
+    }
+    unsigned_ordering(&c, cut.id()).await;
+    assert_eq!(counts, counters(dir), "ordering performed BLS work");
+    println!("author_replay n={n} quorum={q}");
+}
+
+async fn unsigned_ordering(c: &Committee, id: Id) {
+    use crate::messages::CutVote;
+
+    let vote = CutVote {
+        proof: Share::new(false, 1, &id),
+        round: 1,
+        cut_id: id.clone(),
+        author: key(0),
+    };
+    vote.verify(c).unwrap();
+    assert_eq!(
+        bincode::serialize(&vote).unwrap(),
+        bincode::serialize(&(1u64, &id, key(0))).unwrap()
+    );
+    let decide = Decide::new(id.clone(), 1, &key(0), &key(0)).await;
+    decide.verify(c).unwrap();
+    assert_eq!(
+        bincode::serialize(&decide).unwrap(),
+        bincode::serialize(&(&id, 1u64, key(0), key(0))).unwrap()
+    );
+    let mut cert = CutCertificate {
+        round: 1,
+        cut_id: id,
+        votes: (0..c.quorum_threshold() as usize).map(key).collect(),
+        ..Default::default()
+    };
+    cert.verify(c).unwrap();
+    assert!(serde_json::to_value(&cert).unwrap()["proof"].is_null());
+    cert.votes.pop();
+    assert!(cert.verify(c).is_err());
+    cert.votes.push(key(0));
+    assert!(cert.verify(c).is_err());
+}
+
 async fn replay(dir: &Path, n: usize) {
     let c = committee(n);
     let verifier = LaneVerifier::for_primary(&c).unwrap();
     let limit = verifier.slots.available_permits();
-    assert!((1..=3).contains(&limit));
+    let expected = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 6));
+    assert_eq!(limit, expected);
     let read = |i: usize| -> Vec<Vote> {
         bincode::deserialize(&fs::read(dir.join(i.to_string())).unwrap()).unwrap()
     };
@@ -303,16 +499,18 @@ async fn replay(dir: &Path, n: usize) {
             assert_eq!(tip.header_digest, Id([i as u8 + 1; 32]));
         }
         let count = (n * (n - 1)) as u64;
-        for (phase, combines) in [
-            ("availability", n as u64),
-            ("fast", n as u64),
-            ("prepare", 1),
+        let separate = distinct_selection(n);
+        assert_eq!(separate, n == 5);
+        for (phase, shares, combines) in [
+            ("availability", count, n as u64),
+            ("fast", if separate { count } else { 0 }, if separate { n as u64 } else { 0 }),
+            ("prepare", count, if separate { 1 } else { n as u64 }),
         ] {
             let delta =
                 |op: &str| after[phase][op].as_u64().unwrap() - before[phase][op].as_u64().unwrap();
             assert_eq!(
                 delta("verify_share"),
-                count,
+                shares,
                 "missing or repeated {} pairing",
                 phase
             );

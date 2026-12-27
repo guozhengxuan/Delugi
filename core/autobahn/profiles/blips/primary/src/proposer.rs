@@ -67,14 +67,6 @@ impl Proposer {
         rx_instance: Receiver<ConsensusMessage>,
         tx_core: Sender<Header>,
     ) {
-        /*let genesis: Vec<Digest> = Certificate::genesis(&committee)
-            .iter()
-            .map(|x| x.digest())
-            .collect();*/
-
-        let genesis = Certificate::genesis_cert(&committee);
-
-
         tokio::spawn(async move {
             Self {
                 name,
@@ -87,7 +79,9 @@ impl Proposer {
                 rx_instance,
                 tx_core,
                 height: 0,
-                last_parent: Some(genesis),
+                // Core supplies this lane's real genesis parent. A ready
+                // worker digest must not trigger a height-zero proposal.
+                last_parent: None,
                 consensus_instances: HashMap::new(),
                 digests: Vec::with_capacity(2 * header_size),
                 payload_size: 0,
@@ -258,9 +252,10 @@ impl Proposer {
                     self.payload_size += digest.size();
                     self.digests.push((digest, worker_id));
                 }
-                () = &mut timer => {
-                    // Nothing to do.
-                }
+                // An elapsed Sleep is permanently ready until reset.
+                // Wait for the next parent instead of spinning in select!.
+                () = &mut timer, if !timer.is_elapsed() => {}
+                else => return,
             }
         }
     }

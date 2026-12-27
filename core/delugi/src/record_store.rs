@@ -20,6 +20,7 @@ pub enum StorageProfile {
 pub struct WriteMetrics {
     pub attempts: u64,
     pub completed_writes: u64,
+    pub completed_write_batches: u64,
     pub failures: u64,
     pub key_bytes: u64,
     pub record_bytes: u64,
@@ -41,12 +42,19 @@ struct Written {
     encoded_bytes: usize,
 }
 trait Writer: std::fmt::Debug + Send {
-    fn put(&mut self, key: &[u8], value: &[u8], required: Persistence) -> Result<Written, String>;
+    fn put_many(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        required: Persistence,
+    ) -> Result<Written, String>;
 }
 #[derive(Debug)]
 pub(crate) struct RecordStore {
     cache: shared_store::MemoryStore<(Id, Digest), Record>,
     writer: Option<Box<dyn Writer>>,
+    // At most one bounded group of incoming records. Only an exact byte
+    // match can consume a completed but not yet published physical write.
+    written: std::collections::BTreeMap<(Id, Digest), Vec<u8>>,
     metrics: WriteMetrics,
 }
 impl RecordStore {
@@ -54,6 +62,7 @@ impl RecordStore {
         Self {
             cache: shared_store::MemoryStore::new(),
             writer: None,
+            written: Default::default(),
             metrics: WriteMetrics::default(),
         }
     }
@@ -66,6 +75,7 @@ impl RecordStore {
         Ok(Self {
             cache: self.cache.clone(),
             writer: None,
+            written: Default::default(),
             metrics: self.metrics.clone(),
         })
     }
@@ -78,29 +88,65 @@ impl RecordStore {
     pub fn get(&self, key: &(Id, Digest)) -> Option<&Record> {
         self.cache.get(key)
     }
+    fn write_many(&mut self, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let writer = self.writer.as_mut().ok_or("missing record writer")?;
+        self.metrics.attempts += entries.len() as u64;
+        let start = Instant::now();
+        let result = writer.put_many(entries, Persistence::Visible);
+        self.metrics.elapsed_us = self
+            .metrics
+            .elapsed_us
+            .saturating_add(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        match result {
+            Ok(receipt) => {
+                self.metrics.completed_writes += entries.len() as u64;
+                self.metrics.completed_write_batches += 1;
+                self.metrics.key_bytes += entries.iter().map(|e| e.0.len() as u64).sum::<u64>();
+                self.metrics.record_bytes += entries.iter().map(|e| e.1.len() as u64).sum::<u64>();
+                self.metrics.encoded_write_batch_bytes += receipt.encoded_bytes as u64;
+                Ok(())
+            }
+            Err(error) => {
+                self.metrics.failures += 1;
+                self.metrics.last_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn prewrite(
+        &mut self,
+        records: std::collections::BTreeMap<(Id, Digest), &Record>,
+    ) -> Result<(), String> {
+        if self.writer.is_none() || records.len() < 2 {
+            return Ok(());
+        }
+        if !self.written.is_empty() {
+            return Err("previous physical record group not consumed".into());
+        }
+        let entries = records
+            .iter()
+            .map(|(key, value)| Ok((encode(key)?, encode(value)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        self.write_many(&entries)?;
+        self.written
+            .extend(records.into_keys().zip(entries.into_iter().map(|(_, v)| v)));
+        Ok(())
+    }
+
     pub fn put(&mut self, key: (Id, Digest), value: Record) -> Result<(), String> {
-        if let Some(writer) = self.writer.as_mut() {
-            let key_bytes = encode(&key)?;
+        if self.writer.is_some() {
             let record_bytes = encode(&value)?;
-            self.metrics.attempts += 1;
-            let start = Instant::now();
-            let result = writer.put(&key_bytes, &record_bytes, Persistence::Visible);
-            self.metrics.elapsed_us = self
-                .metrics
-                .elapsed_us
-                .saturating_add(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
-            match result {
-                Ok(receipt) => {
-                    self.metrics.completed_writes += 1;
-                    self.metrics.key_bytes += key_bytes.len() as u64;
-                    self.metrics.record_bytes += record_bytes.len() as u64;
-                    self.metrics.encoded_write_batch_bytes += receipt.encoded_bytes as u64;
+            if let Some(written) = self.written.remove(&key) {
+                if written != record_bytes {
+                    self.metrics.last_error = Some("record changed after physical write".into());
+                    return self.check_health();
                 }
-                Err(error) => {
-                    self.metrics.failures += 1;
-                    self.metrics.last_error = Some(error.clone());
-                    return Err(error);
-                }
+            } else {
+                self.write_many(&[(encode(&key)?, record_bytes)])?;
             }
         }
         self.cache
@@ -181,12 +227,24 @@ impl std::fmt::Debug for RocksWriter {
 }
 #[cfg(feature = "rocksdb-records")]
 impl Writer for RocksWriter {
-    fn put(&mut self, key: &[u8], value: &[u8], required: Persistence) -> Result<Written, String> {
+    fn put_many(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        required: Persistence,
+    ) -> Result<Written, String> {
+        let operations: Vec<_> = entries
+            .iter()
+            .map(|(key, value)| shared_store_rocksdb::WriteOp::Put {
+                column_family: "delugi_records",
+                key,
+                value,
+            })
+            .collect();
         let receipt = self
             .0
-            .put("delugi_records", key, value, required)
+            .write_batch(&operations, required)
             .map_err(|e| format!("Delugi record Written failure: {e}"))?;
-        if receipt.completed != Persistence::Written {
+        if receipt.completed != Persistence::Written || receipt.operations != operations.len() {
             return Err("shared backend failed to complete Written barrier".into());
         }
         Ok(Written {
@@ -202,13 +260,17 @@ struct FailingWriter {
 }
 #[cfg(test)]
 impl Writer for FailingWriter {
-    fn put(&mut self, _: &[u8], _: &[u8], required: Persistence) -> Result<Written, String> {
+    fn put_many(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        required: Persistence,
+    ) -> Result<Written, String> {
         assert_eq!(required, Persistence::Visible);
-        if self.remaining == 0 && !self.failed {
+        if self.remaining < entries.len() && !self.failed {
             self.failed = true;
             return Err("injected byte-writer failure before visibility".into());
         }
-        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining = self.remaining.saturating_sub(entries.len());
         Ok(Written { encoded_bytes: 0 })
     }
 }

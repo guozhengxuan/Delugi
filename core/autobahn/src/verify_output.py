@@ -169,10 +169,14 @@ def main(mode, verifier, input_path, config_json):
         ids = config["correct"]
     rows = []
     prefixes = []
-    slot_values = None if mode == "ledger" else {}
+    slot_values = {}
     for i in ids:
         summary, prefix = replay(verifier,root,i,load(root/f"ledger-{i}.json"),
                                  compact_qc=compact_qc,slot_values=slot_values)
+        if mode == "ledger":
+            # Transfer one normalized digest per verified slot. Slots with no
+            # new headers or with blocked payloads must still be compared.
+            summary["slot_cuts"] = [slot_values[s][1] for s in range(1, len(slot_values)+1)]
         rows.append(summary); prefixes.append(prefix)
     longest = max(prefixes,key=len)
     demand(all(p == longest[:len(p)] for p in prefixes), "correct replica native output prefixes diverge")

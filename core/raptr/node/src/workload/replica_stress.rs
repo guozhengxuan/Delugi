@@ -1,0 +1,699 @@
+//! Closed-loop network and consensus are excluded. Replay an open-loop 50k/s
+//! signed workload at ONE replica using production FIFO ingress, QS storage,
+//! fetch validation, materialization, verification and disk journals.
+//! Run this ignored test by itself in release mode, with RAPTR_STRESS_DIR
+//! naming a fresh local directory (allow 5 GiB). Optional RAPTR_STRESS_CONFIG
+//! supplies the sustained n31 configuration. No addresses are contacted.
+//! RAPTR_STRESS_ORIGIN selects the local ingress (default 0). The other
+//! authorities are signed inputs, not independently scheduled processes.
+//! RAPTR_STRESS_WAVE=1 holds a full final wave per stalled payload in place
+//! of a single proof batch. RAPTR_STRESS_EXTRA_HOLD_MS delays release after
+//! the third reservation blocks. RAPTR_STRESS_INGRESS overrides the generated
+//! profile's ingress slots only. Neither option changes production defaults.
+
+use super::*;
+use crate::dissemination::CommittedFetch;
+use crate::output::Materializer;
+use anyhow::Context as _;
+use aptos_consensus_types::{
+    common::Payload,
+    payload::{DataFetchFut, RaptrPayload, SubBlocks},
+    proof_of_store::{BatchId, BatchInfo, ProofCache, ProofOfStore},
+};
+use aptos_crypto::HashValue;
+use aptos_types::validator_signer::ValidatorSigner;
+use aptos_types::validator_verifier::ValidatorVerifier;
+use delugi_raptr_core::Limits;
+use futures::FutureExt;
+use raptr::raptr::dissemination::CommittedPayload;
+use raptr_qs::payload_manager::{
+    QuorumStoreCommitNotifier, QuorumStorePayloadManager, TPayloadManager,
+};
+use raptr_qs::quorum_store::{
+    batch_store::BatchReader, quorum_store_coordinator::CoordinatorCommand,
+};
+use raptr_qs::quorum_store::{
+    quorum_store_db::{QuorumStoreDB, QuorumStoreStorage},
+    types::{Batch, PersistedValue},
+};
+use shared_crypto::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+};
+use tokio::sync::{mpsc, watch};
+
+const N: usize = 31;
+const TOTAL: usize = 2_250_000;
+const WARM: usize = 750_000;
+const US_PER_TX: u64 = 20;
+const INCIDENT: usize = 675_000;
+const FIRST: usize = INCIDENT + 49_859;
+const SECOND: usize = INCIDENT + 99_719;
+const THIRD: usize = SECOND + 21_814;
+const PIPE: usize = 4;
+
+fn count_before(total: usize, i: usize) -> usize {
+    (total + N - 1 - i) / N
+}
+
+fn config_for(dir: &Path, id: usize) -> Result<Config> {
+    let raw = if let Some(f) = std::env::var_os("RAPTR_STRESS_CONFIG") {
+        fs::read(f)?
+    } else {
+        let ingress = std::env::var("RAPTR_STRESS_INGRESS")
+            .unwrap_or_else(|_| "4096".into())
+            .parse::<usize>()?;
+        serde_json::to_vec(&json!({
+            "schema":2, "epoch":1, "run_id":"2e".repeat(32),
+            "key_directory":dir, "output_directory":dir, "arm_path":dir.join("unused"),
+            "addresses":(0..N).map(|i|format!("127.0.0.1:{}",30000+i)).collect::<Vec<_>>(),
+            "delta_ms":2000, "measurement_duration_ms":45000,"drain_ms":5000,
+            "finite_workload":{"counts":(0..N).map(|i|count_before(TOTAL,i)).collect::<Vec<_>>(),
+                "useful_bytes":25,"interval_us":0,"start_delay_ms":0},
+            "sustained_workload":{"total_honest_input_tps":50000,
+                "honest_origins":(0..N).collect::<Vec<_>>(),"spool_limit_bytes":600027127},
+            "limits":{"ingress_capacity":ingress,"max_journal_bytes":4294967296u64},
+            "scheduling":{"offload_publication":true,"tokio_workers":4,"rayon_workers":4},
+            "output_verification":{"verify_on_ingest":true,"parallel":true}
+        }))?
+    };
+    let mut cfg = Config::parse(&raw, id as u32)?;
+    cfg.key_directory = dir.join("keys");
+    cfg.output_directory = dir.to_owned();
+    ensure!(
+        cfg.addresses.len() == N
+            && cfg.measurement_duration_ms == 45_000
+            && cfg.drain_ms == 5000
+            && cfg.finite_workload.useful_bytes == 25
+            && cfg.limits.max_pending_transactions == 100_000
+            && cfg
+                .sustained_workload
+                .as_ref()
+                .unwrap()
+                .total_honest_input_tps
+                == 50_000
+    );
+    for i in 0..N {
+        ensure!(cfg.finite_workload.counts[i] == count_before(TOTAL, i) as u64);
+        ensure!(cfg.planned_offset_us(i as u32, 0)? == i as u64 * US_PER_TX);
+    }
+    Ok(cfg)
+}
+
+// Native batches at <=150 ms intervals. Only the aggregate size of the first
+// two pending slices was retained on replica 19. Their split is synthetic.
+fn waves() -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut lo = 0;
+    for end in [INCIDENT, FIRST, SECOND, THIRD, TOTAL] {
+        while lo < end {
+            let hi = (lo + 7500).min(end);
+            out.push((lo, hi));
+            lo = hi;
+        }
+    }
+    out
+}
+
+fn prepare_remote(dir: &Path, w: &Workload, authors: &[AccountAddress]) -> Result<()> {
+    // Sign once before timing just like Workload::prepare. Only the local
+    // origin enters this replica's ingress. Do not pre-validate remote data.
+    let keys = (0..N)
+        .map(|i| {
+            let k = config::Keys::load(&w.config.key_directory, i as u32)?;
+            Ok(Ed25519PrivateKey::try_from(
+                k.transport.secret.to_bytes().as_slice(),
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    waves()
+        .into_par_iter()
+        .try_for_each(|(lo, hi)| -> Result<()> {
+            let mut batches = vec![];
+            for (i, key) in keys.iter().enumerate() {
+                if i == w.id as usize {
+                    continue;
+                }
+                let origin = &w.origins[i];
+                let mut txs = vec![];
+                for seq in count_before(lo, i)..count_before(hi, i) {
+                    let payload =
+                        shared_crypto_aptos::encode(&request(&w.config, i as u32, seq as u64))?;
+                    let raw = RawTransaction::new_script(
+                        origin.sender,
+                        seq as u64,
+                        Script::new(payload, vec![], vec![]),
+                        1_000_000,
+                        1,
+                        u64::MAX,
+                        ChainId::test(),
+                    );
+                    txs.push(
+                        shared_crypto_aptos::workload_signing(|| {
+                            raw.sign(key, origin.public.clone())
+                        })?
+                        .into_inner(),
+                    );
+                }
+                let batch = Batch::new(
+                    BatchId::new_for_test(hi as u64),
+                    txs,
+                    1,
+                    u64::MAX,
+                    authors[i],
+                    0,
+                );
+                batches.push(PersistedValue::from(batch));
+            }
+            fs::write(
+                dir.join(format!("wave-{hi}")),
+                shared_crypto_aptos::encode(&batches)?,
+            )?;
+            Ok(())
+        })
+}
+
+struct Commit {
+    end: usize,
+    native: CommittedPayload,
+}
+
+// No simulated peer or successful fallback. Every requested batch must be on
+// disk. Stall one fetch in each earlier slice until the next reservation has
+// actually blocked. The native manager still controls subblock/proof order.
+struct LocalBatches {
+    db: Arc<QuorumStoreDB>,
+    gate: watch::Receiver<bool>,
+    proof_author: AccountAddress,
+    wave: bool,
+    blocked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BatchReader for LocalBatches {
+    fn exists(&self, digest: &HashValue) -> Option<AccountAddress> {
+        self.db
+            .get_batch(digest)
+            .unwrap()
+            .map(|batch| batch.batch_info().author())
+    }
+    fn get_batch(&self, info: BatchInfo, _: Vec<AccountAddress>) -> DataFetchFut {
+        let db = self.db.clone();
+        let mut gate = self.gate.clone();
+        let batch = info.batch_id().id as usize;
+        let hold = if self.wave {
+            [FIRST, SECOND].contains(&batch)
+        } else {
+            info.author() == self.proof_author && [INCIDENT + 7500, FIRST + 7500].contains(&batch)
+        };
+        let blocked = self.blocked.clone();
+        async move {
+            if hold {
+                blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gate.wait_for(|open| *open)
+                    .await
+                    .expect("retrieval gate closed");
+            }
+            let stored = db
+                .get_batch(info.digest())
+                .unwrap()
+                .expect("missing persisted batch");
+            assert_eq!(&info, stored.batch_info());
+            Ok(stored.unpack().1.expect("empty persisted payload"))
+        }
+        .boxed()
+        .shared()
+    }
+    fn update_certified_timestamp(&self, _: u64) {}
+}
+
+fn produce(
+    w: Workload,
+    db: Arc<QuorumStoreDB>,
+    authors: Vec<AccountAddress>,
+    signers: Vec<ValidatorSigner>,
+    verifier: Arc<ValidatorVerifier>,
+    epoch: u64,
+    send: mpsc::Sender<Commit>,
+) -> Result<Value> {
+    let i = w.id as usize;
+    let mut pending = vec![];
+    let cache = ProofCache::builder().max_capacity(1000).build();
+    let (mut lag, mut peak_fifo, mut sent, mut batches, mut round) = (0, 0, 0u64, 0, 0_i64);
+    let mut last = 0;
+    for (lo, hi) in waves() {
+        let path = w.config.output_directory.join(format!("wave-{hi}"));
+        let remote: Vec<PersistedValue> = shared_crypto_aptos::decode(&fs::read(&path)?)?;
+        fs::remove_file(path)?;
+        let due = epoch + hi as u64 * US_PER_TX;
+        wait_for_offer(due, clock, std::thread::sleep);
+        // Spread author writes within a fixed interval. The producer never
+        // waits for the output consumer or for a free commit queue slot.
+        let spread = (hi - lo) as u64 * US_PER_TX / 2;
+        for (j, batch) in remote.into_iter().enumerate() {
+            wait_for_offer(
+                due + j as u64 * spread / N as u64,
+                clock,
+                std::thread::sleep,
+            );
+            pending.push(batch.batch_info().clone());
+            db.save_batch(batch)?;
+            batches += 1;
+        }
+        let expected = count_before(hi, i) - count_before(lo, i);
+        {
+            let s = w.state.lock().unwrap();
+            ensure!(s.error.is_none(), "{:?}", s.error);
+            peak_fifo = peak_fifo.max(s.retained);
+        }
+        let (reply, mut response) = futures::channel::oneshot::channel();
+        w.handle_pool_request(QuorumStoreRequest::GetBatchRequest(
+            expected as u64,
+            u64::MAX,
+            true,
+            BTreeMap::new(),
+            reply,
+        ))?;
+        let QuorumStoreResponse::GetBatchResponse(local) =
+            response.try_recv()?.context("FIFO response missing")??
+        else {
+            return Err(anyhow!("wrong FIFO response"));
+        };
+        ensure!(
+            local.len() == expected || hi == TOTAL,
+            "local admission lag at {hi}: {} of {expected}",
+            local.len()
+        );
+        if !local.is_empty() {
+            let batch = Batch::new(
+                BatchId::new_for_test(hi as u64),
+                local,
+                1,
+                u64::MAX,
+                authors[i],
+                0,
+            );
+            pending.push(batch.batch_info().clone());
+            db.save_batch(batch.into())?;
+            batches += 1;
+        }
+        last = clock();
+        lag = lag.max(last - due);
+        if hi > INCIDENT && hi < THIRD && hi != FIRST && hi != SECOND {
+            continue;
+        }
+        round += 1;
+        // Exercise native subblock-first fetch and proofs-first publication.
+        // One real quorum proof per slice. This is timed local BLS work, not
+        // evidence that 21 independent network hosts persisted the batch.
+        sent += pending.iter().map(BatchInfo::num_txns).sum::<u64>();
+        let proved = pending.remove(0);
+        let signatures = signers
+            .iter()
+            .map(|signer| {
+                Ok((
+                    signer.author(),
+                    shared_crypto_aptos::sign_validator(signer, &proved)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let aggregate = verifier.aggregate_signatures(signatures.iter().map(|(a, s)| (a, s)))?;
+        let proof = ProofOfStore::new(proved, aggregate);
+        let mut sub = SubBlocks::default();
+        sub[0] = std::mem::take(&mut pending).into();
+        let payload = Payload::Raptr(RaptrPayload::new(vec![proof].into(), sub).with_prefix(1));
+        payload.verify(&verifier, &cache, true)?;
+        let native = CommittedPayload {
+            block_digest: HashValue::new(shared_crypto::sha256(
+                &[b"stress", &round.to_le_bytes()],
+                None,
+            )),
+            payload: raptr::raptr::types::Payload::new(round, round as usize % N, payload),
+            include_proofs: true,
+        };
+        send.try_send(Commit { end: hi, native })
+            .map_err(|_| anyhow!("bounded commit queue full or closed at {hi}"))?;
+    }
+    ensure!(lag < 300_000, "producer fell behind by {lag} us");
+    Ok(
+        json!({"submitted":sent,"batches":batches,"slices":round,"last_store_us":last-epoch,"max_store_lag_us":lag,"peak_sampled_fifo":peak_fifo}),
+    )
+}
+
+async fn materialize(
+    w: Workload,
+    db: Arc<QuorumStoreDB>,
+    m: Materializer,
+    mut rx: mpsc::Receiver<Commit>,
+    authors: Vec<AccountAddress>,
+) -> Result<Value> {
+    let mut fetches = tokio::task::JoinSet::<Result<()>>::new();
+    let (gate, hold) = watch::channel(false);
+    let wave = std::env::var("RAPTR_STRESS_WAVE").as_deref() == Ok("1");
+    let extra_ms = std::env::var("RAPTR_STRESS_EXTRA_HOLD_MS")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<u64>()?;
+    let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut peak, mut peak_bytes, mut peak_input, mut peak_fetches, mut wait) = (0, 0, 0, 0, 0);
+    let (sender, mut notifications) = futures_channel::mpsc::channel(1);
+    let manager = Arc::new(QuorumStorePayloadManager::new(
+        Arc::new(LocalBatches {
+            db,
+            gate: hold,
+            proof_author: authors[usize::from(w.id == 0)],
+            wave,
+            blocked: blocked.clone(),
+        }),
+        Box::new(QuorumStoreCommitNotifier::new(sender)),
+        authors.clone(),
+        authors.iter().enumerate().map(|(i, a)| (*a, i)).collect(),
+    ));
+    let fetch = CommittedFetch {
+        manager: manager.clone(),
+        materializer: m.clone(),
+        sink: Arc::new(w.clone()),
+        materialization_delay: Duration::ZERO,
+    };
+    let mut notified = 0;
+    while let Some(Commit { end, native }) = rx.recv().await {
+        manager.notify_commit(0, vec![native.payload.inner.clone()]);
+        let Some(CoordinatorCommand::CommitNotification(_, infos)) = notifications.next().await
+        else {
+            anyhow::bail!("no native QS commitment")
+        };
+        ensure!(
+            infos
+                == native
+                    .payload
+                    .inner
+                    .as_raptr_payload()
+                    .get_all_batch_infos()
+                    .cloned()
+                    .collect::<Vec<_>>()
+        );
+        notified += infos.len();
+        let slice = crate::output::describe(1, &authors, &native)?;
+        while let Some(done) = fetches.try_join_next() {
+            done??;
+        }
+        ensure!(fetches.len() < 16, "overload in bounded fetch workers");
+        peak_input = peak_input.max(rx.len() + 1);
+        let request = m.reserve_ready(slice);
+        tokio::pin!(request);
+        if end == THIRD {
+            let snapshot = m.snapshot();
+            ensure!(
+                snapshot.pending_slices == 2
+                    && snapshot.pending_transactions == 99_719
+                    && snapshot.resolved_pending_slices == 0,
+                "unexpected pressure state: {snapshot:?}"
+            );
+            let began = clock();
+            ensure!(
+                futures::poll!(&mut request).is_pending(),
+                "oversubscribed reservation failed to wait"
+            );
+            ensure!(
+                blocked.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+                "did not stall both payloads"
+            );
+            if extra_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(extra_ms)).await;
+            }
+            gate.send(true).unwrap();
+            wait = began;
+        }
+        let ticket = request.await?.context("frozen during stress")?;
+        if end == THIRD {
+            wait = clock() - wait;
+        }
+        let snap = m.snapshot();
+        peak = peak.max(snap.pending_transactions);
+        peak_bytes = peak_bytes.max(snap.pending_payload_bytes);
+        ensure!(peak <= 100_000 && peak_bytes <= w.config.limits.max_pending_payload_bytes);
+        let fetch = fetch.clone();
+        fetches.spawn(async move { fetch.finish(native, None, ticket).await });
+        peak_fetches = peak_fetches.max(fetches.len());
+    }
+    while let Some(done) = fetches.join_next().await {
+        done??;
+    }
+    ensure!(wait > 0 && peak >= 99_719);
+    let telemetry = m.delay_telemetry();
+    ensure!(
+        telemetry.pending_capacity_waits > 0
+            && telemetry.peak_pending_transactions >= peak
+            && telemetry.peak_pending_transactions <= w.config.limits.max_pending_transactions
+            && telemetry.peak_pending_payload_bytes <= w.config.limits.max_pending_payload_bytes
+            && telemetry.peak_reserved_output_slots <= w.config.limits.output_capacity
+            && telemetry.late_reservations_discarded == 0
+            && telemetry.late_resolutions_discarded == 0
+    );
+    Ok(
+        json!({"stall_final_wave":wave,"extra_hold_ms":extra_ms,"notified_batches":notified,"incident_reservation_wait_us":wait,"peak_reserved":peak,
+            "peak_reserved_payload_bytes":peak_bytes,"max_sampled_input_slices":peak_input,
+            "peak_fetch_workers":peak_fetches,"telemetry":telemetry}),
+    )
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    ordinal: usize,
+    append_us: u64,
+    batches: Vec<BatchRow>,
+}
+#[derive(Deserialize)]
+struct BatchRow {
+    transactions: Vec<Credit>,
+}
+#[derive(Deserialize)]
+struct Credit {
+    origin: usize,
+    sequence: usize,
+    eligible: bool,
+    first_seen: bool,
+    own_credit: bool,
+}
+
+// The timed path verifies payload hashes and Ed25519 signatures on all
+// transactions. Independently scan the actual journal for identity coverage,
+// stable ordering, cutoff and credit. Do not infer success from a counter.
+fn audit(dir: &Path, epoch: u64, id: usize, rows: &[Row], output: &Value) -> Result<Value> {
+    let mut hash = Sha256::new();
+    let mut seen = Seen::new(TOTAL);
+    let mut origins = [0usize; N];
+    let (mut window, mut measured, mut last) = (0usize, 0usize, 0u64);
+    let mut sections = 0;
+    let mut fp = BufReader::new(fs::File::open(dir.join("output.jsonl"))?);
+    let mut buf = vec![];
+    loop {
+        buf.clear();
+        if fp.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        hash.update(&buf);
+        let line: Entry = serde_json::from_slice(&buf)?;
+        ensure!(
+            line.ordinal == sections
+                && line.append_us >= last
+                && line.append_us < epoch + 50_000_000
+        );
+        sections += 1;
+        last = line.append_us;
+        for batch in line.batches {
+            for c in batch.transactions {
+                let index = c.sequence * N + c.origin;
+                ensure!(
+                    c.origin < N
+                        && index < TOTAL
+                        && c.eligible
+                        && c.first_seen
+                        && !seen.contains(index)
+                );
+                ensure!(c.own_credit == (c.origin == id));
+                if c.own_credit {
+                    ensure!(rows[c.sequence].first_materialized_us == Some(last));
+                }
+                seen.insert(index);
+                origins[c.origin] += 1;
+                if index >= WARM {
+                    measured += 1;
+                    window += usize::from(last < epoch + 45_000_000);
+                }
+            }
+        }
+    }
+    ensure!(
+        output["rows"] == sections && output["sha256"] == config::hex(hash.finalize().as_slice())
+    );
+    for (i, count) in origins.iter().enumerate() {
+        if i != id {
+            ensure!(*count == count_before(TOTAL, i));
+        }
+    }
+    let mut delays = vec![];
+    let mut local_window = 0;
+    for row in rows {
+        if let Some(start) = row.admitted_us {
+            let end = row
+                .first_materialized_us
+                .context("unfinished local request")?;
+            ensure!(end >= start && seen.contains(row.sequence as usize * N + id));
+            if row.planned_us >= 15_000_000 {
+                delays.push(end - start);
+                local_window += usize::from(end < epoch + 45_000_000);
+            }
+        } else {
+            ensure!(row.first_materialized_us.is_none());
+        }
+    }
+    delays.sort_unstable();
+    let percentile = |p: usize| delays[(delays.len() * p).div_ceil(100) - 1];
+    Ok(
+        json!({"output_rows":sections,"per_origin_occurrences":origins,"exact_unique":seen.len(),
+        "final_acceptance_us":last-epoch,"measured_completed":measured,"measured_in_window":window,
+        "measured_window_replica_tps":window as f64/30.0,"measured_local_completed":delays.len(),
+        "measured_local_in_window":local_window,"measured_local_latency_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)}}),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "45 seconds of load, n31 native signatures and a multi-GiB journal"]
+async fn signed_replica_19_pipeline() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("RAPTR_STRESS_DIR")
+            .context("set RAPTR_STRESS_DIR to a new local directory")?,
+    );
+    let id = std::env::var("RAPTR_STRESS_ORIGIN")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<usize>()?;
+    ensure!(id < N);
+    let cfg = Arc::new(config_for(&dir, id)?);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build_global()?;
+    fs::create_dir(&dir)?;
+    let node = dir.join(format!("node-{id}"));
+    fs::create_dir(&node)?;
+    config::generate_keys(&cfg.key_directory, N)?;
+    let keys = config::Keys::load(&cfg.key_directory, id as u32)?;
+    let w = Workload::prepare(
+        cfg.clone(),
+        Arc::new(keys.committee.clone()),
+        id as u32,
+        &keys.transport,
+    )?;
+    ensure!(w.verified.is_some());
+    prepare_remote(&dir, &w, &keys.authors)?;
+    let l = &cfg.limits;
+    let executor = shared_runtime_async::Executor::new(
+        tokio::runtime::Handle::current(),
+        shared_runtime_async::Limits {
+            max_async_tasks: l.max_async_tasks,
+            max_blocking_tasks: l.max_blocking_tasks,
+        },
+        |_| {},
+    )?;
+    let tasks = executor.group("output")?;
+    let db = Arc::new(w.observe_writes(QuorumStoreDB::open(&node)?, executor.group("ingest")?));
+    let (m, mut output) = Materializer::new(
+        Limits {
+            max_slices: 100_000,
+            max_sections: 900_000,
+            max_batch_occurrences: 1_000_000,
+            max_pending_transactions: l.max_pending_transactions,
+            max_pending_payload_bytes: l.max_pending_payload_bytes,
+        },
+        l.output_capacity,
+    );
+    let m = m.with_prechecks(w.verified.clone());
+    let consumer = w.clone();
+    let publication = tasks.clone();
+    let published = tasks.spawn(async move {
+        let mut peak = 0;
+        while let Some(section) = output.recv().await {
+            peak = peak.max(1 + output.len());
+            consumer.publish_ordered(section, &publication).await?;
+        }
+        Ok::<_, anyhow::Error>(peak)
+    });
+    let (tx, rx) = mpsc::channel(PIPE);
+    let (keep, requests) = futures_channel::mpsc::channel(1);
+    let (producer, writer) = (w.clone(), db.clone());
+    let authors = keys.authors.clone();
+    let readers = authors.clone();
+    let signers = (0..21)
+        .map(|i| {
+            let member = config::Keys::load(&cfg.key_directory, i as u32)?;
+            Ok(ValidatorSigner::new(authors[i], member.consensus))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let verifier = keys.verifier.clone();
+    let epoch = clock();
+    let (mut ingress, pool) = w.start(epoch, requests, tasks.clone())?;
+    let commits = tasks
+        .spawn_blocking(move || produce(producer, writer, authors, signers, verifier, epoch, tx));
+    let (feed, reservations, peak_output) = tokio::time::timeout(Duration::from_secs(50), async {
+        let reservations = materialize(w.clone(), db.clone(), m.clone(), rx, readers).await?;
+        let feed = commits.await??;
+        let snap = m.snapshot();
+        ensure!(
+            snap.pending_transactions == 0
+                && snap.pending_slices == 0
+                && snap.pending_payload_bytes == 0
+        );
+        ensure!(feed["submitted"] == snap.published_transactions);
+        ensure!(feed["batches"] == reservations["notified_batches"]);
+        drop(m);
+        let peak_output = published.await??;
+        Ok::<_, anyhow::Error>((feed, reservations, peak_output))
+    })
+    .await??;
+    let end = clock();
+    ensure!(end <= epoch + 50_000_000 && w.drained());
+    ingress.stop();
+    drop(keep);
+    pool.await??;
+    drop(db);
+    executor.check()?;
+    let jobs = executor.shutdown().await?;
+    let stats = w.ingest_statistics().unwrap();
+    ensure!(stats["failed_checks"] == 0);
+    let (_, mut frozen, mut counts) = w.freeze_archive()?;
+    let mut rows = vec![];
+    frozen.visit(&mut counts, |r| {
+        rows.push(r);
+        Ok(())
+    })?;
+    let files = frozen.write(&node, l.max_journal_bytes, &mut counts)?;
+    let output = &files[1];
+    let coverage = audit(&node, epoch, id, &rows, output)?;
+    let total =
+        TOTAL as u64 - cfg.finite_workload.counts[id] + counts["admitted"].as_u64().unwrap();
+    ensure!(counts["benchmark_mempool"]["notified_commits"] == counts["admitted"]);
+    ensure!(
+        counts["native_commit_transactions"] == total && counts["unique_eligible_output"] == total
+    );
+    ensure!(counts["retained_admitted_transactions"] == 0 && counts["unfinished"] == 0);
+    ensure!(counts["ingress_error"].is_null() && counts["unadmitted_first_outputs"] == 0);
+    ensure!(coverage["exact_unique"] == total && feed["submitted"] == total);
+    ensure!(
+        stats["hit_transactions"].as_u64().unwrap() + stats["miss_transactions"].as_u64().unwrap()
+            == total
+    );
+    let report = json!({"local_origin":id,"planned":TOTAL,"unadmitted":TOTAL as u64-total,
+        "timed_duration_us":end-epoch,"producer":feed,"materializer":reservations,
+        "peak_sampled_output_sections":peak_output,"output_capacity":l.output_capacity,"ingress_capacity":l.ingress_capacity,
+        "executor":jobs,"commit_queue_limit":PIPE,"local":counts,"ingest":stats,
+        "coverage":coverage,"journal":files});
+    fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    println!("REPLICA_STRESS {report}");
+    // A last-moment unadmitted offer does not turn into a completion.
+    // Keep its diagnostic data, but do not claim a full scheduled pass.
+    ensure!(total == TOTAL as u64, "not all scheduled arrivals admitted");
+    Ok(())
+}
