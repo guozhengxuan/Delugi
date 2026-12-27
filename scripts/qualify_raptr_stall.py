@@ -28,12 +28,21 @@ MEASURE_S = 30
 LOAD_US = WARMUP_US + MEASURE_S * 1_000_000
 STALL_US = 15_000_000
 CAP = 12 * (1 << 20) // 10  # 1.2 MiB per remote peer, rounded down
+# Reserve room for 2 * 4Δ of withheld decisions at 2,500 tx/s.
+# Ingress credit is held until commit. The old 4096-entry bound covers
+# only 1.64 s. This is a local profile, not a production default.
+INGRESS = 65_536
 OPTIONS = {
+    'limits': dict(ingress_capacity=INGRESS),
     'scheduling': dict(tokio_workers=4, rayon_workers=4, disable_lifo_slot=True,
                        offload_publication=True),
     'network_pipeline': dict(split_streams=True, parallel_verification=True),
     'output_verification': dict(verify_on_ingest=True, parallel=True, prioritize_publication=True),
-    'quorum_store': dict(batch_generation_poll_interval_ms=150),
+    # Keep native 500-transaction batches, 150 ms cadence and receive
+    # bounds. One batch admits at most 3333/s, below 6250 per origin.
+    # Allow up to the existing 2000-transaction receiver ceiling per pull.
+    'quorum_store': dict(batch_generation_poll_interval_ms=150,
+                         sender_max_num_batches=4, sender_max_total_txns=2000),
     'latency_trace': dict(max_events=250000),
 }
 
@@ -168,6 +177,8 @@ def summarize(root, cfg, run, proof):
         transport = body['transport']
         if (body['epoch_us'] != epoch or body['deadline_us'] != end + 5_000_000
                 or profile.get('qs_verification_lanes') != 3 or profile['tokio_workers'] != 4
+                or cfg['limits']['ingress_capacity'] != INGRESS
+                or any(profile['quorum_store'].get(k) != v for k, v in OPTIONS['quorum_store'].items())
                 or profile['mempool_policy'] != 'benchmark_fifo' or profile['batch_policy'] != 'native'
                 or transport['limits']['streams_per_peer'] != 3
                 or (run['stall'] and transport['limits']['retained_outbound_bytes_per_peer'] != CAP)):

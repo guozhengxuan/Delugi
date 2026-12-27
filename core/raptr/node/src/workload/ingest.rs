@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // The full fixed-width descriptor includes the author-bound native payload
 // digest. Never index by a transaction ID, BatchId, or claimed digest alone.
@@ -21,6 +21,15 @@ const MAX_ENTRIES: usize = 16_384;
 // Bytes held by queued + running speculative checks. The checked cache
 // separately obeys the configured transaction and payload limits.
 const MAX_JOB_BYTES: u64 = 64 << 20;
+// Enough room for two synchronized n=31 author waves without tying up
+// further executor slots. Jobs in this FIFO also hold their byte permits.
+const MAX_WAITING_BATCHES: usize = 64;
+
+struct PendingCheck {
+    value: PersistedValue,
+    queued: Option<std::time::Instant>,
+    bytes: OwnedSemaphorePermit,
+}
 
 pub(super) fn job_limit(limits: &config::Limits) -> usize {
     (limits.max_blocking_tasks / 4).min(16)
@@ -36,6 +45,8 @@ struct Entry {
 struct Stats {
     checked_batches: u64,
     skipped_batches: u64,
+    queued_batches: u64,
+    peak_waiting_batches: usize,
     failed_checks: u64,
     evicted_batches: u64,
     hit_batches: u64,
@@ -55,6 +66,7 @@ struct Stats {
 #[derive(Default)]
 pub(crate) struct Cache {
     closed: bool,
+    waiting: VecDeque<PendingCheck>,
     entries: HashMap<Key, Entry>,
     // Stale positions from consumed entries occupy at most MAX_ENTRIES slots.
     order: VecDeque<(Key, u64)>,
@@ -223,52 +235,66 @@ impl Workload {
         // Keep shared blocking capacity for persistence, fetching and publication.
         // Bound the actual encoded size, independently of untrusted metadata.
         let limits = &self.config.limits;
-        let jobs = self.ingest_jobs.clone();
+        let enabled = job_limit(limits) > 0;
         let bytes = Arc::new(Semaphore::new(
             limits.max_pending_payload_bytes.min(MAX_JOB_BYTES) as usize,
         ));
         let worker = self.clone();
         db.observe_writes(move |value, size| {
-            if worker.verified.as_ref().unwrap().lock().unwrap().closed {
+            let mut cache = worker.verified.as_ref().unwrap().lock().unwrap();
+            if cache.closed {
                 return;
             }
-            let permit = jobs.clone().try_acquire_owned().ok().and_then(|job| {
-                let data = bytes
-                    .clone()
-                    .try_acquire_many_owned(size.try_into().ok()?)
-                    .ok()?;
-                Some((job, data))
-            });
-            let Some(permit) = permit else {
-                worker
-                    .verified
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .stats
-                    .skipped_batches += 1;
+            let data = u32::try_from(size)
+                .ok()
+                .and_then(|n| bytes.clone().try_acquire_many_owned(n).ok());
+            let Some(bytes) = data else {
+                cache.stats.skipped_batches += 1;
                 return;
             };
-            let workload = worker.clone();
-            let start = profile::now();
-            drop(tasks.spawn_blocking(move || {
-                let _permit = permit;
-                profile::elapsed("ingest", "queue", start);
-                let started = profile::now();
-                if workload.preverify(value).is_err() {
-                    workload
-                        .verified
-                        .as_ref()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .stats
-                        .failed_checks += 1;
+            let check = PendingCheck {
+                value,
+                queued: profile::now(),
+                bytes,
+            };
+            let Ok(job) = worker.ingest_jobs.clone().try_acquire_owned() else {
+                if enabled && cache.waiting.len() < MAX_WAITING_BATCHES {
+                    cache.waiting.push_back(check);
+                    cache.stats.queued_batches += 1;
+                    cache.stats.peak_waiting_batches =
+                        cache.stats.peak_waiting_batches.max(cache.waiting.len());
+                } else {
+                    // Never block QS persistence. Publication always verifies
+                    // independently if a completed check is unavailable.
+                    cache.stats.skipped_batches += 1;
                 }
-                profile::elapsed("ingest", "validation", started);
-            }));
+                return;
+            };
+            drop(cache);
+            let workload = worker.clone();
+            drop(tasks.spawn_blocking(move || workload.drain_checks(check, job)));
         })
+    }
+
+    fn drain_checks(&self, mut check: PendingCheck, job: OwnedSemaphorePermit) {
+        loop {
+            profile::elapsed("ingest", "queue", check.queued);
+            let start = profile::now();
+            let failed = self.preverify(check.value).is_err();
+            profile::elapsed("ingest", "validation", start);
+            drop(check.bytes);
+            let mut cache = self.verified.as_ref().unwrap().lock().unwrap();
+            if failed {
+                cache.stats.failed_checks += 1;
+            }
+            let Some(next) = cache.waiting.pop_front() else {
+                // Hand the slot back *under the same lock* as enqueue. A
+                // producer cannot strand a job behind the final retiring task.
+                drop(job);
+                return;
+            };
+            check = next;
+        }
     }
 
     pub(super) fn preverify(&self, stored: PersistedValue) -> Result<()> {

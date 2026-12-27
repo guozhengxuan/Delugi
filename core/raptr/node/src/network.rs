@@ -1393,6 +1393,261 @@ mod reply_tests {
         }
     }
 
+    /// Two members of a four-key committee communicate over real TCP. Leave
+    /// the complete remote QS envelope occupied for the whole timed interval,
+    /// including while checking all QC votes and correlated repair replies.
+    #[tokio::test]
+    async fn held_native_batches_do_not_block_qc_votes_or_repair_replies() {
+        use aptos_bitvec::BitVec;
+        use aptos_consensus_types::proof_of_store::ProofCache;
+        use aptos_crypto::{bls12381, Uniform};
+        use aptos_types::{
+            validator_signer::ValidatorSigner,
+            validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier},
+        };
+        use rand::SeedableRng;
+        use raptr::{
+            raptr::types::{QcVoteSignatureCommonData, N_SUB_BLOCKS},
+            rehost::{native_config, CommitteeKeys},
+        };
+        use tokio::time::{timeout, Instant};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(109);
+        let authors: Vec<_> = (1..=4).map(|i| Author::new([i; 32])).collect();
+        let signers: Vec<_> = authors
+            .iter()
+            .map(|&author| {
+                let key = bls12381::PrivateKey::generate(&mut rng);
+                Arc::new(ValidatorSigner::new(author, Arc::new(key)))
+            })
+            .collect();
+        let committee = Arc::new(ValidatorVerifier::new(
+            signers
+                .iter()
+                .map(|s| ValidatorConsensusInfo::new(s.author(), s.public_key(), 1))
+                .collect(),
+        ));
+        let keys = CommitteeKeys::new(signers[0].clone(), committee).unwrap();
+        assert_eq!(keys.id, 0);
+        let verifier = Verifier {
+            config: native_config(
+                4,
+                Duration::from_millis(100),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap(),
+            sig_verifier: keys.verifier,
+            proof_cache: ProofCache::new(32),
+        };
+        let batches: Vec<_> = batch(14 * 8)
+            .into_transactions()
+            .chunks_exact(8)
+            .enumerate()
+            .map(|(i, txns)| {
+                Batch::new(
+                    BatchId::new_for_test(i as u64),
+                    txns.to_vec(),
+                    1,
+                    u64::MAX,
+                    authors[0],
+                    0,
+                )
+            })
+            .collect();
+        let messages: Vec<_> = batches
+            .iter()
+            .map(|b| QsWire::Message(QsMessage::Batch(BatchMsg::new(vec![b.clone()]))))
+            .collect();
+        let wire = shared_crypto_aptos::encode(&messages[0]).unwrap().len();
+        let unit = 2 * wire; // A repair reply has a larger envelope than a BatchMsg.
+        let listeners = [0, 1, 2, 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let addresses: Vec<_> = listeners.iter().map(|s| s.local_addr().unwrap()).collect();
+        drop(listeners);
+        let open = |id| {
+            let settings = TransportSettings {
+                max_inbox_bytes: unit,
+                inbox_capacity: 256,
+                ..TransportSettings::default()
+            };
+            let transport =
+                Transport::bind(id, test_auth(id, 4, unit), addresses.clone(), settings).unwrap();
+            let (svc, tx, rx) = Service::start(
+                transport,
+                id,
+                unit,
+                AsyncLimits {
+                    inbox_bytes: unit,
+                    inbox_frames: 256,
+                    ..AsyncLimits::default()
+                },
+            )
+            .unwrap();
+            let native = NativeSender::new(tx, authors.clone(), id as usize, unit, 10).unwrap();
+            (svc, native, rx)
+        };
+        let (_b, receiver, mut consensus) = open(1);
+        let (_a, sender, mut requests) = open(0);
+        let mut held = consensus.take_stream(1).unwrap();
+        let mut repairs = consensus.take_stream(2).unwrap();
+        let executor =
+            Executor::new(tokio::runtime::Handle::current(), Limits::default(), |_| {}).unwrap();
+        let workers = RpcWorkers::new(executor.group("held-qs-replies").unwrap());
+        let net = QsSender::new(Arc::new(receiver.clone()));
+
+        // Real requests are outside the interval. Each timed reply still has
+        // to match the sender and RPC ID, decode, and verify its batch digest.
+        let mut waiting = Vec::new();
+        for b in batches.iter().take(10) {
+            let request = BatchRequest::new(authors[1], 1, *b.digest());
+            let mut call = net.request_batch(request.clone(), authors[0], Duration::from_secs(10));
+            assert!(futures::poll!(&mut call).is_pending());
+            let frame = timeout(Duration::from_secs(3), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.frame.from, 1);
+            let QsWire::Request {
+                id,
+                request: received,
+            } = shared_crypto_aptos::decode(&frame.frame.payload).unwrap()
+            else {
+                panic!("expected native repair request")
+            };
+            received.verify(authors[1]).unwrap();
+            assert_eq!(received, request);
+            waiting.push((id, call));
+        }
+        let mut votes = Vec::new();
+        for round in 1..=100 {
+            let block_digest = HashValue::new([round as u8; 32]);
+            let data = QcVoteSignatureCommonData {
+                round,
+                block_digest,
+            };
+            let signature = keys.signer.sign_tagged(&data, N_SUB_BLOCKS).unwrap();
+            votes.push(ConsensusMessage::QcVote(
+                round,
+                N_SUB_BLOCKS,
+                block_digest,
+                signature,
+                BitVec::with_num_bits(4),
+            ));
+        }
+        assert!(verifier.verify(1, &votes[0]).await.is_err());
+        assert!(batches[0].verify_with_digest(*batches[1].digest()).is_err());
+
+        // Six slots in the async inbox, one staged, six in the TCP inbox,
+        // one blocked on admission. All fourteen batches remain unconsumed.
+        for message in messages {
+            assert_eq!(shared_crypto_aptos::encode(&message).unwrap().len(), wire);
+            assert!(sender.qs(message, vec![1]).await.unwrap());
+        }
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let b = receiver.shared.snapshot();
+                let a = sender.shared.snapshot();
+                if b.leased_bytes == 3 * unit
+                    && b.pending_bytes == wire as u64
+                    && b.transport.inbox_streams[1].bytes == (3 * unit) as u64
+                    && b.transport.peers[&0]
+                        .backpressure
+                        .as_ref()
+                        .unwrap()
+                        .inbox_blocked_frames
+                        > 0
+                    && a.transport.peers[&1].layers[&Channel::QuorumStore].acknowledged_frames == 13
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        timeout(Duration::from_secs(5), async {
+            for (i, vote) in votes.into_iter().enumerate() {
+                NetworkSender::send(&sender, vote, vec![1]).await;
+                if i % 10 == 0 {
+                    let id = waiting[i / 10].0;
+                    let response = BatchResponse::Batch(batches[i / 10].clone());
+                    assert!(sender
+                        .qs(QsWire::Response { id, response }, vec![1])
+                        .await
+                        .unwrap());
+                }
+            }
+            sender.status().unwrap();
+            let mut calls = waiting.into_iter();
+            for i in 0..100u64 {
+                let item = consensus.recv().await.unwrap();
+                assert_eq!(item.frame.from, 0);
+                assert_eq!(item.frame.layer, Channel::Consensus);
+                assert_eq!(item.frame.sequence, 1 + 3 * i);
+                let vote = raptr::rehost::decode(&item.frame.payload, unit).unwrap();
+                verifier
+                    .verify(item.frame.from as usize, &vote)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(vote, ConsensusMessage::QcVote(round, ..) if round == i as i64 + 1)
+                );
+                if i % 10 == 0 {
+                    let (id, call) = calls.next().unwrap();
+                    let frame = repairs.recv().await.unwrap();
+                    assert_eq!(frame.frame.from, 0);
+                    assert_eq!(frame.frame.layer, Channel::QuorumStore);
+                    assert_eq!(frame.frame.sequence, 3 + 3 * (i / 10));
+                    assert_eq!(reply_id(&frame.frame.payload), Some(id));
+                    assert!(route(frame, &receiver, &workers, None)
+                        .await
+                        .unwrap()
+                        .is_none());
+                    assert!(matches!(call.await.unwrap(), BatchResponse::Batch(_)));
+                }
+            }
+            loop {
+                let a = sender.shared.snapshot();
+                let p = &a.transport.peers[&1];
+                if p.layers[&Channel::Consensus].acknowledged_frames == 100
+                    && p.layers[&Channel::QuorumStore].acknowledged_frames == 23
+                {
+                    assert_eq!(p.outstanding_frames, 1);
+                    assert_eq!(p.isolation.as_ref().unwrap().dropped_frames, 0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("held BatchMsg TCP and async = {} bytes each, 100 native QC votes and 10 repair replies verified and transport-ACKed in {elapsed:?}", 3 * unit);
+        assert_eq!(receiver.shared.snapshot().leased_bytes, 3 * unit);
+        assert!(receiver.pending.lock().unwrap().is_empty());
+        timeout(Duration::from_secs(3), async {
+            for i in 0..14 {
+                let frame = held.recv().await.unwrap();
+                assert_eq!(frame.frame.sequence, 2 + 3 * i);
+                let QsWire::Message(QsMessage::Batch(msg)) =
+                    shared_crypto_aptos::decode(&frame.frame.payload).unwrap()
+                else {
+                    panic!("expected native BatchMsg")
+                };
+                msg.verify(authors[0], 1).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot = executor.shutdown().await.unwrap();
+        assert_eq!(snapshot.joined_blocking, 10);
+        assert_eq!(receiver.shared.snapshot().leased_bytes, 0);
+        if !cfg!(debug_assertions) {
+            assert!(elapsed < Duration::from_millis(50));
+        }
+    }
+
     #[tokio::test]
     async fn five_way_burst_bypasses_stalled_qs_and_skips_cancelled_decodes() {
         let mut f = Fixture::new();

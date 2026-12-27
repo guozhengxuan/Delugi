@@ -1726,6 +1726,14 @@ fn writer<P: Authentication>(
                     } else {
                         counters.write_failures += 1;
                         counters.partial_frame_bytes_written += written as u64;
+                        // A blocked socket can hit the write deadline first.
+                        // The same ordered reconnect follows as for a lost ACK.
+                        if !stop.load(Ordering::Acquire) {
+                            if let Some(iso) = &mut counters.isolation {
+                                iso.resets += 1;
+                                iso.by_stream[entry.frame.stream].resets += 1;
+                            }
+                        }
                     }
                 }
                 if result.is_ok() {

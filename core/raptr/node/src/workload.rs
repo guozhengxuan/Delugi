@@ -1536,6 +1536,43 @@ mod endpoint_tests {
     }
 
     #[tokio::test]
+    async fn synchronized_batch_burst_waits_without_spawning_more_blocking_workers() -> Result<()> {
+        use raptr_qs::quorum_store::quorum_store_db::{QuorumStoreDB, QuorumStoreStorage};
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        let executor = shared_runtime_async::Executor::new(
+            tokio::runtime::Handle::current(),
+            shared_runtime_async::Limits::default(),
+            |_| {},
+        )?;
+        let db = w.observe_writes(
+            QuorumStoreDB::open(fixture.root.join("db"))?,
+            executor.group("ingest")?,
+        );
+        let batch = stored(&fixture.section(0)?.batches[0])?;
+        let slots = w.ingest_jobs.available_permits() as u32;
+        assert_eq!(slots, 16);
+        let held = w.ingest_jobs.try_acquire_many(slots)?;
+        for _ in 0..65 {
+            db.save_batch(batch.clone())?;
+        }
+        let stats = w.ingest_statistics().unwrap();
+        assert_eq!(stats["queued_batches"], 64);
+        assert_eq!(stats["peak_waiting_batches"], 64);
+        assert_eq!(stats["skipped_batches"], 1);
+        assert_eq!(stats["checked_batches"], 0);
+        // Model an active worker draining the FIFO. The checks are speculative
+        // and may never publish or affect the actual committed output.
+        drop(held);
+        db.save_batch(batch)?;
+        drop(db);
+        assert_eq!(executor.shutdown().await?.joined_blocking, 1);
+        assert_eq!(w.ingest_statistics().unwrap()["checked_batches"], 65);
+        assert_eq!(w.ingest_jobs.available_permits(), slots as usize);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn successful_native_storage_starts_owned_checks_without_publishing() -> Result<()> {
         use raptr_qs::quorum_store::quorum_store_db::{QuorumStoreDB, QuorumStoreStorage};
         let fixture = PublicationFixture::new()?;
@@ -2031,10 +2068,7 @@ mod endpoint_tests {
         }
         for case in [CacheCase::Mixed, CacheCase::Cold] {
             for (priority, busy) in [(Some(false), true), (Some(true), true), (None, false)] {
-                assert_eq!(
-                    reference,
-                    pool.install(|| run(true, case, priority, busy))?
-                );
+                assert_eq!(reference, pool.install(|| run(true, case, priority, busy))?);
             }
         }
         Ok(())

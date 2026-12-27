@@ -11,7 +11,10 @@
 //! the third reservation blocks. RAPTR_STRESS_INGRESS overrides the generated
 //! profile's ingress slots only. RAPTR_STRESS_RATE=50000 replays the
 //! older load. RAPTR_STRESS_COMMIT_SLOTS controls the bounded synthetic
-//! producer queue. Report both capacities. Never alter production defaults.
+//! producer queue. The 75k generated replay uses 8192 FIFO entries and
+//! 16 synthetic commit slots; 50k retains its original 4096/4. Overrides
+//! of 4096 and 4 reproduce the separate undersized 75k control. Neither
+//! fixture changes the production FIFO nor native commit channel.
 
 use super::*;
 use crate::dissemination::CommittedFetch;
@@ -77,6 +80,16 @@ impl Load {
         })
     }
 
+    fn fixture_limits(self) -> (usize, usize) {
+        // At 75k the held span (121,533 arrivals plus 1.5 s of load)
+        // retains at least 7,549 local offers and ten synthetic 150 ms
+        // waves before processing resumes. Round up to powers of two.
+        match self.rate {
+            75_000 => (8192, 16),
+            _ => (4096, 4),
+        }
+    }
+
     fn offset(self, position: usize) -> u64 {
         // floor(13 1/3 us * i) at 75k. Rounding each interval to 13 us
         // would put the last wave 1.125 s ahead of the real ingress.
@@ -93,7 +106,7 @@ fn config_for(load: Load, dir: &Path, id: usize) -> Result<Config> {
         fs::read(f)?
     } else {
         let ingress = std::env::var("RAPTR_STRESS_INGRESS")
-            .unwrap_or_else(|_| "4096".into())
+            .unwrap_or_else(|_| load.fixture_limits().0.to_string())
             .parse::<usize>()?;
         serde_json::to_vec(&json!({
             "schema":2, "epoch":1, "run_id":"2e".repeat(32),
@@ -390,6 +403,7 @@ async fn materialize(
 ) -> Result<Value> {
     let mut fetches = tokio::task::JoinSet::<Result<()>>::new();
     let (gate, hold) = watch::channel(false);
+    let mut release_us = None;
     let wave = std::env::var("RAPTR_STRESS_WAVE").as_deref() == Ok("1");
     let extra_ms = std::env::var("RAPTR_STRESS_EXTRA_HOLD_MS")
         .unwrap_or_else(|_| "0".into())
@@ -462,6 +476,7 @@ async fn materialize(
             if extra_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(extra_ms)).await;
             }
+            release_us = Some(clock());
             gate.send(true).unwrap();
             wait = began;
         }
@@ -492,7 +507,7 @@ async fn materialize(
             && telemetry.late_resolutions_discarded == 0
     );
     Ok(
-        json!({"stall_final_wave":wave,"extra_hold_ms":extra_ms,"notified_batches":notified,"incident_reservation_wait_us":wait,"peak_reserved":peak,
+        json!({"stall_final_wave":wave,"extra_hold_ms":extra_ms,"gate_release_us":release_us,"notified_batches":notified,"incident_reservation_wait_us":wait,"peak_reserved":peak,
             "peak_reserved_payload_bytes":peak_bytes,"max_sampled_input_slices":peak_input,
             "peak_fetch_workers":peak_fetches,"telemetry":telemetry}),
     )
@@ -527,6 +542,7 @@ fn audit(
     id: usize,
     rows: &[Row],
     output: &Value,
+    release_us: u64,
 ) -> Result<Value> {
     let mut hash = Sha256::new();
     let mut seen = Seen::new(load.total);
@@ -582,6 +598,7 @@ fn audit(
     }
     let mut delays = vec![];
     let mut incident_delays = vec![];
+    let mut gate_waits = vec![];
     let mut local_window = 0;
     for row in rows {
         if let Some(start) = row.admitted_us {
@@ -593,6 +610,11 @@ fn audit(
                 incident_delays.push(end - start);
             }
             if row.planned_us >= 15_000_000 {
+                // The 15s measured cohort follows both stalled predecessor
+                // sections, so every measured origin output waits for release.
+                // Its exact forced-wait lower bound uses admission, not plan.
+                ensure!(end >= release_us);
+                gate_waits.push(release_us.saturating_sub(start));
                 delays.push(end - start);
                 local_window += usize::from(end < epoch + 45_000_000);
             }
@@ -602,6 +624,7 @@ fn audit(
     }
     ensure!(!delays.is_empty() && !incident_delays.is_empty());
     incident_delays.sort_unstable();
+    gate_waits.sort_unstable();
     delays.sort_unstable();
     let percentile = |p: usize| delays[(delays.len() * p).div_ceil(100) - 1];
     Ok(
@@ -609,6 +632,8 @@ fn audit(
         "final_acceptance_us":last-epoch,"measured_completed":measured,"measured_in_window":window,
         "measured_window_replica_tps":window as f64/30.0,"measured_local_completed":delays.len(),
         "incident_local_completed":incident_delays.len(),
+        "gate_release_offset_us":release_us-epoch,
+        "measured_local_p99_gate_floor_us":gate_waits[(gate_waits.len()*99).div_ceil(100)-1],
         "incident_local_p99_us":incident_delays[(incident_delays.len()*99).div_ceil(100)-1],
         "measured_local_in_window":local_window,"measured_local_latency_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)}}),
     )
@@ -631,7 +656,7 @@ async fn signed_replica_19_pipeline() -> Result<()> {
             .parse()?,
     )?;
     let pipe: usize = std::env::var("RAPTR_STRESS_COMMIT_SLOTS")
-        .unwrap_or_else(|_| "4".into())
+        .unwrap_or_else(|_| load.fixture_limits().1.to_string())
         .parse()?;
     ensure!((1..=32).contains(&pipe));
     let cfg = Arc::new(config_for(load, &dir, id)?);
@@ -736,7 +761,10 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     })?;
     let files = frozen.write(&node, l.max_journal_bytes, &mut counts)?;
     let output = &files[1];
-    let coverage = audit(load, &node, epoch, id, &rows, output)?;
+    let release_us = reservations["gate_release_us"]
+        .as_u64()
+        .context("missing delayed release")?;
+    let coverage = audit(load, &node, epoch, id, &rows, output, release_us)?;
     let total =
         load.total as u64 - cfg.finite_workload.counts[id] + counts["admitted"].as_u64().unwrap();
     ensure!(counts["benchmark_mempool"]["notified_commits"] == counts["admitted"]);
@@ -792,6 +820,14 @@ fn stress_producer_follows_exact_native_rate_and_incident_bounds() -> Result<()>
         assert_eq!(load.offset(load.total), 45_000_000);
         assert_eq!(load.offset(load.warm), 15_000_000);
         assert_eq!(load.offset(load.incident), 13_500_000);
+        if rate == 75_000 {
+            let (ingress, commit_slots) = load.fixture_limits();
+            let held = load.third - load.incident + rate * 3 / 2;
+            assert!((4096..=ingress).contains(&held.div_ceil(N)));
+            assert!((5..=commit_slots).contains(&(rate * 3 / 2 / load.wave)));
+        } else {
+            assert_eq!(load.fixture_limits(), (4096, 4));
+        }
         assert_eq!(load.second - load.incident, 99_719);
         let mut previous = 0;
         for (lo, hi) in waves(load) {
