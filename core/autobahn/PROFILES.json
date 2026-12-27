@@ -135,7 +135,7 @@
         "network/src/simple_sender.rs": "cfc5005432917ccc9511bf4568d6f774102c48cbaac5a64e77cd41b9f5d7ceff",
         "node/Cargo.toml": "b32fd42fdf01e30aefdb629eff3414eb948e7224aefd56d8c8bdbc529c487ec7",
         "primary/src/committer.rs": "c49a677db4e83de4dc7833922208670ae448545b84394a562212bb835f3ae64b",
-        "primary/src/header_waiter.rs": "4c1ad1c423bb75bea030a557d4e5769ba32c8e201c729b3e736c888fe15781e0",
+        "primary/src/header_waiter.rs": "c436d1d64f7c687c7e89639473e0a64e7eca723b9e0e5bc135334c1091a3e48a",
         "primary/src/lib.rs": "34e2ae03d5993f27960d5266ec64aeff366fe26a332e59cbb0c7e4695dfa0466",
         "primary/src/proposer.rs": "bdf0bcb87e1c70211275767d15b0bc4f08896b8e6d37d74059a97ca306c83887",
         "primary/src/synchronizer.rs": "042cde150ecb741a062b1eaee6a1b6944806209f5d6aefb91e6bf252c3d42185",
@@ -249,7 +249,7 @@
         "network/src/simple_sender.rs": "cfc5005432917ccc9511bf4568d6f774102c48cbaac5a64e77cd41b9f5d7ceff",
         "node/Cargo.toml": "b32fd42fdf01e30aefdb629eff3414eb948e7224aefd56d8c8bdbc529c487ec7",
         "primary/src/committer.rs": "cb0cc82130a3ec831f2585def39962d449e7a7cabf6f9bd91abefadac2060b0a",
-        "primary/src/header_waiter.rs": "ed87298f5a73e791755b22f8460d13d0b23d97f95ea7db7124f35325b9c6a018",
+        "primary/src/header_waiter.rs": "f3cc680fc6ccbab8c3f7ea33472ac96bf97122cbab970d88aac3e74bde500c8b",
         "primary/src/lib.rs": "34e2ae03d5993f27960d5266ec64aeff366fe26a332e59cbb0c7e4695dfa0466",
         "primary/src/proposer.rs": "bdf0bcb87e1c70211275767d15b0bc4f08896b8e6d37d74059a97ca306c83887",
         "primary/src/synchronizer.rs": "6a5a9ab3c85dd40f3251bd6799fd8a8ef2e69c233dc011e314468dcedf7c085f",
@@ -269,7 +269,7 @@
     "keys": "A fresh test dealer generates independent availability, quorum and unanimity polynomials. Unit stake thresholds are ceil(n/3), floor(2n/3)+1 and n. Each replica receives only its own shares.",
     "source_sha256": {
       "threshold.rs": "b1d9167410f10260b4f0fb664ef85a0c0a035008abc26cdd5746bc81bc4693e3",
-      "threshold_votes.rs": "9cd1ef913c08f3dae90baedd301ffbff99113fdc47e2c54ebc12c5250a08fe00",
+      "threshold_votes.rs": "5eca2417fc774cfb113cc2f3e70795e104f68c9aecba5ff165b3568ffbe6f77f",
       "verify_native.rs": "e1ef55e8db73baee2e0f838c6ec1bc8f8dae71eaab5891b3a2591ae68def75c4",
       "src/verify_output.py": "652417628165a8ed783f18ee1feb030f7422f8bee57d7a137acd0f36c3ec7cf1",
       "first_view_timer.rs": "52294c6d616cf6d2bd38378ece1419e5d2a0a07c1f774a35d9033dbfba9360e2",
@@ -278,7 +278,7 @@
       "recovery_tests.rs": "f2eadb68be80d67aee721284ac24f9804e1180be5055c6a0ff0897a7b923c920",
       "crypto_pool.rs": "0529aaa3d5556df169dbdabfbcdc8d51d7bafc8e9af67a9f6bac68b8ff77ab56",
       "peer_backpressure_tests.rs": "cf94b6fea755aeff320a980bf6b6a2a23c4f5daa766c587fce7b2c22ae2a25b9",
-      "standalone_tests.rs": "ebf1fa2848798cb4f5768b60fa95329eb09f98d3f243511343a7deb662ce4f15"
+      "standalone_tests.rs": "d5f64ffc9f2aa4961b943d45190bc93f11bc5b53ccf39c77bd0afb8db716b08d"
     },
     "workers": "Both primary profiles cap ingress pairings at 1..7 jobs by available parallelism minus one by default. DELUGI_AUTOBAHN_THRESHOLD_WORKERS selects 0 for inline or 1..8 queued jobs. Interpolation uses at most one additional blocking job. Apply incoming messages in arrival order and recheck phase, cut, committee and state. Successful proof checks stay local to immutable proof objects. Release builds avoid a redundant local pairing after authenticating every share. Public replay always checks combined proofs."
   },
@@ -293,8 +293,9 @@
     "worker_tests": "Test the native direct-to-processor batch outputs. BLIP's legacy QuorumWaiter has no output channel. Its acknowledgement test covers only the receipt futures. The BLIP repair fixture checks optional repair omission accounting.",
     "projection": "Ledger-mode replay exports one view-normalized cut fingerprint per typed slot for comparison of all overlapping decision prefixes, including empty slots.",
     "preconnect": "DELUGI_AUTOBAHN_PRECONNECT=1 opens primary broadcast and worker batch channels before first use. No dummy data. Retain native retry policies and default lazy connection setup.",
+    "proposal_waiters": "Both profiles deduplicate pending proposal delivery by the existing signed request statement covering phase, slot, view and canonical lane cut. Header fetches remain shared. A signed delayed-tip regression exercises Confirm and Commit waiting on the same cut.",
     "worker_pull": "Both profiles request missing batches on the first header, deduplicate pending pulls and prune acknowledged reliable sends without requiring a legacy HotStuff height callback.",
-    "standalone_tests": "The five consensus fixtures use signed stand-alone requests and real vote responses in place of obsolete ride-share channels. They test delayed proposal repair, threshold collection, pipelining, both paths and contiguous materialization.",
+    "standalone_tests": "The consensus fixtures use signed stand-alone requests and real vote responses in place of obsolete ride-share channels. They test delayed proposal repair, threshold collection, pipelining, both paths and contiguous materialization.",
     "proposer": "Wait for the lane-specific genesis supplied by Core before emitting height one. Once the batching timer fires, keep it dormant until resetting for the next proposal. Digests and parent delivery stay live during the wait."
   },
   "latency_observer": {

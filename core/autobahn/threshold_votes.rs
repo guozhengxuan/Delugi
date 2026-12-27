@@ -139,7 +139,7 @@ impl Header {
 impl ConsensusMessage {
     // The native request ID is a routing key independent of lane tips.
     // Authenticate the actual proposal as well, leaving QC wire IDs intact.
-    pub(super) fn request_statement(&self) -> Digest {
+    pub(crate) fn request_statement(&self) -> Digest {
         let mut hash = Sha512::new();
         hash.update(b"autobahn/request/v1");
         hash.update(self.digest().as_ref());

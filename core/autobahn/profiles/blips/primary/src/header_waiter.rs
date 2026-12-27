@@ -3,7 +3,7 @@
 #![allow(unused_imports)]
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::error::{DagError, DagResult};
-use crate::messages::{ConsensusMessage, Header, Proposal, proposal_digest};
+use crate::messages::{ConsensusMessage, Header, Proposal};
 use crate::primary::{Height, PrimaryMessage, PrimaryWorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -355,17 +355,13 @@ impl HeaderWaiter {
 
 
                         WaiterMessage::SyncProposals(missing, consensus_message, header) => {
-                            //let header_id = header.id.clone();
                             let height = header.height();
                             let author = header.author;
-                            let id = proposal_digest(&consensus_message);
-                            //println!("syncing proposals in header waiter");
-                            let mut pending_already_set = false;
-
-                            // Ensure we sync only once per proposal
+                            // Fetch each missing header once, but wake distinct phases,
+                            // slots, views and cuts independently when it arrives.
+                            let id = consensus_message.request_statement();
                             if self.pending.contains_key(&id) {
-                                pending_already_set = true;
-                                //continue;
+                                continue;
                             }
 
                             debug!("use fast sync is {}", self.use_fast_sync);
@@ -437,7 +433,7 @@ impl HeaderWaiter {
 
                                     let should_sync = proposal.height > lower_bound;
 
-                                    if should_sync && !pending_already_set {
+                                    if should_sync {
                                         self.parent_requests.entry(proposal.header_digest.clone()).or_insert_with(|| {
                                             requires_sync.push((proposal.header_digest, lower_bound));
                                             (lower_bound, now)
@@ -513,7 +509,7 @@ impl HeaderWaiter {
                 Some(result) = proposal_waiting.next() => match result {
                     Ok(Some(deliver)) => {
                         //println!("finished syncing");
-                        let id = proposal_digest(&deliver.0);
+                        let id = deliver.0.request_statement();
                         let _ = self.pending.remove(&id);
                         //let _ = self.cancel_handlers.remove(&id);
                         for x in deliver.1.payload.keys() {
@@ -546,7 +542,7 @@ impl HeaderWaiter {
                 Some(result) = prepare_proposal_waiting.next() => match result {
                     Ok(Some(deliver)) => {
                         //println!("finished syncing");
-                        let id = proposal_digest(&deliver.0);
+                        let id = deliver.0.request_statement();
                         let _ = self.pending.remove(&id);
                         //let _ = self.cancel_handlers.remove(&id);
                         for x in deliver.1.payload.keys() {

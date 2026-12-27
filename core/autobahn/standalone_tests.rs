@@ -171,6 +171,78 @@ pub(super) async fn process_prepare(missing: bool) {
     }
 }
 
+#[tokio::test]
+async fn pending_confirm_does_not_swallow_commit_for_same_cut() {
+    let mut f = Fixture::new(3, false).await;
+    let h = headers().into_iter().find(|h| h.author != f.local).unwrap();
+    h.verify(&f.committee).unwrap();
+    let mut proposals = Header::genesis_proposals(&f.committee);
+    proposals.insert(
+        h.author,
+        Proposal {
+            header_digest: h.digest(),
+            height: h.height,
+        },
+    );
+    let certify = |id: Digest| {
+        let votes = keys()
+            .into_iter()
+            .take(3)
+            .map(|(pk, sk)| (pk, Signature::new(&id, &sk)))
+            .collect();
+        QC { id, votes }
+    };
+    let prepare = ConsensusMessage::Prepare {
+        slot: 1,
+        view: 1,
+        proposals: proposals.clone(),
+        tc: None,
+        qc_ticket: None,
+    };
+    let confirm = ConsensusMessage::Confirm {
+        slot: 1,
+        view: 1,
+        proposals: proposals.clone(),
+        qc: certify(prepare.digest()),
+    };
+    let commit = ConsensusMessage::Commit {
+        slot: 1,
+        view: 1,
+        proposals,
+        qc: certify(confirm.digest()),
+    };
+    assert!(verify_confirm(&confirm, &f.committee));
+    assert!(verify_commit(&commit, &f.committee));
+    let leader = LeaderElector::new(f.committee.clone()).get_leader(1, 1);
+    let (_, sk) = keys().into_iter().find(|(pk, _)| *pk == leader).unwrap();
+    let mut signer = SignatureService::new(sk);
+    for message in [confirm, commit.clone()] {
+        let request = ConsensusRequest::new(leader, message, &mut signer).await;
+        f.send(PrimaryMessage::ConsensusRequest(request)).await;
+    }
+
+    // A signed replay proves Core recorded the commit while the tip was
+    // missing. Both sync requests now precede the header on the waiter queue.
+    let report = Timeout::new(1, 1, None, None, leader, signer).await;
+    f.send(PrimaryMessage::Timeout(report)).await;
+    let replay = timeout(BOUND, async {
+        loop {
+            if let PrimaryMessage::ConsensusRequest(r) = f.receive().await {
+                break r;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(verify_commit(&replay.message, &f.committee));
+    assert_eq!(replay.message.cut(), commit.cut());
+    f.send(PrimaryMessage::Header(h.clone(), false)).await;
+    assert_eq!(
+        timeout(BOUND, f.output.recv()).await.unwrap().unwrap().id,
+        h.id
+    );
+}
+
 pub(super) async fn pipelined() {
     let mut f = Fixture::new(2, false).await;
     let first = f.first_prepare(None).await;

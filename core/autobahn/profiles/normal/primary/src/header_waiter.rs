@@ -3,7 +3,7 @@
 #![allow(unused_imports)]
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::error::{DagError, DagResult};
-use crate::messages::{ConsensusMessage, Header, Proposal, proposal_digest};
+use crate::messages::{ConsensusMessage, Header, Proposal};
 use crate::primary::{Height, PrimaryMessage, PrimaryWorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -284,13 +284,11 @@ impl HeaderWaiter {
 
 
                         WaiterMessage::SyncProposals(missing, consensus_message, header) => {
-                            //let header_id = header.id.clone();
                             let height = header.height();
                             let author = header.author;
-                            let id = proposal_digest(&consensus_message);
-                            //println!("syncing proposals in header waiter");
-
-                            // Ensure we sync only once per proposal
+                            // Fetch each missing header once, but wake distinct phases,
+                            // slots, views and cuts independently when it arrives.
+                            let id = consensus_message.request_statement();
                             if self.pending.contains_key(&id) {
                                 continue;
                             }
@@ -358,7 +356,7 @@ impl HeaderWaiter {
                 Some(result) = proposal_waiting.next() => match result {
                     Ok(Some(deliver)) => {
                         //println!("finished syncing");
-                        let id = proposal_digest(&deliver.0);
+                        let id = deliver.0.request_statement();
                         let _ = self.pending.remove(&id);
                         for x in deliver.1.payload.keys() {
                             let _ = self.batch_requests.remove(x);
