@@ -65,19 +65,22 @@ class Refinement(unittest.TestCase):
         mode = 'observed-wan-v1'
         for p, cell in cells.items():
             with self.subTest(p=p):
+                reply = dict(status='completed', protocol=p)
                 if p in ('delugi', 'raptr', 'commit-moonshot'):
                     target = 'moonshot_remote.run' if p == 'commit-moonshot' else 'common_sustained_remote.run_' + p
-                    with patch(target) as driver:
+                    with patch(target, return_value=reply) as driver:
                         engine.run_published(cell, 'published', self.root, catalog, mode)
                         args = ('local',) if p == 'delugi' else ()
                         driver.assert_called_once_with(cell, 'published', *args, self.root, network_mode=mode)
                 else:
-                    with patch('remote_native.plan') as prepare, patch('remote_native.execute') as execute:
+                    with patch('remote_native.plan') as prepare, patch('remote_native.execute', return_value=reply) as execute:
                         engine.run_published(cell, 'published', self.root, catalog, mode)
                         settings = prepare.call_args.args[1]
                         self.assertEqual(settings['network']['mode'], mode)
                         self.assertEqual(settings['rate'], cell['effective']['total_honest_input_tps'])
                         execute.assert_called_once_with(prepare.return_value, self.root)
+                path = self.root / 'result.json'
+                self.assertEqual(engine.read_trial_result(path, engine.prep.sha(path)), reply)
 
     def test_flat_interval_and_repetitions_do_not_create_false_bend(self):
         plan = run_sweep.plan_for(self.params)

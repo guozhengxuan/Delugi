@@ -402,6 +402,10 @@ impl BatchGenerator {
     ) {
         let start = Instant::now();
 
+        // Bound persist+broadcast tasks before taking transactions out of
+        // the mempool. A local mailbox stall must not accumulate waiting
+        // senders or prevent commit, expiry and shutdown commands.
+        let generators = Arc::new(tokio::sync::Semaphore::new(8));
         let mut last_non_empty_pull = start;
         let back_pressure_decrease_duration =
             Duration::from_millis(self.config.back_pressure.decrease_duration_ms);
@@ -473,6 +477,9 @@ impl BatchGenerator {
                             dynamic_pull_max_txn,
                             self.config.sender_max_total_txns as u64,
                         );
+                        let Ok(generator) = generators.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let batches = self.handle_scheduled_pull(pull_max_txn).await;
                         if !batches.is_empty() {
                             last_non_empty_pull = tick_start;
@@ -481,6 +488,7 @@ impl BatchGenerator {
 
                             let tasks = self.tasks.clone();
                             self.tasks.spawn(async move {
+                                let _generator = generator;
                                 let persist_start = Instant::now();
                                 let batches_clone = batches.clone();
 

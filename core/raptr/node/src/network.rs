@@ -33,6 +33,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+#[path = "batch_admission.rs"]
+mod batch_admission;
 #[path = "network_fault.rs"]
 mod fault;
 pub use fault::PayloadFaultSnapshot;
@@ -58,6 +60,7 @@ struct RotatingBroadcast {
 #[derive(Clone)]
 pub struct NativeSender {
     shared: Sender,
+    batches: Arc<batch_admission::Admission>,
     authors: Arc<Vec<Author>>,
     own_id: NodeId,
     maximum_bytes: usize,
@@ -89,7 +92,12 @@ impl NativeSender {
                 == authors.len(),
             "duplicate native author"
         );
+        let peer_bytes = shared.snapshot().transport.limits["retained_outbound_bytes_per_peer"];
         Ok(Self {
+            batches: Arc::new(batch_admission::Admission::new(
+                authors.len(),
+                usize::try_from(peer_bytes)?,
+            )),
             shared,
             authors: Arc::new(authors),
             own_id,
@@ -155,6 +163,24 @@ impl NativeSender {
             .ok_or_else(|| anyhow!("native recipient is not a committee member"))
     }
 
+    pub fn batch_admission_snapshot(&self) -> serde_json::Value {
+        self.batches.snapshot()
+    }
+
+    fn omit(&self, target: usize, channel: Channel, len: usize) -> Result<bool> {
+        // Exactly one trial per remote logical message, before sequence allocation.
+        Ok(target != self.own_id
+            && shared_network::omission::omit(
+                shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?,
+                target,
+                match channel {
+                    Channel::Consensus => "consensus",
+                    Channel::QuorumStore => "quorum_store",
+                },
+                len,
+            ))
+    }
+
     async fn bytes(
         &self,
         target: usize,
@@ -170,19 +196,7 @@ impl NativeSender {
             bytes.len() <= self.maximum_bytes,
             "native encoded payload exceeds configured envelope"
         );
-        // One trial per remote logical message, before transport sequence
-        // allocation. A missing QS RPC must time out in the native protocol.
-        if target != self.own_id
-            && shared_network::omission::omit(
-                shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?,
-                target,
-                match channel {
-                    Channel::Consensus => "consensus",
-                    Channel::QuorumStore => "quorum_store",
-                },
-                bytes.len(),
-            )
-        {
+        if self.omit(target, channel, bytes.len())? {
             return Ok(());
         }
         self.shared
@@ -222,6 +236,32 @@ impl NativeSender {
             }
             _ => ByteAccounting::default(),
         };
+        if matches!(message, QsWire::Message(QsMessage::Batch(_))) {
+            ensure!(
+                bytes.len() <= self.maximum_bytes,
+                "native batch exceeds configured envelope"
+            );
+            // Aptos consensus/src/network.rs:398-428 awaits local delivery,
+            // then offers a shared encoding to each remote direct-send FIFO.
+            drop(message);
+            let batch = Arc::new(batch_admission::Batch { bytes, accounting });
+            if targets.contains(&self.own_id) {
+                self.batches
+                    .local(&self.shared, self.own_id, &batch)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            }
+            for target in targets {
+                if target != self.own_id
+                    && !self.omit(target, Channel::QuorumStore, batch.bytes.len())?
+                {
+                    self.batches
+                        .remote(&self.shared, target, &batch)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            return Ok(());
+        }
         for target in targets {
             self.bytes(
                 target,
@@ -469,6 +509,12 @@ pub fn dispatch(
     };
     let children = task_group.clone();
     let task = task_group.spawn(async move {
+        let batch_sender = sender.clone();
+        let _batch_pump = AbortOnDrop(children.spawn(async move {
+            if let Err(err) = batch_sender.batches.run(&batch_sender.shared).await {
+                batch_sender.fail(err);
+            }
+        }));
         let (forward, worker) = if parallel {
             let (send, recv) = mpsc::channel(capacity);
             let worker = children.spawn(dispatch_loop(
@@ -497,6 +543,34 @@ pub fn dispatch(
         drop(worker);
     });
     Ok((service, task))
+}
+
+#[cfg(test)]
+fn test_auth(id: u32, peers: u8, max_wire: usize) -> raptr_shared_transport::Auth {
+    use raptr_shared_transport::{Auth, Context};
+    use shared_crypto::{Keypair, PublicKey, SecretKey};
+
+    let keys: Vec<_> = (1..=peers)
+        .map(|i| {
+            let secret = SecretKey::from_bytes(&[i; 32]).unwrap();
+            Arc::new(Keypair {
+                public: PublicKey::from(&secret),
+                secret,
+            })
+        })
+        .collect();
+    Auth::new(
+        id,
+        Context {
+            instance: [3; 32],
+            configuration: [4; 32],
+        },
+        keys.iter().map(|k| k.public).collect(),
+        keys[id as usize].clone(),
+        max_wire,
+    )
+    .unwrap()
+    .with_split_streams(true)
 }
 
 // Aborting the parent also stops the QS consumer. All tasks, including

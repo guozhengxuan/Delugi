@@ -12,9 +12,7 @@ import csv
 import hashlib
 import itertools
 import json
-import os
 import re
-import stat
 import subprocess
 import tarfile
 import time
@@ -28,6 +26,7 @@ import deployment_prepare as prep
 import remote_native
 import load_refinement
 import refinement_budget
+import trial_storage
 
 KIND='delugi-compact-execution-v1'
 NATIVE={'mysticeti-c':'mysticeti','autobahn':'autobahn','simpleit-mempool':'simpleit-mempool','simpleit-dispersed':'simpleit-dispersed'}
@@ -70,29 +69,10 @@ def read(path):
     return json.loads(path.read_text())
 
 
-# Trial evidence may contain one diagnostic for each replica. Keep configuration
-# reads capped at 16 MiB and hash the bounded bytes we actually parse.
-MAX_TRIAL_RESULT_BYTES = 128 * 1024**2
-
-
-def _result_size(info):
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_TRIAL_RESULT_BYTES:
-        raise ValueError('bounded regular trial result required')
-    return info.st_size
-
-
-def _read_result_object(path, expected_sha256):
-    path = Path(path)
-    _result_size(path.lstat())
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-        size = _result_size(os.fstat(stream.fileno()))
-        raw = stream.read(size + 1)
-    if len(raw) != size or hashlib.sha256(raw).hexdigest() != expected_sha256:
-        raise ValueError('saved trial result changed')
-    result = json.loads(raw)
-    if not isinstance(result, dict):
-        raise ValueError('trial result object required')
-    return result
+# Preserve the public single-file bound for legacy readers and tests.
+MAX_TRIAL_RESULT_BYTES = trial_storage.FILE_BYTES
+_result_size = trial_storage.regular_size
+_read_result_object = trial_storage.read
 
 
 class TCPBindingError(ValueError):
@@ -130,12 +110,41 @@ def _save_trial_result(path, result):
             if _read_result_object(sidecar, digest) != json.loads(json.dumps(trace, allow_nan=False)):
                 raise ValueError('conflicting TCP evidence')
         else:
-            aliyun_bench.save(sidecar, trace)
+            trial_storage.write(sidecar, trace)
             _result_size(sidecar.lstat())
             digest = prep.sha(sidecar)
         result = dict(result, tcp_window_sha256=digest)
         del result['tcp_window']
-    aliyun_bench.save(path, result)
+    trial_storage.write(path, result)
+
+
+def _store_or_fail(path, result, protocol, nodes):
+    """A capacity failure after confirmed isolation costs one measurement only.
+
+    Never downgrade a changed binding, unsafe path, missing receipt, unknown
+    process, failed TCP restoration or I/O error. The normal replay and
+    environment checks still run on the saved failure before the next trial.
+    """
+    import failure_logs
+    try:
+        _save_trial_result(path, result)
+        return result
+    except trial_storage.CapacityError:
+        if not failure_logs.confirmed(result, protocol, nodes):
+            raise
+        if result.get('failure_kind') == 'raptr_round_shortfall':
+            raise  # requires its complete certified output on replay
+        keep = ('trial_cleanup', 'trial_isolation', 'nonce', 'protocol', 'network',
+                'network_shaping', 'network_shaping_cleanup', 'cleanup', 'deployment_cleanup',
+                'process_failures', 'supervisor_failures', 'failure_logs', 'completion',
+                'cpu_resources', 'tcp_window')
+        failed = {k:result[k] for k in keep if k in result}
+        failed.update(status='failed', failure_kind='controller_postprocess',
+                      error='Trial evidence exceeded the controller storage budget')
+        if not failure_logs.confirmed(failed, protocol, nodes):
+            raise
+        _save_trial_result(path, failed)
+        return failed
 
 
 def file_binding(path):
@@ -558,16 +567,16 @@ def run_published(resolved, published, output, catalog, mode='controlled', *, lo
 
     if resolved.get('requested', {}).get('tcp_window') != resolved['effective'].get('tcp_window'):
         raise ValueError('resolved TCP setting differs from plan')
-    if 'tcp_window' not in resolved['effective']:
-        return run()
-    import tcp_window
-    hosts = published.get('inventory', published)['hosts']
-    if len(hosts) != resolved['nodes']:
-        raise ValueError('TCP window policy requires the entire committee')
-    result, report = tcp_window.observe(resolved['effective']['tcp_window'], hosts, run)
-    result['tcp_window'] = report
-    _save_trial_result(Path(output) / 'result.json', result)
-    return result
+    if 'tcp_window' in resolved['effective']:
+        import tcp_window
+        hosts = published.get('inventory', published)['hosts']
+        if len(hosts) != resolved['nodes']:
+            raise ValueError('TCP window policy requires the entire committee')
+        result, report = tcp_window.observe(resolved['effective']['tcp_window'], hosts, run)
+        result['tcp_window'] = report
+    else:
+        result = run()
+    return _store_or_fail(Path(output) / 'result.json', result, resolved['protocol'], resolved['nodes'])
 
 
 def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts):
@@ -832,7 +841,9 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                                 if read_trial_result(path, prep.sha(path)) != json.loads(json.dumps(observed, allow_nan=False)):
                                     raise RuntimeError('observed trial result differs from the saved result')
                             if result is not observed or not path.exists():
-                                _save_trial_result(path, result)
+                                result = _store_or_fail(path, result, row['protocol'], n)
+                                if result['status'] == 'failed':
+                                    metrics = None
                             _result_size(path.lstat())
                             row.update(status=result['status'], error=result.get('error'),
                                        result=file_binding(path), metrics=metrics)

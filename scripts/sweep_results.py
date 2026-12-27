@@ -396,6 +396,47 @@ def _archive_bytes(result, protocol):
     return total
 
 
+def _raptr_admission(reports, nodes):
+    """Whole-run initial QS batch admission, including warmup and drain."""
+    if not any('batch_admission' in r for r in reports):
+        return {}  # older receipts
+    if len(reports) != nodes:
+        raise ValueError('incomplete Raptr admission reports')
+    from replica_evidence import fingerprint
+    sums = ('deferred', 'resumed', 'refused', 'refused_payload_bytes', 'waiting_frames', 'waiting_bytes')
+    maxima = ('peak_bytes', 'peak_frames')
+    counts = dict.fromkeys((*sums, *maxima, 'local_waits'), 0)
+
+    def counter(row, name):
+        value = row.get(name)
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError('invalid Raptr batch admission counter')
+        return value
+
+    for i, report in enumerate(reports):
+        a = report.get('batch_admission')
+        if (not isinstance(a, dict) or not isinstance(a.get('peers'), list)
+                or report.get('origin') != i or len(a['peers']) != nodes
+                or report.get('sha256') != fingerprint({k:v for k,v in report.items() if k != 'sha256'})):
+            raise ValueError('invalid Raptr admission report binding')
+        counts['local_waits'] += counter(a, 'local_waits')
+        frames = counter(a, 'per_peer_pending_frames')
+        size = counter(a, 'per_peer_pending_bytes')
+        for target, peer in enumerate(a['peers']):
+            if not isinstance(peer, dict):
+                raise ValueError('invalid Raptr peer admission report')
+            for key in sums:
+                counts[key] += counter(peer, key)
+            for key in maxima:
+                counts[key] = max(counts[key], counter(peer, key))
+            if (peer['deferred'] != peer['resumed'] + peer['waiting_frames']
+                    or not peer['waiting_frames'] <= peer['peak_frames'] <= frames
+                    or not peer['waiting_bytes'] <= peer['peak_bytes'] <= size
+                    or (i == target and any(peer[k] for k in (*sums, *maxima)))):
+                raise ValueError('inconsistent Raptr peer admission report')
+    return {'qs_batch_' + k:v for k,v in counts.items()}
+
+
 def metrics(result, row):
     """Extract campaign metrics from an already verified local or remote result."""
     if result.get('status') in ('failed', 'interrupted', 'not_run'):
@@ -450,6 +491,8 @@ def metrics(result, row):
         'traffic_mbps_per_replica': written * 8 / duration / nodes / 1e6
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
+    if row['protocol'] == 'raptr':
+        data.update(_raptr_admission(result.get('replica_evidence', []), nodes))
     if 'replica_evidence_bytes' in result:
         drains = [campaign_traffic.count(o['drain_us']) for o in cohort['origins']]
         if len(drains) != nodes or not drains or max(drains) > 5_000_000:

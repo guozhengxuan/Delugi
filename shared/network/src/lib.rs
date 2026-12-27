@@ -62,6 +62,11 @@ pub trait Authentication: Clone + Send + Sync + 'static {
     }
     fn max_wire_bytes(&self) -> usize;
     fn max_frame_body_bytes(&self) -> usize;
+    /// Upper bound including the length prefix. A fixed-overhead profile
+    /// can give asynchronous producers a tighter credit check for small frames.
+    fn frame_bytes_bound(&self, _payload_bytes: usize) -> usize {
+        self.max_frame_body_bytes() + 4
+    }
     fn max_ack_bytes(&self) -> usize;
     fn profile_identifier(&self) -> String;
     fn written_category_boundary(&self) -> String;
@@ -693,6 +698,33 @@ impl<P: Authentication> Transport<P> {
             read_budget,
             handles,
         })
+    }
+
+    /// Check under the same exclusive transport guard used to enqueue.
+    /// Only reservations held by queued frames can retire concurrently.
+    /// Do not sign, allocate a sequence or count a send while waiting.
+    pub fn can_send_bulk(&self, to: Id, layer: P::Channel, payload: &[u8]) -> Result<bool, String> {
+        let peer = self
+            .peer_outbound_budgets
+            .get(&to)
+            .ok_or("invalid/self destination")?;
+        if payload.len() > self.policy.max_wire_bytes() {
+            return Err("message exceeds declared bound".into());
+        }
+        let route = (to, self.policy.stream_for(layer, payload));
+        let bytes = self.policy.frame_bytes_bound(payload.len());
+        if bytes > self.policy.max_frame_body_bytes() + 4 {
+            return Err("invalid frame size bound".into());
+        }
+        // Leave one full frame for control/repair when the window allows.
+        // Even a minimum window must make progress from empty.
+        let reserve = self.policy.max_frame_body_bytes() + 4;
+        let needed = bytes.saturating_add(reserve).min(peer.maximum);
+        Ok(peer.used.load(Ordering::Acquire) <= peer.maximum - needed
+            && self.outbound_budget.used.load(Ordering::Acquire)
+                <= self.outbound_budget.maximum - bytes
+            && self.deferred.get(&route).map_or(0, VecDeque::len)
+                < self.max_deferred_frames_per_peer)
     }
 
     fn prepare(

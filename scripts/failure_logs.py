@@ -111,6 +111,16 @@ def _raptr_errors(root, replica, nonce, binding):
                         if type(snapshot.get(k)) is int and 0 <= snapshot[k] < 2**64}
             if counters:
                 fields[phase] = counters
+        admission = body.get("batch_admission")
+        if isinstance(admission, dict) and isinstance(admission.get("peers"), list):
+            def safe_counts(row, keys):
+                return {k: row[k] for k in keys if isinstance(row, dict)
+                        and type(row.get(k)) is int and 0 <= row[k] < 2**64}
+            admission_fields = safe_counts(admission, ("per_peer_pending_bytes", "per_peer_pending_frames", "local_waits"))
+            admission_fields["peers"] = [safe_counts(peer, (
+                "waiting_bytes", "waiting_frames", "peak_bytes", "peak_frames", "deferred",
+                "resumed", "refused", "refused_payload_bytes")) for peer in admission["peers"][:50]]
+            fields["batch_admission"] = admission_fields
         for label, value in (("error", body.get("error")),
                              ("async_transport.terminal_error", body.get("async_transport", {}).get("terminal_error")),
                              ("counts.ingress_error", body.get("counts", {}).get("ingress_error"))):

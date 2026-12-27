@@ -763,14 +763,41 @@ stdout and stderr in role logs. The result records sizes, hashes and missing
 files. The Raptr error summary is diagnostic, never a verified receipt.
 Failed compact runs skip the full journal download.
 
-The controller can proceed to the next cell on the same fleet after a
-confirmed replica exit, complete process cleanup and network restoration
-on every host, including any TCP idle policy. The failed cell stays failed
-and receives no automatic retry or goodput credit. The normal budget,
-meter, lease and cancellation checks still apply. Uncertain cleanup,
-controller errors and verification failures stop the sweep. A finished
-sweep containing replica failures reports `completed_with_failures` and
-lists `failed_trials`. Fabric reports failure after the sweep closes.
+A failed trial contributes no performance metrics and gets no automatic
+retry. The next trial can run on the same fleet once the controller verifies
+process termination and network restoration on every host, including any
+TCP policy. It checks the saved failure receipt again before continuing.
+This covers isolated workload, verification and postprocessing failures.
+Ambiguous dispatch, missing cleanup, changed evidence, control mismatches,
+unrecoverable storage errors and expired safety limits still stop the run.
+The meter, lease and cancellation checks apply before each new trial.
+A sweep with failed trials reports `completed_with_failures` and lists
+`failed_trials`. Fabric reports failure after the sweep closes.
+
+### Large trial results
+
+Read trial results with `campaign_execute.read_trial_result(path, sha256)`
+or `fab logs`. Preserve each complete trial directory when moving the
+results. The reader accepts legacy files. For matching ordered digest
+prefixes, the controller stores the longest sequence once and each
+replica's exact length. It reconstructs the reports without changing the
+signed receipt bindings, counters or latency observations. Divergent
+prefixes are never merged by this encoding.
+
+Logical results and TCP traces larger than 128 MiB use ordered 32 MiB
+parts, each named and checked by SHA-256. The trial hash binds the
+manifest. The controller publishes the manifest last. A logical document
+has a 1 GiB encoded limit. If that limit is reached after verified isolation,
+the controller records a compact failure with no score. A failure to record
+or authenticate the isolation evidence stops the campaign. The separate
+16 MiB configuration limit remains unchanged.
+
+For Raptr, the `qs_batch_*` fields count initial Quorum Store batches
+over the full run. Deferred frames are either resumed or still waiting
+at freeze. Peak bytes and frames are maxima for a single sender-peer
+queue. Refusals describe overload before transmission. Report these
+separately from injected loss, measured wire traffic and verified outputs.
+Historical results without these counters leave them absent.
 
 Traced Raptr summaries retain the four intervals from commit to verified
 output for each origin in `output_sums_us`. They cover payload retrieval

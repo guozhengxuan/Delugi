@@ -447,6 +447,11 @@ def raptr_report(root, i, verification, config, *, warmup_us=0):
     if (any(full_count(report,k) != body['counts'][k] for k in ('scheduled','admitted','completed','rejected'))
             or cancelled != body['counts']['cancelled']):
         raise ValueError('Raptr origin totals differ from signed receipt')
+    if 'batch_admission' in body:
+        # Bind the counters to the origin and signed final receipt.
+        report['batch_admission'] = body['batch_admission']
+        del report['sha256']
+        report['sha256'] = fingerprint(report)
     runner.bound_files(config, [i], replica_directory=root/'replicas')
     return dict(report=report, traffic=runner.traffic_windows(body, config), counts=body['counts'],
                 config_sha256=body['configuration_sha256'], highest_round=highest)

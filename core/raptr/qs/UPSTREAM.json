@@ -25,11 +25,12 @@
           "after": "use crate::mempool::"
         }
       ],
-      "local_sha256": "4765904766da2a79f7edee953c8898e94f3ead46b23ea1fcda529759f75fbe9a",
+      "local_sha256": "592dc0475647ae6beefa536dc609d49329c9441d70cc80985cd5e3b63f5b722d",
       "byte_identical": false,
       "reviewed_adaptations": [
         "Inject shared TaskGroup at original async/blocking persistence sites; wrap identical Batch::new in native construction provider. Reexport exact pinned Tokio interval type. Native adaptive pull/exclusion/batch boundaries unchanged.",
-        "Record each new batch immediately before the native broadcast call."
+        "Record each new batch immediately before the native broadcast call.",
+        "Cap concurrent persistence and local broadcast at eight jobs before a scheduled pull. A full gate defers the pull to the next tick without blocking command processing or modifying transactions, batch formation or signatures."
       ]
     },
     {
@@ -327,7 +328,7 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "c8b16f3f170828eb2e24b0679b1155085beda5d4f0ff839b69a7ca4a65d1b88c",
+    "sha256": "fb28b0320d2298dad7ee89c6094d8751c8142aea3edfdeb30feff08a00eb8c3d",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
