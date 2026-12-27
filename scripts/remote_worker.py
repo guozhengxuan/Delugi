@@ -132,12 +132,21 @@ def finish_owned_group(child, term_seconds=5, kill_seconds=5):
     absence is observed we never signal that identifier again.
     """
     def present():
-        child.poll()  # Reap our leader so its zombie cannot keep the group alive.
-        try:
-            os.killpg(child.pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
+        # On Darwin the leader can exit between poll() and killpg(0).
+        # A group with only an unreaped zombie can then return EPERM.
+        # Retry only the observation, never a signal. Only ESRCH proves
+        # absence and persistent permission errors remain fatal.
+        for attempt in range(3):
+            child.poll()
+            try:
+                os.killpg(child.pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                if sys.platform != "darwin" or attempt == 2:
+                    raise
+                time.sleep(.02)
 
     def send(signum):
         try:

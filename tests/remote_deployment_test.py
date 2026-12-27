@@ -77,6 +77,24 @@ os._exit(0)
             finally:
                 unrelated.terminate(); unrelated.wait(timeout=5)
 
+    def test_darwin_reaps_before_deciding_group_absence(self):
+        child = Mock(pid=1234)
+        with patch.object(sys, "platform", "darwin"), patch.object(time, "sleep"), \
+             patch.object(os, "killpg", side_effect=[None, None, None, PermissionError(), ProcessLookupError()]) as probe:
+            report = remote_worker.finish_owned_group(child)
+            self.assertTrue(report["group_empty"])
+            self.assertEqual(child.poll.call_count, 3)
+            self.assertEqual([call.args[1] for call in probe.call_args_list],
+                             [0, signal.SIGCONT, signal.SIGTERM, 0, 0])
+
+    def test_uncertain_group_never_counts_as_reaped(self):
+        for platform, observations in (("darwin", 3), ("linux", 1)):
+            with patch.object(sys, "platform", platform), patch.object(time, "sleep"), \
+                 patch.object(os, "killpg", side_effect=PermissionError()) as probe:
+                with self.assertRaises(PermissionError):
+                    remote_worker.finish_owned_group(Mock(pid=1234))
+                self.assertEqual([call.args[1] for call in probe.call_args_list], [0]*observations)
+
     def test_owned_group_that_remains_after_kill_is_a_failure(self):
         child = Mock(pid=1234)
         with patch.object(remote_worker.os, "killpg") as kill:
