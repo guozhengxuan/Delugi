@@ -4,7 +4,7 @@ Use [parameters.controller-six.example.json](parameters.controller-six.example.j
 
 ## Offline preparation
 
-Run from `benchmark/` with the pinned manuscript available at the location in the parameter file. A plan binds its settings before any fleet can be admitted.
+Run from `benchmark/` with the 23 pinned December 17 manuscript files under `results/local/healthy-8vcpu/spec-dec17` relative to the repository root. On a new checkout, set `specification.paper_repository` to a verified copy of the same snapshot. The manuscript is external to Git. A newer draft fails the hash checks. A plan binds its settings before any fleet can be admitted.
 
 ```sh
 fab plan --workload-only --params parameters.controller-six.example.json \

@@ -21,9 +21,16 @@ from stress_controller import PROTOCOLS, exercise
 
 
 class ControllerScale(unittest.TestCase):
+    def setUp(self):
+        self.template = json.loads((ROOT/'benchmark/parameters.controller-six.example.json').read_bytes())
+        # A fresh clone may have only the pinned sibling manuscript. The
+        # regular manifest verification still checks every source hash.
+        spec = self.template['specification']
+        if not (ROOT/spec['paper_repository']).is_dir():
+            spec['paper_repository'] = '../delugi-paper'
+
     def test_six_protocols_all_resolved_counts_and_measured_rows(self):
-        path = ROOT/'benchmark/parameters.controller-six.example.json'
-        params = select_parameters(path, nodes='31', rate='75000,100000,150000,200000,500000',
+        params = select_parameters(self.template, nodes='31', rate='75000,100000,150000,200000,500000',
                                    tx_size='25', refine_points='0')
         plan = create_plan(parameters(params))
         arms = campaign_adapters.resolve_plan(plan)
@@ -44,8 +51,7 @@ class ControllerScale(unittest.TestCase):
     def test_fab_offline_and_monitored_overrides_have_the_same_digest(self):
         import fabfile
         from bench import monitored
-        path = ROOT/'benchmark/parameters.controller-six.example.json'
-        selectors = dict(params=str(path), nodes='31', protocols=','.join(PROTOCOLS),
+        selectors = dict(params=self.template, nodes='31', protocols=','.join(PROTOCOLS),
                          rate='75000,500000', tx_size='25', warmup='13', duration='24',
                          refine_points='0')
         with tempfile.TemporaryDirectory() as folder:

@@ -94,6 +94,6 @@
   },
   "specification": {
     "manifest": "provenance/spec-2026-12-17.json",
-    "paper_repository": "../delugi-paper"
+    "paper_repository": "results/local/healthy-8vcpu/spec-dec17"
   }
 }
