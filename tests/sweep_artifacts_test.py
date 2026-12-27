@@ -1,5 +1,5 @@
 """Offline release round-trip, identity checks and pre-dispatch guards."""
-import copy
+import gzip
 import json
 from pathlib import Path
 import sys
@@ -48,28 +48,61 @@ class SweepRelease(unittest.TestCase):
         path.write_text(json.dumps(stamp))
         return path
 
-    def test_full_catalog_and_tampering(self):
+    def release(self):
         receipt = self.receipt()
         out = self.root/'release'
         # ELF headers are fixtures. Never execute them. All source/hash guards still run.
         verify = common_artifact.verify
         with patch.object(common_artifact,'verify',side_effect=lambda directory,host,**kw: verify(directory,**kw)):
             sweep_artifacts.pack(receipt,out)
-        moved = out.rename(self.root/'relocated')
+        return receipt, out.rename(self.root/'relocated')
+
+    def test_full_catalog_and_tampering(self):
+        receipt, moved = self.release()
         catalog = self.root/'catalog.json'
         sweep_artifacts.bind(moved,receipt,catalog)
         roles = campaign_execute.read(catalog)
         self.assertEqual(set(roles),campaign_execute.catalog_keys(compact_campaign.ALL_PROTOCOLS))
         index = json.loads((moved/'index.json').read_text())
+        self.assertEqual(index['native_suffix'], '.tar.gz')
+        for name, sha in index['native'].items():
+            path = moved/(name+'.tar.gz')
+            self.assertEqual(Path(roles[name]['unified_archive']), path)
+            self.assertEqual(artifacts.digest(path), sha)
+            self.assertEqual(path.read_bytes()[:2], b'\x1f\x8b')
         index['receipt_sha256']='0'*64
         (moved/'index.json').write_text(json.dumps(index))
         with self.assertRaisesRegex(ValueError,'differs from unified receipt'):
             sweep_artifacts.bind(moved,receipt,self.root/'bad-index.json')
         name='autobahn-blips'
+        with self.assertRaisesRegex(ValueError,'hash changed'):
+            campaign_execute.validate_artifacts({'protocols':[name]},{name:dict(roles[name], sha256='0'*64)})
         with Path(roles[name]['unified_archive']).open('ab') as stream:
             stream.write(b'changed')
-        with self.assertRaisesRegex(ValueError,'hash changed'):
+        with self.assertRaises(ValueError):
             campaign_execute.validate_artifacts({'protocols':[name]},{name:roles[name]})
+
+    def test_legacy_raw_catalog_binds_without_fallback_between_formats(self):
+        receipt, moved = self.release()
+        index = campaign_execute.read(moved/'index.json')
+        for name in index['native']:
+            archive = moved/(name+'.tar.gz')
+            raw = moved/(name+'.tar')
+            raw.write_bytes(gzip.decompress(archive.read_bytes()))
+            index['native'][name] = artifacts.digest(raw)
+            if name != 'mysticeti-c':
+                archive.unlink()
+        index.pop('native_suffix')
+        (moved/'index.json').write_text(json.dumps(index))
+        catalog = self.root/'legacy.json'
+        with self.assertRaisesRegex(ValueError, 'ambiguous native archive'):
+            sweep_artifacts.bind(moved, receipt, catalog)
+        self.assertFalse(catalog.exists())
+        (moved/'mysticeti-c.tar.gz').unlink()
+        sweep_artifacts.bind(moved, receipt, catalog)
+        roles = campaign_execute.read(catalog)
+        for name, sha in index['native'].items():
+            self.assertEqual(roles[name], {'unified_archive': str(moved/(name+'.tar')), 'sha256': sha})
 
     def test_lease_accounts_for_refined_repeats_and_provider_wan(self):
         plan={'trials':[{'nodes':10}]*6, 'config':{'refinement':{'max_points':3},'repeats':3,

@@ -8,17 +8,20 @@ paths and environment. Publication never builds from a legacy checkout.
 import argparse
 import concurrent.futures
 import fcntl
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import uuid
+import zlib
 
 import build_unified_native as builder
 import counterpart_artifacts as artifacts
@@ -104,6 +107,43 @@ def _elf(header):
         raise ValueError("unified native publication requires Linux x86_64 ELF executables")
 
 
+# A Linux unified archive has at most three ELF files and a 64 KiB manifest.
+# The WAL zero map in each Mysticeti executable compresses by >100x. Bound
+# the decoded size by the role inventory, not by a generic expansion ratio.
+_TAR_OVERHEAD = 128 * 1024
+_CHUNK = 1024 * 1024
+
+
+def _compress(source, destination):
+    with source.open("rb") as src, destination.open("xb") as dest:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=dest, compresslevel=6, mtime=0) as out:
+            shutil.copyfileobj(src, out, _CHUNK)
+
+
+def _inflate(source, destination, limit):
+    """Exactly one gzip member. Check its checksum, end marker and decoded bound."""
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        with source.open("rb") as src, destination.open("xb") as dest:
+            while not inflater.eof:
+                block = inflater.unconsumed_tail or src.read(_CHUNK)
+                if not block:
+                    raise ValueError("truncated native gzip archive")
+                data = inflater.decompress(block, min(_CHUNK, limit - size + 1))
+                size += len(data)
+                if size > limit:
+                    raise ValueError("native archive exceeds decoded size limit")
+                digest.update(data)
+                dest.write(data)
+            if inflater.unused_data or src.read(1):
+                raise ValueError("unified publication hash changed or trailing gzip data")
+    except zlib.error as exc:
+        raise ValueError("invalid native gzip archive") from exc
+    return digest.hexdigest()
+
+
 def package(receipt, profile, archive):
     selected = recipe(profile)
     receipt = Path(receipt).resolve(strict=True)
@@ -132,6 +172,10 @@ def package(receipt, profile, archive):
         entries["manifest.json"] = (header, prep.file_entry(header, root))
         path = root / "bundle.tar"
         prep.archive_files(path, entries)
+        if archive.name.endswith(".tar.gz"):
+            compressed = root / "bundle.tar.gz"
+            _compress(path, compressed)
+            path = compressed
         checked = validate(path, profile)
         os.link(path, archive)
     return {"archive": str(archive.resolve()), "sha256": checked["sha256"]}
@@ -140,8 +184,30 @@ def package(receipt, profile, archive):
 def validate(archive, profile):
     """Check the entire allowlisted payload before opening a campaign session."""
     path = Path(archive).resolve(strict=True)
-    claimed = prep.sha(path)
     roles = recipe(profile)["binaries"]
+    limit = len(roles) * prep.MAX_FILE + _TAR_OVERHEAD
+    if path.stat().st_size > limit + _CHUNK:
+        raise ValueError("oversized unified publication")
+    claimed = prep.sha(path)
+    with path.open("rb") as stream:
+        compressed = stream.read(2) == b"\x1f\x8b"
+    if compressed:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "bundle.tar"
+            tar_hash = _inflate(path, raw, limit)
+            tar_bytes = raw.stat().st_size
+            manifest = _validate_tar(raw, profile, roles)
+    else:
+        tar_hash, tar_bytes = claimed, path.stat().st_size
+        manifest = _validate_tar(path, profile, roles)
+    if claimed != prep.sha(path):
+        raise ValueError("unified publication hash changed during validation")
+    return {"archive": str(path), "sha256": claimed, "profile": profile,
+            "gzip": compressed, "tar_sha256": tar_hash, "tar_bytes": tar_bytes,
+            "binaries": manifest["pin"]["binaries"], **manifest}
+
+
+def _validate_tar(path, profile, roles):
     expected = {"artifacts/" + name for name in roles.values()} | {"manifest.json"}
     files = {}
     with tarfile.open(path, "r:") as source:
@@ -162,10 +228,9 @@ def validate(archive, profile):
     if expected:
         raise ValueError("incomplete unified archive")
     validate_binding(manifest, profile)
-    if manifest != _manifest(profile, manifest["pin"]) or manifest["files"] != files or claimed != prep.sha(path):
+    if manifest != _manifest(profile, manifest["pin"]) or manifest["files"] != files:
         raise ValueError("unified manifest or executable hash differs")
-    return {"archive": str(path), "sha256": claimed, "profile": profile,
-            "binaries": manifest["pin"]["binaries"], **manifest}
+    return manifest
 
 
 def _root(nonce):
@@ -246,6 +311,29 @@ def _check_installed(record, root, *, loader=False):
                 raise ValueError("unified native dynamic-library check failed")
 
 
+def _unpack(request, root):
+    """Authenticate the upload before decoding, then verify every installed member."""
+    if "transfer" not in request:
+        # Raw releases installed by earlier controllers.
+        return prep.unpack_verified(root / "bundle.tar", root, request["archive_sha256"])
+    wire = request["transfer"]
+    source = root / "bundle.tar.gz"
+    validate_binding(request, request["build_recipe"]["profile"], controller=False)
+    limit = sum(b["bytes"] for b in request["pin"]["binaries"].values()) + _TAR_OVERHEAD
+    if (wire.get("encoding") != "gzip" or source.is_symlink() or not source.is_file()
+            or not 0 < source.stat().st_size == wire["bytes"] <= limit + _CHUNK
+            or not 0 < wire["tar_bytes"] <= limit
+            or request["archive_sha256"] not in (wire["sha256"], wire["tar_sha256"])
+            or prep.sha(source) != wire["sha256"]):
+        raise ValueError("native transfer identity mismatch")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        raw = Path(tmp) / "bundle.tar"
+        if (_inflate(source, raw, wire["tar_bytes"]) != wire["tar_sha256"]
+                or raw.stat().st_size != wire["tar_bytes"]):
+            raise ValueError("decoded native archive identity mismatch")
+        return prep.unpack_verified(raw, root, wire["tar_sha256"])
+
+
 def _install(request):
     root = prep.owned_root(request)
     with (root / "action.lock").open("a") as lock:
@@ -257,7 +345,7 @@ def _install(request):
             raise ValueError("unified installation ownership differs or upload interrupted")
         if state["phase"] == "prepared":
             prep.json_file(marker, dict(state, phase="installing"))
-            prep.unpack_verified(root / "bundle.tar", root, request["archive_sha256"])
+            _unpack(request, root)
         _check_installed(request, root, loader=True)
         receipt = _receipt(request, root)
         prep.json_file(root / "receipt.json", receipt)
@@ -298,10 +386,23 @@ def publish(inventory, archive, profile, output, *, expected_sha256=None, connec
         raise ValueError("unified publication archive changed")
     output = Path(output)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        # Reuse the compressed release directly. Compress legacy catalogs once
+        # per publication, preserving the original raw archive identity.
+        wire = Path(checked["archive"])
+        if not checked["gzip"]:
+            wire = Path(tmp) / "bundle.tar.gz"
+            _compress(Path(checked["archive"]), wire)
+        return _publish(inventory, checked, profile, output, wire, connection_factory)
+
+
+def _publish(inventory, checked, profile, output, wire, connection_factory):
     nonce = uuid.uuid4().hex
     root = _root(nonce)
     request = {key: checked[key] for key in ("build_recipe", "protocol", "source_bundle_sha256", "pin")}
     request.update(nonce=nonce, archive_sha256=checked["sha256"])
+    request["transfer"] = dict(encoding="gzip", sha256=prep.sha(wire), bytes=wire.stat().st_size,
+                               tar_sha256=checked["tar_sha256"], tar_bytes=checked["tar_bytes"])
     expected = _receipt(request, root)
     primary = next(row for row in expected["binaries"] if row["name"] in ("node", "mysticeti"))
     prep.json_file(output / "plan.json", request)
@@ -311,7 +412,7 @@ def publish(inventory, archive, profile, output, *, expected_sha256=None, connec
         connection.prepare(nonce, request["archive_sha256"])
         for script in (prep.__file__, builder.__file__, artifacts.__file__, __file__):
             connection.upload(script, str(root / Path(script).name))
-        connection.upload(checked["archive"], str(root / "bundle.tar"))
+        connection.upload(wire, str(root / "bundle.tar.gz"))
         response = connection.command([host["python_executable"], str(root / Path(__file__).name), "_install"],
                                       input=json.dumps(request), text=True, capture_output=True, timeout=300)
         receipt = json.loads(response.stdout)

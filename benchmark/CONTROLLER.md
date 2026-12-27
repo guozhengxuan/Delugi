@@ -16,6 +16,12 @@ fab plan --workload-only --params parameters.controller-six.example.json \
 
 The template sets `bench.controller_version` to 2. Warmup requires healthy execution, replica-local evidence and a 5-second drain cap. The combined load must fit 60 seconds. Native limits still apply, including per-origin admission capacity. The standard grid has 30 cells. The workload preview carries exact origin allocations and projected replay deadlines. It grants no permission to spend, makes no network calls and does not establish that a paid lease will fit.
 
+## Deployment archives
+
+`sweep_artifacts.py pack` produces a deterministic gzip tar for each native profile. The release index records `native_suffix` and the SHA-256 of each compressed archive. Keep the index and files together when moving the release. Legacy indexes still select raw tar files. The publisher compresses each legacy tar once before uploading to the fleet and retains its original archive identity. Do not mix both encodings in one release directory.
+
+The publication's `transfer` record contains the compressed and decoded sizes and SHA-256 values. The installer checks the upload, decodes a single bounded gzip member, verifies the decoded tar and rechecks the manifest and executable hashes. The common Delugi/Raptr archive already uses gzip. Deployment compression leaves consensus messages, WAL contents and measured protocol traffic unchanged.
+
 ## Evidence and deadlines
 
 * Provide a matching unified release. A common archive containing stale Python helpers fails preflight. Repackage from a verified build receipt after Python changes and rebuild binaries when the native sources differ.
@@ -29,6 +35,12 @@ The template sets `bench.controller_version` to 2. Warmup requires healthy execu
 A failed workload, verification or reduction can advance only when isolation is confirmed. The controller reopens and checks the retained record, process group cleanup, network restoration and applicable TCP and CPU treatments. It records a failed row with blank performance metrics. The sweep can finish as `completed_with_failures`. Fab reports this as an unsuccessful command after the run, so inspect the table before considering any retry. Ambiguous startup, lost cleanup, identity or treatment mismatch, damaged records and lost meter coverage still stop the sweep. Resumption does not repeat completed or isolated failed cells.
 
 The Aliyun `aliyun-supervised-v2` policy supports 31 and 50 hosts. In private preparation code, use `scripts/aliyun_policy.py` to construct a policy, allocate integer-fen shares and bind the exact plan, ledger path, prior balance proof and per-trial cost and time projection. Initialize the single-use ledger against that authorization. The policy requires at least ¥15 cleanup margin and 600 seconds of lease guard, with a maximum 55-minute monitored interval. A fresh full-fleet sample is required before dispatch. The projected trial must fit both the remaining funds and time. A refusal leaves outstanding trials unrun. The separate supervisor can interrupt an admitted trial. Delayed provider billing makes the monitor a soft stop. The old pilot authorizations remain tied to their original plans.
+
+## Traffic heartbeat recovery
+
+Once all 31 or 50 Aliyun hosts are enrolled, each traffic poll normally has two seconds to finish. If exactly one reply is outstanding, the monitor can wait up to two additional seconds on the same authenticated SSH session and challenge. The gap between complete reads is capped at five seconds, including controller overhead. The time stop and worker watchdog remain in force.
+
+A complete late poll is charged immediately. Its `traffic.jsonl` row records `delayed_replica` and `poll_duration_ms`. The controller immediately requests another full sample. A new trial must wait for a timely reading started after its admission boundary. No partial counters or estimated replacements can authorize dispatch. A second consecutive delay, multiple outstanding responses, an expired deadline, a broken session, invalid counters or a failed journal write still stop the campaign and trigger teardown. Billing can continue during the extra wait.
 
 ## Local stress
 

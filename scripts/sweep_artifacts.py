@@ -8,6 +8,7 @@ import tempfile
 
 import campaign_execute
 import common_artifact
+import common_cloud_build
 import compact_campaign
 import counterpart_artifacts
 import unified_publication
@@ -29,9 +30,9 @@ def pack(receipt, output):
         Path(pub['archive']).rename(archive)
     manifest = {'schema': 1, 'kind': 'unified-sweep-release', 'sources_sha256': compact_campaign.digest(stamp['sources']),
                 'receipt_sha256': counterpart_artifacts.digest(receipt), 'common': dict(pub, archive=archive.name),
-                'native': {}}
+                'native_suffix': common_cloud_build.NATIVE_SUFFIX, 'native': {}}
     for profile in sorted(campaign_execute.NATIVE_ROLES):
-        item = unified_publication.package(receipt, profile, output/(profile+'.tar'))
+        item = unified_publication.package(receipt, profile, output/(profile+manifest['native_suffix']))
         manifest['native'][profile] = item['sha256']
     if manifest['receipt_sha256'] != counterpart_artifacts.digest(receipt):
         raise ValueError('build receipt changed during packaging')
@@ -66,8 +67,8 @@ def bind(directory, verifier_receipt, output):
         if counterpart_artifacts.digest(extracted/'build-receipt.json') != index['receipt_sha256']:
             raise ValueError('common publication differs from unified receipt')
     catalog = {}
-    for profile, sha in index['native'].items():
-        archive = directory/(profile+'.tar')
+    for profile, archive in common_cloud_build.native_archives(directory, index).items():
+        sha = index['native'][profile]
         checked = unified_publication.validate(archive, profile)
         if checked['sha256'] != sha or checked['pin']['receipt_sha256'] != index['receipt_sha256']:
             raise ValueError('mixed unified releases or changed archive')
