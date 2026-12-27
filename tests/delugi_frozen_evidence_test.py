@@ -50,7 +50,8 @@ class FrozenEvidence(unittest.TestCase):
             old = json.dumps(config)
             self.assertEqual(sum(observer_receipts.configured_counts(config).values()), 45*rate)
             self.assertEqual(run_sustained.observer_runtime_ms(config, 5, remote=True, accounting=True), expected)
-            self.assertEqual(run_sustained.observer_runtime_ms(config, 5, remote=False, accounting=True), 75_000)
+            self.assertEqual(run_sustained.observer_runtime_ms(config, 5, remote=False, accounting=True), expected)
+            self.assertEqual(run_sustained.observer_runtime_ms(config, 5, remote=False, accounting=False), 75_000)
             self.assertEqual(json.dumps(config), old)
         config['sustained']['measurement_ms'] = 360_000
         self.assertEqual(run_sustained.observer_runtime_ms(config, 5, remote=True, accounting=True), 3_700_000)

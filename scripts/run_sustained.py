@@ -32,14 +32,16 @@ def observer_runtime_ms(config, drain_seconds, *, remote, accounting):
     from evidence_progress import evidence_timeout_s
     load = config["sustained"]
     window_ms = load["warmup_ms"] + load["measurement_ms"] + math.ceil(1000 * drain_seconds)
-    if not remote or not accounting or config["observer_mode"] != "full":
+    if not accounting or config["observer_mode"] != "full":
         return window_ms + (325_000 if remote else 25_000)
-    # Each full observer exports the *committee's* output, not just its own
-    # input share. Allow for startup, final prefix queries and signed receipts.
+    # A local full observer streams the committee's output over the same
+    # bounded control API. Its frozen receipts can outlive a 25 s grace
+    # period. This guard does not extend input, the collection cutoff, or
+    # eligibility for the measured cohort.
     # The Rust process rejects lifetimes over 3,700 seconds. Do not silently
     # shorten the configured measurement to make a run fit.
     if window_ms + 325_000 > 3_700_000:
-        raise ValueError("measurement and remote observer exceed native lifetime")
+        raise ValueError("measurement and full observer exceed native lifetime")
     population = sum(observer_receipts.configured_counts(config).values())
     return min(3_700_000, window_ms + 240_000 + evidence_timeout_s(population) * 1_000)
 
