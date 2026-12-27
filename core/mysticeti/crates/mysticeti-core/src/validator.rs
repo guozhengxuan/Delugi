@@ -39,6 +39,27 @@ pub struct CustomValidator<C: CommitObserver> {
     metrics: Arc<Metrics>,
 }
 
+fn payload_budget(public: &NodePublicConfig, client: &ClientParameters) -> Result<usize> {
+    let frame =
+        (public.parameters.max_network_frame_bytes.max(1024) as usize).min(wal::MAX_ENTRY_SIZE / 2);
+    // Leave room for signed metadata and references. Core checks the exact
+    // size again before publishing, including the bincode frame envelope.
+    let budget = frame - (frame / 2).min(64 * 1024);
+    let payload = if client.dlgcoh01_workload {
+        client
+            .useful_bytes
+            .unwrap_or_else(|| client.transaction_size.saturating_sub(40).max(1))
+            .saturating_add(40)
+    } else {
+        client.transaction_size
+    };
+    if client.load > 0 && client.max_transactions != Some(0) && payload.saturating_add(12) > budget
+    {
+        return Err(eyre!("Mysticeti frame cannot hold one encoded transaction"));
+    }
+    Ok(budget)
+}
+
 impl<C: CommitObserver + 'static> CustomValidator<C> {
     pub async fn start_with_observer<F>(
         authority: AuthorityIndex,
@@ -53,10 +74,18 @@ impl<C: CommitObserver + 'static> CustomValidator<C> {
     where
         F: FnOnce(
             Arc<Committee>,
-            Arc<parking_lot::Mutex<std::collections::HashMap<crate::types::TransactionLocator, crate::runtime::TimeInstant>>>,
+            Arc<
+                parking_lot::Mutex<
+                    std::collections::HashMap<
+                        crate::types::TransactionLocator,
+                        crate::runtime::TimeInstant,
+                    >,
+                >,
+            >,
             Arc<Metrics>,
         ) -> C,
     {
+        let budget = payload_budget(&public_config, &client_parameters)?;
         let network_address = public_config
             .network_address(authority)
             .ok_or(eyre!("No network address for authority {authority}"))
@@ -110,6 +139,7 @@ impl<C: CommitObserver + 'static> CustomValidator<C> {
             recovered.block_store.clone(),
             metrics.clone(),
             public_config.parameters.consensus_only,
+            budget,
         );
 
         TransactionGenerator::start(
@@ -186,6 +216,7 @@ impl Validator {
         private_config: NodePrivateConfig,
         client_parameters: ClientParameters,
     ) -> Result<Self> {
+        let budget = payload_budget(&public_config, &client_parameters)?;
         let network_address = public_config
             .network_address(authority)
             .ok_or(eyre!("No network address for authority {authority}"))
@@ -236,6 +267,7 @@ impl Validator {
             recovered.block_store.clone(),
             metrics.clone(),
             public_config.parameters.consensus_only,
+            budget,
         );
 
         TransactionGenerator::start(
@@ -253,6 +285,7 @@ impl Validator {
             block_handler.transaction_time.clone(),
             metrics.clone(),
             committed_transaction_log,
+            public_config.parameters.consensus_only,
         );
         let auth_signer = Arc::new(private_config.keypair.clone_signer());
         let core = Core::open(
@@ -339,10 +372,17 @@ mod smoke_tests {
     /// Check whether the validator specified by its metrics address has committed at least once.
     async fn check_commit(address: &SocketAddr) -> Result<bool, reqwest::Error> {
         let route = prometheus::METRICS_ROUTE;
-        let res = reqwest::get(format! {"http://{address}{route}"}).await?;
-        let string = res.text().await?;
-        let commit = string.contains("committed_leaders_total");
-        Ok(commit)
+        // Never forward a test validator's loopback metrics to a system proxy.
+        let res = reqwest::Client::builder().no_proxy().build()?
+            .get(format!("http://{address}{route}")).send().await?.error_for_status()?;
+        let text = res.text().await?;
+        Ok(text.lines().any(|line| {
+            line.starts_with("committed_leaders_total{")
+                && (line.contains("commit_type=\"direct-commit\"")
+                    || line.contains("commit_type=\"indirect-commit\""))
+                && line.split_whitespace().nth(1)
+                    .and_then(|count| count.parse::<u64>().ok()).is_some_and(|n| n > 0)
+        }))
     }
 
     /// Await for all the validators specified by their metrics addresses to commit.

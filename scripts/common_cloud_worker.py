@@ -40,7 +40,14 @@ def envelope(request):
     profile = request.get('evaluation_profile')
     if profile not in (None, COMPACT):
         raise ValueError('unknown evaluation lifecycle profile')
-    return ({'nodes':SHARED_COMMITTEES, 'seconds':600, 'file_bytes':16*1024**3,
+    # Admission derives this ceiling from the signed finite plan below.
+    maximum = 600
+    if profile == COMPACT and request.get('protocol') == 'raptr' and 'config_text' in request:
+        from evidence_progress import limits, population
+        config = json.loads(request['config_text'])
+        if config.get('finite_workload', {}).get('counts'):
+            maximum = max(maximum, 420 + limits(population(config))['finalize_s'])
+    return ({'nodes':SHARED_COMMITTEES, 'seconds':maximum, 'file_bytes':16*1024**3,
              'export_bytes':16*1024**3, 'disk_bytes':64*1024**3} if profile == COMPACT else
             {'nodes':(4,), 'seconds':240, 'file_bytes':512*1024**2,
              'export_bytes':512*1024**2, 'disk_bytes':4*1024**3})
@@ -537,10 +544,19 @@ def rpc(request):
         if digest(Path(saved['artifact'])/'node') != saved['binary_sha256']:
             raise ValueError('native verifier executable changed')
         final = root / 'replicas' / f'node-{saved["replica"]}' / 'final.json'
+        deadline = 30
+        if saved.get('evaluation_profile') == COMPACT:
+            deadline = 300  # Legacy unextended worker RPCs.
+        if saved.get('evaluation_profile') == COMPACT and 'frozen_workload_rows' in request:
+            from evidence_progress import population, evidence_timeout_s
+            rows = population(read(root/'config.json'))
+            if request.get('frozen_workload_rows', rows) != rows:
+                raise ValueError('Raptr replay allocation differs from signed configuration')
+            deadline = evidence_timeout_s(rows)
         with _verification_stage('NATIVE'):
             result = subprocess.run([str(Path(saved['artifact'])/'node'), '--protocol', 'raptr', '--config', str(root/'config.json'),
                                      '--verify-workload-ledger', str(final)], capture_output=True, text=True,
-                                     timeout=300 if saved.get('evaluation_profile') == COMPACT else 30)
+                                     timeout=deadline)
             if result.returncode and result.stderr:
                 try:
                     with os.fdopen(os.open(root/'verifier.stderr', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -559,13 +575,15 @@ def rpc(request):
                 sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
                 from raptr_latency_decomposition import analyze
                 i = saved['replica']
-                report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value})
+                report = analyze(root/'config.json', root/'replicas', [i], authentication={i: value},
+                                 warmup_us=request.get('warmup_us', 0))
                 value['origin_stages'] = report['origin_stages'][0]
         if request.get('local_summary'):
             with _verification_stage('SUMMARY'):
                 sys.path.insert(0, str(Path(saved['artifact'])/'source/scripts'))
                 from replica_evidence import raptr_report
-                value['local_summary'] = raptr_report(root, saved['replica'], value, config)
+                value['local_summary'] = raptr_report(root, saved['replica'], value, config,
+                                                      warmup_us=request.get('warmup_us', 0))
         write(root/'verification.json', value)
         return value
     raise ValueError('unsupported lifecycle action')

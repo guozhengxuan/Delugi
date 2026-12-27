@@ -390,6 +390,7 @@ class LeaderDiagnostics:
         self.replica = replica
         self.nodes = settings["nodes"]
         self.start, self.end = arm["epoch_us"], arm["measurement_end_us"]
+        self.window_start = self.start + settings.get("warmup_us", 0)
         self.item = settings["workload_payload_bytes"] + moonshot_budget.BINCODE_LENGTH_BYTES
         self.limit = (settings["max_block_txs"] if "max_block_txs" in settings
                       else settings["max_block_bytes"] // self.item)
@@ -405,7 +406,7 @@ class LeaderDiagnostics:
     def block(self, row):
         # Count the complete chain on this observer, separately from the
         # subset of committed blocks this origin produced.
-        if row["observed_us"] < self.end:
+        if self.window_start <= row["observed_us"] < self.end:
             if not self.window_blocks:
                 self.first_output = row["observed_us"]
             self.last_output = row["observed_us"]
@@ -422,6 +423,8 @@ class LeaderDiagnostics:
                 or (self.lanes and not 0 <= pending <= self.nodes)
                 or (not self.lanes and entries > min(pending, self.limit))):
             raise ValueError("inconsistent signed Moonshot proposal selection")
+        if start < self.window_start:
+            return
         self.blocks += 1
         self.window_selections += start < self.end
         # A lane tip can expand to many requests through its certified ancestors.
@@ -511,6 +514,8 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
     if digest(ingress) != ingress_sha256 or digest(ledger) != receipt["output_sha256"]:
         raise ValueError("Moonshot input or verified output changed before replica aggregation")
     count = settings["allocation"]["counts"][replica]
+    warmup = settings.get("warmup_us", 0)
+    skip = 0
     origin = {}
     with ingress.open("rb") as stream:
         for sequence, line in enumerate(stream):
@@ -518,6 +523,7 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
             if ((row["origin"], row["sequence"]) != (replica, sequence)
                     or row["offset_us"] != arrival_offset_us(settings["allocation"], replica, sequence)):
                 raise ValueError("incorrect Moonshot origin schedule")
+            skip += int(row["offset_us"] < warmup)
             origin[row["request_id"]] = sequence
             if local_checks is not None and sequence < len(admissions):
                 local_checks.admit(row["request_id"], admissions[sequence])
@@ -547,7 +553,9 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
             for rid in row["request_ids"]:
                 seq = origin.get(rid)
                 if seq is not None and seq not in outputs:
-                    proposal = diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
+                    proposal = None
+                    if seq >= skip:
+                        proposal = diagnostics.request(row, admissions[seq] if seq < len(admissions) else None)
                     outputs[seq] = (row["observed_us"], proposal, row.get("commit_us"))
     if evidence is not None:
         from replica_evidence import summarize
@@ -564,10 +572,10 @@ def replica_stages(directory, replica, stage_run_id, arm, receipt, settings, ing
                            admitted_us=admissions[seq] if seq < len(admissions) else None,
                            materialized_us=outputs.get(seq, (None,))[0])
         evidence.update(traffic=traffic, report=summarize(PROFILE, stage_run_id, replica, ledger_info, timed(),
-            prefix, binding=receipt["final_sha256"], size=settings["useful_bytes"], count=count))
+            prefix, binding=receipt["final_sha256"], size=settings["useful_bytes"], count=count, warmup_us=warmup))
     return stage_report(replica, stage_run_id, (
         (admissions[seq] if seq < len(admissions) else None, *outputs.get(seq, (None, None, None)))
-        for seq in range(count)
+        for seq in range(skip, count)
     ), role_timing, diagnostics)
 
 
@@ -838,7 +846,7 @@ def reduce_local_replicas(directory, run_id, settings, arm, ingress, verified):
         traffic[str(i)] = evidence["traffic"]
     result = {}
     cohort = finish(result, reports, PROFILE, run_id, allocation["counts"], allocation["duration_us"],
-                    settings["useful_bytes"], stages)
+                    settings["useful_bytes"], stages, warmup_us=settings.get("warmup_us", 0))
     longest = max(reports, key=lambda r: len(r["prefix"]))
     checks.check(directory / f"observer-{longest['origin']}" / "output.jsonl", longest["prefix"])
     cohort["evidence_scope"] = "local signed committee replay and exact replica-local reduction"
@@ -850,6 +858,8 @@ def reduce_local_replicas(directory, run_id, settings, arm, ingress, verified):
 def run(receipt, directory, settings, *, uniform_delay_ms=None, uniform_egress_mbps=None,
         replica_summary=False):
     lanes = settings.get("dissemination") == "simpleit"
+    if settings.get("warmup_us") and not replica_summary:
+        raise ValueError("Moonshot warmup requires --replica-summary")
     if lanes and not replica_summary:
         raise ValueError("Moonshot Simple-IT lanes require --replica-summary")
     if replica_summary and (settings["case"] != "healthy" or settings["drain_ms"] != 5000):
@@ -1110,6 +1120,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--nodes", required=True, type=int)
     parser.add_argument("--rate", required=True, type=int)
+    parser.add_argument("--warmup-ms", type=int, default=0, help="Continuous offered load before measurement")
     parser.add_argument("--duration-ms", required=True, type=int)
     parser.add_argument("--drain-ms", required=True, type=int)
     parser.add_argument("--useful-bytes", required=True, type=int)
@@ -1136,12 +1147,17 @@ def main():
     parser.add_argument("--replica-summary", action="store_true",
                         help="Use replica-local aggregation after signed replay (healthy, 5 s adaptive drain)")
     args = parser.parse_args()
-    settings = controls(args.nodes, args.rate, args.duration_ms, args.drain_ms,
+    if args.warmup_ms and (args.warmup_ms < 0 or args.duration_ms <= 0 or args.case != "healthy"
+                           or args.drain_ms != 5000 or not args.replica_summary or args.warmup_ms % 1000):
+        parser.error("whole-second warmup needs a healthy replica summary with 5 s drain")
+    settings = controls(args.nodes, args.rate, args.duration_ms + args.warmup_ms, args.drain_ms,
                         args.useful_bytes, args.delta_ms, args.max_block_txs, args.case, args.view_timeout_multiplier,
                         args.transport_json, args.max_wire_bytes, max_block_bytes=args.max_block_bytes,
                         dissemination=args.dissemination, forward_interval_ms=args.forward_interval_ms,
                         lane_batch_bytes=args.lane_batch_bytes, lane_delay_ms=args.lane_delay_ms,
                         lane_verification_workers=args.lane_verification_workers)
+    if args.warmup_ms:
+        settings["warmup_us"] = args.warmup_ms * 1000
     run(args.source_build_receipt, args.output, settings,
         uniform_delay_ms=args.uniform_delay_ms, uniform_egress_mbps=args.uniform_egress_mbps,
         replica_summary=args.replica_summary)

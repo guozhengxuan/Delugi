@@ -42,7 +42,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote','batching'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         if case not in ('healthy','silent-first-leader'):
             raise ValueError('Commit Moonshot requires a healthy or silent-first-leader case')
@@ -82,6 +82,8 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     # A missing-data sender and a stopped leader contribute no honest arrivals.
     faulty=None if case=='healthy' else (0 if case in ('missing-data','finite-missing-data') or protocol in ('delugi','commit-moonshot') else 1)
     origins=[i for i in range(nodes) if i!=faulty or case=='pause-first-leader']
+    load_us = (config['duration'].get('warmup_s', 0) + config['duration']['measure_s']) * 1_000_000
+    allocation = contract.origin_plan(rate, load_us, nodes, origins)
     effective={'useful_transaction_bytes':useful,'total_honest_input_tps':rate,
         'duration':copy.deepcopy(config['duration']),'network':copy.deepcopy(config['network']),
         'batching':{},'proposal_budget':{'policy':'native; no common cap claimed'},
@@ -226,7 +228,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
                                          'periodic_fetch_strategy_runs':not setting}
     if 'startup_seconds' in options:effective['startup_seconds']=contract.integer(options['startup_seconds'],1,120,'native startup seconds')
     return {'schema':1,'protocol':protocol,'nodes':nodes,'case':case,'requested':copy.deepcopy(config),
-        'effective':effective,'allocation':contract.origin_plan(rate,config['duration']['measure_s']*1_000_000,nodes,origins),
+        'effective':effective,'allocation':allocation,
         'source':contract.UPSTREAMS[protocol],'comparison_eligible':False}
 
 
@@ -253,6 +255,9 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         raise ValueError('unsupported diagnostic committee')
     out=str(Path(output).resolve());base=[sys.executable,str(ROOT/capabilities(p)['local_runner'])]
     case=resolved['case']
+    warmup=e['duration'].get('warmup_s',0)
+    if warmup and (uniform or p not in ('delugi','commit-moonshot')):
+        raise ValueError('this local adapter lacks verified warmup slicing, use the replica-local campaign reducer')
     if uniform:
         if n != 4 or case not in ('healthy', 'silent-first-leader'):
             raise ValueError('uniform replay requires four validators and a supported fault')
@@ -275,7 +280,7 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
                 '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
                 '--useful-bytes',str(u),'--delta-ms',str(d),'--case',{'missing-data':'missing-payload-recovery'}.get(case,case),'--output',out]
         args=base+['--binary',artifacts['binary'],'--shared-build-receipt',artifacts['build_receipt'],'--skip-build',
-            '--global-arrivals','--nodes',str(n),'--rate',str(r),'--warmup','0','--duration',str(seconds),'--drain',str(drain),
+            '--global-arrivals','--nodes',str(n),'--rate',str(r),'--warmup',str(warmup),'--duration',str(seconds),'--drain',str(drain),
             '--useful-bytes',str(u),'--batch-ms',str(e['batching']['max_wait_ms']),
             '--max-batch-transactions',str(e['batching']['max_transactions']),'--bound-ms',str(d),'--output',out,
             '--spec-snapshot',str(ROOT/resolved['requested']['specification']['manifest']),
@@ -302,6 +307,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         if n not in capabilities(p)['committee_sizes']:
             raise ValueError('unsupported committee size for the paper-derived profile')
         (limit,value),=moonshot_budget.native_limit(e['proposal_budget']).items()
+        if warmup:
+            base+=['--warmup-ms',str(warmup*1000),'--replica-summary']
         forwarding=moonshot_budget.checked_dissemination(resolved)
         if forwarding:
             base+=['--dissemination',forwarding['dissemination'],

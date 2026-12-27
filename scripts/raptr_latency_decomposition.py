@@ -186,7 +186,7 @@ def authentication_map(authentication, correct_replicas):
     return authentication
 
 
-def analyze(config_path, replica_directory, correct_replicas, *, authentication):
+def analyze(config_path, replica_directory, correct_replicas, *, authentication, warmup_us=0):
     """Use the native verifier's per-replica result, then bind all parsed bytes."""
     from role_summary import aggregate
     from run_raptr_sustained import journal
@@ -194,6 +194,8 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
     config_path, replica_directory = Path(config_path), Path(replica_directory)
     config = native.bounded_json(config_path)
     config_hash = native.sha256(config_path)
+    if type(warmup_us) is not int or not 0 <= warmup_us < config['measurement_duration_ms']*1000:
+        raise ValueError('invalid Raptr warmup boundary')
     options = config.get('latency_trace')
     if not isinstance(options, dict) or type(options.get('max_events')) is not int or options['max_events'] <= 0:
         raise ValueError('configuration did not enable bounded latency tracing')
@@ -246,31 +248,39 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
                 or trace.get('run_id') != config['run_id'] or trace.get('configuration_sha256') != config_hash
                 or trace.get('clock') != 'CLOCK_MONOTONIC' or trace.get('max_events') != options['max_events']):
             raise ValueError('trace and request cohort belong to different runs or clocks')
-        if trace.get('dropped') != 0 or len(trace['events']) > options['max_events']:
+        if ('spool' in trace or not isinstance(trace.get('events'), list)
+                or trace.get('dropped') != 0 or len(trace['events']) > options['max_events']):
             raise ValueError('incomplete or oversized latency trace')
         indexed = indexes(trace['events'])
         own = {}
         for output in journal(directory/'output.jsonl', max_rows=900_000,
                               max_bytes=config.get('limits', {}).get('max_journal_bytes', 4*1024**3)):
+            # Retain only the verified boundaries referenced by local credits.
+            # Foreign transaction payloads can be released after this section.
+            section = {k: v for k,v in output.items() if k != 'batches'}
             for batch in output['batches']:
                 for tx in batch['transactions']:
                     if tx['own_credit']:
                         if (tx['origin'] != origin or not tx['eligible'] or not tx['first_seen']
                                 or tx['request_id'] in own):
                             raise ValueError('invalid or duplicate credited output')
-                        own[tx['request_id']] = (output, batch)
+                        own[tx['request_id']] = (section, {'key':batch['key']}, tx.get('sequence'))
         counts = Counter()
         epoch = timestamp(body['epoch_us'])
         end = epoch+config['measurement_duration_ms']*1000
         for request in journal(directory/'requests.jsonl', max_line=16384):
             if not epoch <= timestamp(request['planned_us']) < end:
                 continue
-            scheduled += 1; counts['scheduled'] += 1
-            admitted += request['admitted_us'] is not None
+            measured = request['planned_us'] >= epoch+warmup_us
+            if measured:
+                scheduled += 1; counts['scheduled'] += 1
+                admitted += request['admitted_us'] is not None
             materialized = request['first_materialized_us']
             if materialized is None:
                 if request['request_id'] in own:
                     raise ValueError('credited output missing from request ledger')
+                if not measured:
+                    continue
                 excluded['unfinished_or_not_admitted'] += 1
                 summary.add(request['admitted_us'], None, [])
                 continue
@@ -278,11 +288,14 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication)
                     or request.get('cancelled_us') is not None):
                 raise ValueError('unadmitted request received output credit')
             try:
-                output, batch = own.pop(request['request_id'])
+                output, batch, sequence = own.pop(request['request_id'])
             except KeyError as error:
                 raise ValueError('completed request lacks credited output') from error
-            if (output['append_us'] != materialized or output['event'] != request['first_materialized_event']):
+            if ((sequence is not None and sequence != request['sequence'])
+                    or output['append_us'] != materialized or output['event'] != request['first_materialized_event']):
                 raise ValueError('request and output endpoints disagree')
+            if not measured:
+                continue
             completed += 1; counts['completed'] += 1
             try:
                 stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed)

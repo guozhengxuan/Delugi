@@ -606,7 +606,7 @@ def main():
     if args.legacy_window and args.omit_replica is not None:
         parser.error("native omission experiments require the common finite cohort")
     compact=args.population_profile=='compact-n10-n50-v1'
-    if compact and (args.legacy_window or not 4 <= args.nodes <= 50 or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>80000 or args.useful_bytes>4096):
+    if compact and (args.legacy_window or not 4 <= args.nodes <= 50 or args.warmup!=0 or not 0<args.duration<=60 or not 0<=args.drain<=15 or args.rate>500_000 or args.useful_bytes>4096):
         parser.error('compact native workload envelope exceeded')
     if (not compact and (args.nodes < 4 or args.nodes > 31 or (args.nodes - 1) % 3)) or len(set(args.faulty_replica)) > (args.nodes - 1) // 3 or any(i < 0 or i >= args.nodes for i in args.faulty_replica) or (args.pause_replica is not None and not 0 <= args.pause_replica < args.nodes):
         parser.error("invalid native committee or faulty identity budget")

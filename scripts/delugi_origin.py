@@ -1,7 +1,11 @@
 """Reduce a frozen Delugi trace against only this replica's own request credits."""
+from collections import deque
 import json
 from pathlib import Path
+import sqlite3
 import sys
+import time
+from contextlib import closing
 
 from cohort_metrics import identity
 from cohort_store import MAX_PAGE_ENTRIES
@@ -43,10 +47,13 @@ def reduce_origin(replica, instance, start, end, trace, requests, outputs, *, cu
         if event['event'] in ('batch_materialized', 'batch_sealed'):
             table = sealed if event['event'] == 'batch_sealed' else materialized
             table.setdefault(identity(event['detail']['exact_batch_id']), event)
-    own = {}
-    for row in outputs:
-        if row['origin'] == replica:
-            own.setdefault(identity(row['id']), row)
+    if isinstance(outputs, _OutputIndex):
+        own = outputs
+    else:
+        own = {}
+        for row in outputs:
+            if row['origin'] == replica:
+                own.setdefault(identity(row['id']), row)
     seen = set()
     for request in requests:
         key = identity(request['id'])
@@ -102,17 +109,112 @@ def guest(controller, replica, instance, start, end):
     return dict(report, loopback_control=controller.traffic[replica])
 
 
+class _FrozenReader:
+    """A successful advancing page renews only the idle clock, never the hard cap."""
+    IDLE_SECONDS = 120
+
+    def __init__(self, controller, rows):
+        from evidence_progress import evidence_timeout_s
+        self.controller = controller
+        self.config = controller.config
+        self.commands = controller.commands
+        self.archive_record = controller.archive_record
+        self.start = self.last = time.monotonic()
+        self.timeout = evidence_timeout_s(rows)
+        self.offsets = {}
+        self.pages = 0
+        self.longest = 0
+
+    def check(self, command):
+        now = time.monotonic()
+        if now - self.start >= self.timeout:
+            raise TimeoutError(f'frozen Delugi export deadline at {command}, offsets={self.offsets}')
+        if now - self.last >= self.IDLE_SECONDS:
+            raise TimeoutError(f'stalled Delugi export at {command}, offsets={self.offsets}')
+        return now
+
+    def request(self, replica, command, *, offset, limit):
+        self.check(command)
+        if offset != self.offsets.get(command, 0):
+            raise ValueError('noncontiguous frozen Delugi page request')
+        record = self.controller.request(replica, command, offset=offset, limit=limit)
+        now = self.check(command)
+        page = record['reply']['data']
+        # Trace sealing may legitimately poll before the first page.
+        if command == 'causal_trace' and page == {'finishing': True}:
+            return record
+        entries = page['events' if command == 'causal_trace' else 'entries']
+        end = offset + len(entries)
+        if (not isinstance(entries, list) or len(entries) > limit or end > page['total']
+                or page['next_offset'] != (end if end < page['total'] else None)
+                or (not entries and page['total'] != 0)):
+            raise ValueError('nonadvancing or invalid frozen Delugi page')
+        self.offsets[command] = page['next_offset']
+        self.longest = max(self.longest, now - self.last)
+        self.last = now
+        self.pages += 1
+        return record
+
+    def stats(self):
+        end = self.check('seal')
+        return dict(pages=self.pages, elapsed_s=end-self.start,
+                    max_page_gap_s=self.longest, idle_limit_s=self.IDLE_SECONDS, hard_limit_s=self.timeout)
+
+
+class _OutputIndex:
+    """Bound the origin join cache and spill only locally credited identifiers to disk."""
+    def __init__(self, db, outputs, origin):
+        self.db = db
+        db.executescript("""
+            PRAGMA temp_store=FILE;
+            PRAGMA cache_size=-8192;
+            PRAGMA mmap_size=0;
+            CREATE TABLE own(id TEXT PRIMARY KEY, done INTEGER, size INTEGER, batch TEXT) WITHOUT ROWID;
+        """)
+        # As in the in-memory join, only the first eligible append can count.
+        db.executemany("INSERT INTO own VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING", (
+            (identity(r['id']), r['materialized_us'], r['useful_bytes'], identity(r['exact_batch_id']))
+            for r in outputs if r['origin'] == origin))
+        db.commit()
+
+    def get(self, key):
+        found = self.db.execute("SELECT done,size,batch FROM own WHERE id=?", (key,)).fetchone()
+        if found is not None:
+            return dict(materialized_us=found[0], useful_bytes=found[1], exact_batch_id=found[2])
+
+
+def _credit_rows(rows, own, cutoff, binding):
+    late = 0
+    for row in rows:
+        done = row['materialized_us']
+        if done is not None:
+            output = own.get(identity(row['id']))
+            if not output or output['materialized_us'] != done or output['useful_bytes'] != row['useful_bytes']:
+                raise ValueError('Delugi local credit lacks the matching materialized output')
+            if done > cutoff:
+                late += 1
+                row.update(materialized_us=None, post_handler_published_us=None, all_correct_observed_us=None)
+        if (row.get('batch_ready_us') or 0) > cutoff:
+            row['batch_ready_us'] = None
+        yield row
+    binding['after_cap'] = late
+
+
 def collect_shard(path, controller, replica, snapshot, frozen_at):
     """Seal one local set of detailed pages while the observer is quiescent."""
     import cohort_store
+    reader = _FrozenReader(controller, snapshot['executed_count'])
     config = controller.config
     duration = config['sustained']['measurement_ms'] / 1000
-    archive = cohort_store.collect_sharded(controller, {replica:snapshot}, path.parent/'local-cohorts',
-                                          0, duration, {replica:frozen_at})
+    archive = cohort_store.collect_sharded(reader, {replica:snapshot}, path.parent/'local-cohorts',
+                                          config['sustained']['warmup_ms']/1000, duration,
+                                          {replica:frozen_at}, prefetch=True)
+    result = dict(index_sha256=archive.index_sha256, replica=replica, loopback_control=controller.traffic[replica])
     if config.get('causal_trace'):
-        trace = detail.read_trace(controller, replica)
+        trace = detail.read_trace(reader, replica)
         (path.parent/'local-trace.json').write_text(json.dumps(trace))
-    return dict(index_sha256=archive.index_sha256, replica=replica, loopback_control=controller.traffic[replica])
+    result['export'] = reader.stats()
+    return result
 
 
 def verify_shard(path, binary, i):
@@ -122,10 +224,12 @@ def verify_shard(path, binary, i):
     import observer_receipts
     import replica_evidence
     from cohort_metrics import batch_position, delugi_batch_positions
+    from evidence_progress import evidence_timeout_s
     config = json.loads(path.read_bytes())
     archive = cohort_store.ShardedArchive(path.parent/'local-cohorts/index.json')
+    timeout = evidence_timeout_s(archive.ledgers[i]['output_prefix_count'])
     verified = json.loads(subprocess.check_output([str(binary), '--protocol', 'delugi', '--config', str(path),
-        '--verify-workload-shard', str(archive.path), '--id', str(i)], timeout=600))
+        '--verify-workload-shard', str(archive.path), '--id', str(i)], timeout=timeout))
     if (verified['verified_replica'] != i or verified['index_sha256'] != archive.index_sha256
             or verified['signed_manifests'] != 1 or set(archive.ledgers) != {i}):
         raise ValueError('Delugi replica verifier scope mismatch')
@@ -134,8 +238,8 @@ def verify_shard(path, binary, i):
     cutoff = min(ledger['observed_us'], end+5_000_000)
     # The controller's quiesce request can arrive after the common deadline.
     # Authenticate the complete freeze, then censor at the declared limit.
-    rows, own, positions, seen = [], {}, {}, set()
-    window_bytes = total_bytes = late = 0
+    positions, seen = {}, set()
+    window_bytes = total_bytes = 0
     by_position = delugi_batch_positions(archive.ledgers)
     for b in archive.rows(i, 'batches'):
         key = identity(b['exact_batch_id'])
@@ -147,31 +251,26 @@ def verify_shard(path, binary, i):
         total_bytes += b['payload_bytes']
         if start <= b['materialized_us'] < end:
             window_bytes += b['payload_bytes']
-    for output in archive.rows(i, 'outputs'):
-        if output['origin'] == i:
-            own.setdefault(identity(output['id']), output)
-    for row in archive.rows(i, 'requests'):
-        done = row['materialized_us']
-        if done is not None:
-            output = own.get(identity(row['id']))
-            if not output or output['materialized_us'] != done or output['useful_bytes'] != row['useful_bytes']:
-                raise ValueError('Delugi local credit lacks the matching materialized output')
-            if done > cutoff:
-                late += 1
-                row.update(materialized_us=None, post_handler_published_us=None, all_correct_observed_us=None)
-        if (row.get('batch_ready_us') or 0) > cutoff:
-            row['batch_ready_us'] = None
-        rows.append(row)
+    del seen
     instance = config['instance']
     binding = dict(index=archive.index_sha256, positions=positions, window_bytes=window_bytes,
-                   total_bytes=total_bytes, after_cap=late, quiesced_us=ledger['observed_us']-end)
-    report = replica_evidence.summarize('delugi', identity(instance), i, dict(ledger, observed_us=cutoff),
-        rows, [], binding=binding, size=config['sustained']['useful_bytes'],
-        count=observer_receipts.configured_counts(config)[i])
-    result = dict(report=report, verification=verified)
-    if config.get('causal_trace'):
-        trace = json.loads((path.parent/'local-trace.json').read_bytes())
-        result['stages'] = reduce_origin(i, instance, start, end, trace, rows, own.values())
+                   total_bytes=total_bytes, quiesced_us=ledger['observed_us']-end)
+    result = dict(verification=verified)
+    # An empty filename opens a private temporary SQLite database. Read each
+    # request pass from the hashed pages, retaining neither full rows nor a
+    # second copy of the committee output in Python.
+    with closing(sqlite3.connect('')) as db:
+        own = _OutputIndex(db, archive.rows(i, 'outputs'), i)
+        if config.get('causal_trace'):
+            rows = _credit_rows(archive.rows(i, 'requests'), own, cutoff, binding)
+            trace = json.loads((path.parent/'local-trace.json').read_bytes())
+            result['stages'] = reduce_origin(i, instance, start, end, trace, rows, own)
+        warmup = config['sustained']['warmup_ms']*1000
+        full = dict(ledger, observed_us=cutoff, window_start_us=start-warmup)
+        rows = _credit_rows(archive.rows(i, 'requests'), own, cutoff, binding)
+        result['report'] = replica_evidence.summarize('delugi', identity(instance), i, full,
+            rows, [], binding=binding, size=config['sustained']['useful_bytes'],
+            count=observer_receipts.configured_counts(config)[i], warmup_us=warmup)
     return result
 
 
@@ -194,11 +293,14 @@ def finish_shards(result, config, shards):
     load = config['sustained']
     stages = [shards[i]['stages'] for i in range(len(reports))] if config.get('causal_trace') else None
     cohort = replica_evidence.finish(result, reports, 'delugi', identity(config['instance']),
-        [counts[i] for i in range(len(counts))], load['measurement_ms']*1000, load['useful_bytes'], stages)
+        [counts[i] for i in range(len(counts))], (load['measurement_ms']+load['warmup_ms'])*1000,
+        load['useful_bytes'], stages, warmup_us=load['warmup_ms']*1000)
     receipt = result['observer_receipt']
     reference = reports[receipt['reference_replica']]['binding']
-    if (cohort['scheduled'] != receipt['scheduled'] or cohort['admitted'] != receipt['admitted']
-            or cohort['completed'] + sum(r['binding']['after_cap'] for r in reports) != receipt['local_completed']
+    def full(k):
+        return cohort[k]+cohort.get('warmup', {}).get(k, 0)
+    if (full('scheduled') != receipt['scheduled'] or full('admitted') != receipt['admitted']
+            or full('completed') + sum(r['binding']['after_cap'] for r in reports) != receipt['local_completed']
             or reference['total_bytes'] != receipt['reference_m_out_bytes']):
         raise ValueError('Delugi origin reports differ from signed committee receipts')
     cohort['window']['m_out_bytes'] = reference['window_bytes']
@@ -222,6 +324,8 @@ if __name__ == '__main__':
     if addresses[replica].rsplit(':', 1)[0] != '127.0.0.1':
         raise ValueError('stage collector requires a replica-local control socket')
     controller = Controller(config, path.parent, range(len(addresses)))
+    # No guest-side command transcript is exported.
+    controller.commands = deque(maxlen=1)
     if sys.argv[2] == 'collect':
         options = json.load(sys.stdin)
         print(json.dumps(collect_shard(path, controller, replica, **options)))

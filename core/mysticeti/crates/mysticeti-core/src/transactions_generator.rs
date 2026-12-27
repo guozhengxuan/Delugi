@@ -340,10 +340,36 @@ pub mod cohort {
                 .expect("flush cohort journal");
         }
     }
+    // The receipt records a complete block at the original cutoff. Publication
+    // waits for the sub-DAG's WAL append. A failed append never opens this gate.
+    pub(crate) fn begin_commit() {
+        if let Some(j) = journal() {
+            if let Some(r) = j.shared.lock().unwrap().receipt.as_mut() {
+                if r.frozen_us.is_none() {
+                    r.wal_pending = true;
+                }
+            }
+        }
+    }
+    pub(crate) fn commit_written() {
+        if let Some(j) = journal() {
+            if let Some(r) = j.shared.lock().unwrap().receipt.as_mut() {
+                r.wal_pending = false;
+            }
+        }
+    }
     fn receipt_exporter() {
         let Some(request) = std::env::var_os("BENCHMARK_RECEIPT_REQUEST") else {
             return;
         };
+        let mut drain = std::env::var_os("BENCHMARK_DRAIN_DIR").map(std::path::PathBuf::from);
+        if drain.is_some() {
+            assert_eq!(setting("BENCHMARK_DRAIN_US", 0), 5_000_000);
+            assert_eq!(
+                std::env::var("BENCHMARK_POPULATION_PROFILE").as_deref(),
+                Ok("compact-n10-n50-v1")
+            );
+        }
         std::thread::Builder::new()
             .name("native-receipt-export".into())
             .spawn(move || {
@@ -357,6 +383,16 @@ pub mod cohort {
                                     && at >= if r.process_window.is_empty() { a } else { b }
                                 {
                                     r.process_window.push(process_sample(at));
+                                }
+                                // The supervisor still needs a unanimous release or its
+                                // own deadline to request a freeze. A vote never freezes
+                                // this validator or moves another validator's cutoff.
+                                if drain.is_some() && at < b + 5_000_000 && r.drained(at) {
+                                    let dir = drain.take().unwrap();
+                                    assert_eq!(r.directory, dir);
+                                    drop(shared);
+                                    File::create_new(dir.join("drain.ready"))
+                                        .expect("publish fresh local drain vote");
                                 }
                             }
                         }
@@ -373,7 +409,7 @@ pub mod cohort {
                         .as_mut()
                         .expect("receipt export requires finite state");
                     receipt.request(at);
-                    if receipt.frozen_us.is_some() {
+                    if receipt.ready_for_export() {
                         shared.frozen = true;
                         shared.writer.flush().expect("flush frozen full journal");
                         let mut receipt = shared.receipt.take().unwrap();
@@ -423,23 +459,30 @@ pub mod cohort {
         value.map(|x| x.0 == author).unwrap_or(false)
     }
     pub fn stage(event: &str, tx: &Transaction) {
+        stage_before(event, tx, u64::MAX);
+    }
+    fn stage_before(event: &str, tx: &Transaction, cutoff: u64) -> bool {
         let identity = identity(tx);
         if let (Some(j), Some((origin, seq, size, id))) = (journal(), identity) {
             let mut shared = j.shared.lock().unwrap();
-            if shared.frozen {
-                return;
-            }
+            // Check and record admission under the same lock as the drain voter.
+            // A blocked generator cannot admit after the last vote.
             let at = j.epoch.elapsed().as_micros() as u64;
+            if shared.frozen || at >= cutoff {
+                return false;
+            }
             if let Some(receipt) = shared.receipt.as_mut() {
                 if receipt.frozen_us.is_some() {
-                    return;
+                    return false;
                 }
                 receipt.stage(event, origin, seq, size, at);
             }
             if j.detailed {
                 writeln!(shared.writer,r#"{{"event":"{event}","request_id":"{id}","origin":{origin},"sequence":{seq},"useful_bytes":{size},"elapsed_us":{at}}}"#).expect("write native detailed stage");
             }
+            return true;
         }
+        false
     }
     pub fn materialized(tx: &Transaction, author: u64, batch: &str, index: u64) {
         let identity = identity(tx);
@@ -541,7 +584,7 @@ pub mod cohort {
                     && *origins.last().unwrap() < members
             );
             let total = setting("BENCHMARK_GLOBAL_RATE", 0);
-            assert!(total > 0 && total <= 80_000);
+            assert!((1..=500_000).contains(&total));
             origins
                 .iter()
                 .position(|&i| i == origin)
@@ -591,7 +634,8 @@ pub mod cohort {
         let mut sequence = 0;
         while sequence < count && now_us() < admission_end {
             let scheduled = start + offset(sequence);
-            let flush_at = start + ((scheduled - start) / cadence + 1) * cadence;
+            let flush_at =
+                (start + ((scheduled - start) / cadence + 1) * cadence).min(admission_end);
             let last = match global {
                 Some((total, k, rank)) => {
                     (((flush_at - start) * total + 999_999) / 1_000_000 + k - 1 - rank) / k
@@ -608,10 +652,6 @@ pub mod cohort {
                         due.saturating_sub(now_us()).min(1000),
                     ));
                 }
-                if now_us() >= admission_end {
-                    flush();
-                    return;
-                }
                 let mut payload = Vec::with_capacity(parameters.transaction_size);
                 payload.extend_from_slice(&(timestamp_utc().as_millis() as u64).to_le_bytes());
                 payload.extend_from_slice(b"DLGCOH01");
@@ -624,11 +664,16 @@ pub mod cohort {
                     }),
                 );
                 let tx = Transaction::new(payload);
-                stage("admitted", &tx);
-                block.push(tx);
-                bytes += parameters.transaction_size;
-                sequence += 1;
-                if bytes >= config.parameters.max_block_size || sequence == last {
+                let accepted = stage_before("admitted", &tx, admission_end);
+                if accepted {
+                    block.push(tx);
+                    bytes += parameters.transaction_size;
+                    sequence += 1;
+                } else if block.is_empty() {
+                    flush();
+                    return;
+                }
+                if !accepted || bytes >= config.parameters.max_block_size || sequence == last {
                     if sequence == last {
                         while now_us() < flush_at {
                             std::thread::sleep(Duration::from_micros(
@@ -640,7 +685,9 @@ pub mod cohort {
                         stage("batch_ready", tx);
                     }
                     loop {
-                        if now_us() >= admission_end {
+                        // The last cadence ends at the admission cutoff. Already
+                        // admitted work may still enter the native queue in drain.
+                        if now_us() >= deadline {
                             for tx in &block {
                                 stage("not_admitted", tx);
                             }
@@ -678,6 +725,9 @@ pub mod cohort {
                     block = Vec::new();
                     bytes = 0;
                     flush();
+                    if !accepted {
+                        return;
+                    }
                 }
             }
         }
@@ -751,6 +801,7 @@ pub mod cohort {
         window: Option<(u64, u64)>,
         requested_us: Option<u64>,
         frozen_us: Option<u64>,
+        wal_pending: bool,
         checkpoints: BufWriter<File>,
         directory: std::path::PathBuf,
         process_window: Vec<String>,
@@ -803,6 +854,7 @@ pub mod cohort {
                 window: None,
                 requested_us: None,
                 frozen_us: None,
+                wal_pending: false,
                 checkpoints,
                 directory,
                 process_window: Vec::new(),
@@ -810,6 +862,13 @@ pub mod cohort {
         }
         fn in_window(&self, at: u64) -> bool {
             self.window.map(|(a, b)| a <= at && at < b).unwrap_or(false)
+        }
+        fn drained(&self, at: u64) -> bool {
+            self.window.is_some_and(|(_, end)| at >= end)
+                && self.requested_us.is_none()
+                && self.active.is_none()
+                && !self.wal_pending
+                && self.admitted.bytes == self.eligible.bytes
         }
         fn stage(&mut self, event: &str, origin: u64, seq: u64, size: usize, at: u64) {
             if self.frozen_us.is_some()
@@ -906,8 +965,11 @@ pub mod cohort {
                 self.frozen_us = Some(at);
             }
         }
+        fn ready_for_export(&self) -> bool {
+            self.active.is_none() && self.frozen_us.is_some() && !self.wal_pending
+        }
         fn export(&mut self, mode: &str) {
-            assert!(self.active.is_none() && self.frozen_us.is_some());
+            assert!(self.ready_for_export());
             self.checkpoints
                 .flush()
                 .expect("flush native receipt checkpoints");
@@ -984,6 +1046,96 @@ pub mod cohort {
             (origin, seq, 8, format!("{origin}:{seq}"))
         }
         #[test]
+        fn drain_vote_requires_closed_admission_and_complete_local_wal_output() {
+            let root = tempfile::tempdir().unwrap();
+            let mut r = state(root.path(), "drain");
+            assert!(!r.drained(99));
+            r.stage("admitted", 0, 0, 8, 99);
+            assert!(!r.drained(100));
+            r.wal_pending = true;
+            r.begin("abcd", 48);
+            r.output(b"own", 0, "abcd", 0, Some(&identity(0, 0)), 101);
+            assert!(!r.drained(101));
+            r.end(102);
+            assert!(!r.drained(102));
+            r.wal_pending = false;
+            assert!(r.drained(103));
+            r.request(104);
+            assert!(!r.drained(104));
+        }
+        #[test]
+        fn compact_high_rate_flushes_the_final_admitted_batch() {
+            // Isolate the process-global journal and settings from other tests.
+            let Ok(root) = std::env::var("MYSTICETI_TEST_DRAIN_ROOT") else {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                File::create(root.join("start")).unwrap();
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("compact_high_rate_flushes_the_final_admitted_batch")
+                    .env("MYSTICETI_TEST_DRAIN_ROOT", root)
+                    .env("BENCHMARK_COHORT_PATH", root.join("journal"))
+                    .env("BENCHMARK_COHORT_START", root.join("start"))
+                    .env("BENCHMARK_COHORT_OBSERVER", "compact")
+                    .env("BENCHMARK_RECEIPT_DIR", root.join("observer"))
+                    .env("BENCHMARK_RECEIPT_ORIGIN", "0")
+                    .env("BENCHMARK_RECEIPT_USEFUL_BYTES", "25")
+                    .env("BENCHMARK_RECEIPT_COUNTS", vec!["2000"; 31].join(","))
+                    .env("BENCHMARK_RECEIPT_REQUEST", root.join("request"))
+                    .env("BENCHMARK_DRAIN_DIR", root.join("observer"))
+                    .env("BENCHMARK_POPULATION_PROFILE", "compact-n10-n50-v1")
+                    .env("BENCHMARK_GLOBAL_RATE", "500000")
+                    .env("BENCHMARK_MEMBER_COUNT", "31")
+                    .env(
+                        "BENCHMARK_HONEST_ORIGINS",
+                        (0..31).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+                    )
+                    .env("BENCHMARK_INGRESS_US", "124000")
+                    .env("BENCHMARK_WARMUP_US", "0")
+                    .env("BENCHMARK_DURATION_US", "124000")
+                    .env("BENCHMARK_DRAIN_US", "5000000")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                assert!(root.join("observer/header.json").is_file());
+                return;
+            };
+            let root = std::path::Path::new(&root);
+            let (sender, mut receiver) = mpsc::channel(1);
+            let (metrics, _reporter) = Metrics::new(&prometheus::Registry::new(), None);
+            let client = ClientParameters {
+                load: 16_130,
+                transaction_size: 65,
+                ..Default::default()
+            };
+            let mut node = NodePublicConfig::new_for_tests(31);
+            node.parameters.max_block_size = 1 << 20;
+            run(sender, 0, client, node, metrics);
+            let tail = receiver
+                .try_recv()
+                .expect("admitted tail entered native queue");
+            assert!(!tail.is_empty());
+            assert!(!root.join("observer/drain.ready").exists());
+            begin_commit();
+            batch("abcd", tail.len() * 65);
+            for (index, tx) in tail.iter().enumerate() {
+                materialized(tx, 0, "abcd", index as u64);
+            }
+            batch_end();
+            commit_written();
+            let wait = |path: &str| {
+                let start = Instant::now();
+                while !root.join(path).is_file() {
+                    assert!(start.elapsed() < Duration::from_secs(3), "missing {path}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait("observer/drain.ready");
+            assert!(!root.join("observer/header.json").exists());
+            File::create(root.join("observer/drain.release")).unwrap();
+            File::create(root.join("request")).unwrap();
+            wait("observer/header.json");
+        }
+        #[test]
         fn full_and_compact_preserve_raw_prefix_preplay_and_independent_readiness() {
             let root = tempfile::tempdir().unwrap();
             let mut signatures = Vec::new();
@@ -1019,6 +1171,21 @@ pub mod cohort {
             assert_eq!(signatures[0], signatures[1]);
             assert_eq!(signatures[0].0, 5);
             assert_eq!(signatures[0].1, 2);
+        }
+        #[test]
+        fn frozen_receipt_waits_for_wal_append_without_moving_cutoff() {
+            let root = tempfile::tempdir().unwrap();
+            let mut r = state(root.path(), "wal");
+            r.wal_pending = true;
+            r.begin("aabb0001", 5);
+            r.request(5);
+            r.end(7);
+            assert!(!r.ready_for_export());
+            r.request(8);
+            assert!(!r.ready_for_export());
+            r.wal_pending = false;
+            assert!(r.ready_for_export());
+            assert_eq!(r.frozen_us, Some(7));
         }
         #[test]
         fn complete_block_freeze_cannot_drop_unknown_tail_or_empty_batch() {

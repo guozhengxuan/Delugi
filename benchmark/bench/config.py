@@ -54,7 +54,7 @@ def _number(value, flag):
 
 def select_parameters(path, protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None):
     """Load a fresh parameter file for this invocation. Apply before plan hashing."""
-    value = read(path)
+    value = copy.deepcopy(path) if isinstance(path, dict) else read(path)
     bench = value['bench']
     if protocols is not None:
         bench['protocols'] = _items(protocols, 'protocols')
@@ -80,7 +80,7 @@ def parameters(value):
     campaign.fields(value, ('bench', 'node', 'specification'), 'benchmark parameters')
     b, n = value['bench'], value['node']
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
-                        *(key for key in ('refinement', 'schedule') if isinstance(b, dict) and key in b)), 'bench')
+                        *(key for key in ('refinement', 'schedule', 'warmup', 'controller_version') if isinstance(b, dict) and key in b)), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
                         *(k for k in ('tcp_window','host_vcpus') if isinstance(n,dict) and k in n)), 'node')
     options=n['protocol_options']
@@ -98,14 +98,14 @@ def parameters(value):
     config = {'schema':1,'kind':campaign.KIND,'protocols':b['protocols'],
         'committees':b['nodes'] if isinstance(b['nodes'],list) else [b['nodes']],
         'total_honest_input_tps':b['rate'] if isinstance(b['rate'],list) else [b['rate']],
-        'useful_transaction_bytes':b['tx_size'],'duration':{'warmup_s':0,'measure_s':b['duration'],'drain_s':b['drain']},
+        'useful_transaction_bytes':b['tx_size'],'duration':{'warmup_s':b.get('warmup',0),'measure_s':b['duration'],'drain_s':b['drain']},
         'repeats':b['runs'],'supplemental_points_or_reruns_per_curve':0,'seed':b['seed'],
         'fault_cases':cases[1:],'fault_input_tps':b['fault_rate'],
         'network':{'added_one_way_delay_ms':n['delay_ms'],'validator_egress_mbps':n['egress_mbps']},
         'timing':{'Delta_ms':n['Delta_ms'],'mapping':'native_reviewed'},'shared_transport':n['transport'],
         'batching':n['batching'],'proposal_budget':n['proposal_budget'],
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
-    for key in ('refinement', 'schedule'):
+    for key in ('refinement', 'schedule', 'controller_version'):
         if key in b:
             config[key] = b[key]
     if 'host_vcpus' in n:
@@ -291,12 +291,16 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
         'ports':{'consensus':port,'control':port+1},'resources':{'cpus':[0,1,2,3],'memory_bytes':16*2**30},
         'timeouts':{'provision_s':600,'poll_s':5,'install_s':900,'minimum_remaining_s':1800},'keep_alive':True}
     if shared:
-        if monitored and n == 31 and any(p['instance_type']=='ecs.g9i.2xlarge' for p in leases):
+        if monitored and n in cloud.POOLED_LAYOUTS and any(p['instance_type']=='ecs.g9i.2xlarge' for p in leases):
             if any(p['instance_type']!='ecs.g9i.2xlarge' for p in leases):
                 raise ValueError('mixed CPU pilot machine types')
             data['resources'] = dict(cpus=list(range(8)), memory_bytes=32*2**30)
-            from plan_cpu_pilot import default_profile
-            params = default_profile()
+            if leases[0]['monitored_budget'].get('schema') == 2:
+                params['node']['host_vcpus'] = 8
+                params['bench']['controller_version'] = 2
+            else:
+                from plan_cpu_pilot import default_profile
+                params = default_profile()
         testbed=data['testbeds'][str(n)]
         shared_fleet(leases,testbed)
         testbed['bandwidth_test']=wan_bandwidth.settings()
@@ -309,7 +313,7 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
             data['state_directory'] = str(private/'monitored-run')
             if n in cloud.POOLED_LAYOUTS:
                 testbed['bandwidth_test'] = wan_bandwidth.settings(dict(warmup_s=1, measure_s=3))
-                data['timeouts']['minimum_remaining_s'] = 600
+                data['timeouts']['minimum_remaining_s'] = leases[0]['monitored_budget'].get('minimum_remaining_s', 600)
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),
         'state_directory':data['state_directory'],'artifact_catalog':data['artifacts'],'no_cloud_calls':True,'credentials_copied':False}

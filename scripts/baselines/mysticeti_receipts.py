@@ -49,7 +49,8 @@ def opened(path, expected_bytes=None):
         yield stream
 
 
-def load(directory, replica, counts, useful_bytes, mode, start, *, population_profile=None):
+def load(directory, replica, counts, useful_bytes, mode, start, *, population_profile=None,
+         drain_released=False):
     """Bind all populations and paths to trusted configuration before bitmap IO."""
     directory = Path(directory)
     with opened(directory / "header.json") as stream:
@@ -71,9 +72,17 @@ def load(directory, replica, counts, useful_bytes, mode, start, *, population_pr
         _integer(header[key])
     if header["checkpoint_bytes"] > FILE_LIMIT:
         raise ValueError("native checkpoint file exceeds disk envelope")
+    if type(drain_released) is not bool or (drain_released and (
+            population_profile != 'compact-n10-n50-v1' or mode != 'full'
+            or start["observed_us"] != start["window_end_us"] + 5_000_000
+            or not all((directory / f"drain.{name}").is_file()
+                       and not (directory / f"drain.{name}").is_symlink()
+                       for name in ("ready", "release")))):
+        raise ValueError("invalid native adaptive drain release")
+    earliest = start["window_end_us"] if drain_released else start["observed_us"]
     if (start["origin"] != replica or start["count"] != counts[replica] or start["useful_bytes"] != useful_bytes
             or _integer(header["window_start_us"]) != start["window_start_us"] or _integer(header["window_end_us"]) != start["window_end_us"]
-            or not start["observed_us"] <= header["requested_us"] <= header["frozen_us"] <= header["requested_us"] + 10_000_000):
+            or not earliest <= header["requested_us"] <= header["frozen_us"] <= header["requested_us"] + 10_000_000):
         raise ValueError("native receipt cutoff differs from declared start/deadline")
     for name in ("output_hash", "batch_hash", "checkpoint_hash"):
         _hash(header[name])
@@ -89,6 +98,8 @@ def load(directory, replica, counts, useful_bytes, mode, start, *, population_pr
         _hash(row["hash"]); descriptors[key] = row
     if set(descriptors) != expected:
         raise ValueError("missing native receipt bitmap")
+    if drain_released and descriptors[("admitted", replica)]["ones"] != descriptors[("eligible", replica)]["ones"]:
+        raise ValueError("native drain release with pending admissions")
     return {"root": directory, "header": header, "descriptors": descriptors,
             "header_sha256": hashlib.sha256(raw).hexdigest(), "declared_observed_us": start["observed_us"]}
 

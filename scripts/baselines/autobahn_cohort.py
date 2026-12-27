@@ -207,9 +207,8 @@ def collect(args):
     origins=[int(v) for v in args.honest_origins.split(',')] if getattr(args,'honest_origins',None) else []
     if global_rate is not None:
         from compact_campaign import origin_plan, arrival_offset_us
-        if args.warmup_us!=0:raise ValueError('global arrival profile requires zero offered warmup')
         population=[int(v) for v in args.planned_counts.split(',')]
-        plan=origin_plan(global_rate,args.duration_us,len(population),origins)
+        plan=origin_plan(global_rate,args.warmup_us+args.duration_us,len(population),origins)
         if args.origin in origins:count=plan['counts'][args.origin]
     def scheduled(sequence):
         return arrival_offset_us(plan,args.origin,sequence) if global_rate is not None and args.origin in origins else sequence*1_000_000//args.rate

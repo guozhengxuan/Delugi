@@ -20,6 +20,7 @@ from pathlib import Path
 import uuid
 
 from alibaba_bandwidth_quotas import METER
+import aliyun_policy
 
 
 # Only the supervised Fabric worker can open a monitored lease. A saved
@@ -41,6 +42,8 @@ REGIONAL_TRAFFIC_CNY = {'eu-west-1': 0.50, 'eu-central-1': 0.50, 'ap-southeast-1
 
 def pooled_policy(policy, nodes=None):
     """Check a regional policy, or its eligibility for a complete fleet."""
+    if aliyun_policy.valid(policy, nodes):
+        return True
     if not isinstance(policy, dict) or any(type(v) is not int for v in policy.values()):
         return False
     if policy == N31_EXTENDED_POLICY:
@@ -135,6 +138,8 @@ def _shared_budget(plan):
             # against the live hourly ECS + disk quote before launch.
             allocation = {'ecs.g9i.xlarge': (19, 51, 1.85),
                           'ecs.g9i.2xlarge': (39, 31, 3.85)}.get(plan.get('instance_type'))
+            if aliyun_policy.valid(policy):
+                allocation = aliyun_policy.allocation(policy, plan['region'], plan.get('instance_type'))
             if (not any(pooled_policy(policy, n) and plan['maximum_instances'] in sizes
                         for n, sizes in POOLED_LAYOUTS.items())
                     or options['eips_per_package'] != 2

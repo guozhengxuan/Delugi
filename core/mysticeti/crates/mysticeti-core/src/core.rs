@@ -57,6 +57,7 @@ pub struct Core<H: BlockHandler> {
     epoch_manager: EpochManager,
     rounds_in_epoch: RoundNumber,
     retain_below_commit_rounds: RoundNumber,
+    max_frame_bytes: usize,
     committer: UniversalCommitter,
 }
 
@@ -128,6 +129,11 @@ impl<H: BlockHandler> Core<H> {
         if let Some(state) = state {
             block_handler.recover_state(&state);
         }
+        for (_, item) in &pending {
+            if let MetaStatement::Payload(payload) = item {
+                block_handler.recover_pending(payload);
+            }
+        }
 
         let epoch_manager = EpochManager::new();
 
@@ -167,6 +173,7 @@ impl<H: BlockHandler> Core<H> {
             epoch_manager,
             rounds_in_epoch: public_config.parameters.rounds_in_epoch,
             retain_below_commit_rounds: public_config.parameters.retain_below_commit_rounds,
+            max_frame_bytes: public_config.parameters.max_network_frame_bytes.max(1024) as usize,
             committer,
         };
 
@@ -297,6 +304,12 @@ impl<H: BlockHandler> Core<H> {
         );
 
         let block = Data::new(block);
+        // bincode encodes NetworkMessage::Block as u32 tag + u64 byte length.
+        // Never publish an untransmittable block, including excessive references.
+        assert!(
+            block.serialized_bytes().len() + 12 <= self.max_frame_bytes,
+            "Mysticeti block plus metadata exceeds the configured network frame"
+        );
         if block.serialized_bytes().len() > crate::wal::MAX_ENTRY_SIZE / 2 {
             // Sanity check for now
             panic!(

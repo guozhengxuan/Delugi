@@ -20,6 +20,7 @@ import aliyun_bench as cloud
 import common_cloud_worker as worker
 import deployment_prepare as prep
 import failure_logs
+import evidence_progress as evidence_policy
 import runtime_evidence
 import run_raptr_sustained as raptr
 import run_sustained as delugi
@@ -121,9 +122,11 @@ def _raptr_verification_failure(replica, error):
     return dict(replica=replica, stage=stage, rpc_exit=code, reason=reason)
 
 
-def _verify_raptr_hosts(hosts, rpc, result, *, local_summary=False):
+def _verify_raptr_hosts(hosts, rpc, result, *, local_summary=False, warmup_us=0):
     label = 'Raptr local verification' if local_summary else 'typed receipt verification'
     options = {'local_summary': True} if local_summary else {}
+    if warmup_us:
+        options['warmup_us'] = warmup_us
 
     def verify(host):
         try:
@@ -147,6 +150,9 @@ def _require_raptr_progress(result, replicas, summaries):
     stalled = [i for i in replicas if highest[str(i)] < 4]
     result['raptr_progress'] = dict(highest_round=highest, below_round_four=stalled)
     if stalled:
+        # This gate runs only after every receipt and the merged evidence pass.
+        # A shortfall stays a failed trial, with no throughput or latency credit.
+        result['failure_kind'] = 'raptr_round_shortfall'
         raise ValueError(f'missing Raptr progress through round four on replicas {stalled}')
 
 
@@ -161,6 +167,8 @@ class DelugiDeployment(RemoteDeployment):
     clear_network=NativeNetwork.clear_network
 
     def evidence_shards(self, origins, snapshots=None, frozen_at=None):
+        if snapshots is not None:
+            self.frozen_rows = {i: snapshots[i]['executed_count'] for i in origins}
         def invoke(host):
             i = host['replica']
             script = host['artifact']['directory']+'/source/scripts/delugi_origin.py'
@@ -173,7 +181,10 @@ class DelugiDeployment(RemoteDeployment):
                 data = json.dumps(dict(snapshot=snapshot, frozen_at=frozen_at[i]))
             else:
                 command += ['verify', str(i), host['binary']['path']]
-            return json.loads(self.execute(host, command, input=data, timeout=900).stdout)
+            policy = evidence_policy.limits(self.frozen_rows[i])
+            # The verify RPC also performs local origin reduction after native replay.
+            deadline = policy['rpc_s'] + (policy['finalize_s'] if snapshots is None else 0)
+            return json.loads(self.execute(host, command, input=data, timeout=deadline).stdout)
         return all_ok([self.hosts[i] for i in origins], invoke, 'Delugi replica evidence')
 
     def origin_stages(self, origins, snapshots, warmup, duration):
@@ -183,7 +194,7 @@ class DelugiDeployment(RemoteDeployment):
             script = host['artifact']['directory']+'/source/scripts/delugi_origin.py'
             command = [self.remote_python(host), '-B', script, self.remote_directory+'/config.json',
                        str(i), str(start+round(warmup*1e6)), str(start+round((warmup+duration)*1e6))]
-            report = json.loads(self.execute(host, command, timeout=180).stdout)
+            report = json.loads(self.execute(host, command, timeout=evidence_policy.limits(snapshots[i]['executed_count'])['rpc_s']).stdout)
             if report['replica'] != i:
                 raise ValueError('Delugi stage report belongs to another host')
             return report
@@ -222,7 +233,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     if case=='missing-data':fault=dict(fault_replica=0,fault_after=0,fault_duration=e['duration']['measure_s'],fault_peers=[1],
         fault_batches=3,fault_batch_transactions=1,fault_payload_bytes=e['useful_transaction_bytes'])
     deployment=DelugiDeployment(hosts)
-    result=delugi.run_trial(binary,output/'trial',e['total_honest_input_tps'],0,e['duration']['measure_s'],
+    result=delugi.run_trial(binary,output/'trial',e['total_honest_input_tps'],e['duration'].get('warmup_s',0),e['duration']['measure_s'],
         useful_bytes=e['useful_transaction_bytes'],batch_ms=e['batching']['max_wait_ms'],
         max_batch_transactions=e['batching']['max_transactions'],bound_ms=e['timing']['Delta_ms'],
         drain_seconds=e['duration']['drain_s'],nodes=resolved['nodes'],resource_profile=e['resource_profile'],
@@ -233,11 +244,11 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         deployment=deployment,transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)
     result['artifact']=artifact;result['specification']=selected
+    replicas = set(range(resolved['nodes']))
+    children = {c['id']: c for c in result.get('children', [])}
+    machine = result.get('deployment', {}).get('machines', {})
+    closed = result.get('deployment_cleanup', {})
     if result.get('status') == 'failed':
-        replicas = set(range(resolved['nodes']))
-        children = {c['id']: c for c in result.get('children', [])}
-        machine = result.get('deployment', {}).get('machines', {})
-        closed = result.get('deployment_cleanup', {})
         failed = {i: c['exit_code'] for i, c in children.items()
                   if type(c.get('exit_code')) is int and c['exit_code'] != 0}
         # The SSH status alone can also denote a disconnected tunnel.
@@ -256,11 +267,27 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
             result['process_failures'] = native
         failure_logs.collect(output, result, (set(failed) | (replicas - children.keys())) or replicas,
                              local=('node.stderr', lambda i: failure_logs.tail(output, f'trial/replica-{i}.stderr')))
-        if (set(children) == set(machine) == replicas and closed.get('tunnels_closed') is True
-                and closed.get('nonce') == deployment.nonce == result['deployment'].get('nonce')
-                and all(type(children[i].get('exit_code')) is int
-                        and failure_logs.stopped(machine[i].get('resource_summary', {}), deployment.nonce)
-                        for i in replicas)):
+    if (set(children) == set(machine) == replicas and closed.get('tunnels_closed') is True
+            and closed.get('nonce') == deployment.nonce == result['deployment'].get('nonce')
+            and all(type(children[i].get('exit_code')) is int
+                    and failure_logs.stopped(machine[i].get('resource_summary', {}), deployment.nonce)
+                    for i in replicas)):
+        alignment = result.get('load_start_alignment', {})
+        samples = alignment.get('replicas', [])
+        acks = alignment.get('acknowledgments', [])
+        started = (len(acks) == len(samples) == len(replicas)
+                   and {a['replica'] for a in acks} == replicas
+                   and all(a['replica'] == sample['replica']
+                           and a['accepted_start_unix_us'] == sample['requested_start_unix_us']
+                           for a, sample in zip(acks, samples)))
+        if started:
+            phase = ('postprocess' if result.get('status') == 'passed' else
+                     'verification' if 'drain_seconds' in result else 'workload')
+            failure_logs.confirm_cleanup(result, replicas, deployment.network_evidence,
+                                         protocol='delugi', phase=phase)
+        elif result.get('status') == 'failed':
+            if alignment:
+                result['startup_failure'] = 'incomplete or inconsistent accepted load epochs'
             failure_logs.confirm_cleanup(result, replicas, deployment.network_evidence)
     verify_shared_delugi_build(binary,receipt,delugi.STORAGE_PROFILES[1])
     verify_spec_unchanged(selected)
@@ -282,7 +309,11 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
     nonce=uuid.uuid4().hex;root=worker.root_for(nonce)
     case={'missing-data':'missing-payload-recovery'}.get(resolved['case'],resolved['case'])
     sample = runtime_evidence.log_sample(output.name, n, case, log_sample_hosts)
-    config=raptr.make_config(root,nodes=n,rate=e['total_honest_input_tps'],duration_ms=e['duration']['measure_s']*1000,
+    warmup = e['duration'].get('warmup_s',0)
+    if (type(warmup) is not int or warmup < 0
+            or (warmup and not adaptive_drain.enabled('raptr', case, e['duration']['drain_s']))):
+        raise ValueError('Raptr warmup requires a healthy adaptive-drain run')
+    config=raptr.make_config(root,nodes=n,rate=e['total_honest_input_tps'],duration_ms=(warmup+e['duration']['measure_s'])*1000,
         drain_ms=e['duration']['drain_s']*1000,useful_bytes=e['useful_transaction_bytes'],
         delta_ms=e['timing']['Delta_ms'],case=case,addresses=[h['advertised'] for h in hosts],
         transport=e.get('transport'),node_options=e.get('node_options'))
@@ -297,7 +328,12 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
     result={'schema':1,'status':'failed','nonce':nonce,'correct_replicas':correct,
         'configuration_sha256':config_hash,'comparison_eligible':False,'cleanup':{}}
     requests={};network=None
-    def rpc(h,action,**fields):return connections[h['replica']].rpc({'action':action,'nonce':nonce,**fields})
+    policy = evidence_policy.limits(evidence_policy.population(config))
+    result['evidence_limits'] = policy
+    def rpc(h,action,**fields):
+        if action == 'verify':
+            fields['frozen_workload_rows'] = policy['rows']
+        return connections[h['replica']].rpc({'action':action,'nonce':nonce,**fields})
     try:
         result['preflight']=all_ok(hosts,lambda h:connections[h['replica']].preflight(),'common publication')
         keys=rpc(hosts[0],'keygen',protocol='raptr',artifact=hosts[0]['artifact']['directory'],
@@ -308,7 +344,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             i=h['replica'];a=h['artifact']
             requests[i]={'evaluation_profile':worker.COMPACT,'protocol':'raptr','replica':i,
                 'artifact':a['directory'],'binary_sha256':a['binary_sha256'],'config_text':raw,
-                'configuration_sha256':config_hash,'budget':h['budget'],'timeout_seconds':600,
+                'configuration_sha256':config_hash,'budget':h['budget'],'timeout_seconds':max(600, 420 + policy['finalize_s']),
                 'keys_hex':{name:keys['files_hex'][name] for name in (f'key-{i}.json','committee.json','genesis-ledger.bcs')}}
         # NativeNetwork runs its helpers and writes echo state under controller/scripts.
         all_ok(hosts, lambda h: rpc(h, 'stage-raptr-network', artifact=h['artifact']['directory']),
@@ -341,7 +377,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             result['adaptive_drain'] = adaptive_drain.remote(connections,
                 {i: root/'replicas'/f'node-{i}' for i in correct}, config['measurement_duration_ms']/1000+10)
         def completion(h):
-            deadline=time.monotonic()+100
+            deadline=time.monotonic()+policy['finalize_s']+100
             while time.monotonic()<deadline:
                 state=rpc(h,'status');summary=state.get('resource-summary')
                 if summary:
@@ -353,7 +389,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
         result['completion']=all_ok(selected,completion,'finite completion')
         if 'adaptive_drain' in result:
             import replica_evidence
-            auth = _verify_raptr_hosts(selected, rpc, result, local_summary=True)
+            auth = _verify_raptr_hosts(selected, rpc, result, local_summary=True, warmup_us=warmup*1_000_000)
             result['authentication'] = auth
             local = [auth[i].pop('local_summary') for i in correct]
             if any(auth[i].get('verified') is not True or s['config_sha256'] != config_hash or auth[i]['signer'] != i
@@ -362,7 +398,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             stages = [auth[i]['origin_stages'] for i in correct] if config.get('latency_trace') else None
             cohort = replica_evidence.finish(result, [s['report'] for s in local], 'raptr', config['run_id'],
                 config['finite_workload']['counts'], config['measurement_duration_ms']*1000,
-                config['finite_workload']['useful_bytes'], stages)
+                config['finite_workload']['useful_bytes'], stages, warmup_us=warmup*1_000_000)
             _require_raptr_progress(result, correct, local)
             totals = {k:sum(s['counts'][k] for s in local) for k in
                       ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
@@ -416,22 +452,30 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             try:network.clear_network()
             except Exception as error:result.update(status='failed',network_cleanup_error=str(error))
             result['network']=network.network_evidence
+        def unexpected_error(row):
+            return (bool(row.get('error')) and not
+                    ('arm' in result and row['error'] == 'TimeoutError: finite pilot process deadline expired'))
         if result['status'] == 'failed' and 'prepared' in result:
             failed = {i: row['exit_code'] for i, row in clean.items()
                       if type(row.get('exit_code')) is int and row['exit_code'] != 0
                       and not row.get('aborted') and not row.get('error')}
             if failed:
                 result['process_failures'] = failed
-            supervisor_errors = [i for i, row in clean.items() if row.get('error')]
+            supervisor_errors = [i for i, row in clean.items() if unexpected_error(row)]
             if supervisor_errors:
                 result['supervisor_errors'] = sorted(supervisor_errors)
             targets = set(failed) | set(errors) | {r['replica'] for r in result.get('verification_failures', [])}
             targets.update(i for i, row in clean.items() if row.get('status') != 'completed')
             failure_logs.collect(output, result, targets or set(correct),
                 fetch=lambda i: rpc(hosts[i], 'failure-logs'), binding=config_hash, raptr=True)
-            if ('error' in result and set(clean) == set(range(n)) and not errors
-                    and all(row.get('cleanup_confirmed') is True and row.get('status') in ('completed', 'failed')
-                            and failure_logs.stopped(row, nonce) for row in clean.values())):
+        if (set(clean) == set(range(n)) and not errors
+                and all(row.get('cleanup_confirmed') is True and row.get('status') in ('completed', 'failed')
+                        and not unexpected_error(row) and failure_logs.stopped(row, nonce) for row in clean.values())):
+            if 'arm' in result:
+                phase = ('postprocess' if result['status'] == 'completed' else
+                         'verification' if 'completion' in result else 'workload')
+                failure_logs.confirm_cleanup(result, clean, result.get('network'), protocol='raptr', phase=phase)
+            elif result.get('process_failures'):
                 failure_logs.confirm_cleanup(result, clean, result.get('network'))
         prep.json_file(output/'result.json',result)
     return result

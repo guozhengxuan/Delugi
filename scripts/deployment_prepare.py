@@ -38,14 +38,14 @@ CONTROLLER_COMMON = ("scripts/deployment_prepare.py", "scripts/remote_deployment
                      "scripts/network_delay.py", "scripts/timing_calibration.py",
                      "scripts/latency_decomposition.py", "scripts/delugi_trace.py",
                      "scripts/adaptive_drain.py", "scripts/replica_evidence.py",
-                     "scripts/delugi_origin.py", "scripts/stage_summary.py", "scripts/role_summary.py",
+                     "scripts/evidence_progress.py", "scripts/delugi_origin.py", "scripts/stage_summary.py", "scripts/role_summary.py",
                      "scripts/spec_provenance.py", "scripts/cohort_metrics.py", "scripts/cohort_store.py", "scripts/observer_receipts.py",
                      "scripts/shared_core_conformance.py",
                      "scripts/compact_campaign.py", "scripts/evaluation_parameters.py",
                      "provenance/spec-2026-12-08.json", "provenance/spec-2026-12-12.json",
                      "provenance/spec-2026-12-17.json", "provenance/spec-2026-12-18-n50.json",
                      "provenance/baselines.json")
-CONTROLLER_NATIVE = ("scripts/baselines/native_artifacts.py", "scripts/baselines/native_faults.py",
+CONTROLLER_NATIVE = ("scripts/mysticeti_evidence.py", "scripts/baselines/native_artifacts.py", "scripts/baselines/native_faults.py",
                      "scripts/baselines/native_receipts.py", "scripts/baselines/mysticeti_wal.py",
                      "scripts/baselines/mysticeti_receipts.py", "scripts/baselines/shoal_receipts.py")
 

@@ -245,6 +245,9 @@ fn negative_controls_reject_forged_signatures_corrupted_wal_and_non_mysticeti_c_
     keygen(tmp.path(), 4).unwrap();
     let mut cfg: MysticetiConfig =
         serde_json::from_slice(&fs::read(tmp.path().join("config.json")).unwrap()).unwrap();
+    assert!(!cfg.build_public_config().unwrap().parameters.enable_synchronizer);
+    cfg.parameters_override.enable_synchronizer = Some(true);
+    assert!(cfg.build_public_config().unwrap().parameters.enable_synchronizer);
     cfg.parameters_override.consensus_only = Some(false);
     assert!(cfg.build_public_config().is_err());
 

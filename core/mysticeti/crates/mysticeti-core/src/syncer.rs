@@ -116,6 +116,7 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
                     .collect();
                 tracing::debug!("Committed {:?}", committed_refs);
             }
+            crate::transactions_generator::cohort::begin_commit();
             let committed_subdag = self
                 .commit_observer
                 .handle_commit(self.core.block_store(), newly_committed);
@@ -123,6 +124,8 @@ impl<H: BlockHandler, S: SyncerSignals, C: CommitObserver> Syncer<H, S, C> {
                 committed_subdag,
                 &self.commit_observer.aggregator_state(),
             );
+            // Receipt publication can now safely trigger controller SIGSTOP.
+            crate::transactions_generator::cohort::commit_written();
         }
     }
 

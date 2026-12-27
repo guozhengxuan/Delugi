@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from evidence_progress import replay_seconds
 import tempfile
 import time
 
@@ -58,6 +59,7 @@ def freeze_mysticeti(root, processes):
         if time.monotonic() >= deadline or any(p.poll() is not None for p in processes):
             raise RuntimeError("native complete-block receipt export did not finish")
         time.sleep(.005)
+    (root / "observer/drain.closed").touch(exist_ok=False)
 
 
 def _receipt(root, replica, cfg):
@@ -66,8 +68,13 @@ def _receipt(root, replica, cfg):
     start = next(starts, None)
     if start is None:
         raise ValueError("native receipt has no generator start")
+    released = ((root / "observer/drain.release").is_file() and cfg.get("case") == "healthy"
+                and cfg.get("drain") == 5 and cfg["correct"] == list(range(len(cfg["counts"])))
+                and not cfg.get("faulty") and cfg.get("omit_replica") is None
+                and cfg.get("pause_replica") is None)
     return mysticeti_receipts.load(root / "observer", replica, cfg["counts"], cfg["useful_bytes"],
-                                    "full", start, population_profile=cfg.get("population_profile"))
+                                    "full", start, population_profile=cfg.get("population_profile"),
+                                    drain_released=released)
 
 
 def verify_mysticeti(root, replica, cfg):
@@ -116,7 +123,7 @@ def verify_autobahn(root, replica, cfg, protocol, cli):
             "directory": str(directory), "nodes": len(cfg["counts"]), "correct": cfg["correct"],
             "committee_sha256": prep.sha(committee)})
         checked = subprocess.run([cli, "--protocol", protocol, "--config", str(config),
-                                  "--verify-workload-ledger", str(ledger)], check=True, timeout=300,
+                                  "--verify-workload-ledger", str(ledger)], check=True, timeout=replay_seconds(cfg),
                                  env=threshold.verifier_environment(directory, enabled),
                                  capture_output=True, text=True)
     proof = json.loads(checked.stdout)

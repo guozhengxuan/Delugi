@@ -134,15 +134,31 @@ def window_stability(ledgers, correct, rows):
         # Keep integral native clocks integral even above IEEE-754's exact
         # integer range; rounding an absolute epoch can collapse boundaries.
         boundaries = [start + (end-start)*i//10 for i in range(11)]
+        # Range updates over the boundaries strictly after admission and
+        # through completion (inclusive). In particular a completion exactly
+        # on a boundary is still outstanding immediately before it.
+        pending, scheduled_open = [0]*12, [0]*12
         for scheduled, admitted, done, rejected in rows(origin):
-            for boundary, sample in zip(boundaries, samples):
-                unfinished = done is None or done >= boundary
-                sample["pending_admitted"] += int(admitted is not None and admitted < boundary and unfinished)
-                sample["scheduled_not_output"] += int(scheduled < boundary and unfinished)
+            stop = 11 if done is None else bisect_right(boundaries, done)
+            begin = bisect_right(boundaries, scheduled)
+            if begin < stop:
+                scheduled_open[begin] += 1
+                scheduled_open[stop] -= 1
+            if admitted is not None:
+                begin = bisect_right(boundaries, admitted)
+                if begin < stop:
+                    pending[begin] += 1
+                    pending[stop] -= 1
             for field, stamp in (("scheduled", scheduled), ("admitted", admitted),
                                  ("completed", done), ("rejected", rejected)):
                 if stamp is not None and start <= stamp < end:
                     intervals[bisect_right(boundaries, stamp)-1][field] += 1
+        p = q = 0
+        for j, sample in enumerate(samples):
+            p += pending[j]
+            q += scheduled_open[j]
+            sample["pending_admitted"] += p
+            sample["scheduled_not_output"] += q
     return {"schema": 1, "subwindows": 10, "origin_duration_us": durations,
             "clock": "equal fractions of each origin's own measurement window, floored to microseconds; no cross-host timestamp subtraction",
             "boundary": "half-open intervals; pending immediately before each boundary; scheduled_not_output retains rejected and not-yet-admitted requests",

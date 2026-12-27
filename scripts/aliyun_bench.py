@@ -165,9 +165,16 @@ class Connection(placement.Connection):
 
     def rpc(self, request):
         helper = self.host['artifact']['directory'] + '/source/scripts/common_cloud_worker.py'
+        from evidence_progress import limits
+        deadline = 330 if request.get('action') == 'verify' else 40
+        bound = 16 * 1024**2
+        if request.get('action') == 'verify' and 'frozen_workload_rows' in request:
+            policy = limits(request['frozen_workload_rows'])
+            deadline = policy['rpc_s'] + policy['finalize_s']
+            bound = 128 * 1024**2
         result = self.command([self.python(), helper], input=json.dumps(request), text=True, capture_output=True,
-                              timeout=330 if request.get('action')=='verify' else 40)
-        if len(result.stdout) > 16*1024**2:
+                              timeout=deadline)
+        if len(result.stdout) > bound:
             raise ValueError('RPC reply exceeds bound')
         return json.loads(result.stdout)
 

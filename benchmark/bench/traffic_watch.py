@@ -90,6 +90,7 @@ class TrafficWatch:
         self.children = []
         self.receipt = None
         self.last = None
+        self.timeout_detail = None
         self.active = False
 
     def __enter__(self):
@@ -149,7 +150,10 @@ class TrafficWatch:
             while selector.get_map():
                 remaining = (deadline - time.monotonic_ns()) / 1e9
                 if remaining <= 0:
-                    raise TimeoutError('traffic heartbeat timeout')
+                    pending = sorted(key.data for key in selector.get_map().values())
+                    sequence = self.last['sequence'] + 1 if self.last else 1
+                    self.timeout_detail = dict(sequence=sequence, pending_replicas=pending)
+                    raise TimeoutError(f'traffic heartbeat timeout at poll {sequence}, pending replicas {pending}')
                 for key, _ in selector.select(remaining):
                     i = key.data
                     data = os.read(key.fd, 256)

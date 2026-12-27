@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+from evidence_progress import replay_seconds
 import sys
 import tempfile
 import time
@@ -13,10 +14,11 @@ from baselines import autobahn_threshold as threshold
 
 class MempoolStages:
     """Stream one verified observer. Retain only this origin's completed IDs."""
-    def __init__(self, replica, run_id, decisions):
+    def __init__(self, replica, run_id, decisions, *, window_start_us=0):
         from stage_summary import OriginStages
         self.replica = replica
         self.stages = OriginStages("simpleit-mempool", replica, run_id)
+        self.window_start_us = window_start_us
         self.pending = {}
         self.cuts = {}
         for event in decisions:
@@ -36,13 +38,15 @@ class MempoolStages:
     def request(self, row):
         if row["origin"] != self.replica:
             raise ValueError("foreign request in Simple-IT origin ledger")
+        measured = not self.window_start_us or row["scheduled_us"] >= self.window_start_us
         if row["materialized_us"] is None:
-            self.stages.add(row["admitted_us"], None, [None] * 3)
+            if measured:
+                self.stages.add(row["admitted_us"], None, [None] * 3)
         else:
             key = row["request_id"]
             if key in self.pending:
                 raise ValueError("duplicate Simple-IT origin request")
-            self.pending[key] = (row["sequence"], row["admitted_us"], row["batch_ready_us"], row["materialized_us"])
+            self.pending[key] = (row["sequence"], row["admitted_us"], row["batch_ready_us"], row["materialized_us"], measured)
 
     def output(self, row):
         proposal, commit = self.cuts.get(row["round"], (None, None))
@@ -52,10 +56,11 @@ class MempoolStages:
             key = tx["request_id"]
             if tx["origin"] != self.replica or not tx["first_seen"] or key not in self.pending:
                 raise ValueError("invalid Simple-IT origin output credit")
-            sequence, admitted, batch, output = self.pending.pop(key)
+            sequence, admitted, batch, output, measured = self.pending.pop(key)
             if (tx["sequence"], row["materialized_us"]) != (sequence, output):
                 raise ValueError("Simple-IT origin materialization differs from output")
-            self.stages.add(admitted, output, [batch, proposal, commit])
+            if measured:
+                self.stages.add(admitted, output, [batch, proposal, commit])
 
     def report(self, body=None):
         if self.pending:
@@ -229,7 +234,7 @@ def run_host(request,root,preflight):
                     if cfg.get('threshold_signatures'):
                         (Path(tools)/'python3').symlink_to(sys.executable)
                         verify_env['PATH']=tools+os.pathsep+verify_env.get('PATH',os.defpath)
-                    verified=subprocess.run(command,env=verify_env,capture_output=True,text=True,timeout=300)
+                    verified=subprocess.run(command,env=verify_env,capture_output=True,text=True,timeout=replay_seconds(cfg))
                 (root/'verification.stdout').write_text(verified.stdout);(root/'verification.stderr').write_text(verified.stderr)
                 if verified.returncode:raise ValueError('typed native Simple-IT verification failed')
                 result['native_verification']=json.loads(verified.stdout)
@@ -248,7 +253,8 @@ def run_host(request,root,preflight):
                     if body['run_id'] != request['nonce'] * 2:
                         raise ValueError('Simple-IT timing observer belongs to another run')
                     decisions = observer/'decisions.jsonl'
-                    stages = MempoolStages(i, request['nonce'], journal(decisions) if decisions.is_file() else ())
+                    stages = MempoolStages(i, request['nonce'], journal(decisions) if decisions.is_file() else (),
+                                            window_start_us=epoch+cfg.get('discard_prefix_s', 0)*1_000_000)
                 store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
                 try:
                     store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),

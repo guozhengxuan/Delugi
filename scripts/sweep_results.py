@@ -81,7 +81,7 @@ def local_result(protocol, trial_directory):
         if 'origin_stages' in source:
             result.update(origin_stages=source['origin_stages'], stage_run_id=source['stage_run_id'])
             break
-    for key in ('error', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
+    for key in ('error', 'warmup_us', 'traffic_ledger', 'total_run_tcp_written_bytes', 'fault_recovery_evidence',
                 'signature_mode', 'threshold_metrics', 'threshold_public_sha256', 'native_qc_binds_lane_tip_map',
                 'qc_signer_identities_available', 'use_fast_path'):
         if key in trial:
@@ -148,6 +148,13 @@ def check_authentication(result, enabled, *, recorded_mode=None):
 def check_controls(result, row, options, *, recorded_mode=None):
     """Check signing, fast-path and proposal controls on live runs and replay."""
     p = row['protocol']
+    if row.get('warmup_s'):
+        cohort = result.get('reduction',result).get('cohort',{})
+        if (result.get('warmup_us') != row['warmup_s']*1_000_000
+                or cohort.get('warmup',{}).get('duration_us') != result.get('warmup_us')
+                or cohort.get('measurement_us') != row['duration_s']*1_000_000
+                or cohort.get('scheduled') != row['rate']*row['duration_s']):
+            raise ValueError('measured cohort differs from declared warmup or offered population')
     if p == 'delugi':
         from spec_provenance import PROPOSAL_COUNTERS, compression_profile, valid_proposal_counts
         from spec_provenance import compact_vote_profile
@@ -280,9 +287,13 @@ def with_output_gaps(result, trial_directory):
                     raise ValueError('origin stages differ from verified admission-to-output durations')
             first = previous = inside = None
             count = 0
-            for (stamp,) in db.execute(
-                    'SELECT done FROM requests WHERE origin=? AND admitted IS NOT NULL '
-                    'AND done>=? AND done<? ORDER BY done', (origin, start, end)):
+            sql = ('SELECT done FROM requests WHERE origin=? AND admitted IS NOT NULL '
+                   'AND done>=? AND done<? ')
+            args = (origin, start, end)
+            if result.get('warmup_us'):
+                sql += 'AND scheduled>=? AND scheduled<? '
+                args += (start, end)
+            for (stamp,) in db.execute(sql + 'ORDER BY done', args):
                 if first is None:
                     first = stamp
                 else:
@@ -311,7 +322,7 @@ def _traffic(result, protocol):
     ledger = result.get('traffic_ledger')
     if not ledger and protocol.startswith('simpleit-'):
         ledger = result.get('reduction', {}).get('traffic')
-    if not ledger or 'measurement_written_bytes' not in ledger:
+    if result.get('warmup_us') or not ledger or 'measurement_written_bytes' not in ledger:
         return campaign_traffic.normalize(protocol, result)
     measured = campaign_traffic.count(ledger['measurement_written_bytes'])
     total = ledger.get('whole_run_written_bytes')
@@ -349,6 +360,9 @@ def _gaps(result, reduced):
 
 
 def _actual_offered(result, reduced, protocol):
+    if result.get('warmup_us'):
+        # Full native receipts do not split attempts at the schedule boundary.
+        return None
     if protocol.startswith('simpleit-'):
         # Local reduction and remote typed-verifier receipts expose the same
         # populations for each honest origin. Preserve gaps in that evidence.
@@ -384,6 +398,8 @@ def _archive_bytes(result, protocol):
 
 def metrics(result, row):
     """Extract campaign metrics from an already verified local or remote result."""
+    if result.get('status') in ('failed', 'interrupted', 'not_run'):
+        return None  # Unverified partial cohorts must not become measurements.
     reduced = result.get('reduction', result)
     cohort = reduced.get('cohort')
     if not cohort:
@@ -402,9 +418,15 @@ def metrics(result, row):
     traffic = _traffic(result, row['protocol'])
     written = traffic['traffic_measurement_written_bytes']
     offered = _actual_offered(result, reduced, row['protocol'])
+    carry = cohort.get('warmup', {}).get('outputs_during_measurement', 0)
+    if type(carry) is not int or not 0 <= carry <= cohort.get('warmup', {}).get('completed', 0):
+        raise ValueError('invalid warmup output population')
+    window_count = window.get('completion_count')
     if offered is not None and (type(offered) is not int or not (admitted or 0) <= offered <= scheduled):
         raise ValueError('inconsistent actual offered population')
     data = {
+        **(dict(carry_in_completion_count=carry, window_all_origin_tps=(window_count + carry) / duration)
+           if result.get('warmup_us') and duration and window_count is not None else {}),
         'scheduled': scheduled, 'admitted': admitted, 'completed': completed,
         'unfinished': scheduled - completed, 'rejected': cohort.get('rejected'),
         'unadmitted': scheduled - admitted if admitted is not None else None,

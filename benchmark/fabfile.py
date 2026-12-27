@@ -19,11 +19,21 @@ def show(value):
     print(json.dumps(value,indent=2,sort_keys=True))
 
 
+def _select(params, protocols, nodes, rate, tx_size, refine_points, duration, warmup):
+    from bench.config import _number
+    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    if warmup is not None:
+        selected['bench']['warmup'] = _number(warmup, 'warmup')
+    if duration is not None:
+        selected['bench']['duration'] = _number(duration, 'duration')
+    return selected
+
+
 @task(help={**SWEEP, 'workload_only': 'Resolve workloads without reading deployment settings or leases.'})
 def plan(ctx, settings='settings.json', params='parameters.json', output=None, protocols=None,
-         nodes=None, rate=None, tx_size=None, refine_points=None, workload_only=False):
+         nodes=None, rate=None, tx_size=None, refine_points=None, workload_only=False, duration=None, warmup=None):
     """Validate and resolve all parameters offline; no SDK/SSH/provisioning."""
-    selected = select_parameters(params, protocols, nodes, rate, tx_size, refine_points)
+    selected = _select(params, protocols, nodes, rate, tx_size, refine_points, duration, warmup)
     if workload_only:
         from bench.config import campaign, adapters, parameters
         planned = campaign.create_plan(parameters(selected))
@@ -31,6 +41,12 @@ def plan(ctx, settings='settings.json', params='parameters.json', output=None, p
                       no_cloud_calls=True, no_ssh=True, workload_only=True)
     else:
         result = Bench(settings, selected).describe()
+    from evidence_progress import limits
+    from campaign_execute import validate_resolved
+    validate_resolved(result['resolved'])
+    cfg = result['plan']['config']
+    seconds = cfg['duration']['warmup_s'] + cfg['duration']['measure_s']
+    result['evidence_limits_by_rate'] = {str(r):limits(r * seconds) for r in cfg['total_honest_input_tps']}
     if output:
         from pathlib import Path
         path=Path(output)
@@ -84,11 +100,14 @@ def remote(ctx, settings='settings.json', params='parameters.json', name=None, p
         raise RuntimeError('benchmark contains failures, see retained run directory')
 
 
-@task
-def monitored(ctx, authorization, settings='settings.json', params='parameters.json', check_only=False):
+@task(help=SWEEP.copy())
+def monitored(ctx, authorization, settings='settings.json', params='parameters.json', check_only=False,
+              protocols=None, nodes=None, rate=None, tx_size=None, refine_points=None, duration=None, warmup=None):
     """Run a single monitored lease, or validate its budget offline with --check-only."""
     from bench.config import read
     from bench.monitored import supervise, validate
+    if any(value is not None for value in (protocols, nodes, rate, tx_size, refine_points, duration, warmup)):
+        params = _select(params, protocols, nodes, rate, tx_size, refine_points, duration, warmup)
     approval = read(authorization)
     if check_only:
         bench = Bench(settings, params)

@@ -6,9 +6,20 @@ CDT credits to increase the spendable balance.
 from alibaba_deployment import N50_POLICY
 
 
-def policy(plan, minimum_remaining_s):
+def policy(plan, minimum_remaining_s, monitored_budget=None):
     if type(minimum_remaining_s) is not int or minimum_remaining_s < 0:
         raise ValueError('invalid minimum lease guard')
+    if monitored_budget is not None:
+        import aliyun_policy
+        cfg = plan['config']
+        separate = cfg.get('refinement', {}).get('scope') == 'protocol'
+        if (not aliyun_policy.valid(monitored_budget) or cfg['committees'] != [monitored_budget['nodes']]
+                or 'refinement' not in cfg or minimum_remaining_s != monitored_budget['minimum_remaining_s']
+                or (separate and (cfg['committees'] != [31] or cfg.get('fault_cases')))):
+            raise ValueError('adaptive workload does not match supervised policy')
+        return dict(monitored_budget,
+                    method='protocol-bracketing-max-v1' if separate else 'bracketing-max-v1',
+                    margin_percent=10)
     if plan['config']['committees'] != [50] or 'refinement' not in plan['config']:
         raise ValueError('refinement meter requires a single adaptive 50-host sweep')
     return dict(N50_POLICY, method='bracketing-max-v1', margin_percent=10,
@@ -70,15 +81,19 @@ def project(plan, rows, rate, reading, lease_ms, limits):
 
 def verify(plan, state):
     """Recompute recorded admissions on resume and during offline log analysis."""
+    import aliyun_policy
+    supervised = aliyun_policy.verify_admissions(plan, state)
     limits = state.get('identity', {}).get('refinement_budget')
+    if supervised is not None and 'refinement' in plan['config'] and limits is None:
+        raise ValueError('missing supervised refinement policy')
     if limits is None:
         if 'refinement_admissions' in state or any('meter' in r for r in state['rows']):
             raise ValueError('refinement evidence without policy')
         return
-    if limits != policy(plan, limits['minimum_remaining_s']):
+    if limits != policy(plan, limits['minimum_remaining_s'], supervised):
         raise ValueError('changed refinement budget policy')
     records = state['refinement_admissions']
-    rates = state['refinements'].get('50', {}).get('rates', [])
+    rates = state['refinements'].get(str(plan['config']['committees'][0]), {}).get('rates', [])
     finished = state['status'].startswith('completed')
     if (not isinstance(records, dict) or set(records) != set(map(str, rates[:len(records)]))
             or (finished and len(records) != len(rates))):

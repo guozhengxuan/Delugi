@@ -21,6 +21,7 @@ import uuid
 
 import deployment_prepare as prep
 import failure_logs
+import evidence_progress as evidence_policy
 import moonshot_budget
 import remote_native as native
 import remote_worker
@@ -37,7 +38,6 @@ ARCHIVE = "public-archive-index.json"
 REPLAY = "verified-native-archive"
 HELPER = "controller/scripts/moonshot_remote.py"
 STARTUP_SECONDS = 120
-REPLAY_SECONDS = 600
 
 
 def plan(resolved, published, network_mode):
@@ -45,16 +45,20 @@ def plan(resolved, published, network_mode):
     if resolved["protocol"] != PROFILE:
         raise ValueError("Moonshot deployment requires the Commit Moonshot profile")
     e = resolved["effective"]
-    if e["duration"].get("warmup_s", 0) != 0:
-        raise ValueError("Moonshot requires zero warmup")
+    warmup = e["duration"].get("warmup_s", 0)
+    if (type(warmup) is not int or warmup < 0 or (warmup and
+            (resolved["case"] != "healthy" or e["duration"]["drain_s"] != 5 or e["duration"]["measure_s"] <= 0))):
+        raise ValueError("Moonshot warmup requires a healthy measurement and 5 s adaptive drain")
     settings = local.controls(
-        resolved["nodes"], e["total_honest_input_tps"], e["duration"]["measure_s"] * 1000,
+        resolved["nodes"], e["total_honest_input_tps"], (warmup + e["duration"]["measure_s"]) * 1000,
         e["duration"]["drain_s"] * 1000, e["useful_transaction_bytes"], e["timing"]["Delta_ms"],
         case=resolved["case"], view_timeout_multiplier=e["timing"]["view_timeout_multiplier"],
         transport=e.get("transport"), max_wire_bytes=e["max_wire_bytes"],
         **moonshot_budget.native_limit(e["proposal_budget"]),
         **moonshot_budget.checked_dissemination(resolved),
     )
+    if warmup:
+        settings["warmup_us"] = warmup * 1_000_000
     if e.get("committee") != {k: settings[k] for k in ("nodes", "f", "quorum")}:
         raise ValueError("Moonshot quorum differs from the resolved committee")
     if (settings["allocation"] != resolved["allocation"] or settings["view_timeout_ms"] != e["timing"]["view_timeout_ms"]
@@ -166,7 +170,7 @@ def rpc(request):
         index = archive_index(request, prep.sha(root / "arm.json"))
         native.publish_startup(root, ARCHIVE, index)
         verified = local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
-                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, REPLAY_SECONDS)
+                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, evidence_policy.replay_seconds(request["settings"]))
         if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
                 or set(verified["observers"]) != {str(i)}):
             raise ValueError("unexpected Moonshot replica replay identity")
@@ -248,7 +252,7 @@ def install(connection, root, request, upload, runtime_sha):
     native.install_runtime(connection, python, root, upload, runtime_sha, timeout=90)
 
 
-def check_distribution_summary(settings, stages, traffic):
+def check_distribution_summary(settings, stages, traffic, *, warmup_admitted=0):
     """Reconcile replica-local forwarding evidence before pooling the cohort."""
     if settings.get("dissemination") != "shared":
         if "shared_dissemination" in stages or "forwarding" in traffic:
@@ -256,7 +260,9 @@ def check_distribution_summary(settings, stages, traffic):
         return
     detail = stages.get("shared_dissemination")
     stats = traffic.get("forwarding")
-    local.check_forwarding(stats, stages["admitted"], settings["workload_payload_bytes"])
+    # Signed forwarding counts include the whole load. Origin stages exclude warmup.
+    admitted = stages["admitted"] + warmup_admitted
+    local.check_forwarding(stats, admitted, settings["workload_payload_bytes"])
     fields = ("own_proposer", "other_proposer", "other_proposer_validated")
     if (not isinstance(detail, dict) or detail.get("forwarding") != stats
             or any(type(detail.get(k)) is not int or detail[k] < 0 for k in fields)
@@ -264,7 +270,7 @@ def check_distribution_summary(settings, stages, traffic):
             or detail["other_proposer_validated"] > detail["other_proposer"]
             or stages["covered"] != stages.get("leader_path", {}).get("covered", 0)
                                     + detail["other_proposer_validated"]
-            or stats.get("unsent_at_freeze") != stages["admitted"] - stats["sent_requests"]
+            or stats.get("unsent_at_freeze") != admitted - stats["sent_requests"]
             or stats.get("scheduled_payload_bytes") != stats["sent_requests"]
                 * settings["workload_payload_bytes"] * (settings["nodes"] - 1)):
         raise ValueError("inconsistent Moonshot dissemination evidence")
@@ -296,6 +302,8 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
     result = {"schema": 1, "status": "failed", "protocol": PROFILE, "nonce": selected["nonce"],
               "run_id": run_id, "controls": settings, "correct_replicas": settings["active"],
               "comparison_eligible": False, "plan_sha256": plan_hash}
+    policy = evidence_policy.limits(evidence_policy.population(settings))
+    result["evidence_limits"] = policy
     network = None
     stderr = {}
     exited_before_abort = None
@@ -305,7 +313,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         reply = connections[i].command(
             [native.interpreter(host), str(root / HELPER), "_rpc"],
             input=json.dumps(requests[i] | {"action": action} | extras), text=True, capture_output=True,
-            timeout=REPLAY_SECONDS + 30 if action == "verify" else 120 if action == "prepare" else 20)
+            timeout=policy["rpc_s"] + policy["finalize_s"] if action == "verify" else 120 if action == "prepare" else 20)
         return json.loads(reply.stdout)
 
     def prepare(host):
@@ -325,7 +333,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             [h["advertised"] for h in hosts], ingress, relative_paths=True)
         prep.json_file(output / CONFIG, config)
         result["configuration_sha256"] = prep.sha(output / CONFIG)
-        limit = STARTUP_SECONDS + (config["duration_us"] + config["drain_us"]) // 1_000_000 + 300
+        limit = STARTUP_SECONDS + (config["duration_us"] + config["drain_us"]) // 1_000_000 + max(300, policy["finalize_s"])
 
         def deploy(host):
             i = host["replica"]
@@ -412,9 +420,11 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                 if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
                         or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
                     raise ValueError("Moonshot report differs from signed replay")
-                check_distribution_summary(settings, stages[i], auth[i]["traffic"])
+                check_distribution_summary(settings, stages[i], auth[i]["traffic"],
+                                           warmup_admitted=reports[i].get("warmup", {}).get("admitted", 0))
             cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
-                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages)
+                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages,
+                warmup_us=settings.get("warmup_us", 0))
             result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})
             result["agreement"] = cohort["agreement"]
             result["status"] = "completed"
@@ -428,7 +438,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             stream_path = output / f"evidence-{i}.stream.gz"
             with stream_path.open("xb") as stream:
                 connections[i].command([native.interpreter(host), str(root / HELPER), "_export"],
-                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=900)
+                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=max(900, policy["rpc_s"]))
             with gzip.open(stream_path, "rb") as stream:
                 record = runtime_evidence.unpack(stream, directory, expected_metadata=ownership(requests[i]),
                                                  max_files=len(evidence_names(i)))
@@ -492,9 +502,14 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             targets = set(result.get("supervisor_failures", {})) | set(errors)
             failure_logs.collect(output, result, targets or set(settings["active"]),
                                  local=("node.stderr", stderr.get))
-            if ("error" in result and not errors and set(clean) == set(range(len(hosts)))
-                    and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
-                            and row.get("key_removed") is True for row in clean.values())):
+        if (not errors and set(clean) == set(range(len(hosts)))
+                and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
+                        and row.get("key_removed") is True for row in clean.values())):
+            if "arms" in result:
+                phase = ("postprocess" if result["status"] == "completed" else
+                         "verification" if "resources" in result else "workload")
+                failure_logs.confirm_cleanup(result, clean, result.get("network"), protocol=PROFILE, phase=phase)
+            elif result.get("process_failures"):
                 failure_logs.confirm_cleanup(result, clean, result.get("network"))
         prep.json_file(output / "result.json", result)
     return result

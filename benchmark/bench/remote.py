@@ -152,6 +152,7 @@ def _rollback_new_testbeds(managers):
 
 class Bench:
     refinement_meter = None
+    trial_admission = None
 
     def __init__(self,settings='settings.json',params='parameters.json',*,manager_factory=InstanceManager,backend_factory=Backend):
         self.settings=Settings(settings)
@@ -250,7 +251,7 @@ class Bench:
             return self.backend_factory(self.settings,authorization,root,manager_factory=self.manager_factory)
         state=execution.execute(self.plan,auth,output,validate=validate,backend_factory=backend,
             minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'],
-            refinement_meter=self.refinement_meter)
+            refinement_meter=self.refinement_meter, trial_admission=self.trial_admission)
         skipped = sum(row['status'] == 'not_run' for row in state['rows'])
         return {'status':state['status'],'output':str(output),'runs':len(state['rows']) - skipped,'not_run':skipped,
                 'failed_trials':[row['trial_id'] for row in state['rows'] if row['status'] == 'failed'],

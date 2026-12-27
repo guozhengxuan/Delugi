@@ -97,7 +97,7 @@ def collect(controller, snapshots, destination, correct, counts, mode, *, worker
                     if offset > descriptor["bytes"] or (not content and offset != descriptor["bytes"]):
                         raise AssertionError("receipt page is empty or exceeds population")
                     stream.write(content); digest.update(content)
-                    ones += sum(v.bit_count() for v in content)
+                    ones += int.from_bytes(content, "little").bit_count()
                     if content: last = content[-1]
                     expected_next = offset if offset < descriptor["bytes"] else None
                     if page.get("next_offset") != expected_next:
@@ -163,7 +163,7 @@ def _verified_bitmap(path, descriptor):
                 raise AssertionError("truncated finite bitmap")
             self.offset += len(raw)
             self.digest.update(raw)
-            self.ones += sum(v.bit_count() for v in raw)
+            self.ones += int.from_bytes(raw, "little").bit_count()
             if raw: self.last = raw[-1]
             return raw
 
@@ -216,18 +216,21 @@ def summarize(index, root, correct):
                 pieces = {name: f.read(n) for name, f in files.items()}
                 materialized = [f.read(n) for f in outputs]
                 if any(len(x) != n for x in [*pieces.values(), *materialized]): raise AssertionError("truncated finite bitmap")
-                for i in range(n):
-                    a, r, b, c, seen = (pieces[name][i] for name in LOCAL_STREAMS)
-                    scheduled_mask = (1 << min(8, max(0, body["scheduled"] - 8*(offset+i)))) - 1
-                    if a & r or a | r != scheduled_mask or b & ~a or c & ~(a & seen):
-                        raise AssertionError("inconsistent finite admission/eligibility receipt")
-                    if materialized[correct.index(origin)][i] != seen: raise AssertionError("own output receipt differs from seen identities")
-                    shared = c
-                    for replica, output in zip(correct, materialized):
-                        shared &= output[i]
-                        credited_by_replica[replica] += (c & output[i]).bit_count()
-                    admitted += a.bit_count(); rejected += r.bit_count(); ready += b.bit_count()
-                    local_completed += c.bit_count(); all_completed += shared.bit_count()
+                # Bit zero is the earliest request. A bounded chunk combines
+                # the same membership checks across up to 32,768 requests.
+                a, r, b, c, seen = (int.from_bytes(pieces[name], "little") for name in LOCAL_STREAMS)
+                scheduled_mask = (1 << min(8*n, max(0, body["scheduled"] - 8*offset))) - 1
+                if a & r or a | r != scheduled_mask or b & ~a or c & ~(a & seen):
+                    raise AssertionError("inconsistent finite admission/eligibility receipt")
+                shared = c
+                for replica, raw in zip(correct, materialized, strict=True):
+                    output = int.from_bytes(raw, "little")
+                    if replica == origin and output != seen:
+                        raise AssertionError("own output receipt differs from seen identities")
+                    shared &= output
+                    credited_by_replica[replica] += (c & output).bit_count()
+                admitted += a.bit_count(); rejected += r.bit_count(); ready += b.bit_count()
+                local_completed += c.bit_count(); all_completed += shared.bit_count()
                 offset += n
     reference = correct[0]
     reference_body = by_replica[str(reference)]["receipt"]["body"]

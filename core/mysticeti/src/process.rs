@@ -523,7 +523,8 @@ impl MysticetiConfig {
             let mut params = NodeParameters::default();
             params.port_mode = PortMode::ExplicitSigned;
             params.enable_metrics_server = false;
-            params.enable_synchronizer = true;
+            // At the pinned revision true makes sync_strategy return early.
+            params.enable_synchronizer = false;
             params.reconnect_delay_min = Duration::from_millis(25);
             params.reconnect_delay_max = Duration::from_millis(75);
             NodePublicConfig {
@@ -679,7 +680,7 @@ pub fn keygen(directory: &Path, nodes: usize) -> Result<Value, String> {
     let mut params = NodeParameters::default();
     params.port_mode = PortMode::ExplicitSigned;
     params.enable_metrics_server = false;
-    params.enable_synchronizer = true;
+    params.enable_synchronizer = false;
     params.reconnect_delay_min = Duration::from_millis(25);
     params.reconnect_delay_max = Duration::from_millis(75);
     let pub_cfg = NodePublicConfig {

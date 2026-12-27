@@ -87,11 +87,13 @@ class LogParser:
                 path = self.directory / 'trials' / row['trial_id'] / 'result.json'
                 if not path.is_file() or path.is_symlink():
                     raise ParseError('result file absent or linked')
-                raw = path.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
-                if digest != binding['sha256']:
-                    raise ParseError('frozen trial result changed')
-                result = json.loads(raw)
+                digest = binding['sha256']
+                try:
+                    result = campaign_execute.read_trial_result(path, digest)
+                except campaign_execute.TCPBindingError as error:
+                    raise ParseError('TCP window evidence missing or changed') from error
+                except (OSError, ValueError) as error:
+                    raise ParseError('frozen trial result changed') from error
                 if sweep and result.get('status') != row['status']:
                     raise ParseError('trial status differs from retained result')
                 if sweep and 'local_manifest_sha256' in result and result['protocol'] != row['protocol']:
@@ -127,15 +129,20 @@ class LogParser:
                 self.network_modes.add(topology)
                 # Reproduce the historical cache schema before adding new columns.
                 try:
-                    if sweep and result.get('status') in sweep_results.SUCCESS:
+                    isolated = result.get('status') == 'failed' and self.state['status'] == 'completed_with_failures'
+                    if sweep and (isolated or result.get('status') in sweep_results.SUCCESS):
+                        if isolated and not campaign_execute.isolated_replica_failure(
+                                result, row['nodes'], protocol=row['protocol'], case=row['case']):
+                            raise ValueError('missing confirmed isolation of replica failure')
                         campaign_execute.check_trial_environment(self.plan, self.state, result, row)
                         if 'trial_vcpus' in row:
                             campaign_execute.check_cpu_controls(self.plan, row, read(resolved_path))
                         controls = compact_campaign.trial_config(self.plan['config'], cell)
                         if effective.get('tcp_window') != controls.get('tcp_window'):
                             raise ValueError('resolved TCP setting differs from plan')
-                        options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
-                        sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
+                        if not isolated:
+                            options = self.plan['config'].get('protocol_options', {}).get(row['protocol'], {})
+                            sweep_results.check_controls(result, row, options, recorded_mode=effective.get('signature_mode'))
                     enriched = sweep_results.metrics(result, row)
                     if result.get('status') in sweep_results.SUCCESS and 'origin_stages' in result:
                         from stage_summary import trial_summary

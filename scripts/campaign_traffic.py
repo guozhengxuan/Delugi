@@ -9,6 +9,17 @@ def count(value):
 
 
 def normalize(protocol, result):
+    traffic = _native(protocol, result)
+    if result.get('warmup_us') and protocol not in ('delugi','autobahn'):
+        # These counters span the native finite workload, including warmup.
+        # Never divide this byte count by the shorter measured interval.
+        traffic['traffic_load_written_bytes'] = traffic['traffic_measurement_written_bytes']
+        traffic['traffic_measurement_written_bytes'] = None
+        traffic['traffic_window_quality'] = 'continuous load including warmup, no isolated measurement bytes'
+    return traffic
+
+
+def _native(protocol, result):
     missing={'traffic_measurement_written_bytes':None,'traffic_sampled_total_written_bytes':None,
              'traffic_window_quality':'unavailable','traffic_boundary':'not supplied by this result'}
     if protocol=='delugi':

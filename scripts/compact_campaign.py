@@ -165,13 +165,15 @@ def trial_config(config, trial):
 
 
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus','controller_version'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
+    if 'controller_version' in config:
+        integer(config['controller_version'], 2, 2, 'controller version')
     if 'host_vcpus' in config:
         integer(config['host_vcpus'], 8, 8, 'dedicated host vCPUs')
-        if not isinstance(config.get('schedule'), list) or not any(
-                isinstance(e,dict) and 'trial_vcpus' in e for e in config['schedule']):
-            raise ValueError('8-vCPU treatment requires paired schedule')
+        if 'controller_version' not in config and not any(
+                isinstance(t,dict) and 'trial_vcpus' in t for t in config.get('schedule') or []):
+            raise ValueError('unpaired eight-vCPU grids require controller version 2')
     if 'tcp_window' in config:
         tcp_window(config['tcp_window'])
     from evaluation_parameters import transport
@@ -201,7 +203,7 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('choose at least one input rate')
     # Other adapters retain their original tested native population envelope.
     cap = 500_000 if set(config['protocols']) <= {
-        'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn'
+        'delugi', 'raptr', 'simpleit-mempool', 'commit-moonshot', 'autobahn', 'mysticeti-c'
     } else 80_000
     for rate in rates:
         integer(rate, 1, cap, 'total honest tx/s')
@@ -211,8 +213,15 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
     fields(config['duration'], ('warmup_s', 'measure_s', 'drain_s'), 'duration')
     for key, value in config['duration'].items():
         integer(value, 0, 60, key)
-    if config['duration']['warmup_s'] != 0 or not 1 <= config['duration']['measure_s'] <= 60 or config['duration']['drain_s'] > 15:
-        raise ValueError('finite run requires 1..60s measurement, no offered warmup, and at most 15s drain')
+    duration = config['duration']
+    warmup = duration['warmup_s']
+    if (not 1 <= duration['measure_s'] <= 60-warmup or duration['drain_s'] > 15):
+        raise ValueError('finite load including warmup must fit 60s, with at most 15s drain')
+    if warmup:
+        import adaptive_drain
+        if (config['fault_cases'] or duration['drain_s'] != 5
+                or not set(protocols) <= adaptive_drain.PROTOCOLS):
+            raise ValueError('warmup needs healthy replica-local verification and five-second drain')
     integer(config['repeats'], 1, 10, 'repeats')
     if config.get('fault_input_tps') is not None:
         integer(config['fault_input_tps'],1,cap,'fixed fault input rate')
