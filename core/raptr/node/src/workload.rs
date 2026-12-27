@@ -1074,7 +1074,7 @@ impl Workload {
         &self,
         section: PublishedSection<SignedTransaction>,
         now: impl FnMut() -> u64,
-        diagnostic_hex: impl FnMut(&[u8]) -> Result<String>,
+        diagnostic_hex: impl Fn(&[u8]) -> Result<String> + Sync,
     ) -> Result<()> {
         self.publish_inner(section, None, now, diagnostic_hex)
     }
@@ -1083,7 +1083,7 @@ impl Workload {
         section: impl Into<ingest::Section>,
         verified: Option<&Mutex<ingest::Cache>>,
         mut now: impl FnMut() -> u64,
-        mut diagnostic_hex: impl FnMut(&[u8]) -> Result<String>,
+        diagnostic_hex: impl Fn(&[u8]) -> Result<String> + Sync,
     ) -> Result<()> {
         let app_processing_start_us = now();
         let section = section.into();
@@ -1183,8 +1183,15 @@ impl Workload {
         drop(state);
         drop(held);
         let diagnostics = profile::now();
-        let mut batches = Vec::with_capacity(accepted_batches.len());
-        for (info, first_occurrence, accepted) in accepted_batches {
+        // Only immutable diagnostic construction may run in parallel, after
+        // the common acceptance stamp. Preserve input order and collect all
+        // errors before appending a byte or committing any credits.
+        let encode = |(info, first_occurrence, accepted): (
+            delugi_raptr_core::BatchInfo,
+            bool,
+            Vec<CheckedTransaction>,
+        )|
+         -> Result<JournalBatch> {
             let mut transactions = Vec::with_capacity(accepted.len());
             for checked in accepted {
                 transactions.push(match checked {
@@ -1212,14 +1219,33 @@ impl Workload {
                 });
             }
             let key = &info.key;
-            batches.push(JournalBatch {
+            Ok(JournalBatch {
                 key: json!({"epoch":key.epoch,"author":config::hex(&key.author),"nonce":key.nonce,
                             "id":key.id,"digest":config::hex(&key.digest)}),
                 native_info_bcs_hex: config::hex(&info.to_native_bcs()),
                 first_occurrence,
                 transactions,
-            });
-        }
+            })
+        };
+        let batches: Vec<_> = if policy.parallel
+            && self.publication_pool.is_some()
+            && accepted_batches.len() > 1
+            && accepted_batches
+                .iter()
+                .map(|(_, _, tx)| tx.len())
+                .sum::<usize>()
+                >= 4096
+        {
+            accepted_batches
+                .into_par_iter()
+                .map(encode)
+                .collect::<Result<_>>()?
+        } else {
+            accepted_batches
+                .into_iter()
+                .map(encode)
+                .collect::<Result<_>>()?
+        };
         let kind = match section.kind {
             SectionKind::Proofs => json!({"kind":"proofs"}),
             SectionKind::SubBlock(index) => json!({"kind":"sub_block","index":index}),
@@ -1227,7 +1253,17 @@ impl Workload {
         // Serialize each transaction once. Stamp the row after its payload
         // has been constructed and before I/O. Charge the actual encoded
         // length plus one newline, including every timestamp digit.
-        let mut bytes = Vec::new();
+        // A retained post-stall section can span tens of MiB. Reserve
+        // once using the first transaction in each batch as a size hint.
+        // All limits still apply to the finished encoding, not the hint.
+        let hint = batches.iter().fold(1024usize, |n, b| {
+            let per_tx = b.transactions.first().map_or(0, |tx| {
+                tx.native_transaction_bcs_hex.len().saturating_add(256)
+            });
+            n.saturating_add(1024)
+                .saturating_add(per_tx.saturating_mul(b.transactions.len()))
+        });
+        let mut bytes = Vec::with_capacity(hint.min(64 << 20));
         let mut writer = serde_json::Serializer::new(&mut bytes);
         let mut output = writer.serialize_map(Some(10))?;
         output.serialize_entry("schema", &1)?;
@@ -2134,18 +2170,18 @@ mod endpoint_tests {
     {
         let fixture = PublicationFixture::new()?;
         fixture.admit()?;
-        let calls = std::cell::Cell::new(0);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
         let stamps = [20, 21, 180];
         fixture.workload.publish_observed(
             fixture.section(0)?,
             || {
-                let i = calls.get();
-                calls.set(i + 1);
+                let i = calls.fetch_add(1, Ordering::SeqCst);
                 stamps[i]
             },
             |tx| {
                 assert_eq!(
-                    calls.get(),
+                    calls.load(Ordering::SeqCst),
                     2,
                     "diagnostic encoding must follow acceptance timestamp"
                 );
@@ -2153,7 +2189,7 @@ mod endpoint_tests {
             },
         )?;
         let (_, rows, output, counts) = fixture.workload.freeze();
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(rows[0].first_materialized_us, Some(21));
         assert_eq!(rows[0].first_materialized_event, Some(2));
         assert_eq!(output[0]["append_us"], 21);

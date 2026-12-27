@@ -141,13 +141,13 @@ impl<T: Serialize + DeserializeOwned + Clone> Rows<T> {
 // the newline), never re-read a mutable path for signing. The per-row limit
 // bounds each of the two retained buffers: one processing and one waiting.
 struct OutputHash {
-    sender: Option<std::sync::mpsc::SyncSender<Box<[u8]>>>,
+    sender: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     worker: Option<std::thread::JoinHandle<(Sha256, u64)>>,
 }
 
 impl OutputHash {
     fn start() -> Result<Self> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Box<[u8]>>(1);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
         let worker = std::thread::Builder::new()
             .name("raptr-output-hash".into())
             .spawn(move || {
@@ -234,11 +234,16 @@ impl Journal {
         self.poisoned = true;
         self.writer.write_all(&bytes)?;
         if let Some(ordered) = &self.output_hash {
+            // Transfer the written allocation. Avoid a shrink copy on each
+            // large frame, but never retain excess capacity above the cap.
+            if bytes.capacity() > 64 << 20 {
+                bytes = bytes.into_boxed_slice().into_vec();
+            }
             ordered
                 .sender
                 .as_ref()
                 .context("output hash already closed")?
-                .send(bytes.into_boxed_slice())
+                .send(bytes)
                 .map_err(|_| anyhow::anyhow!("output hasher stopped"))?;
         } else {
             self.hash.update(&bytes);
