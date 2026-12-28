@@ -248,20 +248,12 @@ impl NativeDissemination {
             let status = worker_status;
             let tasks = workers;
             let fetcher = CommittedFetch {
-                manager: manager.clone(),
+                manager,
                 materializer: materializer.clone(),
                 sink,
                 materialization_delay,
             };
             while let Some(CommitGroup { payloads, voters }) = pending.recv().await {
-                // Same QS notification and per-payload fetches as the pinned
-                // raptr_manager. One callback may contain a whole ancestor chain.
-                manager.notify_commit(
-                    aptos_infallible::duration_since_epoch()
-                        .saturating_sub(Duration::from_secs(1))
-                        .as_micros() as u64,
-                    payloads.iter().map(|p| p.payload.inner.clone()).collect(),
-                );
                 let result = materializer
                     .start_group(
                         payloads,
@@ -398,6 +390,16 @@ impl DisseminationLayer for NativeDissemination {
         _: u64,
         voters: Option<BitVec>,
     ) {
+        // As in the pinned manager, notify QS for the entire committed
+        // chain before scheduling payload retrieval. Our additional ordered
+        // output channel may be full. It must not postpone QS retirement
+        // and leave already committed proofs eligible for later proposals.
+        self.payload_manager.notify_commit(
+            aptos_infallible::duration_since_epoch()
+                .saturating_sub(Duration::from_secs(1))
+                .as_micros() as u64,
+            payloads.iter().map(|p| p.payload.inner.clone()).collect(),
+        );
         if self
             .commits
             .send(CommitGroup { payloads, voters })
