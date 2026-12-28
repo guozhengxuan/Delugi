@@ -516,6 +516,7 @@ async fn materialize(
 #[derive(Deserialize)]
 struct Entry {
     ordinal: usize,
+    app_processing_start_us: u64,
     append_us: u64,
     batches: Vec<BatchRow>,
 }
@@ -543,12 +544,15 @@ fn audit(
     rows: &[Row],
     output: &Value,
     release_us: u64,
+    releases: &[u64],
 ) -> Result<Value> {
     let mut hash = Sha256::new();
     let mut seen = Seen::new(load.total);
     let mut origins = [0usize; N];
     let (mut window, mut measured, mut last) = (0usize, 0usize, 0u64);
     let mut sections = 0;
+    let mut consumer_waits = Vec::new();
+    let mut application = Vec::new();
     let mut fp = BufReader::new(fs::File::open(dir.join("output.jsonl"))?);
     let mut buf = vec![];
     loop {
@@ -558,8 +562,11 @@ fn audit(
         }
         hash.update(&buf);
         let line: Entry = serde_json::from_slice(&buf)?;
+        let released = *releases.get(sections).context("missing FIFO release")?;
         ensure!(
             line.ordinal == sections
+                && released <= line.app_processing_start_us
+                && line.app_processing_start_us <= line.append_us
                 && line.append_us >= last
                 && line.append_us < epoch + 50_000_000
         );
@@ -582,6 +589,10 @@ fn audit(
                 seen.insert(index);
                 origins[c.origin] += 1;
                 if index >= load.warm {
+                    if c.own_credit {
+                        consumer_waits.push(line.app_processing_start_us - released);
+                        application.push(line.append_us - line.app_processing_start_us);
+                    }
                     measured += 1;
                     window += usize::from(last < epoch + 45_000_000);
                 }
@@ -622,7 +633,9 @@ fn audit(
             ensure!(row.first_materialized_us.is_none());
         }
     }
+    ensure!(sections == releases.len() && consumer_waits.len() == delays.len());
     ensure!(!delays.is_empty() && !incident_delays.is_empty());
+    let mean = |v: &[u64]| v.iter().sum::<u64>() as f64 / v.len() as f64;
     incident_delays.sort_unstable();
     gate_waits.sort_unstable();
     delays.sort_unstable();
@@ -634,6 +647,8 @@ fn audit(
         "incident_local_completed":incident_delays.len(),
         "gate_release_offset_us":release_us-epoch,
         "measured_local_p99_gate_floor_us":gate_waits[(gate_waits.len()*99).div_ceil(100)-1],
+        "mean_consumer_wait_us":mean(&consumer_waits),"mean_application_us":mean(&application),
+        "mean_latency_us":mean(&delays),
         "incident_local_p99_us":incident_delays[(incident_delays.len()*99).div_ceil(100)-1],
         "measured_local_in_window":local_window,"measured_local_latency_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)}}),
     )
@@ -720,6 +735,21 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let verifier = keys.verifier.clone();
+    // The native materializer records these in FIFO order under its release
+    // lock. Keep only one timestamp per synthetic section.
+    use delugi_raptr_core::latency::{self, Event, EventKind};
+    let (recorder, reader) = latency::install(250_000, clock).map_err(anyhow::Error::msg)?;
+    let prefix = |event: Event| {
+        matches!(event.kind, EventKind::PrefixReleased { .. }).then_some(event.at_us)
+    };
+    let events = std::thread::spawn(move || {
+        reader
+            .into_iter()
+            .flatten()
+            .filter_map(prefix)
+            .collect::<Vec<_>>()
+    });
+    profile::start();
     let epoch = clock();
     let (mut ingress, pool) = w.start(epoch, requests, tasks.clone())?;
     let commits = tasks.spawn_blocking(move || {
@@ -744,6 +774,10 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     })
     .await??;
     let end = clock();
+    let profile = profile::freeze();
+    let snapshot = recorder.freeze().map_err(anyhow::Error::msg)?;
+    let mut releases = events.join().expect("release reader");
+    releases.extend(snapshot.tail.into_iter().filter_map(prefix));
     ensure!(end <= epoch + 50_000_000 && w.drained());
     ingress.stop();
     drop(keep);
@@ -764,7 +798,7 @@ async fn signed_replica_19_pipeline() -> Result<()> {
     let release_us = reservations["gate_release_us"]
         .as_u64()
         .context("missing delayed release")?;
-    let coverage = audit(load, &node, epoch, id, &rows, output, release_us)?;
+    let coverage = audit(load, &node, epoch, id, &rows, output, release_us, &releases)?;
     let total =
         load.total as u64 - cfg.finite_workload.counts[id] + counts["admitted"].as_u64().unwrap();
     ensure!(counts["benchmark_mempool"]["notified_commits"] == counts["admitted"]);
@@ -778,11 +812,15 @@ async fn signed_replica_19_pipeline() -> Result<()> {
         stats["hit_transactions"].as_u64().unwrap() + stats["miss_transactions"].as_u64().unwrap()
             == total
     );
+    ensure!(
+        stats["published_hit_transactions"] == stats["hit_transactions"]
+            && stats["published_miss_transactions"] == stats["miss_transactions"]
+    );
     let report = json!({"local_origin":id,"planned":load.total,"unadmitted":load.total as u64-total,
         "timed_duration_us":end-epoch,"producer":feed,"materializer":reservations,
         "peak_sampled_output_sections":peak_output,"output_capacity":l.output_capacity,"ingress_capacity":l.ingress_capacity,
         "executor":jobs,"commit_queue_limit":pipe,"aggregate_tps":load.rate,"local":counts,"ingest":stats,
-        "coverage":coverage,"journal":files});
+        "profile":profile,"coverage":coverage,"journal":files});
     fs::write(
         dir.join("summary.json"),
         serde_json::to_vec_pretty(&report)?,

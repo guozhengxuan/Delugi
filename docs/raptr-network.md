@@ -191,22 +191,30 @@ always takes precedence, even if malformed.
 
 ## Application verification
 
-New runs precheck the benchmark identity, native Ed25519 signature, canonical
-envelope and exact request bytes after each successful Quorum Store write.
-The [pinned execution pipeline](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/execution_pipeline.rs#L145-L174)
-parallelizes transaction signature checks during block preparation. Moving
-this work earlier to QS storage is a benchmark adapter experiment. It can
-check data that never commits. Consensus and availability proofs remain
-independently authenticated. The native signed transaction stays on the wire.
+At the pinned Aptos revision, the [Raptr callback](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/raptr_manager.rs#L1060-L1139)
+starts a fetch per committed payload and notifies the benchmark mempool.
+[SimpleMempool](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/aptos-node/src/mempool.rs#L65-L83)
+matches pending clients by sender and sequence. That callback does not
+check the Ed25519 signature of every transaction on every replica.
+The [generic execution pipeline](https://github.com/aptos-labs/aptos-core/blob/a4c98047cf8aeae3571168d02fb7e343140d2948/consensus/src/pipeline/pipeline_builder.rs#L379-L426)
+performs signature preparation separately.
 
-At most 16 outstanding blocking jobs, one quarter of the process blocking
-task limit and 16 MiB of encoded input are allowed for speculative checks.
-The output payload limit also caps their encoded input. Completed checks
-occupy at most 8,192 batch slots and a separate cache bounded by the same
-transaction and payload limits as pending output. These are accounting
-limits on native bytes and counts, with extra in-memory object overhead.
-Jobs use the existing shared executor and Rayon pool. Batches below the
-parallel threshold run serially within their job.
+Our verified application endpoint requires the complete ordered prefix.
+The adapter can precheck the benchmark identity, native Ed25519 signature,
+canonical envelope and exact request bytes after a successful Quorum Store
+write. Some of those transactions may never commit. Consensus and availability
+proofs remain independently authenticated. Native signed transactions stay on
+the wire. Report the adapter's verification cost separately from consensus.
+
+The lesser of 16, the configured Rayon width and a quarter of the blocking
+task limit bounds the number of concurrent parallel-mode ingest jobs. The
+FIFO holds at most 64 additional batches. Their combined encoded input,
+including running jobs, is bounded by the smaller of 64 MiB and the pending
+payload byte limit. A full queue or byte budget skips speculation only.
+Completed checks occupy at most 16,384 batch slots, 262,144 transactions
+by default (adjustable with `ingest_cache_transactions`), and the pending
+payload byte limit. These bounds account for native bytes and counts.
+Objects also have in-memory overhead.
 
 The cache key is the complete 120-byte native descriptor, including the
 author-bound payload digest. Both insertion and materialization independently
@@ -216,25 +224,30 @@ and misses use full publication checks. The consumer retains native order,
 deduplication and the admission-dependent eligibility check. Offline replay
 still verifies the transactions from the exact journal bytes.
 
-By default, `output_verification.prioritize_publication` gives the oldest
-released section a direct verification path. With prechecks and
-`scheduling.offload_publication` enabled, the ordered blocking job samples
-the existing ingest permits once per section. If any speculative job is
-outstanding, the consumer verifies cache misses itself in wire order.
-This avoids queueing either the section or its individual batches behind
-speculative work. When all permits are free, the usual parallel thresholds
-still apply. The snapshot is a scheduling hint. It neither establishes
-CPU saturation nor cancels a running check.
+The default parallel profile enables `verify_on_ingest`,
+`prioritize_publication` and `scheduling.offload_publication`. A dedicated
+Rayon pool combines the verification capacity of the ingest jobs and the
+one or two publication workers. For four ingest jobs and two publication
+workers the pool has six threads. The shared executor still owns and joins
+each blocking job. Its submitting threads park during the pool call.
+Each ingest job submits only the current batch. One batch at a time may
+borrow a spare worker for a single split, leaving at least one worker
+available for publication. An ordered miss can use idle ingest capacity,
+including during drain. Native consensus runs on a separate pool.
 
-The consumer still awaits one section at a time. Its blocking worker may
-now perform verification concurrently with all Rayon workers. Keep the same
-CPU allocation and record CPU time in comparisons. The job and byte limits,
-late cache lookup, signature checks, eligibility and output timestamps are
-unchanged. For a controlled comparison set `prioritize_publication` explicitly
-to true or false with both prechecks and offloading enabled. An explicit
-setting requires a matching signed profile. Older profiles without this
-field describe the original shared pool and can be replayed together when
-the request also omitted it. A fleet archive cannot mix marker versions.
+The consumer awaits each section in order. Only the sealed materializer may
+hand it checked transactions. It retries the cache on late arrivals and fully
+checks any remaining misses. Setting `prioritize_publication` to false
+disables the dedicated pool. Previous builds with the same flag may use a
+fixed partition between ingest and publication. Retain the build digest,
+profile, actual CPU allocation and measured CPU time for comparisons.
+
+A publication miss supersedes matching speculative work by full descriptor.
+The publisher immediately checks the entire authenticated batch. A running
+precheck can stop between transactions, and its result is discarded under
+the cache lock. The receipt separates superseded queued batches
+(`superseded_batches`) and running batches (`superseded_running_batches`).
+No speculative cancellation grants credit.
 
 To isolate verification timing, keep `parallel` and `min_batch_txns` fixed and
 toggle `verify_on_ingest`. The following example uses the previous parallel
@@ -254,6 +267,15 @@ The threshold accepts integers from 1 through 1,000,000 and applies to
 individual batches. These controls are independent of
 `network_pipeline.parallel_verification`. All are bound to the signed
 effective profile. Archives predating the output policy used serial checks.
+
+For a cache-miss fraction over published transaction occurrences, sum
+`published_miss_transactions` across replicas and divide by the sum of
+that field and `published_hit_transactions`. Their sum must match
+`raw_transaction_occurrences` in native verification, including repeated
+occurrences, warmup and drain. These counts advance after successful
+append. Historical receipts may only record claims. Early hits can include
+queued sections and misses can include work interrupted at cutoff. A ratio
+of claims cannot recover the historical published fraction.
 
 The signed receipt's `ingest_verification` reports hits, misses, evictions,
 skipped checks and invalid payloads. With latency tracing, `ingest.validation`

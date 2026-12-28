@@ -29,18 +29,22 @@ VOTE_BOUNDARIES = {'qc_vote_sent', 'qc_vote_received', 'cc_vote_sent', 'cc_vote_
 DELTA_EVENTS = BATCH_BOUNDARIES | VOTE_BOUNDARIES | {
     'proposal_pull_started', 'proposal_payload_selected', 'proposal_emitted', 'restricted_broadcast'}
 INGEST_COUNTERS = (
+    'worker_limit', 'superseded_batches', 'superseded_running_batches', 'queued_batches', 'peak_waiting_batches',
     'checked_batches', 'skipped_batches', 'failed_checks', 'evicted_batches',
+    'skipped_transactions', 'evicted_transactions',
     'hit_batches', 'hit_transactions', 'miss_batches', 'miss_transactions',
     'cached_payload_bytes', 'cached_transactions',
 )
 INGEST_HITS = ('early_hit_batches', 'early_hit_transactions', 'late_hit_batches', 'late_hit_transactions')
+INGEST_PUBLISHED = ('published_hit_transactions', 'published_miss_transactions')
+INGEST_SKIPS = ('skipped_queue_batches', 'skipped_bytes_batches')
 
 
 def _ingest_counters(ingest):
     if not isinstance(ingest, dict):
         raise ValueError('invalid Raptr ingest verification counters')
-    counters = {name: native.uint(ingest[name], name)
-                for name in INGEST_COUNTERS + INGEST_HITS if name in ingest}
+    names = INGEST_COUNTERS + INGEST_HITS + INGEST_PUBLISHED + INGEST_SKIPS
+    counters = {name: native.uint(ingest[name], name) for name in names if name in ingest}
     # Early hits are claimed at ordered release, including sections that
     # may still be waiting for publication credit at freeze. Late hits are
     # claimed by the publisher. Older receipts do not distinguish the two.
@@ -50,6 +54,21 @@ def _ingest_counters(ingest):
             if (not {early, late, total} <= counters.keys()
                     or counters[early] + counters[late] != counters[total]):
                 raise ValueError('inconsistent Raptr ingest cache hits')
+    # A deadline can also interrupt publication after a fallback check.
+    # Preserve the journaled counts separately. Never infer them from claims.
+    if any(k in counters for k in INGEST_PUBLISHED):
+        for published in INGEST_PUBLISHED:
+            claimed = published.removeprefix('published_')
+            if (published not in counters or claimed not in counters
+                    or counters[published] > counters[claimed]):
+                raise ValueError('inconsistent Raptr published cache counts')
+    if any(k in counters for k in INGEST_SKIPS):
+        if (not all(k in counters for k in INGEST_SKIPS)
+                or sum(counters[k] for k in INGEST_SKIPS) != counters.get('skipped_batches')):
+            raise ValueError('inconsistent Raptr ingest skip counts')
+    if ('queued_batches' in counters and 'peak_waiting_batches' in counters
+            and counters['peak_waiting_batches'] > counters['queued_batches']):
+        raise ValueError('inconsistent Raptr ingest queue counts')
     return counters
 
 
@@ -372,6 +391,10 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication,
         ingest = body.get('ingest_verification')
         if ingest is not None:
             counters = _ingest_counters(ingest)
+            if INGEST_PUBLISHED[0] in counters and 'raw_transaction_occurrences' in verified:
+                occurrences = native.uint(verified['raw_transaction_occurrences'], 'raw_transaction_occurrences')
+                if sum(counters[k] for k in INGEST_PUBLISHED) != occurrences:
+                    raise ValueError('published Raptr cache counts differ from verified journal')
             if counters:
                 report['ingest_verification'] = counters
         operations = _operation_totals(measurements.get('ingest', {}), (

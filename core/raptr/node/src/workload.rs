@@ -503,6 +503,9 @@ pub struct Workload {
     state: Arc<Mutex<State>>,
     pub(crate) verified: Option<Arc<Mutex<ingest::Cache>>>,
     ingest_jobs: Arc<tokio::sync::Semaphore>,
+    // At most one spare publication worker can help split an ingest batch.
+    // A foreground job can always run, even with every ingest slot occupied.
+    ingest_split: Arc<tokio::sync::Semaphore>,
     publication_pool: Option<Arc<rayon::ThreadPool>>,
     // Publication and freeze always take this gate before state. Pool pulls
     // and admission need only state, even during verification and journal I/O.
@@ -794,28 +797,30 @@ impl Workload {
         };
         let sustained = config.schema == 2;
         let pool = Pool::new(&config);
-        let workers = config
-            .output_verification
-            .unwrap_or_default()
-            .publication_workers(config.scheduling.unwrap_or_default());
+        let policy = config.output_verification.unwrap_or_default().resolved();
+        let workers = policy.publication_workers(config.scheduling.unwrap_or_default());
+        let ingest_workers = ingest::job_limit(&config)?;
+        // Pool the existing verification CPU budgets. Each owned ingest task
+        // submits just its current batch, never its waiting FIFO. Any idle
+        // worker can help a foreground miss without touching consensus Rayon.
+        let share = workers > 0 && policy.parallel && policy.verify_on_ingest.unwrap();
         let publication_pool = if workers == 0 {
             None
         } else {
             Some(Arc::new(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers)
+                    .num_threads(workers + if share { ingest_workers } else { 0 })
                     .thread_name(|index| format!("raptr-pub-{index}"))
                     .build()?,
             ))
         };
-        let ingest_workers = ingest::job_limit(&config)?;
         Ok(Self {
             publication_pool,
+            ingest_split: Arc::new(tokio::sync::Semaphore::new(usize::from(
+                share && workers > 1,
+            ))),
             ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest_workers)),
-            verified: config
-                .output_verification
-                .unwrap_or_default()
-                .resolved()
+            verified: policy
                 .verify_on_ingest
                 .unwrap()
                 .then(|| Arc::new(Mutex::new(ingest::Cache::new(ingest_workers)))),
@@ -1102,25 +1107,44 @@ impl Workload {
     fn check_transactions(
         &self,
         transactions: Vec<SignedTransaction>,
-        kind: &'static str,
+        retired: Option<&std::sync::atomic::AtomicBool>,
         policy: config::OutputVerification,
     ) -> Result<Vec<CheckedTransaction>> {
         let started = profile::now();
         let parallel = policy.parallel && transactions.len() >= policy.min_batch_txns;
+        let min_chunk = if retired.is_some() {
+            // Only one split for the single spare permit. Indexed parallel
+            // iteration preserves every transaction's native position.
+            (transactions.len() / 2).max(32)
+        } else {
+            32
+        };
+        let check = |tx| {
+            // Only speculative checks can be superseded. A foreground miss
+            // always verifies every occurrence from the authenticated payload.
+            if let Some(flag) = retired {
+                ensure!(
+                    !flag.load(std::sync::atomic::Ordering::Relaxed),
+                    "superseded precheck"
+                );
+            }
+            self.check_output(tx)
+        };
         let checked = if parallel {
             transactions
                 .into_par_iter()
-                .with_min_len(32)
-                .map(|tx| self.check_output(tx))
-                .collect::<Result<_>>()?
+                .with_min_len(min_chunk)
+                .map(check)
+                .collect::<Result<_>>()
         } else {
-            transactions
-                .into_iter()
-                .map(|tx| self.check_output(tx))
-                .collect::<Result<_>>()?
+            transactions.into_iter().map(check).collect::<Result<_>>()
         };
         profile::elapsed(
-            kind,
+            if retired.is_some() {
+                "ingest"
+            } else {
+                "publication"
+            },
             if parallel {
                 "parallel_batch"
             } else {
@@ -1128,7 +1152,7 @@ impl Workload {
             },
             started,
         );
-        Ok(checked)
+        checked
     }
 
     // Direct calls have no proof of native payload validation. Never consult
@@ -1178,6 +1202,9 @@ impl Workload {
             .output_verification
             .unwrap_or_default()
             .resolved();
+        // A claim on prefix release may sit in the FIFO past freeze. Count
+        // published hits and misses over exactly the same journaled sections.
+        let misses = std::sync::atomic::AtomicU64::new(0);
         let check_batch = |batch: ingest::Batch| -> Result<_> {
             // Only the authenticated materializer can supply a checked batch.
             // Recheck the cache for late results before full verification.
@@ -1186,7 +1213,11 @@ impl Workload {
                 ingest::Payload::Native(raw) => {
                     match verified.and_then(|cache| ingest::Cache::take(cache, &batch.info)) {
                         Some(checked) => checked,
-                        None => self.check_transactions(raw, "publication", policy)?,
+                        None => {
+                            misses
+                                .fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            self.check_transactions(raw, None, policy)?
+                        }
                     }
                 }
             };
@@ -1220,10 +1251,12 @@ impl Workload {
         profile::elapsed("publication", "identify", validation);
         let (mut state, held) = profile::lock(&self.state, "publication");
         let credit = profile::now();
+        let mut occurrences = 0u64;
         let mut completed = vec![];
         let mut new_ids = BTreeSet::new();
         let mut unadmitted = 0_u64;
         for (_, _, transactions) in &mut accepted_batches {
+            occurrences += transactions.len() as u64;
             for checked in transactions {
                 let CheckedTransaction::Verified(tx) = checked else {
                     continue;
@@ -1367,7 +1400,7 @@ impl Workload {
         profile::elapsed("publication", "append", append);
         // Never publish a credit before journal append succeeds. Admission
         // and freeze observe the same atomic section as the finite path.
-        let (mut state, _held) = profile::lock(&self.state, "publication_commit");
+        let (mut state, committed) = profile::lock(&self.state, "publication_commit");
         for &sequence in &completed {
             if state.sustained {
                 state.completions.record(sequence, append_us, event)?;
@@ -1384,6 +1417,15 @@ impl Workload {
         }
         state.unadmitted_first_outputs += unadmitted;
         state.pending_outputs -= completed.len();
+        drop(state);
+        drop(committed);
+        if let Some(cache) = verified {
+            let misses = misses.into_inner();
+            cache
+                .lock()
+                .unwrap()
+                .published(occurrences - misses, misses);
+        }
         Ok(())
     }
     pub fn drained(&self) -> bool {
@@ -1710,7 +1752,7 @@ mod endpoint_tests {
     }
 
     #[tokio::test]
-    async fn publication_replaces_only_unstarted_checks_for_the_same_descriptor() -> Result<()> {
+    async fn publication_supersedes_only_matching_speculation_and_still_verifies() -> Result<()> {
         use aptos_consensus_types::proof_of_store::BatchId;
         use raptr_qs::quorum_store::{
             quorum_store_db::{QuorumStoreDB, QuorumStoreStorage},
@@ -1776,9 +1818,20 @@ mod endpoint_tests {
         let cache = w.verified.as_ref().unwrap();
         let mut different = batch.info.clone();
         different.expiration -= 1;
+        let running = cache.lock().unwrap().begin(&batch.info);
         assert!(ingest::Cache::take(cache, &different).is_none());
+        assert!(!running.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(w.ingest_statistics().unwrap()["superseded_batches"], 0);
         w.publish_inner(section, Some(cache), || 21, |b| Ok(config::hex(b)))?;
+        assert!(running.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(w
+            .check_transactions(
+                vec![w.transactions.get(0)?],
+                Some(&running),
+                Default::default()
+            )
+            .is_err());
+        drop(running);
         let stats = w.ingest_statistics().unwrap();
         assert_eq!(stats["superseded_batches"], 1);
         assert_eq!(stats["hit_batches"], 0);
@@ -1821,6 +1874,9 @@ mod endpoint_tests {
         assert_eq!(stats["queued_batches"], 64);
         assert_eq!(stats["peak_waiting_batches"], 64);
         assert_eq!(stats["skipped_batches"], 1);
+        assert_eq!(stats["skipped_queue_batches"], 1);
+        assert_eq!(stats["skipped_bytes_batches"], 0);
+        assert_eq!(stats["skipped_transactions"], 1);
         assert_eq!(stats["checked_batches"], 0);
         // Model an active worker draining the FIFO. The checks are speculative
         // and may never publish or affect the actual committed output.
@@ -1976,6 +2032,7 @@ mod endpoint_tests {
             assert_eq!(stats["late_hit_batches"], 0);
             assert_eq!(stats["miss_batches"], u64::from(!handoff));
             assert_eq!(stats["evicted_batches"], u64::from(!handoff));
+            assert_eq!(stats["evicted_transactions"], u64::from(!handoff));
             assert_eq!(stats["cached_transactions"], 1);
             let (_, rows, output, counts) = w.freeze();
             assert_eq!(rows[0].first_materialized_us, Some(21));
@@ -1983,6 +2040,29 @@ mod endpoint_tests {
             Ok(serde_json::to_vec(&(rows, output, counts))?)
         };
         assert_eq!(run(false)?, run(true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn early_claim_and_expired_fallback_are_not_published_checks() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        let w = &fixture.workload;
+        let released = ingest::Section::prepare(fixture.section(0)?, w.verified.as_ref());
+        w.preverify(stored(&fixture.section(1)?.batches[0])?)?;
+        let later = ingest::Section::prepare(fixture.section(1)?, w.verified.as_ref());
+        let mut stamps = [99, 100].into_iter();
+        w.publish_inner(
+            released,
+            w.verified.as_deref(),
+            || stamps.next().unwrap(),
+            |_| panic!("late check must not publish"),
+        )?;
+        drop(later);
+        let stats = w.ingest_statistics().unwrap();
+        assert_eq!(stats["early_hit_transactions"], 1);
+        assert_eq!(stats["miss_transactions"], 1);
+        assert_eq!(stats["published_hit_transactions"], 0);
+        assert_eq!(stats["published_miss_transactions"], 0);
         Ok(())
     }
 
@@ -2011,6 +2091,8 @@ mod endpoint_tests {
         assert_eq!(stats["early_hit_batches"], 0);
         assert_eq!(stats["late_hit_batches"], 1);
         assert_eq!(stats["miss_batches"], 1);
+        assert_eq!(stats["published_hit_transactions"], 1);
+        assert_eq!(stats["published_miss_transactions"], 1);
         let (_, rows, output, counts) = w.freeze();
         assert_eq!(rows[0].first_materialized_us, Some(21));
         assert_eq!(counts["origin_completed"], 1);
@@ -2289,6 +2371,8 @@ mod endpoint_tests {
                 assert_eq!(stats["early_hit_batches"], 1);
                 assert_eq!(stats["late_hit_batches"], 1);
                 assert_eq!(stats["miss_batches"], 1);
+                assert_eq!(stats["published_hit_transactions"], 132);
+                assert_eq!(stats["published_miss_transactions"], 129);
             } else if case == CacheCase::Cold {
                 assert_eq!(workload.ingest_statistics().unwrap()["miss_batches"], 3);
             } else if ingest {
@@ -2663,7 +2747,10 @@ mod endpoint_tests {
         let fixture = PublicationFixture::new()?;
         let w = &fixture.workload;
         let pool = w.publication_pool.as_ref().unwrap();
-        assert_eq!(pool.current_num_threads(), 2);
+        assert_eq!(
+            pool.current_num_threads(),
+            2 + ingest::job_limit(&w.config)?
+        );
         let names: Vec<_> = pool.install(|| {
             (0..128usize)
                 .into_par_iter()

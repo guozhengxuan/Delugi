@@ -11,7 +11,10 @@ use raptr_qs::quorum_store::{quorum_store_db::QuorumStoreDB, types::PersistedVal
 use shared_runtime_async::TaskGroup;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -54,12 +57,17 @@ struct Entry {
 struct Stats {
     worker_limit: usize,
     superseded_batches: u64,
+    superseded_running_batches: u64,
     checked_batches: u64,
     skipped_batches: u64,
+    skipped_queue_batches: u64,
+    skipped_bytes_batches: u64,
+    skipped_transactions: u64,
     queued_batches: u64,
     peak_waiting_batches: usize,
     failed_checks: u64,
     evicted_batches: u64,
+    evicted_transactions: u64,
     hit_batches: u64,
     hit_transactions: u64,
     // Claims, not application credits. Early claims can still be queued
@@ -70,6 +78,9 @@ struct Stats {
     late_hit_transactions: u64,
     miss_batches: u64,
     miss_transactions: u64,
+    // These two counts advance together, only after the journal append.
+    published_hit_transactions: u64,
+    published_miss_transactions: u64,
     cached_payload_bytes: u64,
     cached_transactions: u64,
 }
@@ -78,6 +89,9 @@ struct Stats {
 pub(crate) struct Cache {
     closed: bool,
     waiting: VecDeque<PendingCheck>,
+    // One token per owned job, including duplicate descriptors. The worker
+    // retires its own token on completion under the same lock as insertion.
+    running: Vec<(Key, Weak<AtomicBool>)>,
     entries: HashMap<Key, Entry>,
     // Stale positions from consumed entries occupy at most MAX_ENTRIES slots.
     order: VecDeque<(Key, u64)>,
@@ -160,6 +174,11 @@ impl From<PublishedSection<SignedTransaction>> for Section {
 }
 
 impl Cache {
+    pub(super) fn published(&mut self, hits: u64, misses: u64) {
+        self.stats.published_hit_transactions += hits;
+        self.stats.published_miss_transactions += misses;
+    }
+
     pub(super) fn new(workers: usize) -> Self {
         let mut cache = Self::default();
         cache.stats.worker_limit = workers;
@@ -178,8 +197,15 @@ impl Cache {
         let result = guard.claim(info, false);
         if result.is_none() {
             // Publication will verify its own authenticated payload in full.
-            // Retire only a matching, not-yet-started speculative job. Never
-            // wait for a busy worker or treat a queued job as a cache hit.
+            // Never wait for another Rayon task or use a partial result.
+            let key = info.to_native_bcs();
+            for (running, retired) in &guard.running {
+                if *running == key {
+                    if let Some(token) = retired.upgrade() {
+                        token.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             if let Some(index) = guard.waiting.iter().position(|job| &job.info == info) {
                 let retired = guard.waiting.remove(index);
                 guard.stats.superseded_batches += 1;
@@ -188,6 +214,15 @@ impl Cache {
             }
         }
         result
+    }
+
+    pub(super) fn begin(&mut self, info: &BatchInfo) -> Arc<AtomicBool> {
+        // An executor rejection can drop the closure before its first poll.
+        self.running.retain(|(_, token)| token.strong_count() != 0);
+        let token = Arc::new(AtomicBool::new(false));
+        self.running
+            .push((info.to_native_bcs(), Arc::downgrade(&token)));
+        token
     }
 
     fn claim(&mut self, info: &BatchInfo, early: bool) -> Option<Vec<CheckedTransaction>> {
@@ -238,8 +273,9 @@ impl Cache {
                 .get(&old)
                 .is_some_and(|e| e.generation == generation)
             {
-                self.remove(&old);
+                let removed = self.remove(&old).expect("current cache generation");
                 self.stats.evicted_batches += 1;
+                self.stats.evicted_transactions += removed.len() as u64;
             }
         }
         let generation = self.stats.checked_batches;
@@ -284,6 +320,8 @@ impl Workload {
                 .and_then(|n| bytes.clone().try_acquire_many_owned(n).ok());
             let Some(bytes) = data else {
                 cache.stats.skipped_batches += 1;
+                cache.stats.skipped_bytes_batches += 1;
+                cache.stats.skipped_transactions += info.num_txns;
                 return;
             };
             let check = PendingCheck {
@@ -302,24 +340,39 @@ impl Workload {
                     // Never block QS persistence. Publication always verifies
                     // independently if a completed check is unavailable.
                     cache.stats.skipped_batches += 1;
+                    cache.stats.skipped_queue_batches += 1;
+                    cache.stats.skipped_transactions += check.info.num_txns;
                 }
                 return;
             };
+            let token = cache.begin(&check.info);
             drop(cache);
             let workload = worker.clone();
-            drop(tasks.spawn_blocking(move || workload.drain_checks(check, job)));
+            drop(tasks.spawn_blocking(move || workload.drain_checks(check, job, token)));
         })
     }
 
-    fn drain_checks(&self, mut check: PendingCheck, job: OwnedSemaphorePermit) {
+    fn drain_checks(
+        &self,
+        mut check: PendingCheck,
+        job: OwnedSemaphorePermit,
+        mut token: Arc<AtomicBool>,
+    ) {
         loop {
             profile::elapsed("ingest", "queue", check.queued);
             let start = profile::now();
-            let failed = self.verify_stored(check.info, check.value).is_err();
+            let result = self.verify_stored(&check.info, check.value, &token);
             profile::elapsed("ingest", "validation", start);
             drop(check.bytes);
             let mut cache = self.verified.as_ref().unwrap().lock().unwrap();
-            if failed {
+            cache
+                .running
+                .retain(|(_, id)| id.as_ptr() != Arc::as_ptr(&token));
+            if token.load(Ordering::Relaxed) {
+                cache.stats.superseded_running_batches += 1;
+            } else if let Ok(checked) = result {
+                self.cache_checked(&mut cache, check.info, checked);
+            } else {
                 cache.stats.failed_checks += 1;
             }
             let Some(next) = cache.waiting.pop_front() else {
@@ -328,16 +381,29 @@ impl Workload {
                 drop(job);
                 return;
             };
+            token = cache.begin(&next.info);
             check = next;
         }
     }
 
     #[cfg(test)]
     pub(super) fn preverify(&self, stored: PersistedValue) -> Result<()> {
-        self.verify_stored(descriptor(&stored)?, stored)
+        let info = descriptor(&stored)?;
+        let checked = self.verify_stored(&info, stored, &AtomicBool::new(false))?;
+        self.cache_checked(
+            &mut self.verified.as_ref().unwrap().lock().unwrap(),
+            info,
+            checked,
+        );
+        Ok(())
     }
 
-    fn verify_stored(&self, info: BatchInfo, stored: PersistedValue) -> Result<()> {
+    fn verify_stored(
+        &self,
+        info: &BatchInfo,
+        stored: PersistedValue,
+        retired: &AtomicBool,
+    ) -> Result<Vec<CheckedTransaction>> {
         let (_, payload) = stored.unpack();
         let payload = payload.ok_or_else(|| anyhow!("missing QS payload"))?;
         let facts = NativeBatchVerifier
@@ -349,15 +415,26 @@ impl Workload {
                 && facts.num_bytes == info.num_bytes,
             "stored batch does not match native descriptor"
         );
-        let checked = self.check_transactions(
-            payload,
-            "ingest",
-            config::OutputVerification {
-                parallel: false,
-                ..self.config.output_verification.unwrap_or_default()
-            },
-        )?;
-        self.verified.as_ref().unwrap().lock().unwrap().insert(
+        let mut policy = self.config.output_verification.unwrap_or_default();
+        match &self.publication_pool {
+            Some(pool) if policy.parallel => pool.install(|| {
+                // Never queue the whole drain loop on the pool. Release the
+                // worker at each batch boundary so an ordered miss can use it.
+                let spare = (payload.len() >= policy.min_batch_txns)
+                    .then(|| self.ingest_split.try_acquire().ok())
+                    .flatten();
+                policy.parallel = spare.is_some();
+                self.check_transactions(payload, Some(retired), policy)
+            }),
+            _ => {
+                policy.parallel = false;
+                self.check_transactions(payload, Some(retired), policy)
+            }
+        }
+    }
+
+    fn cache_checked(&self, cache: &mut Cache, info: BatchInfo, checked: Vec<CheckedTransaction>) {
+        cache.insert(
             info,
             checked,
             &self.config.limits,
@@ -366,7 +443,6 @@ impl Workload {
                 .unwrap_or_default()
                 .cache_transactions(),
         );
-        Ok(())
     }
 
     // Called only after the application and materializer have frozen. Keep
