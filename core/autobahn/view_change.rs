@@ -54,6 +54,50 @@ impl Core {
         reap_completed(&mut self.consensus_cancel_handlers);
     }
 
+    // A valid COMMIT also proves the predecessor's PREPARE. A local PREPARE
+    // can still be waiting for a lane tip when CONFIRM closes its vote. In
+    // that case FirstViewTickets starts the successor timer at COMMIT, but
+    // there is no proposal ticket to wake. Use the *installed* decision once
+    // its tips are available, keeping the regular coverage and k checks.
+    pub(super) fn queue_decided_predecessor(&mut self, decision: &ConsensusMessage) -> bool {
+        let ConsensusMessage::Commit {
+            slot,
+            view,
+            proposals,
+            ..
+        } = decision
+        else {
+            return false;
+        };
+        let Some(next) = slot.checked_add(1) else {
+            return false;
+        };
+        if !self.voting_open(next, 1)
+            || self.already_proposed_slots.contains(&next)
+            || self.leader_elector.get_leader(next, 1) != self.name
+            || self.committed_slots.get(slot).map(|qc| &qc.proposals) != Some(proposals)
+        {
+            return false;
+        }
+        // Legacy QCs omit the cut. A bare forwarded QC in that mode cannot
+        // authorize a ticket without the original leader's signed request.
+        if !crypto::threshold::enabled()
+            && self.commit_auth.get(slot).map(|(pk, _)| *pk)
+                != Some(self.leader_elector.get_leader(*slot, *view))
+        {
+            return false;
+        }
+        // Replace a waiting PREPARE (possibly from an old view) with the
+        // certified cut. The decision is only a local ticket, never a vote.
+        self.prepare_tickets.retain(|ticket| {
+            !matches!(ticket,
+                ConsensusMessage::Prepare { slot: s, .. }
+                | ConsensusMessage::Commit { slot: s, .. } if s == slot)
+        });
+        self.prepare_tickets.push_back(decision.clone());
+        true
+    }
+
     pub(super) fn retire_decided_slot(&mut self, slot: Slot) {
         // Commits can arrive out of order, even within a pipeline stripe.
         // Keep the decision and its authentication for tickets and repair.

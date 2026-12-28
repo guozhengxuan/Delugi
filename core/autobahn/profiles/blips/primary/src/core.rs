@@ -1206,8 +1206,11 @@ impl Core {
 
     async fn is_prepare_ticket_ready(&mut self, prepare_message: &ConsensusMessage) -> DagResult<()> {
         match prepare_message {
-            ConsensusMessage::Prepare { slot, view: _, tc: _, qc_ticket: _, proposals } => {
-        
+            ConsensusMessage::Prepare { slot, proposals, .. }
+            | ConsensusMessage::Commit { slot, proposals, .. } => {
+                if !self.voting_open(slot + 1, 1) {
+                    return Ok(());
+                }
                 let next_leader = self.leader_elector.get_leader(slot + 1, 1);
                 
                 // If not the next leader 
@@ -1757,13 +1760,12 @@ impl Core {
                 }
 
 
-                //self.begin_slot_from_commit(&commit_message).await.expect("Failed to start next consensus");
-
                 self.observe_first_view_ticket(TicketEvent::Committed { slot: *slot });
 
                 // Only send to committer if proposals and all ancestors are stored locally,
                 // otherwise sync will be triggered, and this commit message will be reprocessed
                 if !self.synchronizer.get_proposals(&commit_message, &header).await?.is_empty() {
+                    self.queue_decided_predecessor(&commit_message);
                     //println!("Sent to committer");
                     debug!("sending to committer");
                     // Only write to the log if we aren't the failed node during simulated asynchrony
@@ -1774,19 +1776,6 @@ impl Core {
                         .await
                         .expect("Failed to send headers");
                 }
-
-                // add fake prepare message to the prepare tickets queue
-                /*match &commit_message {
-                    ConsensusMessage::Commit { slot: s, view: v, qc: q, proposals: p } => {
-                        // Send the commit message to the committer to order everything
-                        let prepare_msg = ConsensusMessage::Prepare { slot: *s, view: *v, tc: None, qc_ticket: None, proposals: p.clone() };
-                        debug!("adding fake prepare ticket {:?}", prepare_msg);
-                        debug!("fake prepare proposals are {:?}", p);
-                        debug!("current proposals are {:?}", self.current_certified_tips);
-                        self.prepare_tickets.push_front(prepare_msg);
-                    },
-                    _ => {}
-                };*/
 
                 //Try waking any prepares that are waiting for a QC ticket
                 self.try_prepare_waiting_slots().await?;
@@ -1835,6 +1824,7 @@ impl Core {
                 if self.committed_slots.get(slot).map(|value| &value.proposals) != Some(proposals) {
                     return Err(DagError::InvalidQCTicket);
                 }
+                let queued = self.queue_decided_predecessor(&consensus_message);
                 // Send the commit message to the committer to order everything
                 let write_to_log = !(self.during_simulated_asynchrony && self.current_effect_type == AsyncEffectType::Failure);
                 debug!("write to log is {}", write_to_log);
@@ -1842,6 +1832,9 @@ impl Core {
                     .send((consensus_message, write_to_log))
                     .await
                     .expect("Failed to send to committer");
+                if queued {
+                    self.try_prepare_waiting_slots().await?;
+                }
             },
         };
         Ok(())

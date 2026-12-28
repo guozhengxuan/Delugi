@@ -124,7 +124,7 @@
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "82a8d9b8aa7b4c104935af0943a8c862fcaf738cffc71378248f2c5e67a3b4e2",
         "primary/src/aggregators.rs": "79b9120341884d21d606cf16ec1f63188ca4396537afa2430586738f0be3d1c5",
-        "primary/src/core.rs": "f8f702b65ec2467955d81a5e0747d9a82abbc84f219f1b1d5bb575c5994ce8ae",
+        "primary/src/core.rs": "b49cb8ffac3e8846ecd2e6fc75bcbf1702aa831520866829b196a9c27c8cf6b9",
         "primary/src/messages.rs": "d08b4c509219b4ac8ed38d089858ee6e3dfe02c07376d935e052f20848f755de",
         "primary/src/tests/core_tests.rs": "b1f4daa788c67ae134f57f731b7439327a6cf404ec3f50e114447bfddc14cd47",
         "worker/src/batch_maker.rs": "c9d7a3127925c70f5fe9e38ade450742a05b4913a3d6d926368dc5c338ae57ae",
@@ -238,7 +238,7 @@
         "crypto/src/lib.rs": "429afaa03576aa8108568e279a84cb25318bcc17b642633b828e5d235b7a112f",
         "node/src/main.rs": "7203a600782b718572dcd2ad4cae86f32368e9d566383f46e408c13995e8a413",
         "primary/src/aggregators.rs": "79b9120341884d21d606cf16ec1f63188ca4396537afa2430586738f0be3d1c5",
-        "primary/src/core.rs": "af9d662e8ccfb6cf0aae9d4d16a022437f044d3dbd2af2665e3a7f861b7575cd",
+        "primary/src/core.rs": "62764dc8726c90a28feab662c5879920d83ed416f839ce8a8a3178cab21b2c91",
         "primary/src/messages.rs": "048b9fb80fd7dcf96bbcac64275692f009b50ffe898ea2e267a4505ae20d2fd2",
         "primary/src/tests/core_tests.rs": "1d493ee2416bb05db603c5221e4b544a0310c0b549d6c9e17a54fe16f7ea7e25",
         "worker/src/batch_maker.rs": "bd975257bb1115bbbea1175d57bbdeea6c54b36d826baeb352141dc6542ce490",
@@ -273,12 +273,12 @@
       "verify_native.rs": "e1ef55e8db73baee2e0f838c6ec1bc8f8dae71eaab5891b3a2591ae68def75c4",
       "src/verify_output.py": "652417628165a8ed783f18ee1feb030f7422f8bee57d7a137acd0f36c3ec7cf1",
       "first_view_timer.rs": "52294c6d616cf6d2bd38378ece1419e5d2a0a07c1f774a35d9033dbfba9360e2",
-      "view_change.rs": "89b600246f8544cb4fac4cda0d9b7b0f02ca62475cd0eff26e707869847550b6",
+      "view_change.rs": "43724af244f375d286f83d3a2112f0c48dade43f4150457a70a4ff544278c16b",
       "stages.rs": "715c57f698f58556571af23bb495e5d4dd577948734d70238976c66e9da6aedb",
       "recovery_tests.rs": "f2eadb68be80d67aee721284ac24f9804e1180be5055c6a0ff0897a7b923c920",
       "crypto_pool.rs": "0529aaa3d5556df169dbdabfbcdc8d51d7bafc8e9af67a9f6bac68b8ff77ab56",
       "peer_backpressure_tests.rs": "cf94b6fea755aeff320a980bf6b6a2a23c4f5daa766c587fce7b2c22ae2a25b9",
-      "standalone_tests.rs": "d5f64ffc9f2aa4961b943d45190bc93f11bc5b53ccf39c77bd0afb8db716b08d"
+      "standalone_tests.rs": "8d581e0e9818755732738852261ceb7aee1d997f7cbbda15f73e02408e4ad859"
     },
     "workers": "Both primary profiles cap ingress pairings at 1..7 jobs by available parallelism minus one by default. DELUGI_AUTOBAHN_THRESHOLD_WORKERS selects 0 for inline or 1..8 queued jobs. Interpolation uses at most one additional blocking job. Apply incoming messages in arrival order and recheck phase, cut, committee and state. Successful proof checks stay local to immutable proof objects. Release builds avoid a redundant local pairing after authenticating every share. Public replay always checks combined proofs."
   },
@@ -296,7 +296,8 @@
     "proposal_waiters": "Both profiles deduplicate pending proposal delivery by the existing signed request statement covering phase, slot, view and canonical lane cut. Header fetches remain shared. A signed delayed-tip regression exercises Confirm and Commit waiting on the same cut.",
     "worker_pull": "Both profiles request missing batches on the first header, deduplicate pending pulls and prune acknowledged reliable sends without requiring a legacy HotStuff height callback.",
     "standalone_tests": "The consensus fixtures use signed stand-alone requests and real vote responses in place of obsolete ride-share channels. They test delayed proposal repair, threshold collection, pipelining, both paths and contiguous materialization.",
-    "proposer": "Wait for the lane-specific genesis supplied by Core before emitting height one. Once the batching timer fires, keep it dormant until resetting for the next proposal. Digests and parent delivery stay live during the wait."
+    "proposer": "Wait for the lane-specific genesis supplied by Core before emitting height one. Once the batching timer fires, keep it dormant until resetting for the next proposal. Digests and parent delivery stay live during the wait.",
+    "successor_ticket": "After the decided cut is available locally, both profiles can use it as the predecessor ticket for the next first-view leader even when CONFIRM overtook PREPARE. The same coverage, k-window, leader and voting checks apply. Legacy Ed25519 requires the original leader-signed request. No extra vote, fabricated PREPARE or change to timeout, certificate or wire format."
   },
   "latency_observer": {
     "scope": "Both profiles expose local batch seal, the accepted Prepare for the committed slot, view and full threshold statement, and the first validated Commit. Missing Prepare observations are excluded from the stage means. The cohort observer retains original Store-read availability separately.",

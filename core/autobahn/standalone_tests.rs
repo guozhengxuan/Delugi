@@ -171,19 +171,21 @@ pub(super) async fn process_prepare(missing: bool) {
     }
 }
 
-#[tokio::test]
-async fn pending_confirm_does_not_swallow_commit_for_same_cut() {
-    let mut f = Fixture::new(3, false).await;
-    let h = headers().into_iter().find(|h| h.author != f.local).unwrap();
-    h.verify(&f.committee).unwrap();
+// Deliver a certified slot without a usable local PREPARE. With a missing
+// header, PREPARE is awaiting sync. Otherwise CONFIRM arrives first.
+async fn confirm_then_commit(f: &mut Fixture, missing: Option<&Header>) -> ConsensusRequest {
     let mut proposals = Header::genesis_proposals(&f.committee);
-    proposals.insert(
-        h.author,
-        Proposal {
-            header_digest: h.digest(),
-            height: h.height,
-        },
-    );
+    if let Some(h) = missing {
+        h.verify(&f.committee).unwrap();
+        proposals.insert(
+            h.author,
+            Proposal {
+                header_digest: h.digest(),
+                height: h.height,
+            },
+        );
+        f.first_prepare(Some(h)).await;
+    }
     let certify = |id: Digest| {
         let votes = keys()
             .into_iter()
@@ -216,26 +218,128 @@ async fn pending_confirm_does_not_swallow_commit_for_same_cut() {
     let leader = LeaderElector::new(f.committee.clone()).get_leader(1, 1);
     let (_, sk) = keys().into_iter().find(|(pk, _)| *pk == leader).unwrap();
     let mut signer = SignatureService::new(sk);
-    for message in [confirm, commit.clone()] {
-        let request = ConsensusRequest::new(leader, message, &mut signer).await;
-        f.send(PrimaryMessage::ConsensusRequest(request)).await;
+    let digest = confirm.digest();
+    let request = ConsensusRequest::new(leader, confirm, &mut signer).await;
+    f.send(PrimaryMessage::ConsensusRequest(request)).await;
+    let vote = timeout(BOUND, f.receive()).await.unwrap();
+    assert!(matches!(vote, PrimaryMessage::ConsensusVote(v) if v.digest == digest));
+    if missing.is_none() {
+        f.first_prepare(None).await;
     }
+    let request = ConsensusRequest::new(leader, commit.clone(), &mut signer).await;
+    f.send(PrimaryMessage::ConsensusRequest(request)).await;
 
-    // A signed replay proves Core recorded the commit while the tip was
-    // missing. Both sync requests now precede the header on the waiter queue.
+    // The signed replay proves Core installed this decision. A late
+    // PREPARE must not cause a second vote after the CONFIRM.
     let report = Timeout::new(1, 1, None, None, leader, signer).await;
     f.send(PrimaryMessage::Timeout(report)).await;
-    let replay = timeout(BOUND, async {
-        loop {
-            if let PrimaryMessage::ConsensusRequest(r) = f.receive().await {
-                break r;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let msg = timeout(BOUND, f.receive()).await.unwrap();
+    let PrimaryMessage::ConsensusRequest(replay) = msg else {
+        std::panic!("expected signed commit replay, got {:?}", msg)
+    };
     assert!(verify_commit(&replay.message, &f.committee));
     assert_eq!(replay.message.cut(), commit.cut());
+    replay
+}
+
+#[tokio::test]
+async fn decided_predecessor_replays_do_not_duplicate_successor() {
+    let mut f = Fixture::new(2, false).await;
+    let replay = confirm_then_commit(&mut f, None).await;
+    // Replay the exact signed COMMIT while coverage is pending.
+    for _ in 0..3 {
+        f.send(PrimaryMessage::ConsensusRequest(replay.clone()))
+            .await;
+    }
+    f.advance_lanes().await;
+    assert!(matches!(
+        f.request().await,
+        ConsensusMessage::Prepare {
+            slot: 2,
+            view: 1,
+            ..
+        }
+    ));
+
+    // Retransmit after proposal too. A signed reply to our subsequent
+    // timeout is a processing barrier on the same peer connection.
+    for _ in 0..3 {
+        f.send(PrimaryMessage::ConsensusRequest(replay.clone()))
+            .await;
+    }
+    let (_, sk) = keys()
+        .into_iter()
+        .find(|(pk, _)| *pk == replay.author)
+        .unwrap();
+    let report = Timeout::new(1, 1, None, None, replay.author, SignatureService::new(sk)).await;
+    f.send(PrimaryMessage::Timeout(report)).await;
+    let msg = timeout(BOUND, f.receive()).await.unwrap();
+    assert!(matches!(
+        msg,
+        PrimaryMessage::ConsensusRequest(r)
+            if r.author == replay.author && r.message.cut() == replay.message.cut()
+                && verify_commit(&r.message, &f.committee)
+    ));
+    assert!(timeout(Duration::from_millis(70), f.receive())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn decided_predecessor_wakes_successor_after_confirm_overtakes_prepare() {
+    let mut f = Fixture::new(2, false).await;
+    confirm_then_commit(&mut f, None).await;
+    let mut tips = headers().into_iter().filter(|h| h.author != f.local);
+    for h in tips.by_ref().take(2) {
+        f.send(PrimaryMessage::Header(h, false)).await;
+    }
+    // The predecessor proof cannot waive three-lane coverage.
+    let last = tips.next().unwrap();
+    assert!(timeout(Duration::from_millis(70), f.receive())
+        .await
+        .is_err());
+    f.send(PrimaryMessage::Header(last, false)).await;
+    assert!(matches!(
+        f.request().await,
+        ConsensusMessage::Prepare {
+            slot: 2,
+            view: 1,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn decided_predecessor_waits_for_missing_lane_before_successor() {
+    let mut f = Fixture::new(2, false).await;
+    let h = headers().into_iter().find(|h| h.author == f.local).unwrap();
+    confirm_then_commit(&mut f, Some(&h)).await;
+    f.advance_lanes().await;
+    // Coverage is sufficient, but the committed tip has not been stored yet.
+    assert!(timeout(Duration::from_millis(70), f.receive())
+        .await
+        .is_err());
+    f.store
+        .write(h.id.to_vec(), bincode::serialize(&h).unwrap())
+        .await;
+    assert!(matches!(
+        f.request().await,
+        ConsensusMessage::Prepare {
+            slot: 2,
+            view: 1,
+            ..
+        }
+    ));
+    assert!(timeout(Duration::from_millis(70), f.receive())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn pending_confirm_does_not_swallow_commit_for_same_cut() {
+    let mut f = Fixture::new(3, false).await;
+    let h = headers().into_iter().find(|h| h.author != f.local).unwrap();
+    confirm_then_commit(&mut f, Some(&h)).await;
     f.send(PrimaryMessage::Header(h.clone(), false)).await;
     assert_eq!(
         timeout(BOUND, f.output.recv()).await.unwrap().unwrap().id,
