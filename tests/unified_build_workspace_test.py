@@ -70,7 +70,20 @@ class UnifiedWorkspaceTest(unittest.TestCase):
 
             with patch.object(build, "ROOT", root), patch.object(build, "configure"), \
                     patch.object(build.subprocess, "run", side_effect=create_materialization):
+                # A target can survive a discarded source snapshot. A restored
+                # source may itself be older than its last compiled binary.
+                os.utime(source, ns=(1000000, 1000000))
                 workspace = prepare()
+                projected = workspace / source.relative_to(root)
+                self.assertGreater(projected.stat().st_mtime_ns, source.stat().st_mtime_ns)
+                # Force migration of a legacy snapshot with the same file hashes.
+                marker = work / "prepared/preparation.json"
+                legacy = json.loads(marker.read_bytes())
+                del legacy["fresh_initial_mtimes"]
+                marker.write_text(json.dumps(legacy))
+                os.utime(projected, ns=(1000000, 1000000))
+                self.assertEqual(prepare(), workspace)
+                self.assertGreater(projected.stat().st_mtime_ns, source.stat().st_mtime_ns)
                 fixed = workspace / author.relative_to(root)
                 initial_mtime = fixed.stat().st_mtime_ns
                 self.assertEqual(prepare(), workspace)

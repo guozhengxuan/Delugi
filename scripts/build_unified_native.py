@@ -358,7 +358,10 @@ def prepare(work, upstream, simpleit_checkout, sources):
             read_preparation(snapshot)
             shutil.rmtree(backup)
     old = read_preparation(snapshot) if snapshot.exists() else None
-    if old is None or old["input_key"] != key:
+    # Older snapshots can carry checkout timestamps even after being
+    # regenerated over a newer target. Refresh those snapshots once.
+    trusted_mtimes = old is not None and old.get("fresh_initial_mtimes") is True
+    if not trusted_mtimes or old["input_key"] != key:
         with tempfile.TemporaryDirectory(dir=work, prefix=".unified-preparation-") as tmp:
             stage = Path(tmp)
             workspace = stage / "workspace"
@@ -399,19 +402,21 @@ def prepare(work, upstream, simpleit_checkout, sources):
             configure(workspace, upstream, variants)
             identity = {"format": "delugi-unified-source-v1", "input_key": key, "raptr_archive_sha256": RAPTR_ARCHIVE_SHA,
                         "variant_input_sha256": before, "generated_files": tree(workspace)}
+            identity["fresh_initial_mtimes"] = True
             write_json(stage / "preparation.json", identity)
             for name in ("dispersed", "simpleit-mempool", "simpleit-dispersed"):
                 if (stage / name).exists():
                     shutil.rmtree(stage / name)
+            for name, digest in identity["generated_files"].items():
+                dest = workspace / name
+                if trusted_mtimes and old["generated_files"].get(name) == digest:
+                    previous = (snapshot / "workspace" / name).stat()
+                    os.utime(dest, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                else:
+                    # Cargo uses mtimes. The target may outlive the workspace,
+                    # including when a source copy predates a stale binary.
+                    os.utime(dest, None)
             if old is not None:
-                for name, digest in identity["generated_files"].items():
-                    dest = workspace / name
-                    if old["generated_files"].get(name) == digest:
-                        previous = (snapshot / "workspace" / name).stat()
-                        os.utime(dest, ns=(previous.st_atime_ns, previous.st_mtime_ns))
-                    else:
-                        # Cargo compares mtimes, including across source restores.
-                        os.utime(dest, None)
                 snapshot.rename(backup)
             try:
                 stage.rename(snapshot)
