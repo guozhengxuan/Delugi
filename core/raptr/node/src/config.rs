@@ -204,8 +204,8 @@ impl OutputVerification {
         self.ingest_cache_transactions.unwrap_or(262_144)
     }
 
-    // Separate from the global Rayon executor used by native work and
-    // speculative checks. The serial control still uses only one worker.
+    // Separate from native Rayon work and the bounded per-batch ingest
+    // workers. The serial control still uses only one publication worker.
     pub(crate) fn publication_workers(self, scheduling: Scheduling) -> usize {
         if !scheduling.offload_publication || !self.resolved().prioritize_publication.unwrap() {
             return 0;

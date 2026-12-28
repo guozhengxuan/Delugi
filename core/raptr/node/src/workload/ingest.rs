@@ -1,6 +1,7 @@
 //! Speculative, bounded application checks after native QS persistence.
 //! Neither a failed check nor cache pressure can skip normal publication checks.
-//! Ingest uses the shared executor. Publication has its own priority pool.
+//! Speculate across batches on owned blocking tasks, never by fanning out
+//! each of those tasks onto the Rayon pool used by consensus.
 use super::{CheckedTransaction, Workload};
 use crate::{config, output::NativeBatchVerifier, profile};
 use anyhow::{anyhow, ensure, Result};
@@ -26,13 +27,21 @@ const MAX_JOB_BYTES: u64 = 64 << 20;
 const MAX_WAITING_BATCHES: usize = 64;
 
 struct PendingCheck {
+    info: BatchInfo,
     value: PersistedValue,
     queued: Option<std::time::Instant>,
     bytes: OwnedSemaphorePermit,
 }
 
-pub(super) fn job_limit(limits: &config::Limits) -> usize {
-    (limits.max_blocking_tasks / 4).min(16)
+pub(super) fn job_limit(config: &config::Config) -> Result<usize> {
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let (_, width) = config.scheduling.unwrap_or_default().workers(cpus)?;
+    let parallel = config.output_verification.unwrap_or_default().parallel;
+    Ok((config.limits.max_blocking_tasks / 4)
+        .min(16)
+        .min(if parallel { width } else { 1 }))
 }
 
 struct Entry {
@@ -43,6 +52,8 @@ struct Entry {
 
 #[derive(Default, serde::Serialize)]
 struct Stats {
+    worker_limit: usize,
+    superseded_batches: u64,
     checked_batches: u64,
     skipped_batches: u64,
     queued_batches: u64,
@@ -149,6 +160,12 @@ impl From<PublishedSection<SignedTransaction>> for Section {
 }
 
 impl Cache {
+    pub(super) fn new(workers: usize) -> Self {
+        let mut cache = Self::default();
+        cache.stats.worker_limit = workers;
+        cache
+    }
+
     fn remove(&mut self, key: &Key) -> Option<Vec<CheckedTransaction>> {
         let entry = self.entries.remove(key)?;
         self.stats.cached_payload_bytes -= entry.payload_bytes;
@@ -156,8 +173,21 @@ impl Cache {
         Some(entry.checked)
     }
 
-    pub(super) fn take(&mut self, info: &BatchInfo) -> Option<Vec<CheckedTransaction>> {
-        self.claim(info, false)
+    pub(super) fn take(cache: &Mutex<Self>, info: &BatchInfo) -> Option<Vec<CheckedTransaction>> {
+        let mut guard = cache.lock().unwrap();
+        let result = guard.claim(info, false);
+        if result.is_none() {
+            // Publication will verify its own authenticated payload in full.
+            // Retire only a matching, not-yet-started speculative job. Never
+            // wait for a busy worker or treat a queued job as a cache hit.
+            if let Some(index) = guard.waiting.iter().position(|job| &job.info == info) {
+                let retired = guard.waiting.remove(index);
+                guard.stats.superseded_batches += 1;
+                drop(guard);
+                drop(retired);
+            }
+        }
+        result
     }
 
     fn claim(&mut self, info: &BatchInfo, early: bool) -> Option<Vec<CheckedTransaction>> {
@@ -235,16 +265,20 @@ impl Workload {
         // Keep shared blocking capacity for persistence, fetching and publication.
         // Bound the actual encoded size, independently of untrusted metadata.
         let limits = &self.config.limits;
-        let enabled = job_limit(limits) > 0;
         let bytes = Arc::new(Semaphore::new(
             limits.max_pending_payload_bytes.min(MAX_JOB_BYTES) as usize,
         ));
         let worker = self.clone();
         db.observe_writes(move |value, size| {
+            let info = descriptor(&value);
             let mut cache = worker.verified.as_ref().unwrap().lock().unwrap();
             if cache.closed {
                 return;
             }
+            let Ok(info) = info else {
+                cache.stats.failed_checks += 1;
+                return;
+            };
             let data = u32::try_from(size)
                 .ok()
                 .and_then(|n| bytes.clone().try_acquire_many_owned(n).ok());
@@ -253,12 +287,13 @@ impl Workload {
                 return;
             };
             let check = PendingCheck {
+                info,
                 value,
                 queued: profile::now(),
                 bytes,
             };
             let Ok(job) = worker.ingest_jobs.clone().try_acquire_owned() else {
-                if enabled && cache.waiting.len() < MAX_WAITING_BATCHES {
+                if cache.stats.worker_limit > 0 && cache.waiting.len() < MAX_WAITING_BATCHES {
                     cache.waiting.push_back(check);
                     cache.stats.queued_batches += 1;
                     cache.stats.peak_waiting_batches =
@@ -280,7 +315,7 @@ impl Workload {
         loop {
             profile::elapsed("ingest", "queue", check.queued);
             let start = profile::now();
-            let failed = self.preverify(check.value).is_err();
+            let failed = self.verify_stored(check.info, check.value).is_err();
             profile::elapsed("ingest", "validation", start);
             drop(check.bytes);
             let mut cache = self.verified.as_ref().unwrap().lock().unwrap();
@@ -297,11 +332,14 @@ impl Workload {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn preverify(&self, stored: PersistedValue) -> Result<()> {
-        let (native, payload) = stored.unpack();
+        self.verify_stored(descriptor(&stored)?, stored)
+    }
+
+    fn verify_stored(&self, info: BatchInfo, stored: PersistedValue) -> Result<()> {
+        let (_, payload) = stored.unpack();
         let payload = payload.ok_or_else(|| anyhow!("missing QS payload"))?;
-        let info = BatchInfo::from_native_bcs(&shared_crypto_aptos::encode(&native)?)
-            .map_err(|error| anyhow!("invalid QS descriptor: {error:?}"))?;
         let facts = NativeBatchVerifier
             .inspect(&info.key.author, &payload)
             .map_err(|error| anyhow!("invalid QS payload: {error:?}"))?;
@@ -314,7 +352,10 @@ impl Workload {
         let checked = self.check_transactions(
             payload,
             "ingest",
-            self.config.output_verification.unwrap_or_default(),
+            config::OutputVerification {
+                parallel: false,
+                ..self.config.output_verification.unwrap_or_default()
+            },
         )?;
         self.verified.as_ref().unwrap().lock().unwrap().insert(
             info,
@@ -352,4 +393,9 @@ impl Workload {
             .as_ref()
             .map(|cache| serde_json::json!(cache.lock().unwrap().stats))
     }
+}
+
+fn descriptor(stored: &PersistedValue) -> Result<BatchInfo> {
+    BatchInfo::from_native_bcs(&shared_crypto_aptos::encode(stored.batch_info())?)
+        .map_err(|error| anyhow!("invalid QS descriptor: {error:?}"))
 }

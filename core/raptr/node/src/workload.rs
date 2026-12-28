@@ -245,8 +245,77 @@ impl Pool {
     }
 }
 
-// Sustained admission rows are already on disk. Keep just the two
-// immutable local completion fields until the sequential freeze pass.
+// Sustained plans are immutable on disk. Record outcomes under the
+// admission lock, then join by sequence in the freeze pass. Never seek,
+// deserialize or rewrite a plan row while holding the live mutex.
+#[derive(Clone, Copy)]
+enum Disposition {
+    Admitted,
+    AtCapacity,
+    MailboxFull,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+struct Admission {
+    offered: u64,
+    prepared: Option<u64>,
+    finished: u64,
+    event: u64,
+    outcome: Disposition,
+}
+
+impl Admission {
+    fn apply(self, row: &mut Row, sustained: bool) -> Result<()> {
+        ensure!(
+            self.event != 0
+                && row.admitted_us.is_none()
+                && row.rejected_us.is_none()
+                && row.cancelled_us.is_none()
+                && row.admission_event.is_none()
+                && row.rejection_event.is_none()
+                && row.cancellation_event.is_none()
+                && row.rejection.is_none()
+                && row.offered_us.is_none()
+                && row.prepared_us.is_none(),
+            "duplicate or inconsistent admission"
+        );
+        if sustained {
+            row.offered_us = Some(self.offered);
+            row.prepared_us = self.prepared;
+        }
+        match self.outcome {
+            Disposition::Admitted => {
+                row.admitted_us = Some(self.finished);
+                row.admission_event = Some(self.event);
+            }
+            Disposition::Cancelled => {
+                row.cancelled_us = Some(self.finished);
+                row.cancellation_event = Some(self.event);
+                row.rejection = Some(
+                    "offer crossed the measurement cutoff; tentative enqueue discarded".into(),
+                );
+            }
+            Disposition::AtCapacity | Disposition::MailboxFull => {
+                row.rejected_us = Some(self.finished);
+                row.rejection_event = Some(self.event);
+                row.rejection = Some(
+                    if matches!(self.outcome, Disposition::AtCapacity) {
+                        "aggregate ingress/pool envelope exhausted"
+                    } else {
+                        "ingress mailbox full or closed"
+                    }
+                    .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+// Under 96 MiB per origin even at the largest sustained spool size.
+const _: () = assert!(std::mem::size_of::<Option<Admission>>() <= 48);
+
 // Event zero is reserved. Config::parse bounds count * (8192 + 3*size)
 // by 16 GiB, so even the largest plan adds less than 32 MiB per origin.
 #[derive(Default)]
@@ -289,6 +358,7 @@ impl CompletionIndex {
 
 struct State {
     rows: Rows<Row>,
+    admissions: Vec<Option<Admission>>,
     completions: CompletionIndex,
     // One bit per planned LOCAL sequence. Admission is immutable once the
     // receipt is written. Later commits/rejections only affect pool credit.
@@ -358,14 +428,23 @@ fn admit_prepared(
     if state.frozen || state.error.is_some() {
         return Ok(());
     }
-    // Fuse the preparation and admission journals. No other observer could
-    // previously see the intermediate write under this same mutex.
     let index = usize::try_from(sequence)?;
-    let mut row = state.rows.read(index)?;
-    if state.sustained && offered_us.is_some() {
-        row.offered_us = offered_us;
-        row.prepared_us = Some(now());
-    }
+    ensure!(index < state.rows.len(), "offer outside manifest");
+    let receipt = if matches!(state.rows, Rows::Disk(..)) {
+        let slot = state
+            .admissions
+            .get_mut(index)
+            .context("missing admission slot")?;
+        ensure!(slot.is_none(), "duplicate offer");
+        Some(slot)
+    } else {
+        None
+    };
+    let prepared = if state.sustained && offered_us.is_some() {
+        Some(now())
+    } else {
+        None
+    };
     let begun = now();
     let cutoff = if state.sustained {
         state.offer_deadline_us
@@ -375,42 +454,37 @@ fn admit_prepared(
     if begun >= cutoff && !state.sustained {
         return Ok(());
     }
-    let offered = if begun >= cutoff {
-        Err("arrival window closed")
+    let mut outcome = if begun >= cutoff {
+        Disposition::Cancelled
     } else if state.retained >= capacity {
-        Err("aggregate ingress/pool envelope exhausted")
+        Disposition::AtCapacity
+    } else if enqueue().is_err() {
+        Disposition::MailboxFull
     } else {
-        enqueue().map_err(|_| "ingress mailbox full or closed")
+        Disposition::Admitted
     };
     let finished_us = now();
-    if finished_us >= cutoff && !state.sustained {
-        return Ok(());
-    }
-    let event = state.next_event;
-    if state.sustained && row.offered_us.is_none() {
-        row.offered_us = Some(begun);
-    }
     if finished_us >= cutoff {
-        row.cancelled_us = Some(finished_us);
-        row.cancellation_event = Some(event);
-        row.rejection =
-            Some("offer crossed the measurement cutoff; tentative enqueue discarded".into());
-    } else {
-        match offered {
-            Ok(()) => {
-                row.admitted_us = Some(finished_us);
-                row.admission_event = Some(event);
-            }
-            Err(error) => {
-                row.rejected_us = Some(finished_us);
-                row.rejection_event = Some(event);
-                row.rejection = Some(error.into());
-            }
+        if !state.sustained {
+            return Ok(());
         }
+        outcome = Disposition::Cancelled;
     }
-    let accepted = row.admission_event == Some(event);
-    state.rows.write(index, row)?;
-    if accepted {
+    let admission = Admission {
+        offered: offered_us.unwrap_or(begun),
+        prepared,
+        finished: finished_us,
+        event: state.next_event,
+        outcome,
+    };
+    if let Some(slot) = receipt {
+        *slot = Some(admission);
+    } else {
+        let mut row = state.rows.read(index)?;
+        admission.apply(&mut row, state.sustained)?;
+        state.rows.write(index, row)?;
+    }
+    if matches!(outcome, Disposition::Admitted) {
         state.admitted.insert(index);
         state.retained += 1;
         state.pending_outputs += 1;
@@ -734,18 +808,17 @@ impl Workload {
                     .build()?,
             ))
         };
+        let ingest_workers = ingest::job_limit(&config)?;
         Ok(Self {
             publication_pool,
-            ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest::job_limit(
-                &config.limits,
-            ))),
+            ingest_jobs: Arc::new(tokio::sync::Semaphore::new(ingest_workers)),
             verified: config
                 .output_verification
                 .unwrap_or_default()
                 .resolved()
                 .verify_on_ingest
                 .unwrap()
-                .then(Default::default),
+                .then(|| Arc::new(Mutex::new(ingest::Cache::new(ingest_workers)))),
             config,
             origins: Arc::new(origins),
             id,
@@ -754,6 +827,7 @@ impl Workload {
             publication: Arc::new(Mutex::new(output)),
             state: Arc::new(Mutex::new(State {
                 admitted: Seen::new(rows.len()),
+                admissions: vec![None; if sustained { rows.len() } else { 0 }],
                 completions: CompletionIndex(vec![(0, 0); if sustained { rows.len() } else { 0 }]),
                 rows,
                 pool,
@@ -1110,7 +1184,7 @@ impl Workload {
             let transactions = match batch.payload {
                 ingest::Payload::Checked(checked) => checked,
                 ingest::Payload::Native(raw) => {
-                    match verified.and_then(|cache| cache.lock().unwrap().take(&batch.info)) {
+                    match verified.and_then(|cache| ingest::Cache::take(cache, &batch.info)) {
                         Some(checked) => checked,
                         None => self.check_transactions(raw, "publication", policy)?,
                     }
@@ -1348,6 +1422,7 @@ impl Workload {
             freeze_us,
             Frozen {
                 rows,
+                admissions: std::mem::take(&mut state.admissions),
                 completions: std::mem::take(&mut state.completions),
                 output,
                 epoch_us: state.epoch_us,
@@ -1369,6 +1444,7 @@ impl Workload {
 
 pub struct Frozen {
     rows: Rows<Row>,
+    admissions: Vec<Option<Admission>>,
     completions: CompletionIndex,
     output: Outputs,
     epoch_us: u64,
@@ -1387,6 +1463,13 @@ impl Frozen {
         for index in 0..self.rows.len() {
             let mut row = self.rows.read(index)?;
             if self.sustained {
+                if let Some(receipt) = self
+                    .admissions
+                    .get(index)
+                    .context("missing admission record")?
+                {
+                    receipt.apply(&mut row, true)?;
+                }
                 self.completions.apply(index, &mut row)?;
             }
             admitted += u64::from(row.admitted_us.is_some());
@@ -1627,6 +1710,93 @@ mod endpoint_tests {
     }
 
     #[tokio::test]
+    async fn publication_replaces_only_unstarted_checks_for_the_same_descriptor() -> Result<()> {
+        use aptos_consensus_types::proof_of_store::BatchId;
+        use raptr_qs::quorum_store::{
+            quorum_store_db::{QuorumStoreDB, QuorumStoreStorage},
+            types::Batch,
+        };
+        let fixture = PublicationFixture::with_count(2)?;
+        let w = &fixture.workload;
+        let mut config = (*w.config).clone();
+        config.scheduling = Some(config::Scheduling {
+            rayon_workers: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(ingest::job_limit(&config)?, 4);
+        config.limits.max_blocking_tasks = 8;
+        assert_eq!(ingest::job_limit(&config)?, 2);
+        config.output_verification = Some(config::OutputVerification {
+            parallel: false,
+            ..Default::default()
+        });
+        assert_eq!(ingest::job_limit(&config)?, 1);
+        let executor = shared_runtime_async::Executor::new(
+            tokio::runtime::Handle::current(),
+            shared_runtime_async::Limits::default(),
+            |_| {},
+        )?;
+        let db = w.observe_writes(
+            QuorumStoreDB::open(fixture.root.join("db"))?,
+            executor.group("ingest")?,
+        );
+        let held = w
+            .ingest_jobs
+            .try_acquire_many(w.ingest_jobs.available_permits() as u32)?;
+        // The native batch authenticates these bytes, but the signature
+        // belongs to another request. A pending check confers no eligibility.
+        let TransactionAuthenticator::Ed25519 {
+            public_key,
+            signature,
+        } = w.transactions.get(1)?.authenticator()
+        else {
+            unreachable!()
+        };
+        let bad = SignedTransaction::new(
+            w.transactions.get(0)?.into_raw_transaction(),
+            public_key,
+            signature,
+        );
+        let mut section = fixture.section(0)?;
+        let batch = &mut section.batches[0];
+        let native = Batch::new(
+            BatchId::new_for_test(1),
+            vec![bad.clone()],
+            1,
+            u64::MAX,
+            fixture.author,
+            0,
+        );
+        batch.transactions = vec![bad];
+        batch.info = delugi_raptr_core::BatchInfo::from_native_bcs(&shared_crypto_aptos::encode(
+            native.batch_info(),
+        )?)
+        .unwrap();
+        db.save_batch(stored(batch)?)?;
+        let cache = w.verified.as_ref().unwrap();
+        let mut different = batch.info.clone();
+        different.expiration -= 1;
+        assert!(ingest::Cache::take(cache, &different).is_none());
+        assert_eq!(w.ingest_statistics().unwrap()["superseded_batches"], 0);
+        w.publish_inner(section, Some(cache), || 21, |b| Ok(config::hex(b)))?;
+        let stats = w.ingest_statistics().unwrap();
+        assert_eq!(stats["superseded_batches"], 1);
+        assert_eq!(stats["hit_batches"], 0);
+        drop(held);
+        db.save_batch(stored(&fixture.section(1)?.batches[0])?)?;
+        drop(db);
+        assert_eq!(executor.shutdown().await?.joined_blocking, 1);
+        assert_eq!(w.ingest_statistics().unwrap()["checked_batches"], 1);
+        let (_, _, output, counts) = w.freeze();
+        assert_eq!(counts["unique_eligible_output"], 0);
+        assert_eq!(
+            output[0]["batches"][0]["transactions"][0]["eligible"],
+            false
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn synchronized_batch_burst_waits_without_spawning_more_blocking_workers() -> Result<()> {
         use raptr_qs::quorum_store::quorum_store_db::{QuorumStoreDB, QuorumStoreStorage};
         let fixture = PublicationFixture::new()?;
@@ -1642,7 +1812,7 @@ mod endpoint_tests {
         );
         let batch = stored(&fixture.section(0)?.batches[0])?;
         let slots = w.ingest_jobs.available_permits() as u32;
-        assert_eq!(slots, 16);
+        assert!((1..=4).contains(&slots));
         let held = w.ingest_jobs.try_acquire_many(slots)?;
         for _ in 0..65 {
             db.save_batch(batch.clone())?;
@@ -1872,10 +2042,10 @@ mod endpoint_tests {
         let mut changed = batch.info.clone();
         changed.expiration -= 1;
         let cache = w.verified.as_ref().unwrap();
-        assert!(cache.lock().unwrap().take(&changed).is_none());
+        assert!(ingest::Cache::take(cache, &changed).is_none());
         changed = batch.info.clone();
         changed.key.digest[0] ^= 1;
-        assert!(cache.lock().unwrap().take(&changed).is_none());
+        assert!(ingest::Cache::take(cache, &changed).is_none());
         // A public caller has no proof of payload validation. Even with an
         // authentic descriptor it must never consume a cached identity.
         w.publish_observed(other, || 20, |bytes| Ok(config::hex(bytes)))?;
@@ -1890,7 +2060,7 @@ mod endpoint_tests {
         assert_eq!(w.ingest_statistics().unwrap()["hit_transactions"], 1);
         // A duplicate and an evicted entry both fall back to full verification.
         let again = fixture.section(2)?;
-        assert!(cache.lock().unwrap().take(&again.batches[0].info).is_none());
+        assert!(ingest::Cache::take(cache, &again.batches[0].info).is_none());
         w.preverify(stored(&again.batches[0])?)?;
         let mut renewed = fixture.section(2)?;
         renewed.batches[0].info.expiration -= 1;
@@ -2648,6 +2818,7 @@ mod endpoint_tests {
 
     fn fixture_state() -> State {
         State {
+            admissions: vec![],
             completions: CompletionIndex::default(),
             rows: Rows::Memory(vec![Row {
                 sequence: 0,
@@ -2785,6 +2956,89 @@ mod endpoint_tests {
         assert!(row.rejected_us.is_none());
         assert_eq!(row.cancellation_event, Some(1));
         assert_eq!(state.retained, 0);
+    }
+
+    #[test]
+    fn disk_admissions_join_original_events_before_completion() -> Result<()> {
+        let fixture = PublicationFixture::new()?;
+        let mut state = fixture_state();
+        let mut row = state.rows.read(0)?;
+        let mut disk = Rows::disk(&fixture.root.join("plan"), 5, 1 << 20)?;
+        for index in 0..5 {
+            row.sequence = index as u64;
+            disk.write(index, row.clone())?;
+        }
+        state.rows = disk;
+        state.sustained = true;
+        state.admissions = vec![None; 5];
+        state.completions = CompletionIndex(vec![(0, 0); 5]);
+        state.admitted = Seen::new(5);
+        for (index, time, capacity) in [(0, 20, 2), (1, 30, 1), (2, 40, 2), (3, 100, 2)] {
+            let mut clock = [time - 2, time - 1, time].into_iter();
+            admit_prepared(
+                &mut state,
+                capacity,
+                index,
+                Some(time - 3),
+                || if index == 2 { Err(()) } else { Ok(()) },
+                || clock.next().unwrap(),
+            )?;
+            // No sustained offer rewrites the immutable plan on disk.
+            assert_eq!(state.rows.read(index as usize)?.offered_us, None);
+        }
+        assert!(admit(&mut state, 2, 0, || unreachable!(), || 21).is_err());
+        assert_eq!(state.admitted.len(), 1);
+        state.completions.record(0, 105, 5)?;
+        let mut frozen = Frozen {
+            rows: state.rows,
+            admissions: state.admissions,
+            completions: state.completions,
+            output: Outputs::Memory(vec![]),
+            epoch_us: 0,
+            sustained: true,
+        };
+        let mut counts = json!({});
+        let mut rows = vec![];
+        frozen.visit(&mut counts, |row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        assert_eq!(
+            (rows[0].offered_us, rows[0].prepared_us, rows[0].admitted_us),
+            (Some(17), Some(18), Some(20))
+        );
+        assert_eq!(
+            (rows[0].admission_event, rows[0].first_materialized_event),
+            (Some(1), Some(5))
+        );
+        assert_eq!(rows[0].first_materialized_us, Some(105));
+        assert_eq!(rows[1].rejection_event, Some(2));
+        assert_eq!(
+            rows[1].rejection.as_deref(),
+            Some("aggregate ingress/pool envelope exhausted")
+        );
+        assert_eq!(rows[2].rejection_event, Some(3));
+        assert_eq!(
+            rows[2].rejection.as_deref(),
+            Some("ingress mailbox full or closed")
+        );
+        assert_eq!(
+            (rows[3].cancelled_us, rows[3].cancellation_event),
+            (Some(100), Some(4))
+        );
+        assert!(rows[4].offered_us.is_none());
+        for (k, v) in [
+            ("admitted", 1),
+            ("completed", 1),
+            ("rejected", 2),
+            ("cancelled", 1),
+            ("unoffered", 1),
+        ] {
+            assert_eq!(counts[k], v);
+        }
+        frozen.rows.write(0, rows[0].clone())?;
+        assert!(frozen.account(&mut counts).is_err());
+        Ok(())
     }
 
     #[test]
