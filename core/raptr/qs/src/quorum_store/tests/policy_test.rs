@@ -5,7 +5,7 @@ use crate::{
     quorum_store::{
         batch_store::{BatchReader, BatchStore, BatchWriter},
         proof_manager::ProofManager,
-        quorum_store_db::QuorumStoreStorage,
+        quorum_store_db::{PreparedBatch, QuorumStoreStorage},
         types::{Batch, PersistedValue},
     },
     test_utils::create_vec_signed_transactions,
@@ -41,6 +41,7 @@ use std::{
 struct Storage {
     values: Mutex<HashMap<HashValue, PersistedValue>>,
     writes: AtomicUsize,
+    reads: AtomicUsize,
     fail: AtomicBool,
 }
 impl QuorumStoreStorage for Storage {
@@ -62,6 +63,7 @@ impl QuorumStoreStorage for Storage {
         Ok(())
     }
     fn get_batch(&self, d: &HashValue) -> Result<Option<PersistedValue>, DbError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.values.lock().unwrap().get(d).cloned())
     }
     fn delete_batch_id(&self, _: u64) -> Result<(), DbError> {
@@ -101,6 +103,82 @@ fn batch(author: PeerId, seq: u64, expiry: u64) -> Batch {
         author,
         0,
     )
+}
+
+#[tokio::test]
+async fn cached_signed_batches_preserve_bcs_disk_overflow_and_quota_reuse() {
+    let signer = ValidatorSigner::random(None);
+    let author = signer.author();
+    let make = |id, expiry| -> PersistedValue {
+        Batch::new(
+            BatchId::new_for_test(id),
+            create_vec_signed_transactions(8),
+            1,
+            expiry,
+            author,
+            0,
+        )
+        .into()
+    };
+    let first = make(1, 1000);
+    let second = make(2, 2000);
+    let third = make(3, 3000);
+    let bytes = bcs::to_bytes(&first).unwrap();
+    let prepared = PreparedBatch::new(first.clone()).unwrap();
+    assert_eq!(prepared.bytes().as_ref(), bytes.as_slice());
+    let slot = std::mem::size_of::<SignedTransaction>();
+    eprintln!(
+        "SignedTransaction slot {slot} B, 8-transaction record {} B",
+        bytes.len()
+    );
+    assert!(bytes.len() < 8 * slot);
+
+    let storage = Arc::new(Storage::default());
+    let executor = shared_runtime_async::Executor::new(
+        tokio::runtime::Handle::current(),
+        Default::default(),
+        |_| {},
+    )
+    .unwrap();
+    // The original payload byte count, excluding additional DB metadata,
+    // admits exactly one of these equal-sized batches in memory.
+    assert_eq!(first.num_bytes(), third.num_bytes());
+    let store = BatchStore::new(
+        1,
+        false,
+        0,
+        storage.clone(),
+        first.num_bytes() as usize,
+        20_000_000,
+        1000,
+        signer,
+        0,
+        executor.group("encoded-cache").unwrap(),
+    );
+    assert_eq!(store.persist(vec![first.clone(), second.clone()]).len(), 2);
+    assert_eq!(store.persist(vec![first.clone()]).len(), 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 2);
+    let assert_fetch = |expected: &PersistedValue, reads| {
+        let fetched = store.get_batch_from_local(expected.digest()).unwrap();
+        assert_eq!(storage.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(
+            bcs::to_bytes(&fetched).unwrap(),
+            bcs::to_bytes(expected).unwrap()
+        );
+        for tx in fetched.payload().as_ref().unwrap() {
+            tx.verify_signature().unwrap();
+        }
+    };
+    assert_fetch(&first, 0);
+    assert_fetch(&first, 0);
+    assert_fetch(&second, 1);
+    assert!(store.clear_expired_payload(999).is_empty());
+    assert_eq!(store.clear_expired_payload(1000), vec![*first.digest()]);
+    assert!(store.get_batch_from_local(first.digest()).is_err());
+    assert_eq!(store.persist(vec![third.clone()]).len(), 1);
+    assert_fetch(&third, 1);
+    assert_fetch(&second, 2);
+    executor.shutdown().await.unwrap();
 }
 
 #[tokio::test]

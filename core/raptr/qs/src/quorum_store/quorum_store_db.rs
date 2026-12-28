@@ -6,12 +6,37 @@ use crate::{error::DbError, quorum_store::types::PersistedValue};
 use anyhow::Result;
 use aptos_consensus_types::proof_of_store::BatchId;
 use aptos_crypto::HashValue;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+/// The BCS record and its native value are created together and stay immutable.
+/// Neither the cache nor a storage caller can substitute bytes for another batch.
+pub struct PreparedBatch {
+    value: PersistedValue,
+    bytes: Arc<[u8]>,
+}
+
+impl PreparedBatch {
+    pub(super) fn new(value: PersistedValue) -> Result<Self> {
+        let bytes = shared_crypto_aptos::encode(&value)?.into();
+        Ok(Self { value, bytes })
+    }
+
+    pub(super) fn value(&self) -> &PersistedValue {
+        &self.value
+    }
+
+    pub(super) fn bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
+    }
+}
 
 pub trait QuorumStoreStorage: Sync + Send {
     fn delete_batches(&self, digests: Vec<HashValue>) -> Result<(), DbError>;
     fn get_all_batches(&self) -> Result<HashMap<HashValue, PersistedValue>>;
     fn save_batch(&self, batch: PersistedValue) -> Result<(), DbError>;
+    fn save_prepared(&self, batch: PreparedBatch) -> Result<(), DbError> {
+        self.save_batch(batch.value)
+    }
     fn get_batch(&self, digest: &HashValue) -> Result<Option<PersistedValue>, DbError>;
     fn delete_batch_id(&self, epoch: u64) -> Result<(), DbError>;
     fn clean_and_get_batch_id(&self, current_epoch: u64) -> Result<Option<BatchId>, DbError>;
@@ -81,7 +106,13 @@ impl QuorumStoreStorage for QuorumStoreDB {
             .collect()
     }
     fn save_batch(&self, batch: PersistedValue) -> Result<(), DbError> {
-        let bytes = shared_crypto_aptos::encode(&batch).map_err(anyhow::Error::from)?;
+        self.save_prepared(PreparedBatch::new(batch)?)
+    }
+    fn save_prepared(&self, prepared: PreparedBatch) -> Result<(), DbError> {
+        let PreparedBatch {
+            value: batch,
+            bytes,
+        } = prepared;
         self.db
             .put(
                 BATCH_CF_NAME,

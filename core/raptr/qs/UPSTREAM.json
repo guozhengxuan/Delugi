@@ -63,13 +63,14 @@
       "upstream_sha256": "b3ee35a158ca51d2739b2010853a92b8420ecfe1dce092c0895735207297e00a",
       "local": "src/quorum_store/batch_store.rs",
       "substitutions": [],
-      "local_sha256": "3c84a47ac91d610ed4aec3982f196d5c52872f252dbe9841c91610836f04be63",
+      "local_sha256": "8708d97251bab0e078bb9faa67e5215e83382270bdaded12efa2036f0e07ec94",
       "byte_identical": false,
       "reviewed_adaptations": [
         "Wrap identical native SignedBatchInfo construction in enclosing shared signing accounting; persist-before-sign unchanged.",
         "Inject shared TaskGroup for prior-epoch GC, cache bootstrap GC, certified-time GC and shared fetch future spawn. Native quotas, get/fetch, persist-before-sign, cache and epoch policies unchanged.",
         "Optional bounded monotonic BatchStored observation after successful own-payload persistence and custody signing; no protocol or storage predicate reads the recorder.",
-        "Time successful and failed SignedBatchInfo::new calls in the bounded Raptr role recorder while preserving the native signing call and all persistence checks."
+        "Time successful and failed SignedBatchInfo::new calls in the bounded Raptr role recorder while preserving the native signing call and all persistence checks.",
+        "Retain the canonical PersistedValue BCS bytes shared with the RocksDB write instead of expanded SignedTransaction vectors. Decode on demand after releasing the cache shard, retaining native per-author byte and count quotas, expiry, disk fallback, persistence before signing and verification on output."
       ]
     },
     {
@@ -330,7 +331,7 @@
   ],
   "complete_mapped_file_diff": {
     "path": "UPSTREAM.patch",
-    "sha256": "efb1f6180a49b4809eb3f33fa4d2602042ebc0a5fe32eb2ea4b2d05ceaa338d1",
+    "sha256": "12efb279c19cbe82fdab7f35978c90ef3c9607607f15cad9b28757b808836216",
     "scope": "All differences in mapped whole files; support excerpts and new adapters are listed separately."
   },
   "new_adapter_sha256": {
@@ -338,8 +339,8 @@
     "src/network.rs": "6136a0bb21332fe2af301bd0ab559dc7ca15c515ffcaae6e376b435ab6f45898",
     "src/error.rs": "b2ac9004e1fe46745839af8e02d75453f56f2ea168df93762f947cb43e845367",
     "src/round_manager.rs": "1328da461e12b44a1de210842475e0f848c845bc8eca962cc7ebb979cdcf49e1",
-    "src/quorum_store/quorum_store_db.rs": "e1125928756de6a5ff09acb520b7fa48da75ea395bc0dd8b9e78aabdd2fbc7d9",
-    "src/quorum_store/tests/policy_test.rs": "1d53d75158b12bc40d36a5d2e6715522db073435b68892a60a06bc0e612d449f",
+    "src/quorum_store/quorum_store_db.rs": "ce39793131754695970581fd50646a02e4cb68f573d542490c583ffcd309822b",
+    "src/quorum_store/tests/policy_test.rs": "af439dec2b1db4e23127e8b19ef1ca0b6c55220725237b8ee3ceb904aa3f81a6",
     "src/latency.rs": "7e9aa6dc0b2b1e047451a0f754f04a002cc469e98f2df0f21e332e02a4183494"
   },
   "additional_tests": [
