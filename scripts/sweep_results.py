@@ -730,6 +730,7 @@ def grouped(rows):
     groups = defaultdict(list)
     # A multi-rate line is a single treatment even when no rate was repeated.
     controls = {}
+    delugi_encodings = {}
     dimensions = ('nodes', 'case', 'protocol', 'rate')
     unbound = {}
     for row in rows:
@@ -743,6 +744,10 @@ def grouped(rows):
             raise ValueError('saved profile differs from Moonshot dissemination')
         curve = row['nodes'], row['case'], series_key(row)
         if row['status'] in SUCCESS:
+            if row['protocol'] == 'delugi':
+                encoding = row.get('proposal_compression', 'off'), row.get('compact_vote', False)
+                if delugi_encodings.setdefault(curve, encoding) != encoding:
+                    raise ValueError('cannot pool different Delugi proposal or VOTE encodings across rates')
             spec = tuple(row.get(k) for k in ('profile_sha256','build_binding_sha256',
                 'warmup_s','host_vcpus','dissemination','qs_poll_ms','heavy_trace'))
             if controls.setdefault(curve, spec) != spec:

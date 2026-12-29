@@ -89,16 +89,28 @@ class CompactVote(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("DELUGI_COMPACT_VOTE_BINARY"),
                          "requires a release delugi-replica binary and local TCP sockets")
     def test_selective_omission_on_authenticated_loopback(self):
+        binary = Path(os.environ["DELUGI_COMPACT_VOTE_BINARY"]).resolve()
+        for mode in spec.PROPOSAL_COMPRESSION:
+            with self.subTest(proposal_compression=mode):
+                self.check_selective_omission(binary, mode)
+
+    def check_selective_omission(self, binary, mode):
         # Replica 0 still serves 1 and 2 but omits every message to 3 for
         # the first second of load, including its proposals and repair replies.
-        binary = Path(os.environ["DELUGI_COMPACT_VOTE_BINARY"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
             result = run_sustained.run_trial(
                 binary, Path(tmp) / "local", 100, 0, 2, useful_bytes=250, nodes=4,
                 global_arrivals=True, bound_ms=100, drain_seconds=5, ordering_mode="recovery",
-                compact_vote=True, fault_replica=0, fault_scope="all", fault_duration=1,
+                compact_vote=True, proposal_compression=mode,
+                fault_replica=0, fault_scope="all", fault_duration=1,
                 fault_peers=[3], causal_trace={"detail_stride": 64, "max_events": 500000})
             self.assertEqual(result["status"], "passed", result.get("error"))
+            self.assertEqual(result.get("proposal_compression", "off"), mode)
+            if mode != "off":
+                counters = result["proposal_compression_stats"]["whole_run"]
+                self.assertGreater(counters["compressed"], 0)
+                self.assertGreater(counters["received_compressed"], 0)
+                self.assertEqual(counters["rejected_compressed"], 0)
             self.assertTrue(result["cohort_authentication"]["verified"])
             self.assertEqual(result["cohort"]["completed"], 200)
             self.assertGreater(result["fault_accounting"][0]["PROPOSE"]["messages"], 0)
@@ -107,7 +119,7 @@ class CompactVote(unittest.TestCase):
             repaired = result["descriptor_repair"][3]
             self.assertGreater(repaired["accepted"], 0)
             self.assertEqual(repaired["pending"], 0)
-            print(json.dumps(dict(completed=result["cohort"]["completed"],
+            print(json.dumps(dict(proposal_compression=mode, completed=result["cohort"]["completed"],
                                   omitted_proposals=result["fault_accounting"][0]["PROPOSE"]["messages"],
                                   omitted_replies=result["fault_accounting"][0]["DESCRIPTOR"]["messages"],
                                   repair_bytes=result["finite_run_written_categories"]["repair_bytes"],

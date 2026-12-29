@@ -2754,9 +2754,17 @@ mod tests {
     #[test]
     fn compressed_bundle_preserves_input_budget_member_order_and_valid_siblings() {
         let c = ordering_config().validate(0).unwrap();
-        let mode = ProposalCompression::Zstd1;
         let p = crate::compression::sample(&c);
+        check_compressed_bundle(c, p, ProposalCompression::Zstd1);
+        for mode in [ProposalCompression::PoaV1, ProposalCompression::PoaV1Zstd1] {
+            let (c, p) = crate::compression::structured_sample();
+            check_compressed_bundle(c, p, mode);
+        }
+    }
+
+    fn check_compressed_bundle(c: Committee, p: wire::Message, mode: ProposalCompression) {
         let (compressed, logical) = mode.encode(&c, &p).unwrap();
+        assert!(compressed.len() < logical);
         let progress = wire::Message::Prog(wire::sign(
             &wire::fixture_key(1),
             1,

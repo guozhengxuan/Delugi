@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_SOURCES = {"protocol/ordering.tex", "protocol/dissemination.tex"}
 PAPER_ORDERING_MODE = "recovery"
 PAPER_HISTORY_LAG = 3
-PROPOSAL_COMPRESSION = ("off", "zstd-1")
+POA_ENCODINGS = ("poa-v1", "poa-v1+zstd-1")
+PROPOSAL_COMPRESSION = ("off", "zstd-1", *POA_ENCODINGS)
 PROPOSAL_COUNTERS = ("logical_bytes", "wire_bytes", "written_bytes", "proposals",
                      "compressed", "received_compressed", "rejected_compressed")
 N50_MANIFEST = "provenance/spec-2026-12-18-n50.json"
@@ -48,7 +49,7 @@ def compact_vote_proof():
 def compression_options(mode):
     """Keep legacy config bytes unchanged when proposal compression is off."""
     if mode not in PROPOSAL_COMPRESSION:
-        raise ValueError("Delugi proposal_compression must be off or zstd-1")
+        raise ValueError("Delugi proposal_compression must be one of " + ", ".join(PROPOSAL_COMPRESSION))
     return {} if mode == "off" else {"proposal_compression": mode}
 
 

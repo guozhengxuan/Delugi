@@ -487,8 +487,9 @@ def archived_build(binary, manifest_path, output):
 def verify_archived_ordering_config(output, ordering_mode=run_network.PAPER_ORDERING_MODE,
                                     proposal_compression="off"):
     """Never silently reinterpret the new defaults when replaying an old binary."""
-    from spec_provenance import RECOVERY_MODES, wire_profile_for_mode
+    from spec_provenance import POA_ENCODINGS, RECOVERY_MODES, wire_profile_for_mode
     expected = wire_profile_for_mode(ordering_mode)
+    run_network.compression_options(proposal_compression)
     for prefix in ("core/delugi/src", "src"):
         wire = output / "binary-source" / prefix / "wire.rs"
         if wire.is_file():
@@ -496,6 +497,11 @@ def verify_archived_ordering_config(output, ordering_mode=run_network.PAPER_ORDE
                 process = wire.with_name("process.rs")
                 if not process.is_file() or "pub proposal_compression:" not in process.read_text():
                     raise RuntimeError("archived binary lacks proposal compression support")
+                if proposal_compression in POA_ENCODINGS:
+                    # Older builds already expose this field but only understand Zstd.
+                    codec = wire.with_name("compression.rs")
+                    if not codec.is_file() or f'"{proposal_compression}"' not in codec.read_text():
+                        raise RuntimeError(f"archived binary lacks {proposal_compression} support")
             source = wire.read_text()
             if ordering_mode in RECOVERY_MODES:
                 if 'pub fn bind_recovery(' in source and f'"{expected}"' in source:

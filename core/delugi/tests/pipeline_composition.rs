@@ -1,6 +1,8 @@
 //! Signed, serialized executions of the real composed core in constant-delay
 //! virtual time. This is a protocol regression, not a performance benchmark.
-use delugi_core::availability::{genesis_binding, AvailabilityConfig, AvailabilityProof};
+use delugi_core::availability::{
+    genesis_binding, AvailabilityConfig, AvailabilityProof, BaseCertificate, NamedBase,
+};
 use delugi_core::batch::{BatchStore, Record};
 use delugi_core::composed::{self, Effect, Node};
 use delugi_core::end_to_end::transactions;
@@ -271,7 +273,7 @@ impl Harness {
     fn roundtrip_ordering(&mut self, message: &Message) -> Message {
         let mode = self.proposal_compression;
         let (bytes, logical_len) = mode.encode(&self.committee, message).unwrap();
-        if mode == ProposalCompression::Zstd1 {
+        if mode != ProposalCompression::Off {
             let canonical = self.committee.encode(message).unwrap();
             assert_eq!(logical_len, canonical.len());
             if bytes != canonical {
@@ -598,10 +600,6 @@ impl Harness {
     }
 }
 
-fn four_round_replay(members: Id, mute: bool, mode: ProposalCompression) -> Harness {
-    replay_profile(members, mute, mode, false)
-}
-
 fn replay_profile(members: Id, mute: bool, mode: ProposalCompression, compact: bool) -> Harness {
     let mut run = Harness::with_profile(members, 4, OrderingSchedule::Recovery, compact);
     run.proposal_compression = mode;
@@ -725,19 +723,37 @@ fn fifty_compact_vote_selective_leader_and_fifteen_silent() {
     assert_eq!(run.nodes[34].executed.len(), 35);
 }
 
-fn compare_proposal_modes(members: Id, mute: bool) -> Harness {
-    let mut baseline = four_round_replay(members, mute, ProposalCompression::Off);
+fn compare_proposal_modes(replay: impl Fn(ProposalCompression) -> Harness) -> Harness {
+    let mut baseline = replay(ProposalCompression::Off);
     // Save the ordered schedule and release the bulky per-recipient copies
     // before constructing a second 50-member committee.
     let receive_key = |r: &Received| (r.at, r.to, r.packet.key());
     let schedule: Vec<_> = baseline.received.iter().map(receive_key).collect();
     baseline.received.clear();
-    let run = four_round_replay(members, mute, ProposalCompression::Zstd1);
-    assert!(run.compressed_deliveries > 0);
+    let compare = |mode| {
+        let run = replay(mode);
+        assert!(
+            run.compressed_deliveries > 0,
+            "only raw fallback for {mode:?}"
+        );
+        assert!(run
+            .received
+            .iter()
+            .map(receive_key)
+            .eq(schedule.iter().copied()));
+        assert_same_execution(&baseline, &run);
+        run
+    };
+    compare(ProposalCompression::Zstd1);
+    compare(ProposalCompression::PoaV1);
+    compare(ProposalCompression::PoaV1Zstd1)
+}
+
+fn assert_same_execution(baseline: &Harness, run: &Harness) {
     assert_eq!(run.now, baseline.now);
     assert_eq!(run.serial, baseline.serial);
     assert!(run.events.keys().eq(baseline.events.keys()));
-    assert!(run.received.iter().map(receive_key).eq(schedule));
+    assert_eq!(run.rejected, baseline.rejected);
     assert_eq!(run.observations, baseline.observations);
     assert_eq!(run.notices, baseline.notices);
     assert_eq!(run.commits, baseline.commits);
@@ -759,29 +775,143 @@ fn compare_proposal_modes(members: Id, mute: bool) -> Harness {
         assert_eq!(a.input_ready, b.input_ready);
         assert_eq!(a.ordered_at, b.ordered_at);
         assert_eq!(a.executed_at, b.executed_at);
+        assert_eq!(a.executed_rounds, b.executed_rounds);
         assert_eq!(a.executed, b.executed);
         assert_eq!(a.materialized_batches, b.materialized_batches);
         assert_eq!(a.state_hash(), b.state_hash());
     }
-    run
 }
 
 #[test]
 fn proposal_compression_preserves_signed_healthy_and_silent_leader_runs() {
     for mute in [false, true] {
-        let run = compare_proposal_modes(N, mute);
-        run.assert_typed_causality();
         let expected = if mute {
             vec![2, 3, 4]
         } else {
             vec![1, 2, 3, 4]
         };
-        for node in &run.nodes {
-            if !run.silent.contains(&node.id) {
-                assert_eq!(node.executed_rounds, expected);
+        for compact in [false, true] {
+            let run = compare_proposal_modes(|mode| replay_profile(N, mute, mode, compact));
+            run.assert_typed_causality();
+            for node in &run.nodes {
+                if !run.silent.contains(&node.id) {
+                    assert_eq!(node.executed_rounds, expected);
+                }
             }
         }
     }
+}
+
+#[test]
+fn compact_poa_preserves_divergent_tips_cross_chunk_proofs_and_idle_directions() {
+    let mut run = Harness::with_schedule(None, 1, OrderingSchedule::Recovery);
+    run.workload(5, 0);
+    run.advance_until(|r| r.commits.contains_key(&(1, 1)));
+    let (header, value, cers) = run.nodes[1]
+        .ordering
+        .direct_certificates_before(2)
+        .next()
+        .unwrap();
+    let base = NamedBase {
+        round: 2,
+        identity: 1,
+        frontier: run.availability.decode_descriptor(&value).unwrap().targets,
+        authentication: wire::encode(&BaseCertificate {
+            header,
+            value,
+            cers,
+        })
+        .unwrap(),
+    };
+    assert!(base.frontier.iter().all(|c| c.height == 5));
+
+    // At chunk capacity four these columns give (1) four distinct tips,
+    // (2) idle with witnesses above and below the base, (3) repeated
+    // nonempty idle proofs, and (4) two roots at the same height.
+    let tips = [[2, 3, 6, 9], [1, 9, 3, 3], [3; 4], [1; 4]];
+    let store = || BatchStore::new(run.committee.clone(), 4).unwrap();
+    let mut source = store();
+    let mut observers = [store(), store(), store(), store()];
+    for k in 0..N {
+        let key = wire::fixture_key(k);
+        for height in 1..=9 {
+            let payload = wire::encode(&transactions(k, height, 1, 8)).unwrap();
+            let record = source.produce(&key, k, payload).unwrap();
+            for (i, observer) in observers.iter_mut().enumerate() {
+                if k == 3 && i == 3 && height == 1 {
+                    source
+                        .receive(observer.produce(&key, k, vec![42]).unwrap())
+                        .unwrap();
+                } else if height <= tips[k as usize][i] {
+                    observer.receive(record.clone()).unwrap();
+                }
+            }
+        }
+    }
+    let pool: Vec<_> = [2, 0, 3, 1]
+        .into_iter()
+        .map(|i| {
+            run.availability
+                .observe(2, i, &wire::fixture_key(i), &mut observers[i as usize])
+                .unwrap()
+        })
+        .collect();
+    assert_ne!(pool[0].body.coordinates[3], pool[2].body.coordinates[3]);
+    let (value, witness) = run
+        .availability
+        .build_all_current(&base, &pool, &source)
+        .unwrap();
+    let mut pi: AvailabilityProof = run.committee.decode(&witness).unwrap();
+    assert_eq!(pi.forks.len(), 1);
+    assert_eq!(pi.witness_ids(0).unwrap(), [3, 2]);
+    assert_eq!(pi.witness_ids(1).unwrap(), [1, 2]);
+    let idle = &pi.coordinates[2].as_ref().unwrap().witnesses;
+    assert_eq!(idle[0].proof, idle[1].proof);
+    assert!(matches!(
+        idle[0].proof,
+        delugi_core::mmr::PrefixProof::Crossing { .. }
+    ));
+    let check = |pi: &AvailabilityProof, expect_compact: bool| {
+        let witness = run.committee.encode(pi).unwrap();
+        let header = wire::sign(
+            &wire::fixture_key(1),
+            1,
+            wire::Header {
+                context: run.committee.context.clone(),
+                round: 2,
+                value_hash: run.committee.hash(&value),
+                witness_hash: run.committee.hash(&witness),
+                history_hash: wire::empty_history_hash(),
+                entries: Entries::empty(),
+            },
+        );
+        let message = Message::Propose(Proposal {
+            header,
+            value: value.clone(),
+            witness,
+            history: History::Empty,
+        });
+        let raw = run.committee.encode(&message).unwrap();
+        for mode in [ProposalCompression::PoaV1, ProposalCompression::PoaV1Zstd1] {
+            let (bytes, logical) = mode.encode(&run.committee, &message).unwrap();
+            assert_eq!(bytes.len() < raw.len(), expect_compact, "{mode:?}");
+            let decoded = mode.decode(&run.committee, &bytes, logical).unwrap();
+            assert_eq!(run.committee.encode(&decoded).unwrap(), raw);
+            let Message::Propose(p) = decoded else {
+                unreachable!()
+            };
+            run.committee
+                .verify_proposal(&p, |r, x, pi| run.availability.q(r, x, pi))
+                .unwrap();
+        }
+    };
+    check(&pi, true);
+    pi.coordinates[2] = None; // The fork and two witnessed chains still suffice.
+    check(&pi, true);
+    // Q permits arbitrary witness order. Bitmap decoding only reconstructs
+    // the constructor's order, so this signed permutation must travel raw.
+    pi.coordinates[0].as_mut().unwrap().witnesses.reverse();
+    check(&pi, false);
 }
 
 // Full n=50 signed fan-out is expensive in debug. Run this explicitly for qualification.
@@ -789,7 +919,7 @@ fn proposal_compression_preserves_signed_healthy_and_silent_leader_runs() {
 #[ignore = "50-member signed committee qualification"]
 fn fifty_recovery_materializes_through_history_with_and_without_sixteen_silent_members() {
     for mute in [false, true] {
-        let run = compare_proposal_modes(50, mute);
+        let run = compare_proposal_modes(|mode| replay_profile(50, mute, mode, false));
         let active: Vec<_> = (0..50).filter(|i| !run.silent.contains(i)).collect();
         let first = &run.nodes[active[0] as usize];
         let expected: Vec<_> = if mute {
@@ -1104,8 +1234,12 @@ fn selective_leader(
 
 #[test]
 fn proposal_compression_preserves_signed_header_body_and_observation_checks() {
+    compare_proposal_modes(malformed_proposals);
+}
+
+fn malformed_proposals(mode: ProposalCompression) -> Harness {
     let (mut run, valid, _) = withholding_leader(OrderingSchedule::Recovery);
-    run.proposal_compression = ProposalCompression::Zstd1;
+    run.proposal_compression = mode;
     let mut forged = valid.clone();
     forged.header.signature[0] ^= 1;
     run.schedule(
@@ -1132,7 +1266,9 @@ fn proposal_compression_preserves_signed_header_body_and_observation_checks() {
     run.committee.verify_header(&invalid.header).unwrap();
     run.from_faulty_leader(4 * DELTA, 3, Message::Propose(invalid));
     run.run_until(4 * DELTA);
-    assert_eq!(run.compressed_deliveries, 3);
+    if mode == ProposalCompression::Zstd1 {
+        assert_eq!(run.compressed_deliveries, 3);
+    }
     assert_eq!(run.rejected, 1);
     for id in 1..N {
         // Recovery retains independently verified headers only.
@@ -1156,6 +1292,7 @@ fn proposal_compression_preserves_signed_header_body_and_observation_checks() {
         assert_eq!(run.notices[&(id, "full_validation".into(), 1)], 5 * DELTA);
         assert_eq!(run.only_send_time(id, "VOTE", 1), 5 * DELTA);
     }
+    run
 }
 
 #[test]
@@ -1382,9 +1519,8 @@ fn compact_vote_reordered_correct_multicast_still_requires_verified_batch_data()
 
 #[test]
 fn compact_vote_direct_commit_repairs_without_prior_header_or_accepts_late_proposal() {
-    for late_proposal in [false, true] {
-        let (mut run, a, _) =
-            selective_leader(OrderingSchedule::Recovery, true, ProposalCompression::Off);
+    let replay = |mode, late_proposal: bool| {
+        let (mut run, a, _) = selective_leader(OrderingSchedule::Recovery, true, mode);
         let digest = wire::proposal_digest(&a.header.body);
         let Packet::Ordering(vote) = run.sends(0, "VOTE", 1)[0].packet.clone() else {
             unreachable!()
@@ -1457,22 +1593,24 @@ fn compact_vote_direct_commit_repairs_without_prior_header_or_accepts_late_propo
             assert!(run.sends(3, "VOTE", 1).is_empty());
         }
         run.assert_typed_causality();
+        run
+    };
+    for late_proposal in [false, true] {
+        compare_proposal_modes(|mode| replay(mode, late_proposal));
     }
 }
 
 #[test]
 fn recovery_two_matching_votes_survive_equivocation_and_late_private_proof() {
-    private_proof(false, ProposalCompression::Off);
+    compare_proposal_modes(|mode| private_proof(false, mode));
 }
 
 #[test]
 fn compact_vote_selective_indirect_commit_waits_for_exact_repair() {
-    for mode in [ProposalCompression::Off, ProposalCompression::Zstd1] {
-        private_proof(true, mode);
-    }
+    compare_proposal_modes(|mode| private_proof(true, mode));
 }
 
-fn private_proof(compact: bool, mode: ProposalCompression) {
+fn private_proof(compact: bool, mode: ProposalCompression) -> Harness {
     let (mut run, a, b) = selective_leader(OrderingSchedule::Recovery, compact, mode);
     let digest = wire::proposal_digest(&a.header.body);
     let signed = |kind, digest| {
@@ -1598,6 +1736,7 @@ fn private_proof(compact: bool, mode: ProposalCompression) {
     }
     run.report_first_successor("private-proof");
     run.assert_typed_causality();
+    run
 }
 
 fn fork_proposals(run: &Harness) -> (Proposal, Proposal, Record, Record) {
@@ -1662,7 +1801,12 @@ fn fork_proposals(run: &Harness) -> (Proposal, Proposal, Record, Record) {
 
 #[test]
 fn equivocating_leader_cannot_turn_forked_witnesses_into_conflicting_commits() {
+    compare_proposal_modes(forked_witnesses);
+}
+
+fn forked_witnesses(mode: ProposalCompression) -> Harness {
     let mut run = Harness::new(Some(0), 4);
+    run.proposal_compression = mode;
     run.workload(1, 0);
     let (a, b, record_a, record_b) = fork_proposals(&run);
     // The two honest witness identities retain the exact source branch they
@@ -1769,6 +1913,7 @@ fn equivocating_leader_cannot_turn_forked_witnesses_into_conflicting_commits() {
             .len(),
         1
     );
+    run
 }
 
 #[test]

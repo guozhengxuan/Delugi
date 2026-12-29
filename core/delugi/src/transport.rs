@@ -718,10 +718,16 @@ mod tests {
 
     #[test]
     fn compressed_proposal_authentication_and_partial_replay_accounting() {
-        use crate::process::ProposalCompression::Zstd1;
-        let c = committee();
-        let p = crate::compression::sample(&c);
-        let (wire, logical) = Zstd1.encode(&c, &p).unwrap();
+        use crate::process::ProposalCompression::*;
+        for mode in [Zstd1, PoaV1, PoaV1Zstd1] {
+            check_proposal_replay(mode);
+        }
+    }
+
+    fn check_proposal_replay(mode: crate::process::ProposalCompression) {
+        let (c, p) = crate::compression::structured_sample();
+        let (wire, logical) = mode.encode(&c, &p).unwrap();
+        assert!(wire.len() < logical);
         let packet = bundle_payload(&[&[8; 3], &wire, &[9; 5]]);
         let frame = make_frame(
             &c,
@@ -738,8 +744,7 @@ mod tests {
         let offset = frame.payload_offset;
         let begin = offset + 4 + 4 + 3 + 4;
         assert_eq!(
-            Zstd1
-                .decode(&c, &frame.bytes[begin..begin + wire.len()], logical)
+            mode.decode(&c, &frame.bytes[begin..begin + wire.len()], logical)
                 .unwrap(),
             p
         );
@@ -1240,13 +1245,16 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind localhost TCP sockets"]
     fn real_tcp_writer_retries_exact_frame_after_lost_ack() {
-        retry_after_lost_ack(false);
-        retry_after_lost_ack(true);
+        use crate::process::ProposalCompression::*;
+        for mode in [Off, Zstd1, PoaV1, PoaV1Zstd1] {
+            retry_after_lost_ack(mode);
+        }
     }
 
-    fn retry_after_lost_ack(compressed: bool) {
-        use crate::process::ProposalCompression::Zstd1;
-        let c = committee();
+    fn retry_after_lost_ack(mode: crate::process::ProposalCompression) {
+        let (c, p) = crate::compression::structured_sample();
+        let compressed = !mode.is_off();
+        let expected = p.clone();
         let addresses = free_addresses();
         let listener = TcpListener::bind(addresses[1]).unwrap();
         let expected_c = c.clone();
@@ -1258,10 +1266,9 @@ mod tests {
             let (auth, received) = verify_frame(&expected_c, 1, &one).unwrap();
             if compressed {
                 assert_eq!(
-                    Zstd1
-                        .decode(&expected_c, &received, expected_c.max_wire_bytes())
+                    mode.decode(&expected_c, &received, expected_c.max_wire_bytes())
                         .unwrap(),
-                    crate::compression::sample(&expected_c)
+                    expected
                 );
             }
             drop(first); // Enqueued, but ACK deliberately lost.
@@ -1288,7 +1295,7 @@ mod tests {
         let (layer, bytes, accounting) = if compressed {
             (
                 Layer::Ordering,
-                Zstd1.encode(&c, &crate::compression::sample(&c)).unwrap().0,
+                mode.encode(&c, &p).unwrap().0,
                 PayloadAccounting::ProposalWrites {
                     inner: Box::new(PayloadAccounting::EvidenceControl),
                     mask: 1,

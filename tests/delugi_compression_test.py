@@ -22,6 +22,7 @@ import spec_provenance as spec
 import sweep_results as sweep
 
 ENABLED = {"proposal_compression": "zstd-1"}
+ENCODINGS = ("zstd-1", "poa-v1", "poa-v1+zstd-1")
 
 
 class Controls(unittest.TestCase):
@@ -34,20 +35,23 @@ class Controls(unittest.TestCase):
         parser = argparse.ArgumentParser()
         network.add_ordering_arguments(parser)
         self.assertNotIn("proposal_compression", delayed.trial_options(parser.parse_args([])))
-        opts = delayed.trial_options(parser.parse_args(["--proposal-compression", "zstd-1"]))
-        self.assertEqual(opts["proposal_compression"], "zstd-1")
         plain = network.ordering_options(100)
         self.assertEqual(plain, {"ordering_mode": "recovery", "ordering_batch": True})
-        self.assertEqual(network.ordering_options(100, **ENABLED), {**plain, **ENABLED})
         base = spec.scheduling_provenance(plain)
-        self.assertEqual(spec.scheduling_provenance({**plain, **ENABLED}),
-                         dict(base, **ENABLED, proposal_compression_role="experimental"))
-        config = {"native_tuning": {"delugi": ENABLED}}
-        campaign_frontier.tuning_options(config, "delugi")
-        config["native_tuning_grid"] = {"delugi": [ENABLED]}
-        with self.assertRaises(ValueError):
-            campaign_frontier.tuning_options(config, "delugi")
-        for invalid in (True, None, "zstd", "on"):
+        for mode in ENCODINGS:
+            with self.subTest(mode=mode):
+                opts = delayed.trial_options(parser.parse_args(["--proposal-compression", mode]))
+                self.assertEqual(opts["proposal_compression"], mode)
+                enabled = {"proposal_compression": mode}
+                self.assertEqual(network.ordering_options(100, **enabled), {**plain, **enabled})
+                self.assertEqual(spec.scheduling_provenance({**plain, **enabled}),
+                                 dict(base, **enabled, proposal_compression_role="experimental"))
+                config = {"native_tuning": {"delugi": enabled}}
+                campaign_frontier.tuning_options(config, "delugi")
+                config["native_tuning_grid"] = {"delugi": [enabled]}
+                with self.assertRaises(ValueError):
+                    campaign_frontier.tuning_options(config, "delugi")
+        for invalid in (True, None, "zstd", "on", "poa", "poa-v1+zstd-2"):
             with self.assertRaises(ValueError):
                 network.ordering_options(100, proposal_compression=invalid)
 
@@ -61,12 +65,18 @@ class Controls(unittest.TestCase):
             delayed.verify_archived_ordering_config(self.tmp, **ENABLED)
         (source / "process.rs").write_text("pub struct Config {pub proposal_compression: ProposalCompression}")
         delayed.verify_archived_ordering_config(self.tmp, **ENABLED)
+        for mode in ("poa-v1", "poa-v1+zstd-1"):
+            with self.assertRaisesRegex(RuntimeError, "lacks poa-v1"):
+                delayed.verify_archived_ordering_config(self.tmp, proposal_compression=mode)
+            (source / "compression.rs").write_text(f'#[serde(rename = "{mode}")]')
+            delayed.verify_archived_ordering_config(self.tmp, proposal_compression=mode)
 
     def test_finite_and_sustained_configs_offline(self):
         keys = subprocess.CompletedProcess([], 0, '{"public_keys": [], "key_files": []}', "")
         for module, args in [(network, ({"silent": None}, 100, 20, 32)), (sustained, (100, 0, 20))]:
-            for options in ({}, ENABLED):
-                folder = self.tmp / (module.__name__ + str(bool(options)))
+            for mode in ("off", *ENCODINGS):
+                options = spec.compression_options(mode)
+                folder = self.tmp / (module.__name__ + mode)
                 with patch.object(module.subprocess, "run", return_value=keys), \
                         patch.object(module, "unused_addresses", return_value=["127.0.0.1:9999"] * 8), \
                         patch.object(module, "Child", side_effect=RuntimeError("offline after config")) as child:
@@ -76,16 +86,21 @@ class Controls(unittest.TestCase):
                 self.assertEqual(config.get("proposal_compression"), options.get("proposal_compression"))
 
     def test_fabric_local_and_mock_remote_require_the_same_explicit_controls(self):
+        for mode in ENCODINGS:
+            with self.subTest(mode=mode):
+                self.check_adapter(mode)
+
+    def check_adapter(self, mode):
         params = fabric.read(ROOT / "benchmark/parameters.delugi-n50.example.json")
         verifier = {"binary": "/fixture/node", "build_receipt": "/fixture/receipt"}
         plain = adapters.resolve(fabric.parameters(params), "delugi", 50, 100)
         self.assertNotIn("--proposal-compression", adapters.local_command(plain, verifier, self.tmp))
-        params["node"]["protocol_options"]["delugi"].update(ENABLED)
+        params["node"]["protocol_options"]["delugi"]["proposal_compression"] = mode
         row = adapters.resolve(fabric.parameters(params), "delugi", 50, 100)
-        self.assertEqual(row["effective"], dict(plain["effective"], **ENABLED,
+        self.assertEqual(row["effective"], dict(plain["effective"], proposal_compression=mode,
                                                 proposal_compression_role="experimental"))
         args = adapters.local_command(row, verifier, self.tmp)
-        self.assertEqual(args[args.index("--proposal-compression") + 1], "zstd-1")
+        self.assertEqual(args[args.index("--proposal-compression") + 1], mode)
         hosts = [dict(replica=i, artifact={"directory": "/fixture", "binary_sha256": "a"*64})
                  for i in range(50)]
         path = ROOT / spec.N50_MANIFEST
@@ -95,9 +110,9 @@ class Controls(unittest.TestCase):
                 patch.object(network, "archive_shared_delugi_build", return_value={}), \
                 patch.object(remote, "DelugiDeployment"), \
                 patch.object(remote.delugi, "run_trial", return_value={}) as trial:
-            remote.run_delugi(row, {"hosts": hosts}, verifier, self.tmp / "mock",
+            remote.run_delugi(row, {"hosts": hosts}, verifier, self.tmp / ("mock-" + mode),
                               network_mode="observed-wan-v1")
-        self.assertEqual(trial.call_args.kwargs["proposal_compression"], "zstd-1")
+        self.assertEqual(trial.call_args.kwargs["proposal_compression"], mode)
         self.assertEqual(trial.call_args.kwargs["ordering_mode"], "recovery")
         del row["effective"]["proposal_compression"]
         with self.assertRaisesRegex(ValueError, "compression"):
@@ -154,6 +169,32 @@ class Evidence(unittest.TestCase):
         snap["proposal_compression_stats"]["compressed"] = 1
         with self.assertRaises(AssertionError):
             network.proposal_counters(snap, 0, "zstd-1")
+
+    def test_codec_counters_and_different_rate_curves_stay_separate(self):
+        rows = []
+        for rate, mode in enumerate(ENCODINGS, 1):
+            self.config["proposal_compression"] = mode
+            for snap in self.snapshots.values():
+                for state in (snap, snap["measurement_start"], snap["measurement_end"]):
+                    state["proposal_compression"] = mode
+            result = self.report()
+            row = dict(protocol="delugi", nodes=4, rate=rate, case="healthy", duration_s=20,
+                       status="passed", phase="coarse")
+            sweep.check_controls(result, row, {"proposal_compression": mode})
+            result["cohort"] = dict(scheduled=100, completed=100, window={"unique_completion_tps": 100})
+            row.update(sweep.metrics(result, row))
+            self.assertEqual(sweep.grouped([row])[0]["proposal_compression"], mode)
+            self.assertEqual(row["proposal_whole_run_wire_bytes"], 140)
+            self.assertIn(mode, campaign_plot._signature_label("delugi", [row]))
+            for previous in rows:
+                with self.assertRaisesRegex(ValueError, "cannot pool"):
+                    sweep.grouped([previous, row])
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    sweep.check_controls(result, row, {"proposal_compression": previous["proposal_compression"]})
+            rows.append(row)
+        self.snapshots[0]["measurement_start"]["proposal_compression"] = "poa-v1"
+        with self.assertRaisesRegex(AssertionError, "differs"):
+            self.report()
 
     def test_inconsistent_or_incomplete_members_and_boundaries_rejected(self):
         for change in [dict(written_bytes=34), dict(written_bytes=73), dict(logical_bytes=79),

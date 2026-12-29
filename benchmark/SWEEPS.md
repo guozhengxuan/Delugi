@@ -360,6 +360,13 @@ Keep experimental and baseline curves separate.
 
 ### Experimental Delugi proposal compression
 
+Delugi also supports `poa-v1` (structured availability evidence) and
+`poa-v1+zstd-1` (the same structure with bounded Zstd). The
+[compact PoA report](COMPACT_POA.md) describes byte-exact reconstruction,
+fallbacks, offline measurements and reproduction. All replicas in a trial
+must select the same mode. Keep compression and compact VOTE fixed within a
+curve. The next paragraph describes the original Zstd-only mode.
+
 The default is `off`. To opt in, set
 `node.protocol_options.delugi.proposal_compression` to `"zstd-1"` in a copy
 of the sweep parameters. The finite, sustained and delayed TCP runners accept
