@@ -151,10 +151,10 @@ message-delay counts across protocols.
 
 Each replica produces integer microsecond sums, endpoint totals and coverage
 counts. The controller checks the run, origin set, verified cohort and stage
-arithmetic. It retains the signed journals, receipts and other evidence needed
-for the existing verification and censor-aware latency analysis. The managed
+arithmetic. The runners use signed journals and receipts for verification
+and censor-aware latency analysis before trial cleanup. The managed
 Delugi path reads causal events over host loopback after freeze and returns
-only their compact report. Local Delugi retains its raw traces. Raptr and
+only their compact report. Local Delugi reduces traces before cleanup. Raptr and
 Moonshot compare host summaries to independent controller replay. The timing
 diagnostics do not prove a remote clock honest. Sampling process logs never
 samples away mandatory evidence.
@@ -296,8 +296,8 @@ their original scopes.
 The example uses six rates from 1,000 through 32,000 tx/s, three repeats, 60 s
 of measurement and 15 s of drain. This gives 144 initial trials and at most 216
 with refinement, or 3 to 4.5 hours of measurement plus drain. Budget additional
-time for startup, verification, downloads and cleanup. Plan storage for every
-replica and every repeat. The sample raises Raptr's journal ceiling from
+time for startup, verification, downloads and cleanup. Plan for peak storage
+on every replica plus retained reports and any interrupted trials. The sample raises Raptr's journal ceiling from
 4 GiB to 12 GiB per replica. These are limits, not disk reservations. High
 loads can still exhaust a host or an export limit. Start with a short pilot.
 
@@ -857,8 +857,8 @@ active host. Simple-IT, Autobahn, BLIP and Mysticeti-C can skip validator,
 primary, worker and application text logs. Host checks still see the full
 files. Fault trials retain the original collection policy, as do native
 dispatch failures. A later failure during offline reconciliation cannot
-restore omitted logs after teardown. Delugi's live control streams and
-Commit Moonshot's replay archive remain complete.
+restore omitted logs after teardown. Collection always includes Delugi's live
+control streams and Commit Moonshot's replay archive through verification.
 
 ### Failed replicas in remote sweeps
 
@@ -944,6 +944,37 @@ Reusing a run name requires the
 same plan, runtime, authorization and artifacts. An ambiguous in-flight trial
 is marked interrupted and never silently repeated. Use a new name for a rerun.
 
+## Automatic trial cleanup
+
+Fabric and local sweeps use the same cleanup step for every protocol. The
+controller finishes verification and reduction, saves the trial result and
+campaign checkpoint, then rechecks the result digest and any bound parts,
+TCP samples and uniform proxy report. Cleanup runs between trials, outside
+the measurement window. A failed cell is eligible only after its saved
+isolation proof passes the normal continuation checks. Interrupted runs and
+unverified failures keep their inputs for investigation or offline reduction.
+
+The controller removes generated transaction journals, event traces, receipt
+bitmaps, database files, payloads, trial keys and per-trial runtime bundles.
+It preserves reports, plots, configurations, timing aggregates, billing data,
+bounded failure diagnostics and the hash-bound evidence inside the result.
+This supports reopening the campaign, plotting and checking saved metrics.
+**Full transaction replay and fresh signature verification are unavailable
+after cleanup.** Confirm the trial's retention status before treating a path
+in a historical manifest as a file that still exists.
+
+Each finalized trial writes `retention.json` with file counts and logical
+bytes removed. Logical bytes can include hard links. Sweep rows also record
+`retention` in `state.json`. A partial or deferred cleanup emits a warning
+and leaves the measurement and fleet teardown decisions unchanged.
+
+The standalone counterpart runner, matrices, comparison and qualification
+drivers apply the same policy after their last consumer of raw data. Lower
+level workers and independent replay tools leave cleanup to their caller.
+The policy only covers the trial directory on the controller. It never scans
+other runs, follows symlinks, removes shared release catalogs or changes host
+retention, lease or teardown settings.
+
 ## Read the output
 
 Local results live under the chosen output directory. Fabric stores each run
@@ -951,9 +982,9 @@ under `state_directory/runs/<name>/`.
 
 * `plan.json`, `resolved/` and `state.json` retain the plan, effective controls,
   per-trial status, refinement decisions, file hashes and cleanup results.
-* `trials/` contains individual results and replica evidence. Treat this
-  directory as private. The optional download bundle has a 2 GiB input limit.
-  Large runs retain their original files even when bundling fails.
+* `trials/` contains individual results and their verification metadata.
+  Treat this directory as private. The optional download bundle has a 2 GiB
+  input limit. Downloading cannot restore discarded journals.
 * `summary.csv` has one row per trial. `by-rate.csv` groups repeats by committee,
   protocol, case and rate. `summary.json` retains the detailed records.
   Compare scheduled, actually offered when available, admitted and uniquely

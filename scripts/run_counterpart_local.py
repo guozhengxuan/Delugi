@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Run one local profile through the shared campaign adapter and save its effective controls."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 
 import campaign_adapters
+import experiment_retention
+import sweep_results
+import trial_storage
 from counterpart_artifacts import verify_receipt
 
 
@@ -55,8 +59,35 @@ def execute(resolved, output):
         return report
 
 
+def save_verified(profile, output):
+    """Reduce the cell while its cohort database is still present."""
+    trial = output/'trial'
+    report = output/'result.json'
+    if trial.resolve() != trial or report.is_symlink():
+        raise ValueError('expected an unlinked local trial and aggregate path')
+    result = sweep_results.local_result(profile, trial)
+    if result['status'] not in sweep_results.SUCCESS:
+        raise ValueError('local trial did not produce a verified result')
+    if report.exists():
+        # A resumed matrix may have saved the aggregate just before an interrupted
+        # index update. Do not overwrite a conflicting prior result.
+        digest = hashlib.sha256(report.read_bytes()).hexdigest()
+        if trial_storage.read(report, digest) != json.loads(json.dumps(result, allow_nan=False)):
+            raise ValueError('saved local trial differs from verified evidence')
+    else:
+        trial_storage.write_result(report, result)
+        digest = hashlib.sha256(report.read_bytes()).hexdigest()
+    return dict(report=report, sha256=digest)
+
+
+def retain_verified(profile, output):
+    experiment_retention.finish(output, **save_verified(profile, output))
+
+
 def run(config, profile, case, nodes, rate, receipt, output):
+    output = Path(output).resolve()
     execute(prepare(config, profile, case, nodes, rate, receipt, output), output)
+    retain_verified(profile, output)
 
 
 if __name__ == '__main__':

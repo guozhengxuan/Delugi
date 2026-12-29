@@ -13,6 +13,8 @@ import campaign_execute as engine
 import run_counterpart_local as local
 import sweep_results
 import counterpart_artifacts
+import experiment_retention
+import trial_storage
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ('delugi', 'commit-moonshot', 'mysticeti-c', 'autobahn', 'simpleit-mempool')
@@ -42,7 +44,7 @@ def run_cell(plan, row, manifest, base):
     if stamp['format'] != counterpart_artifacts.UNIFIED_FORMAT:
         raise ValueError('unified release receipt required')
     if protocol in ('delugi', 'commit-moonshot'):
-        local.run(plan['config'], protocol, 'healthy', 4, rate, manifest, base)
+        local.execute(local.prepare(plan['config'], protocol, 'healthy', 4, rate, manifest, base), base)
         return sweep_results.local_result(protocol, base/'trial')
     resolved = engine.adapters.resolve(plan['config'], protocol, 4, rate, 'healthy', local_ports=True)
     resolved['effective']['network'] = local.local_network(plan['config'], False)
@@ -50,7 +52,8 @@ def run_cell(plan, row, manifest, base):
         resolved['command'] = [sys.executable, str(ROOT/'scripts/qualify_mysticeti_local.py'),
                                '--source-build-receipt', str(manifest), '--nodes', '4',
                                '--rate', str(rate), '--warmup', '15', '--duration', '30',
-                               '--useful-bytes', '25', '--delta-ms', '2000', '--output', str(base/'trial')]
+                               '--useful-bytes', '25', '--delta-ms', '2000', '--output', str(base/'trial'),
+                               '--defer-retention']
         local.execute(resolved, base)
         result = json.loads((base/'trial/summary.json').read_text())
         if result['status'] != 'verified':
@@ -279,6 +282,12 @@ def main():
                 (out/(name+'-error.log')).write_text(traceback.format_exc())
             rows.append(row)
             save(out/'gate.json', rows)
+            # Even a rejected throughput point is a valid measurement after
+            # verification. Unverified and interrupted cells remain recoverable.
+            if row['status'] in sweep_results.SUCCESS and row.get('metrics'):
+                report = out/name/'qualification.json'
+                trial_storage.write_result(report, row)
+                experiment_retention.finish(out/name, report=report, sha256=hashlib.sha256(report.read_bytes()).hexdigest())
             print(json.dumps(row), flush=True)
     return int(any(not row['accepted'] for row in rows))
 

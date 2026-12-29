@@ -25,6 +25,7 @@ import aliyun_bench
 import campaign_adapters as adapters
 import compact_campaign as contract
 import deployment_prepare as prep
+import experiment_retention
 import remote_native
 import load_refinement
 import refinement_budget
@@ -930,8 +931,11 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                                 resolved['effective']['network']={'topology':'loopback','added_one_way_delay_ms':0,
                                     'validator_egress_mbps':None,'source':'explicit unshaped local qualification override'}
                             selected=output/'resolved'/f'{trial["id"]}.json';aliyun_bench.save(selected,resolved)
-                            state['active_trial']=row;state['status']='running';aliyun_bench.save(state_path,state)
                             directory=output/'trials'/trial['id']
+                            if (directory.parent.is_symlink() or directory.is_symlink()
+                                    or directory.exists() or directory.parent.parent != output):
+                                raise ValueError('new trial requires a fresh owned directory')
+                            state['active_trial']=row;state['status']='running';aliyun_bench.save(state_path,state)
                             if measure_cost:
                                 previous = state['rows'][-1]['meter']['after'] if state['rows'] else None
                                 before = refinement_budget.sample(refinement_meter(), previous)
@@ -940,7 +944,7 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             result, metrics = _analyze_trial(plan, state, observed, row, resolved['effective'], directory)
                             if path.is_symlink():
                                 raise ValueError('linked trial result')
-                            if result is not observed and path.exists():
+                            if path.exists():
                                 # Never overwrite a conflicting adapter result.
                                 _result_size(path.lstat())
                                 if read_trial_result(path, prep.sha(path)) != json.loads(json.dumps(observed, allow_nan=False)):
@@ -970,6 +974,12 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                             check_trial_environment(plan, state, saved, row)
                         elif row['status'] not in ('completed', 'passed', 'not_run'):
                             raise RuntimeError('unexpected trial status')
+                        # SQLite and native journals have now been reduced. Checkpoint
+                        # before pruning, and only after failed-trial isolation checks.
+                        if row.get('result') and row['status'] != 'not_run':
+                            row['retention'] = experiment_retention.finish(
+                                directory, report=path, sha256=row['result']['sha256'],
+                                isolated_failure=row['status'] == 'failed')
                 finally:
                     state['fleets'][str(n)]=backend.release(n);aliyun_bench.save(state_path,state)
             if any(r['status'] == 'failed' for r in state['rows']):

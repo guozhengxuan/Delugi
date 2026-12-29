@@ -8,7 +8,8 @@ from pathlib import Path
 
 from counterpart_artifacts import digest
 from counterpart_node import resolve_receipt
-from run_counterpart_local import prepare, execute
+import experiment_retention
+from run_counterpart_local import prepare, execute, save_verified
 
 
 def plan(config, manifest, output, cases, additional):
@@ -114,7 +115,13 @@ def run(config_path, manifest, output, cases, additional, *, continue_verified=F
         temporary.write_text(json.dumps(record, indent=2) + '\n')
         temporary.replace(index)
 
+    recovered = {}
+    if continue_verified:
+        for name in record['continuation']['offline_verified_trial_manifests']:
+            recovered[name] = save_verified('commit-moonshot', output/name)
     save()
+    for name, binding in recovered.items():
+        experiment_retention.finish(output/name, **binding)
     for name, resolved in cells:
         if record['trials'][name] == 'finished':
             continue
@@ -122,12 +129,14 @@ def run(config_path, manifest, output, cases, additional, *, continue_verified=F
         save()
         try:
             execute(resolved, output / name)
-        except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+            binding = save_verified(resolved['protocol'], output / name)
+        except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
             record['trials'][name] = 'interrupted-or-failed'
             save()
             raise
         record['trials'][name] = 'finished'
         save()
+        experiment_retention.finish(output/name, **binding)
 
 
 if __name__ == '__main__':

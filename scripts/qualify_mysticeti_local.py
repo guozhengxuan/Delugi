@@ -20,6 +20,7 @@ import time
 import adaptive_drain
 import campaign_traffic
 import counterpart_artifacts
+import experiment_retention
 import remote_native
 import replica_evidence
 
@@ -196,7 +197,10 @@ def run(args):
                rate=args.rate, duration_s=args.duration)
     row['metrics'] = sweep_results.metrics(summary, row)
     summary['throughput_accepted'] = campaign_execute.accepted(row)
-    (out/'summary.json').write_text(json.dumps(summary,allow_nan=False,indent=2)+'\n')
+    report = out/'summary.json'
+    report.write_text(json.dumps(summary,allow_nan=False,indent=2)+'\n')
+    if not args.defer_retention:
+        experiment_retention.finish(out, report=report, sha256=hashlib.sha256(report.read_bytes()).hexdigest())
     print(json.dumps(dict(nodes=args.nodes, rate=args.rate, early=early, throughput_accepted=summary['throughput_accepted'],
                          **{k:cohort[k] for k in ('scheduled','admitted','completed','unadmitted','admitted_unfinished')})))
 
@@ -210,4 +214,5 @@ if __name__ == '__main__':
                           ('useful-bytes',25),('delta-ms',2000),('jobs',3)]:
         parser.add_argument('--'+flag, type=int, default=default)
     parser.add_argument('--full-drain',action='store_true',help='Exercise the five-second fallback without early release')
+    parser.add_argument('--defer-retention', action='store_true', help=argparse.SUPPRESS)
     run(parser.parse_args())

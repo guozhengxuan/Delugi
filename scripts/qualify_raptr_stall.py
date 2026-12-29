@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import threading
 import time
 
 import campaign_execute as campaign
+import experiment_retention
 import replica_evidence as evidence
 import run_raptr_shared_local as native
 import run_raptr_sustained as sustained
@@ -260,6 +262,8 @@ def execute(binary, receipt, root, rate, stall):
         raise
     finally:
         native.atomic_json(root / 'qualification.json', run)
+    report = root / 'qualification.json'
+    experiment_retention.finish(root, report=report, sha256=hashlib.sha256(report.read_bytes()).hexdigest())
     return run
 
 

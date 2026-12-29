@@ -584,6 +584,7 @@ def below_capacity_evidence(trials, case, config):
 
 
 def main():
+    import experiment_retention
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -676,6 +677,8 @@ def main():
                 else:
                     os.environ[key] = value
             write_json(output / "manifest.json", manifest)
+        if record["status"] == "passed":
+            experiment_retention.finish(output / label, report=child, sha256=record["manifest"]["sha256"])
     verify_spec_unchanged(manifest["specification"])
     if frontier.enabled(config) and not args.plan_only:
         manifest["healthy_frontiers"] = []

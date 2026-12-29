@@ -250,6 +250,7 @@ def trial_plan(protocols, rates, repeats):
 
 
 def main():
+    import experiment_retention
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rates", type=int, nargs="+", default=[1000, 4000])
     parser.add_argument("--repeats", type=int, default=3)
@@ -382,6 +383,8 @@ def main():
                 print(f"Failed {label}: {error}", flush=True)
             manifest["aggregate"] = aggregate(manifest["trials"])
             write_json(manifest_path, manifest)
+            if trial["status"] == "passed":
+                experiment_retention.finish(directory, report=child_manifest, sha256=trial["manifest"]["sha256"])
         manifest["status"] = "passed" if all(trial["status"] == "passed" for trial in manifest["trials"]) else "failed"
         if args.network_delay_ms is not None and args.network_delay_ms > 0:
             manifest["calibration_after"] = calibration(output / "calibration-after", args.network_delay_ms)
