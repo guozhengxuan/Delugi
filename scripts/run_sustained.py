@@ -385,6 +385,168 @@ def _matched_window(database, cohort, duration_us, warmup_us, useful_bytes):
                   membership='scheduled during measurement, excluding warmup carry-over')
 
 
+def _window(result, snapshots, origins, total_rate, transaction_size, warmup_seconds, batch_ms, nodes, bound_ms):
+    result.update(summarize_windows({i: snapshots[i] for i in origins}, total_rate, transaction_size, warmup_seconds, batch_ms))
+    # Traffic always covers the whole committee, including the fixed faulty
+    # identity. After a pause its window counters are diagnostic only; the
+    # precise completed cohort and total-run costs are retained separately.
+    if len(snapshots) == nodes and all(s["measurement_end"] is not None for s in snapshots.values()):
+        whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
+        for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
+            result["comparison"][key] = whole["comparison"][key]
+    else:
+        result["comparison"]["traffic_window_includes_paused_replica"] = False
+    result["comparison"]["replicas"] = nodes
+    result["comparison"]["protocol_bound_ms"] = bound_ms
+
+
+def _frozen(result, controller, config, snapshots, origins, total_rate, transaction_size,
+            warmup_seconds, batch_ms, storage_profile, proposal_compression, compact_vote,
+            vote_profile, pause_replica, fault_submissions, silent_first_leader, nodes):
+    result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
+    result.update(proposal_report(config, snapshots))
+    if "proposal_compression_stats" in result:
+        result["comparison"].update(proposal_compression=proposal_compression,
+            proposal_compression_role="experimental",
+            proposal_compression_stats=result["proposal_compression_stats"]["measurement_window"])
+    if config["ordering_mode"] in RECOVERY_MODES:
+        result["recovery"] = validate_recovery_snapshots(config, snapshots)
+        if any(s.get("compact_vote", False) is not compact_vote for s in snapshots.values()):
+            raise AssertionError("replica compact_vote mode differs from configuration")
+        if compact_vote:
+            result.update(vote_profile, descriptor_repair={
+                i: s["descriptor_repair"] for i, s in snapshots.items()})
+    if pause_replica is not None:
+        whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
+        for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
+            result["comparison"][key] = whole["comparison"][key]
+        result["comparison"]["traffic_window_includes_paused_replica"] = True
+        result["comparison"]["traffic_window_note"] = "faulty replica boundaries can be delayed by process suspension; total-run absolute costs are authoritative"
+    generated = sum(s["load"]["inserted"] for s in snapshots.values()) + sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
+    result["drain_complete"] = all(snapshots[i]["executed_count"] == generated and arrivals_drained(snapshots[i]) for i in origins)
+    if any(s["executed_count"] > generated for s in snapshots.values()):
+        raise AssertionError("replica executed more transactions than were generated")
+    result["agreement"] = assert_correct_prefixes(controller, snapshots, origins)
+    minimum_output = min(s["executed_count"] for s in snapshots.values())
+    try:
+        result["agreement"]["all_replica_minimum_diagnostic"] = assert_common_prefix(
+            controller.many(list(range(nodes)), "prefix", count=minimum_output), minimum_output, nodes)
+    except AssertionError as error:
+        result["agreement"]["all_replica_minimum_diagnostic"] = {"common_prefix_count": minimum_output,
+            "replicas_agree_on_common_prefix": False, "error": str(error),
+            "boundary": "faulty replica output is diagnostic; correct overlap prefixes are the correctness gate"}
+    result["agreement"]["executed_counts"] = {i:s["executed_count"] for i,s in snapshots.items()}
+    result["agreement"]["unique_generated_transactions"] = generated
+    if result["drain_complete"]:
+        if not silent_first_leader:
+            result["agreement"].update(assert_agreement(snapshots, sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)))
+    if silent_first_leader:
+        delivered={i:snapshots[i]['last_delivered'] for i in origins}
+        if any(r<4 for r in delivered.values()) or snapshots[0]['executed_count']:
+            raise AssertionError('silent first leader failed to remain silent or honest delivery did not reach round4')
+        result['fault']['honest_last_delivered']=delivered
+        result['fault']['anchor_evidence']='streaming prefix progress; exact2/3/4 anchors are checked by the finite fixture'
+    result["global_pending_by_replica"] = {i:generated-s["executed_count"] for i,s in snapshots.items()}
+    final_traffic = [tcp_counters(s) for s in snapshots.values()]
+    if sum(t["written_bytes"] for t in final_traffic) != sum(t["read_bytes"] for t in final_traffic):
+        raise AssertionError("drained TCP reads and writes differ")
+    result["final_tcp"] = final_traffic
+    result["final_backlog"] = [s["load"]["pending"] for s in snapshots.values()]
+    result["observer_window_metrics"] = dict(result["comparison"])
+
+
+def _receipts(result, directory, binary, config_path, origins, cohort_accounting, cohort_observer,
+              receipt_archive, receipt_index, final_traffic):
+    if cohort_accounting or cohort_observer == "compact":
+        receipt_verification = subprocess.run([str(binary), "--config", str(config_path), "--verify-workload-archive", receipt_archive["path"]],
+            cwd=ROOT, capture_output=True, text=True)
+        (directory / "receipt-verification.stdout").write_text(receipt_verification.stdout)
+        (directory / "receipt-verification.stderr").write_text(receipt_verification.stderr)
+        if receipt_verification.returncode:
+            raise AssertionError(f"authenticated receipt verification failed: {receipt_verification.stderr.strip()}")
+        verified_receipts = json.loads(receipt_verification.stdout)
+        if verified_receipts.get("verified") is not True or verified_receipts.get("index_sha256") != receipt_archive["sha256"]:
+            raise AssertionError("verified receipt archive differs from collected index")
+        result["observer_receipt_archive"] = receipt_archive
+        result["observer_receipt_authentication"] = verified_receipts
+        result["observer_receipt"] = observer_receipts.summarize(receipt_index, directory / "receipts", origins)
+        denominator = result["observer_receipt"]
+        total_written = sum(t["written_bytes"] for t in final_traffic)
+        result["observer_finite_cost"] = {"written_bytes": total_written,
+            "reference_replica": denominator["reference_replica"],
+            "exact_m_out_bytes": denominator["reference_m_out_bytes"],
+            "unique_eligible_u_out_bytes": denominator["reference_unique_eligible_u_out_bytes"],
+            "written_bytes_per_m_out_byte": total_written / denominator["reference_m_out_bytes"] if denominator["reference_m_out_bytes"] else None,
+            "written_bytes_per_u_out_byte": total_written / denominator["reference_unique_eligible_u_out_bytes"] if denominator["reference_unique_eligible_u_out_bytes"] else None,
+            "boundary": "whole committee actual TCP writes through quiescence and transport drain; one declared output prefix; honest event-latched origin eligibility; receipt control bytes excluded"}
+    result["cohort_observer"] = cohort_observer
+    result["observer_cost_boundary"] = "detailed observer above common finite bitmaps and exact receipts; post-freeze receipt signing, queries and verification excluded from measured protocol interval"
+
+
+def _report(result, snapshots, origins, total_rate, transaction_size, useful_bytes, deadline_ms,
+            cohort_accounting, cohort_observer, completed_mean_ms, final_traffic, fault_replica,
+            fault_submissions, measure_costs):
+    if cohort_accounting and cohort_observer == "full":
+        result["cost"] = cost_ratios(result["comparison"]["replica_tcp_written_bytes"], result["cohort"])
+        result["total_run_tcp_written_bytes"] = sum(t["written_bytes"] for t in final_traffic)
+        result["finite_run_cost"] = cost_ratios(result["total_run_tcp_written_bytes"], result["cohort"], boundary="finite_run")
+        final_categories = [written_categories(snapshot) for snapshot in snapshots.values()]
+        result["finite_run_written_categories"] = ({"available": True, **{key: sum(row[key] for row in final_categories)
+            for key in (*WRITTEN_CATEGORY_KEYS, "total_written_bytes")}} if all(row["available"] for row in final_categories)
+            else {"available": False, "reason": "actual-written categories unavailable in legacy snapshots"})
+        if result["comparison"]["written_categories"]["available"]:
+            result["cost_by_written_category"] = {key: cost_ratios(result["comparison"]["written_categories"][key], result["cohort"])
+                for key in WRITTEN_CATEGORY_KEYS}
+        if result["finite_run_written_categories"]["available"]:
+            result["finite_run_cost_by_written_category"] = {key: cost_ratios(result["finite_run_written_categories"][key], result["cohort"], boundary="finite_run")
+                for key in WRITTEN_CATEGORY_KEYS}
+        result["legacy_completed_window_diagnostics"] = dict(result["comparison"])
+        window = result["cohort"]["window"]
+        result["comparison"].update(window)
+        result["comparison"].update(endpoint_contract=ENDPOINT, accounting_schema=1,
+            useful_transaction_bytes=useful_bytes, transaction_bytes=transaction_size,
+            latency_endpoint="admission to origin-local payload-verified contiguous output; intended-arrival cohort with censoring",
+            cohort=result["cohort"], mean_latency_ms=None,
+            deadline_ms=deadline_ms, cost=result["cost"],
+            correct_replicas=origins, scheduled_count=result["cohort"]["scheduled"])
+        result["comparison"]["generated_count"] = window["admission_count"]
+        result["comparison"]["generation_tps"] = window["admission_tps"]
+        result["comparison"]["generation_target_met"] = window["admission_tps"] >= .95 * total_rate
+        result["comparison"]["completion_target_met"] = window["unique_completion_tps"] >= .95 * total_rate
+        result["comparison"]["mean_latency_ms"] = completed_mean_ms
+        result["comparison"]["mean_latency_population"] = "completed members of intended-arrival cohort; quantiles retain unfinished"
+    if cohort_observer == "compact":
+        result["comparison_eligible"] = False
+        result["comparison"].update(comparison_eligible=False, latency_available=False,
+            mean_latency_ms=None, cohort=None, endpoint_contract=None,
+            useful_transaction_bytes=useful_bytes,
+            compact_receipt=result["observer_receipt"],
+            population="sampled own-origin eligible completions; finite all-correct membership separately retained")
+        result["latency_quantiles"] = None
+        result["latency_histogram_ms"] = None
+        if any(any(value for value in snapshot.get("detailed_observer_storage", {}).values()) for snapshot in snapshots.values()):
+            raise AssertionError("compact mode retained detailed observer storage")
+    result["fault_accounting"] = {i: s.get("fault_omitted", {}) for i, s in snapshots.items()}
+    if fault_replica is not None:
+        omitted = sum(row["messages"] for rows in result["fault_accounting"].values() for row in rows.values())
+        result["fault"]["omitted_messages"] = omitted
+        result["fault"]["efficacy"] = "effective_logical_omission" if omitted else "no_op_fault_smoke"
+        result["fault"]["authored_transaction_count"] = sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
+        result["fault"]["honest_ingress_transaction_count"] = sum(s["load"]["inserted"] for s in snapshots.values())
+    result["construction_accounting"] = {i: {"construction": s.get("construction", {}),
+        "empty_inputs_with_pending_local_requests": s.get("empty_inputs_with_pending_local_requests", 0),
+        "pending_materialization": s.get("pending_materialization", 0)} for i, s in snapshots.items()}
+    result["resource_observer_enabled"] = measure_costs
+    result["resources"] = {i: {"process": s.get("process_resources", {}),
+                               "operation_costs": s.get("operation_costs", {}),
+                               "retained_state": s.get("retained_state", {})} for i, s in snapshots.items()}
+    result["hottest_replica_total_written_bytes"] = max(t["written_bytes"] for t in final_traffic)
+    result["generation_target_met"] = result["comparison"]["generation_target_met"]
+    result["completion_target_met"] = result["comparison"]["completion_target_met"]
+    result["comparison"]["drain_complete"] = result["drain_complete"]
+    result["status"] = "passed"
+
+
 def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds,
               transaction_size=512, batch_ms=10, bound_ms=250, drain_seconds=30,
               ordering_batch=True, round_barrier_ms=None, progress_pacing_ms=None, ordering_mode=None,
@@ -597,18 +759,13 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             time.sleep(.5)
         else:
             raise TimeoutError("replicas did not finish their measurement windows")
-        result.update(summarize_windows({i: snapshots[i] for i in origins}, total_rate, transaction_size, warmup_seconds, batch_ms))
-        # Traffic always covers the whole committee, including the fixed faulty
-        # identity. After a pause its window counters are diagnostic only; the
-        # precise completed cohort and total-run costs are retained separately.
-        if len(snapshots) == nodes and all(s["measurement_end"] is not None for s in snapshots.values()):
-            whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
-            for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
-                result["comparison"][key] = whole["comparison"][key]
+        deferred = getattr(deployment, 'defer_verification', False)
+        if deferred:
+            if not adaptive or len(origins) != nodes or not cohort_accounting or cohort_observer != 'full':
+                raise ValueError('post-release capture requires a healthy full-observer run')
+            window_snapshots = snapshots
         else:
-            result["comparison"]["traffic_window_includes_paused_replica"] = False
-        result["comparison"]["replicas"] = nodes
-        result["comparison"]["protocol_bound_ms"] = bound_ms
+            _window(result, snapshots, origins, total_rate, transaction_size, warmup_seconds, batch_ms, nodes, bound_ms)
         drain_started = time.monotonic()
         # The controller deadline only guards a hung replica. Healthy
         # matched sweeps use each host's monotonic window end and timer.
@@ -649,56 +806,16 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         else:
             raise TimeoutError("transport did not drain after quiescence")
         assert_healthy(snapshots)
-        result["storage"] = validate_storage_snapshots(snapshots, storage_profile)
-        result.update(proposal_report(config, snapshots))
-        if "proposal_compression_stats" in result:
-            result["comparison"].update(proposal_compression=proposal_compression,
-                proposal_compression_role="experimental",
-                proposal_compression_stats=result["proposal_compression_stats"]["measurement_window"])
-        if config["ordering_mode"] in RECOVERY_MODES:
-            result["recovery"] = validate_recovery_snapshots(config, snapshots)
-            if any(s.get("compact_vote", False) is not compact_vote for s in snapshots.values()):
-                raise AssertionError("replica compact_vote mode differs from configuration")
-            if compact_vote:
-                result.update(vote_profile, descriptor_repair={
-                    i: s["descriptor_repair"] for i, s in snapshots.items()})
-        if pause_replica is not None:
-            whole = summarize_windows(snapshots, total_rate, transaction_size, warmup_seconds, batch_ms)
-            for key in ("replica_tcp_written_bytes", "replica_tcp_read_bytes", "replica_tcp_written_bytes_per_second", "written_categories"):
-                result["comparison"][key] = whole["comparison"][key]
-            result["comparison"]["traffic_window_includes_paused_replica"] = True
-            result["comparison"]["traffic_window_note"] = "faulty replica boundaries can be delayed by process suspension; total-run absolute costs are authoritative"
-        generated = sum(s["load"]["inserted"] for s in snapshots.values()) + sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
-        result["drain_complete"] = all(snapshots[i]["executed_count"] == generated and arrivals_drained(snapshots[i]) for i in origins)
-        if any(s["executed_count"] > generated for s in snapshots.values()):
-            raise AssertionError("replica executed more transactions than were generated")
-        result["agreement"] = assert_correct_prefixes(controller, snapshots, origins)
-        minimum_output = min(s["executed_count"] for s in snapshots.values())
-        try:
-            result["agreement"]["all_replica_minimum_diagnostic"] = assert_common_prefix(
-                controller.many(list(range(nodes)), "prefix", count=minimum_output), minimum_output, nodes)
-        except AssertionError as error:
-            result["agreement"]["all_replica_minimum_diagnostic"] = {"common_prefix_count": minimum_output,
-                "replicas_agree_on_common_prefix": False, "error": str(error),
-                "boundary": "faulty replica output is diagnostic; correct overlap prefixes are the correctness gate"}
-        result["agreement"]["executed_counts"] = {i:s["executed_count"] for i,s in snapshots.items()}
-        result["agreement"]["unique_generated_transactions"] = generated
-        if result["drain_complete"]:
-            if not silent_first_leader:
-                result["agreement"].update(assert_agreement(snapshots, sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)))
-        if silent_first_leader:
-            delivered={i:snapshots[i]['last_delivered'] for i in origins}
-            if any(r<4 for r in delivered.values()) or snapshots[0]['executed_count']:
-                raise AssertionError('silent first leader failed to remain silent or honest delivery did not reach round4')
-            result['fault']['honest_last_delivered']=delivered
-            result['fault']['anchor_evidence']='streaming prefix progress; exact2/3/4 anchors are checked by the finite fixture'
-        result["global_pending_by_replica"] = {i:generated-s["executed_count"] for i,s in snapshots.items()}
-        final_traffic = [tcp_counters(s) for s in snapshots.values()]
-        if sum(t["written_bytes"] for t in final_traffic) != sum(t["read_bytes"] for t in final_traffic):
-            raise AssertionError("drained TCP reads and writes differ")
-        result["final_tcp"] = final_traffic
-        result["final_backlog"] = [s["load"]["pending"] for s in snapshots.values()]
-        result["observer_window_metrics"] = dict(result["comparison"])
+        if deferred:
+            from common_capture import freeze_delugi
+            result['pending_replay'] = freeze_delugi(controller, window_snapshots, snapshots, origins,
+                total_rate=total_rate, transaction_size=transaction_size, warmup_seconds=warmup_seconds,
+                batch_ms=batch_ms, storage_profile=storage_profile, proposal_compression=proposal_compression,
+                compact_vote=compact_vote, vote_profile=vote_profile, measure_costs=measure_costs)
+        else:
+            _frozen(result, controller, config, snapshots, origins, total_rate, transaction_size,
+                    warmup_seconds, batch_ms, storage_profile, proposal_compression, compact_vote,
+                    vote_profile, pause_replica, fault_submissions, silent_first_leader, nodes)
         # Both observer modes authenticate the same bounded finite receipts.
         # Each frozen stream has a distinct control socket, sequence and
         # destination. Keep the existing live-deployment policy. Locally
@@ -712,7 +829,8 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         def collect_receipts():
             return observer_receipts.collect(
                 controller, snapshots, directory / "receipts", origins, observer_receipts.configured_counts(config),
-                cohort_observer, workers=nodes if parallel_archive else 1)
+                cohort_observer, workers=nodes if parallel_archive else 1,
+                **({'defer_prefix': True} if deferred else {}))
 
         if local_shards:
             # Only frozen observers are queried here. The controller reads
@@ -737,30 +855,16 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
         controller.many(list(range(nodes)), "stop")
         for child in children:
             child.process.wait(timeout=5)
-        if cohort_accounting or cohort_observer == "compact":
-            receipt_verification = subprocess.run([str(binary), "--config", str(config_path), "--verify-workload-archive", receipt_archive["path"]],
-                cwd=ROOT, capture_output=True, text=True)
-            (directory / "receipt-verification.stdout").write_text(receipt_verification.stdout)
-            (directory / "receipt-verification.stderr").write_text(receipt_verification.stderr)
-            if receipt_verification.returncode:
-                raise AssertionError(f"authenticated receipt verification failed: {receipt_verification.stderr.strip()}")
-            verified_receipts = json.loads(receipt_verification.stdout)
-            if verified_receipts.get("verified") is not True or verified_receipts.get("index_sha256") != receipt_archive["sha256"]:
-                raise AssertionError("verified receipt archive differs from collected index")
-            result["observer_receipt_archive"] = receipt_archive
-            result["observer_receipt_authentication"] = verified_receipts
-            result["observer_receipt"] = observer_receipts.summarize(receipt_index, directory / "receipts", origins)
-            denominator = result["observer_receipt"]
-            total_written = sum(t["written_bytes"] for t in final_traffic)
-            result["observer_finite_cost"] = {"written_bytes": total_written,
-                "reference_replica": denominator["reference_replica"],
-                "exact_m_out_bytes": denominator["reference_m_out_bytes"],
-                "unique_eligible_u_out_bytes": denominator["reference_unique_eligible_u_out_bytes"],
-                "written_bytes_per_m_out_byte": total_written / denominator["reference_m_out_bytes"] if denominator["reference_m_out_bytes"] else None,
-                "written_bytes_per_u_out_byte": total_written / denominator["reference_unique_eligible_u_out_bytes"] if denominator["reference_unique_eligible_u_out_bytes"] else None,
-                "boundary": "whole committee actual TCP writes through quiescence and transport drain; one declared output prefix; honest event-latched origin eligibility; receipt control bytes excluded"}
-        result["cohort_observer"] = cohort_observer
-        result["observer_cost_boundary"] = "detailed observer above common finite bitmaps and exact receipts; post-freeze receipt signing, queries and verification excluded from measured protocol interval"
+        if deferred:
+            result['pending_replay'].update(receipt_archive=receipt_archive, config_sha256=sha_file(config_path))
+            result['transfers'] = deployment.download_shards(origins, directory.parent)
+            result['status'] = 'captured'
+            return result
+        final_traffic = result['final_tcp']
+        _receipts(result, directory, binary, config_path, origins, cohort_accounting, cohort_observer,
+                  receipt_archive if cohort_accounting or cohort_observer == 'compact' else None,
+                  receipt_index if cohort_accounting or cohort_observer == 'compact' else None, final_traffic)
+        completed_mean_ms = None
         if local_shards:
             from delugi_origin import finish_shards
             completed_mean_ms = finish_shards(result, config, deployment.evidence_shards(origins))
@@ -810,65 +914,9 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             result["cohort_database"] = {"path": str(database.path), "sha256": sha_file(database.path),
                 "bytes": database.path.stat().st_size, "cache_bytes": 16 * 1024 * 1024,
                 "temporary_sorting": "file-backed", "quantiles": "exact nearest-rank SQL; censored cohort retained"}
-        if cohort_accounting and cohort_observer == "full":
-            result["cost"] = cost_ratios(result["comparison"]["replica_tcp_written_bytes"], result["cohort"])
-            result["total_run_tcp_written_bytes"] = sum(t["written_bytes"] for t in final_traffic)
-            result["finite_run_cost"] = cost_ratios(result["total_run_tcp_written_bytes"], result["cohort"], boundary="finite_run")
-            final_categories = [written_categories(snapshot) for snapshot in snapshots.values()]
-            result["finite_run_written_categories"] = ({"available": True, **{key: sum(row[key] for row in final_categories)
-                for key in (*WRITTEN_CATEGORY_KEYS, "total_written_bytes")}} if all(row["available"] for row in final_categories)
-                else {"available": False, "reason": "actual-written categories unavailable in legacy snapshots"})
-            if result["comparison"]["written_categories"]["available"]:
-                result["cost_by_written_category"] = {key: cost_ratios(result["comparison"]["written_categories"][key], result["cohort"])
-                    for key in WRITTEN_CATEGORY_KEYS}
-            if result["finite_run_written_categories"]["available"]:
-                result["finite_run_cost_by_written_category"] = {key: cost_ratios(result["finite_run_written_categories"][key], result["cohort"], boundary="finite_run")
-                    for key in WRITTEN_CATEGORY_KEYS}
-            result["legacy_completed_window_diagnostics"] = dict(result["comparison"])
-            window = result["cohort"]["window"]
-            result["comparison"].update(window)
-            result["comparison"].update(endpoint_contract=ENDPOINT, accounting_schema=1,
-                useful_transaction_bytes=useful_bytes, transaction_bytes=transaction_size,
-                latency_endpoint="admission to origin-local payload-verified contiguous output; intended-arrival cohort with censoring",
-                cohort=result["cohort"], mean_latency_ms=None,
-                deadline_ms=deadline_ms, cost=result["cost"],
-                correct_replicas=origins, scheduled_count=result["cohort"]["scheduled"])
-            result["comparison"]["generated_count"] = window["admission_count"]
-            result["comparison"]["generation_tps"] = window["admission_tps"]
-            result["comparison"]["generation_target_met"] = window["admission_tps"] >= .95 * total_rate
-            result["comparison"]["completion_target_met"] = window["unique_completion_tps"] >= .95 * total_rate
-            result["comparison"]["mean_latency_ms"] = completed_mean_ms
-            result["comparison"]["mean_latency_population"] = "completed members of intended-arrival cohort; quantiles retain unfinished"
-        if cohort_observer == "compact":
-            result["comparison_eligible"] = False
-            result["comparison"].update(comparison_eligible=False, latency_available=False,
-                mean_latency_ms=None, cohort=None, endpoint_contract=None,
-                useful_transaction_bytes=useful_bytes,
-                compact_receipt=result["observer_receipt"],
-                population="sampled own-origin eligible completions; finite all-correct membership separately retained")
-            result["latency_quantiles"] = None
-            result["latency_histogram_ms"] = None
-            if any(any(value for value in snapshot.get("detailed_observer_storage", {}).values()) for snapshot in snapshots.values()):
-                raise AssertionError("compact mode retained detailed observer storage")
-        result["fault_accounting"] = {i: s.get("fault_omitted", {}) for i, s in snapshots.items()}
-        if fault_replica is not None:
-            omitted = sum(row["messages"] for rows in result["fault_accounting"].values() for row in rows.values())
-            result["fault"]["omitted_messages"] = omitted
-            result["fault"]["efficacy"] = "effective_logical_omission" if omitted else "no_op_fault_smoke"
-            result["fault"]["authored_transaction_count"] = sum(len(r["reply"]["data"]["transactions"]) for r in fault_submissions)
-            result["fault"]["honest_ingress_transaction_count"] = sum(s["load"]["inserted"] for s in snapshots.values())
-        result["construction_accounting"] = {i: {"construction": s.get("construction", {}),
-            "empty_inputs_with_pending_local_requests": s.get("empty_inputs_with_pending_local_requests", 0),
-            "pending_materialization": s.get("pending_materialization", 0)} for i, s in snapshots.items()}
-        result["resource_observer_enabled"] = measure_costs
-        result["resources"] = {i: {"process": s.get("process_resources", {}),
-                                   "operation_costs": s.get("operation_costs", {}),
-                                   "retained_state": s.get("retained_state", {})} for i, s in snapshots.items()}
-        result["hottest_replica_total_written_bytes"] = max(t["written_bytes"] for t in final_traffic)
-        result["generation_target_met"] = result["comparison"]["generation_target_met"]
-        result["completion_target_met"] = result["comparison"]["completion_target_met"]
-        result["comparison"]["drain_complete"] = result["drain_complete"]
-        result["status"] = "passed"
+        _report(result, snapshots, origins, total_rate, transaction_size, useful_bytes, deadline_ms,
+                cohort_accounting, cohort_observer, completed_mean_ms, final_traffic, fault_replica,
+                fault_submissions, measure_costs)
     except Exception as error:
         result["error"] = f"{type(error).__name__}: {error}"
     finally:
@@ -904,7 +952,7 @@ def run_trial(binary, directory, total_rate, warmup_seconds, measurement_seconds
             result["status"] = "failed"
             result["cleanup_errors"] = cleanup_errors
             result["error"] = "; ".join(filter(None, [result.get("error"), *cleanup_errors]))
-        if result["status"] == "passed" and any(c["exit_code"] != 0 or c["telemetry_errors"] for c in result["children"]):
+        if result["status"] in ("passed", "captured") and any(c["exit_code"] != 0 or c["telemetry_errors"] for c in result["children"]):
             result["status"], result["error"] = "failed", "replica exit or telemetry failure"
         (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result

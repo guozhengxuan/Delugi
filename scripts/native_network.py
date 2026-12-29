@@ -39,6 +39,7 @@ class NativeNetwork(RemoteDeployment):
         self.nonce=plan["nonce"];self.remote_directory=str(root/"controller/scripts")
         self.endpoints=plan["endpoints"];self.connections=connections
         self.aggregate=(plan.get('network') or {}).get('rate_mbps')
+        self.skip_observation = plan.get("defer_verification") is True
 
     def egress_rpc(self,host,request):
         reply=json.loads(self.execute(host,['sudo','-n',self.remote_python(host),self.remote_directory+'/linux_egress.py'],
@@ -48,6 +49,14 @@ class NativeNetwork(RemoteDeployment):
 
     def configure_network(self):
         if observed_wan(self.inventory.get('netem')):
+            if getattr(self, 'skip_observation', False):
+                if any(h.get('egress_policy') == 'gcp-cross-region-htb' for h in self.hosts.values()):
+                    raise ValueError('capture-only network mode is for Aliyun')
+                self.network_evidence.update(backend='observed-provider-wan-v1',
+                    settings=self.inventory['netem'], observed_rtt=None,
+                    synthetic_network_changes=False, bandwidth_calibrated=False,
+                    bandwidth_scope='declared provider public-egress cap, no probe')
+                return self.network_evidence
             echoes = []
             try:
                 if hasattr(self, 'endpoints'):

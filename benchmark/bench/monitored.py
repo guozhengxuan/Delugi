@@ -10,7 +10,6 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal
 import ipaddress
-from itertools import accumulate
 from math import ceil
 import multiprocessing
 import os
@@ -28,8 +27,8 @@ import alibaba_deployment as cloud
 import campaign_budget
 import aliyun_policy
 
-# Five serial regions must authenticate and join the NIC meter. The total
-# campaign clock starts before the first region and never resets at this gate.
+# Concurrent regions must all authenticate and join the NIC meter. The total
+# campaign clock starts before launch and never resets at this gate.
 SETUP_LIMIT_S = 900
 # Two seconds normally, plus one bounded wait for a single region
 # of outstanding replies. Leave room for the poll interval, receipt fsync and monitor callback.
@@ -46,7 +45,7 @@ def _heartbeat_limits(nodes, enrolled, joining):
     if joining:
         return 2, 17  # TrafficWatch uses its 15 s startup timeout for this poll.
     if nodes == 31 and 0 < enrolled < nodes:
-        # Peers and installation are blocked. Allow one delayed reply without
+        # Peer traffic is blocked. Allow one delayed reply without
         # retries while leaving room for the next join within its 22 s gate.
         return 5, 6
     return 2, ACTIVE_GAP_S if enrolled == nodes else 2.5
@@ -242,12 +241,23 @@ class FleetCost:
     def __init__(self, plans, prior_setup_fen=0):
         self.prior = campaign_budget.money(prior_setup_fen)
         self.plans = plans
-        self.enrollment_ends = tuple(accumulate(p['maximum_instances'] for p in plans))
         self.regions = [p['region'] for p in plans for _ in range(p['maximum_instances'])]
         self.charged = {r: 0 for r in self.regions}
         self.last = None
 
-    def record(self, row, host_count):
+    def check_join(self, hosts, selected):
+        """Accept exactly one whole region, in any order, without replacing a session."""
+        joining = selected[len(hosts):]
+        if not joining or selected[:len(hosts)] != hosts:
+            raise ValueError('monitor placement mismatch')
+        region = joining[0]['region']
+        expected = [i for i, r in enumerate(self.regions) if r == region]
+        if (any(h['region'] == region for h in hosts)
+                or any(h['region'] != region or type(h['replica']) is not int for h in joining)
+                or [h['replica'] for h in joining] != expected):
+            raise ValueError('monitor placement mismatch')
+
+    def record(self, row, host_count, *, enrolled=None):
         previous = self.last['hosts'] if self.last else []
         if (not 0 < host_count <= len(self.regions) or host_count < len(previous)
                 or len(row['hosts']) != host_count
@@ -258,10 +268,16 @@ class FleetCost:
                      (self.last['unix_ns'] - self.last['monotonic_ns'] + self.last['started_ns']) // hour
                      == row['unix_ns'] // hour)
         charged = self.charged.copy()
+        seen = set()
         for i, h in enumerate(row['hosts']):
-            if h['region'] != self.regions[i] or h['replica'] != i:
-                raise RuntimeError('traffic sample placement mismatch')
             old = previous[i] if i < len(previous) else None
+            replica = h['replica']
+            if (type(replica) is not int or not 0 <= replica < len(self.regions)
+                    or replica in seen or h['region'] != self.regions[replica]
+                    or (old and old['replica'] != replica)
+                    or (enrolled is not None and enrolled[i]['replica'] != replica)):
+                raise RuntimeError('traffic sample placement mismatch')
+            seen.add(replica)
             rx = h['rx_bytes'] - (old['rx_bytes'] if old else 0)
             tx = h['tx_bytes'] - (old['tx_bytes'] if old else 0)
             if min(rx, tx) < 0:
@@ -271,8 +287,8 @@ class FleetCost:
         self.last = row
 
     def status(self, elapsed):
-        # Budget every host from the controller launch including setup,
-        # even before later regions start. Allow at least two minutes.
+        # Budget every host from controller launch, including setup.
+        # Allow at least two minutes.
         seconds = max(120, ceil(elapsed))
         compute = sum(ceil(Decimal(str(p['hourly_quote_cny'])) * p['maximum_instances'] * seconds / 36)
                       for p in self.plans)
@@ -324,13 +340,16 @@ def refinement_sample(root, live, prior_setup_fen=0, nodes=50, limits=None):
 
 
 def _binding(bench, plans):
-    return campaign_budget.digest(dict(settings=bench.settings.data, plans=plans))
+    return campaign_budget.digest(dict(settings=bench.settings.data, plans=plans,
+                                       verifiers=getattr(bench, 'offline_verifiers', None)))
 
 
 def _worker(settings, params, authorization, start, pulse, metered, teardown, cancel, expected):
     os.setsid()
     bench = Bench(settings, params)
+    bench.post_release = True
     plans = validate(bench, authorization)
+    bench.validate()
     if _binding(bench, plans) != expected:
         raise ValueError('monitored settings or regional lease changed before launch')
     root = bench.settings.root
@@ -396,23 +415,27 @@ def _worker(settings, params, authorization, start, pulse, metered, teardown, ca
             if nodes in cloud.POOLED_LAYOUTS:
                 if not live():
                     raise TimeoutError('expired meter during regional authentication')
-                self.sampled.extend(self._hosts(instances, known, offset))
+                regional = self._hosts(instances, known, offset)
+                self.sampled.extend(regional)
                 self._sample(self.sampled)
+                if len(self.sampled) == nodes:
+                    ready.set()
+                return regional
 
-        def _overlay(self, hosts, leases):
+        def _overlay(self, hosts, leases, *, prepared=None):
             if len(hosts) != nodes or len(leases) != len(plans):
                 raise ValueError('incomplete monitored fleet')
             if nodes in cloud.POOLED_LAYOUTS:
                 # The final inventory references the combined pinned file.
                 if [dict(h, known_hosts_file=None) for h in hosts] != [
-                        dict(h, known_hosts_file=None) for h in self.sampled]:
+                        dict(h, known_hosts_file=None) for h in sorted(self.sampled, key=lambda h: h['replica'])]:
                     raise ValueError('meter and overlay inventories differ')
             else:
                 self._sample(hosts)
             ready.set()
             if not live():
                 raise TimeoutError('expired meter before overlay access')
-            super()._overlay(hosts, leases)
+            super()._overlay(hosts, leases, prepared=prepared)
 
         def action(self, action, *, expected_root=None):
             if action == 'destroy':
@@ -466,18 +489,30 @@ def cleanup(settings, nodes=4):
             raise RuntimeError('missing bound fleet identity, inspect exact lease records')
         return
     expected = Path(read(binding)['directory'])
+    leases = [str(expected / f'lease-{i}.json') for i in range(len(manager.selected['lease_plans']))]
+
+    def confirmed(record):
+        if record['closed'] is not True:
+            return False
+        if not leases or record['leases'] != leases:
+            raise RuntimeError('closed fleet does not cover the expected regional leases')
+        manager._check_lease_paths()
+        return all(not Path(p).is_symlink() and read(p).get('closed') is True for p in leases)
+
     for attempt in range(3):
         record = manager.load(expected_root=expected)
-        if record['closed'] and all(read(p).get('closed') for p in record['leases']):
-            return
+        if confirmed(record):
+            return True
         try:
             manager.action('destroy', expected_root=expected)
         except Exception:
             if attempt == 2:
                 raise
             time.sleep(3)
-    if not all(read(p).get('closed') for p in manager.record['leases']):
+    record = manager.load(expected_root=expected)
+    if not confirmed(record):
         raise RuntimeError('incomplete monitored cleanup')
+    return True
 
 
 def finalize_interrupted(root):
@@ -506,6 +541,7 @@ def finalize_interrupted(root):
 def supervise(settings, params, authorization, *, on_sample=None):
     """Start exactly one worker, or fail before launch. Never resume or repeat."""
     bench = Bench(settings, params)
+    bench.post_release = True
     plans = validate(bench, authorization)
     bench.validate()
     root = bench.settings.root
@@ -539,6 +575,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
                                            'plan_sha256': authorization['plan_sha256']}
                                           if aliyun_policy.valid(policy, nodes) else {}),
                                        budget_fen=authorization['budget_fen'], nodes=nodes))
+    stop_error = None
     worker.start()
     try:
         with ExitStack() as stack:
@@ -551,22 +588,23 @@ def supervise(settings, params, authorization, *, on_sample=None):
                 if len(hosts) < nodes and (root/'meter-hosts.json').exists():
                     selected = read(root/'meter-hosts.json')
                     if selected != hosts:
-                        expected = cost.regions if cost else [p['region'] for p in plans]
-                        count = next(n for n in cost.enrollment_ends if n > len(hosts)) if cost else nodes
-                        if (selected[:len(hosts)] != hosts or len(selected) != count
-                                or [h['region'] for h in selected] != expected[:count]):
+                        if cost:
+                            cost.check_join(hosts, selected)
+                        elif (hosts or len(selected) != nodes
+                              or [h['region'] for h in selected] != [p['region'] for p in plans]):
                             raise ValueError('monitor placement mismatch')
                         if watch is None:
                             watch = stack.enter_context(TrafficWatch(
-                                selected, bench.settings.data['ssh']['interface'], root/'traffic.jsonl'))
+                                selected, bench.settings.data['ssh']['interface'], root/'traffic.jsonl',
+                                replica_regions=cost.regions if cost else None))
                         else:
                             watch.extend(selected)
                         hosts = selected
                         joining = True
                 if watch is not None:
                     if cost:
-                        # New SSH handshakes run only during setup, while
-                        # all peer traffic and installations are blocked.
+                        # New SSH handshakes run only during setup. Installers
+                        # may operate on already metered hosts, peers are blocked.
                         watch.timeout_s, watch.max_gap_s = _heartbeat_limits(nodes, len(hosts), joining)
                         remaining = policy['stop_seconds'] - elapsed
                         watch.single_late_s = (SINGLE_LATE_S if setup_complete and remaining > ACTIVE_GAP_S
@@ -579,7 +617,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
                         raise
                     elapsed = _elapsed(start)
                     if cost:
-                        cost.record(row, len(hosts))
+                        cost.record(row, len(hosts), enrolled=hosts)
                     else:
                         check(policy, elapsed, row)
                         status = dict(elapsed_s=round(elapsed, 2), total_bytes=row['total_bytes'],
@@ -632,7 +670,7 @@ def supervise(settings, params, authorization, *, on_sample=None):
         teardown.wait(grace)
         if teardown.is_set():
             worker.join(300)
-        raise
+        stop_error = exc
     finally:
         if worker.is_alive():
             try:
@@ -649,14 +687,24 @@ def supervise(settings, params, authorization, *, on_sample=None):
         finally:
             # A local disk or state-replay failure cannot bypass owned cleanup.
             if cost:
-                cleanup(bench.settings, nodes=nodes)
+                closed = cleanup(bench.settings, nodes=nodes)
             else:
-                cleanup(bench.settings)
-            end = dict(unix=time.time(), elapsed_s=_elapsed(start), worker_exit=worker.exitcode)
+                closed = cleanup(bench.settings)
+            end = dict(unix=time.time(), elapsed_s=_elapsed(start), worker_exit=worker.exitcode,
+                       confirmed_release=closed is True)
             if cost:
                 end.update(estimate_through_last_sample=cost.status(end['elapsed_s']),
                            cleanup_traffic_unobserved=True)
             cloud.save(root/'end.json', end)
+    # Run outside both the metered interval and the stop exception handler.
+    # A verifier must not inherit a live exception when checking isolation.
+    output = root/'runs'/'sweep'
+    if closed is True and getattr(bench, 'offline_verifiers', None) and (output/'state.json').exists():
+        import offline_campaign
+        state = offline_campaign.finish(output, bench.plan, bench.offline_verifiers, released=closed)
+        cloud.save(root/'outcome.json', bench.outcome(state, output))
+    if stop_error is not None:
+        raise stop_error
     if worker.exitcode or not (root/'outcome.json').exists():
         raise RuntimeError('worker exited without a campaign result')
     return read(root/'outcome.json')

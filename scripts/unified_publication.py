@@ -374,9 +374,12 @@ def check_host(request):
     return request["pin"]["binaries"]
 
 
-def publish(inventory, archive, profile, output, *, expected_sha256=None, connection_factory=prep.Connection):
+def publish(inventory, archive, profile, output, *, expected_sha256=None, connection_factory=prep.Connection,
+            transfer=None):
     """Install a prebuilt release. Hosts must already exist and be explicitly inventoried."""
-    if connection_factory is prep.Connection:
+    if transfer is not None:
+        connection_factory = transfer.connect
+    elif connection_factory is prep.Connection:
         from aliyun_bench import campaign_connections
         with campaign_connections(prep.Connection) as factory:
             return publish(inventory, archive, profile, output, expected_sha256=expected_sha256, connection_factory=factory)
@@ -393,10 +396,10 @@ def publish(inventory, archive, profile, output, *, expected_sha256=None, connec
         if not checked["gzip"]:
             wire = Path(tmp) / "bundle.tar.gz"
             _compress(Path(checked["archive"]), wire)
-        return _publish(inventory, checked, profile, output, wire, connection_factory)
+        return _publish(inventory, checked, profile, output, wire, connection_factory, transfer)
 
 
-def _publish(inventory, checked, profile, output, wire, connection_factory):
+def _publish(inventory, checked, profile, output, wire, connection_factory, transfer):
     nonce = uuid.uuid4().hex
     root = _root(nonce)
     request = {key: checked[key] for key in ("build_recipe", "protocol", "source_bundle_sha256", "pin")}
@@ -407,12 +410,18 @@ def _publish(inventory, checked, profile, output, wire, connection_factory):
     primary = next(row for row in expected["binaries"] if row["name"] in ("node", "mysticeti"))
     prep.json_file(output / "plan.json", request)
 
-    def one(host):
-        connection = connection_factory(host)
+    def prepare(connection):
         connection.prepare(nonce, request["archive_sha256"])
         for script in (prep.__file__, builder.__file__, artifacts.__file__, __file__):
             connection.upload(script, str(root / Path(script).name))
-        connection.upload(wire, str(root / "bundle.tar.gz"))
+
+    incoming = str(root / "bundle.tar.gz")
+
+    def one(host):
+        connection = connection_factory(host)
+        if transfer is None:
+            prepare(connection)
+            connection.upload(wire, incoming)
         response = connection.command([host["python_executable"], str(root / Path(__file__).name), "_install"],
                                       input=json.dumps(request), text=True, capture_output=True, timeout=300)
         receipt = json.loads(response.stdout)
@@ -424,7 +433,9 @@ def _publish(inventory, checked, profile, output, wire, connection_factory):
     hosts = inventory["hosts"]
     if not all(h.get("python_executable") for h in hosts):
         raise ValueError("unified native publication requires an explicit host interpreter")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(hosts))) as pool:
+    if transfer is not None:
+        transfer.distribute(wire, incoming, request["transfer"]["sha256"], prepare)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(transfer.workers if transfer else 16, len(hosts))) as pool:
         receipts = dict(pool.map(one, hosts))
     published = [dict(h, binary={k: primary[k] for k in ("path", "sha256")}) for h in hosts]
     result = {**request, "schema": 1, "receipts": receipts,

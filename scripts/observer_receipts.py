@@ -31,7 +31,7 @@ def configured_counts(config):
     return {origin: duration_ms * load["rate_per_replica"] // 1000 for origin in origins}
 
 
-def collect(controller, snapshots, destination, correct, counts, mode, *, workers=1):
+def collect(controller, snapshots, destination, correct, counts, mode, *, workers=1, defer_prefix=False):
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=False)
     index = {"schema": 3, "format": FORMAT, "replicas": {},
@@ -114,6 +114,21 @@ def collect(controller, snapshots, destination, correct, counts, mode, *, worker
     raw = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
     if len(raw) > 1024 * 1024: raise AssertionError("receipt index exceeds bound")
     path.write_bytes(raw)
+    result = {"path": str(path), "sha256": sha256(raw).hexdigest(), "schema": 3,
+              "resource_contract": index["resource_contract"]}
+    if defer_prefix:
+        result['prefix_replies'] = []
+        for kind, field in (('outputs', 'output_count'), ('batches', 'batch_count')):
+            n = {i:index['replicas'][str(i)]['receipt']['body'][field] for i in correct}
+            for count in sorted(set(n.values())):
+                peers = [r for r in correct if n[r] >= count]
+                result['prefix_replies'].append(controller.many(peers, 'receipt_prefix', count=count, receipt_stream=kind))
+    else:
+        result['agreement'] = prefix_agreement(controller, index, correct)
+    return result, index
+
+
+def prefix_agreement(controller, index, correct):
     agreement = {}
     for kind, count_field, hash_field in (("outputs", "output_count", "output_fingerprint"), ("batches", "batch_count", "batch_fingerprint")):
         bodies = {r: index["replicas"][str(r)]["receipt"]["body"] for r in correct}
@@ -135,8 +150,7 @@ def collect(controller, snapshots, destination, correct, counts, mode, *, worker
                 raise AssertionError("correct exact receipt prefixes disagree")
             checks.append({"count": count, "replicas": peers, "fingerprint": list(next(iter(fingerprints)))})
         agreement[kind] = {"all_correct_overlap_prefixes_verified": True, "checks": checks}
-    return {"path": str(path), "sha256": sha256(raw).hexdigest(), "schema": 3,
-            "agreement": agreement, "resource_contract": index["resource_contract"]}, index
+    return agreement
 
 
 @contextmanager

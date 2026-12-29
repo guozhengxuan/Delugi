@@ -116,9 +116,12 @@ def monitored(ctx, authorization, settings='settings.json', params='parameters.j
     approval = read(authorization)
     if check_only:
         plans = validate(bench, approval)
+        import offline_campaign
+        offline_campaign.validate_schedule(bench.plan)
         if bench.settings.root.exists():
             raise FileExistsError(bench.settings.root)
-        show(dict(no_cloud_calls=True, budget_only=True, plan_sha256=bench.plan['plan_sha256'],
+        show(dict(no_cloud_calls=True, budget_only=True, bandwidth_probe=False,
+                  verification='after_release', plan_sha256=bench.plan['plan_sha256'],
                   nodes=sum(p['maximum_instances'] for p in plans), budget_fen=approval['budget_fen'],
                   prior_setup_fen=approval.get('prior_setup_fen', 0),
                   policy=approval['monitored_budget'], regions=[p['region'] for p in plans]))

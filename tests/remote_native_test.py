@@ -845,6 +845,31 @@ class NativePlacement(unittest.TestCase):
         self.assertNotIn("epoch_monotonic_ns",result["startup"])
         self.assertFalse((root/"omission-interval.txt").exists())
 
+    def test_deferred_mysticeti_starts_at_committee_readiness_with_listener_recheck(self):
+        selected = self.selected("mysticeti")
+        request = dict(nonce=selected["nonce"], plan_sha256="a"*64, protocol="mysticeti",
+                       settings=dict(selected["settings"], startup_seconds=30), host=selected["hosts"][0],
+                       endpoint=selected["endpoints"][0], defer_verification=True)
+        self.assertTrue(remote.arm_barrier(request))
+        self.assertFalse(remote.arm_barrier(request | {"defer_verification": False}))
+        self.assertFalse(remote.arm_barrier(request | {"protocol":"autobahn-blips"}))
+        clock = [1_000_000_000]
+        process = Mock()
+        process.poll.return_value = None
+        result = {}
+        def sleep(seconds):
+            clock[0] += int(1e9 * seconds)
+            observed = remote.rpc(request | {"action":"readiness"})
+            remote.rpc(request | {"action":"arm", "readiness_sha256":observed["readiness_sha256"]})
+        with patch.object(remote, "checked_root", return_value=self.root), \
+             patch.object(remote.socket, "create_connection") as connect, \
+             patch.object(remote.time, "clock_gettime_ns", side_effect=lambda *args: clock[0]), \
+             patch.object(remote.time, "sleep", side_effect=sleep):
+            epoch = remote.prepare_and_arm_shoal(self.root, request, [process], [], result, clock[0])
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(epoch, 1_150_000_000)
+        self.assertEqual(result["startup"]["arm_readiness"]["control_port"],request["endpoint"]["control_port"])
+
     def test_shoal_lost_readiness_after_barrier_cannot_select_an_epoch(self):
         selected=self.selected("shoal");root=self.root/"lost-ready";root.mkdir()
         request={"nonce":selected["nonce"],"plan_sha256":"a"*64,"settings":selected["settings"],"protocol":"shoal","host":selected["hosts"][0],"endpoint":selected["endpoints"][0]}

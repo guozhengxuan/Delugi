@@ -161,6 +161,35 @@ class MonitoredFabricTest(unittest.TestCase):
         status = read(self.settings.root / 'spend.json')
         self.assertEqual({k: status[k] for k in row}, row)
 
+    def test_stop_closes_fleet_and_meter_before_replaying_sealed_trials(self):
+        import offline_campaign
+        self.bench.offline_verifiers = {'raptr':{}}
+        self.bench.outcome = lambda state, _: state
+        root = self.settings.root
+        worker = self.ctx.Process.return_value
+        worker.exitcode = 1
+        worker.is_alive.side_effect = [True, False]
+        def interrupt():
+            cloud.save(root/'runs/sweep/state.json', dict(status='failed', active_trial=None))
+        worker.start.side_effect = interrupt
+        metered, teardown, cancel = (Mock() for _ in range(3))
+        teardown.is_set.return_value = False
+        self.ctx.Event.side_effect = [metered, teardown, cancel]
+        def verify(*args, released):
+            self.assertIsNone(sys.exc_info()[0])
+            self.assertIs(released, True)
+            self.assertTrue(read(root/'end.json')['confirmed_release'])
+            cancel.set.assert_called_once()
+            cleanup.assert_called_once_with(self.settings)
+            return dict(status='failed')
+        with patch.object(monitored, '_elapsed', return_value=self.policy['stop_seconds']), \
+                patch.object(monitored, 'cleanup', return_value=True) as cleanup, \
+                patch.object(offline_campaign, 'finish', side_effect=verify) as replay, \
+                self.assertRaises(TimeoutError):
+            monitored.supervise('unused', {}, self.auth)
+        replay.assert_called_once()
+        self.assertEqual(read(root/'outcome.json')['status'], 'failed')
+
     def fleet(self, nodes=4, regions=4):
         manager = InstanceManager(self.settings, nodes)
         root = manager.base / 'owned'
@@ -182,6 +211,19 @@ class MonitoredFabricTest(unittest.TestCase):
             manager.create()
         self.provider.assert_not_called()
         self.assertFalse(manager.load(expected_root=root)['closed'])
+
+    def test_release_requires_every_respective_lease_once(self):
+        manager, root, paths = self.fleet()
+        self.bind(root)
+        for path in paths:
+            cloud.save(path, dict(closed=True))
+        for bad in (paths[:-1], paths[:-1]+paths[:1]):
+            cloud.save(root/'testbed.json', dict(schema=1, closed=True, leases=bad))
+            with self.assertRaisesRegex(RuntimeError, 'regional leases'):
+                monitored.cleanup(self.settings)
+        cloud.save(root/'testbed.json', dict(schema=1, closed=True, leases=paths))
+        self.assertIs(monitored.cleanup(self.settings), True)
+        self.provider.assert_not_called()
 
     def test_cleanup_never_targets_an_unbound_or_replaced_fleet(self):
         manager, root, _ = self.fleet()

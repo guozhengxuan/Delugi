@@ -328,7 +328,7 @@ def confirm_cleanup(result, replicas, network, *, protocol=None, phase=None):
     if not _restored(network, hosts):
         return
     if phase == "postprocess":
-        if result.get("status") not in ("completed", "passed"):
+        if result.get("status") not in ("completed", "passed", "captured"):
             return
     elif result.get("status") != "failed":
         return

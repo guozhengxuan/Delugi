@@ -6,6 +6,12 @@ Moonshot. Each trial starts fresh replicas at one fixed **aggregate** offered
 rate. Protocol order is shuffled reproducibly at each rate. Trials run
 sequentially. Each committee gets its own load grid.
 
+For `fab monitored` on Aliyun, use the [post-release workflow](CONTROLLER.md#monitored-aliyun-runs).
+It uses fixed healthy rates with `--refine-points 0`, skips active network
+qualification and downloads frozen logs while the meter runs. After teardown
+the controller runs the per-replica verifiers and pools results. The live
+refinement and guest-side summary workflows below apply to other runners.
+
 ## Five-second adaptive drain and replica-local evidence
 
 [The high-rate example](parameters.adaptive-n50.example.json) covers Delugi,
@@ -38,7 +44,7 @@ Shutdown, verification and report transfer can take longer than drain.
 Keep the measured throughput window separate from completion during drain.
 Unadmitted and admitted but unfinished requests remain in the report.
 
-Each remote worker verifies its native evidence locally and returns an
+In the guest-side summary workflow each remote worker verifies its native evidence locally and returns an
 origin summary, including exact compressed microsecond distributions for
 completed and censored observations. The controller checks identities,
 counts and overlapping ordered prefixes, pools the distributions for

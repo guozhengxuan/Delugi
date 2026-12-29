@@ -192,8 +192,11 @@ class RemoteDeployment:
         ip, port = host["advertised"].rsplit(":", 1)
         return [{"ip": ip, "port": int(port)}]
 
+    def control_command(self, host, arguments):
+        return ssh_arguments(host) + [host["ssh"], shlex.join(arguments)]
+
     def execute(self, host, arguments, *, input=None, timeout=60, check=True):
-        command = ssh_arguments(host) + [host["ssh"], shlex.join(arguments)]
+        command = self.control_command(host, arguments)
         result = subprocess.run(command, input=input, text=True, capture_output=True, timeout=timeout)
         self.commands.append({"host": host["ssh"], "arguments": arguments, "returncode": result.returncode})
         if check and result.returncode:
@@ -215,7 +218,7 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
         arguments = [self.remote_python(host), "-c", code, destination, digest.hexdigest()]
-        command = ssh_arguments(host) + [host["ssh"], shlex.join(arguments)]
+        command = self.control_command(host, arguments)
         with Path(source).open("rb") as stream:
             result = subprocess.run(command, stdin=stream, capture_output=True, timeout=60)
         self.commands.append({"host": host["ssh"], "arguments": arguments, "returncode": result.returncode})
@@ -252,7 +255,7 @@ if h.hexdigest()!=expected: raise ValueError('uploaded file digest mismatch')
             host = self.hosts[replica]
             self.execute(host, ["mkdir", "-m", "700", self.remote_directory])
             self.upload(host, ROOT / "scripts/remote_worker.py", self.remote_directory + "/remote_worker.py")
-            if self.inventory.get("netem"):
+            if self.inventory.get("netem") and not getattr(self, 'skip_observation', False):
                 self.upload(host, ROOT / "scripts/linux_netem.py", self.remote_directory + "/linux_netem.py")
                 if self.inventory['netem'].get('rate_mbps') is not None:
                     self.upload(host, ROOT / 'scripts/linux_egress.py',self.remote_directory+'/linux_egress.py')

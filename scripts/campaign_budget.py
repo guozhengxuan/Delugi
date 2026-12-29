@@ -15,9 +15,14 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import threading
 
 KIND = 'delugi-campaign-budget-v1'
 MAX_BYTES = 4*1024**2
+# Regional threads open separate descriptors for the same campaign. Serialize
+# just their ledger transactions. A competing process still fails immediately
+# on flock, as does a reentrant call from the thread holding that file lock.
+_LOCAL_TRANSACTIONS = threading.RLock()
 
 
 def digest(value):
@@ -45,6 +50,12 @@ class Ledger:
 
     @contextmanager
     def locked(self):
+        with _LOCAL_TRANSACTIONS:
+            with self._file_lock():
+                yield
+
+    @contextmanager
+    def _file_lock(self):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(self.path)+'.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:

@@ -1,9 +1,12 @@
 """Exercise the native runtime transfer and worker extractor locally, without SSH."""
 from pathlib import Path
+import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import deployment_prepare as prep
@@ -27,6 +30,48 @@ class NativeRuntimeUpload(unittest.TestCase):
         self.base = Path(tmp.name)
         self.tar = self.base / "runtime.tar"
         self.connection = LocalConnection()
+
+    def test_offline_replay_rejects_cpu_receipt_mutation(self):
+        plan = dict(nonce="a"*32, defer_verification=True,
+                    hosts=[dict(replica=0, budget=dict(affinity={"trial_vcpus": 8}))])
+        prep.json_file(self.base/"plan.json", plan)
+        observed = dict(event="deployment_resource_summary", nonce=plan["nonce"], exit_code=0,
+                        owned_group_cleanup={"group_empty": True},
+                        effective_budget={"affinity":{"samples": 35}})
+        (self.base/"supervisor-0.log").write_text(json.dumps(observed)+"\n")
+        result = dict(status="captured", nonce=plan["nonce"], plan_sha256=prep.sha(self.base/"plan.json"),
+                      cleanup={"0":{}}, transfers={"0":{}}, cpu_resources={"0":observed})
+        self.assertEqual(native.native_capture.load_plan(self.base, result, ()), plan)
+        result["cpu_resources"][0]["effective_budget"]["affinity"]["samples"] += 1
+        with self.assertRaisesRegex(ValueError, "CPU receipt"):
+            native.native_capture.load_plan(self.base, result, ())
+
+    def test_fresh_directories_reuse_one_authenticated_fleet_runtime(self):
+        digest = native.archive_selected(prep.ROOT, native.RUNTIME_FILES, self.tar,
+                                         "native-runtime")["sha256"]
+        cache = self.base / f"delugi-runtime-{os.getuid()}" / f"{digest}.tar"
+
+        def bootstrap(number):
+            request = dict(host=self.connection.host, nonce=f"{number:032x}", plan_sha256="b"*64)
+            root = self.base / ("delugi-native-" + request["nonce"])
+            native.fleet_runtime(self.connection, root, request, upload, digest)
+            self.assertEqual(prep.sha(root/"runtime.tar"), digest)
+            self.assertEqual(prep.sha(root/"controller/scripts/remote_native.py"), prep.sha(native.__file__))
+            return root
+
+        with native.runtime_upload(self.tar) as upload, patch.object(
+                self.connection, "command", wraps=self.connection.command) as commands:
+            first = bootstrap(1)
+            (first/"keys").mkdir()
+            (first/"keys/secret").write_bytes(b"private")
+            second = bootstrap(2)
+            self.assertFalse((second/"keys").exists())
+            self.assertEqual(sum("stdin" in call.kwargs for call in commands.call_args_list), 1)
+            data = cache.read_bytes()
+            cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            with self.assertRaises(subprocess.CalledProcessError):
+                bootstrap(3)
+            self.assertFalse((self.base/("delugi-native-" + f"{3:032x}")/"controller").exists())
 
     def test_reuse_one_gzip_across_native_and_moonshot_with_exact_verified_files(self):
         receipt = native.archive_selected(prep.ROOT, native.RUNTIME_FILES, self.tar, "native-runtime")

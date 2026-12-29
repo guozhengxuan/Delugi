@@ -128,7 +128,7 @@
         "primary/src/messages.rs": "d08b4c509219b4ac8ed38d089858ee6e3dfe02c07376d935e052f20848f755de",
         "primary/src/tests/core_tests.rs": "b1f4daa788c67ae134f57f731b7439327a6cf404ec3f50e114447bfddc14cd47",
         "worker/src/batch_maker.rs": "c9d7a3127925c70f5fe9e38ade450742a05b4913a3d6d926368dc5c338ae57ae",
-        "network/src/lib.rs": "a25957439e55e163b76339c0e59cdb36f6e75768adeb9c15d3fb253a51f1afb5"
+        "network/src/lib.rs": "5c5df384cb07986c6b9330be8ee92158c0fe431ca17f1281bbc01b4ff30edd8f"
       },
       "port_overlays_sha256": {
         "network/src/reliable_sender.rs": "8ab23470ca5afbd1d027bd1de5dfef39a4b0c851dc4132e47a101ef38ca98fd1",
@@ -242,7 +242,7 @@
         "primary/src/messages.rs": "048b9fb80fd7dcf96bbcac64275692f009b50ffe898ea2e267a4505ae20d2fd2",
         "primary/src/tests/core_tests.rs": "1d493ee2416bb05db603c5221e4b544a0310c0b549d6c9e17a54fe16f7ea7e25",
         "worker/src/batch_maker.rs": "bd975257bb1115bbbea1175d57bbdeea6c54b36d826baeb352141dc6542ce490",
-        "network/src/lib.rs": "a25957439e55e163b76339c0e59cdb36f6e75768adeb9c15d3fb253a51f1afb5"
+        "network/src/lib.rs": "5c5df384cb07986c6b9330be8ee92158c0fe431ca17f1281bbc01b4ff30edd8f"
       },
       "port_overlays_sha256": {
         "network/src/reliable_sender.rs": "8ab23470ca5afbd1d027bd1de5dfef39a4b0c851dc4132e47a101ef38ca98fd1",
@@ -274,7 +274,7 @@
       "src/verify_output.py": "652417628165a8ed783f18ee1feb030f7422f8bee57d7a137acd0f36c3ec7cf1",
       "first_view_timer.rs": "52294c6d616cf6d2bd38378ece1419e5d2a0a07c1f774a35d9033dbfba9360e2",
       "view_change.rs": "43724af244f375d286f83d3a2112f0c48dade43f4150457a70a4ff544278c16b",
-      "stages.rs": "715c57f698f58556571af23bb495e5d4dd577948734d70238976c66e9da6aedb",
+      "stages.rs": "81bdebe63bdd51a93c535ff52a0c9e4d8d0adbce5d9aca16d4a7833cb71c3c61",
       "recovery_tests.rs": "f2eadb68be80d67aee721284ac24f9804e1180be5055c6a0ff0897a7b923c920",
       "crypto_pool.rs": "0529aaa3d5556df169dbdabfbcdc8d51d7bafc8e9af67a9f6bac68b8ff77ab56",
       "peer_backpressure_tests.rs": "cf94b6fea755aeff320a980bf6b6a2a23c4f5daa766c587fce7b2c22ae2a25b9",
@@ -304,6 +304,7 @@
     "threshold_timing": "Both primary profiles expose per-call elapsed histograms for signing, share verification, interpolation and certificate verification in availability, prepare, fast and confirm phases. A paired vote records both actual signatures. Failed backend calls are separate. Cached checks perform no new pairing. Generation and vote processing can overlap these timings.",
     "clock": "CLOCK_MONOTONIC relative to the local application epoch, in microseconds.",
     "wire_protocol": "Unchanged. Observations never enter votes, certificates or protocol messages.",
-    "roles": "For both profiles the primary IO thread publishes 10 ms snapshots. Count local generation of a lane certificate from threshold crossing through assembly and sealing. Stand-alone PREPARE checks cover request authentication and view and ticket validation before dependency lookup or voting. Separate self checks and BLS operations. Use only operations completed between the planned epoch and end of drain."
+    "roles": "For both profiles the primary IO thread publishes 10 ms snapshots. Count local generation of a lane certificate from threshold crossing through assembly and sealing. Stand-alone PREPARE checks cover request authentication and view and ticket validation before dependency lookup or voting. Separate self checks and BLS operations. Use only operations completed between the planned epoch and end of drain.",
+    "epoch": "The optional benchmark-only latch reads the host-local monotonic epoch on the existing IO sampler after committee readiness. Both primary and worker acknowledge that exact epoch before ingress. Fixed launch epochs remain the default. No protocol timer, signature, packet or recovery behavior changes."
   }
 }

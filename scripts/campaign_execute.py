@@ -653,11 +653,11 @@ def _analyze_trial(plan, state, result, row, effective, directory):
                     error='trial evidence processing failed (' + type(error).__name__ + ')'), None
 
 
-def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None, persist_result=True):
+def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None, persist_result=True, defer_verification=False):
     import cpu_pilot
     published = cpu_pilot.placement(resolved, published)
     def run():
-        return _run_published(resolved, published, output, catalog, mode, log_sample_hosts=log_sample_hosts)
+        return _run_published(resolved, published, output, catalog, mode, log_sample_hosts=log_sample_hosts, defer_verification=defer_verification)
 
     if resolved.get('requested', {}).get('tcp_window') != resolved['effective'].get('tcp_window'):
         raise ValueError('resolved TCP setting differs from plan')
@@ -675,23 +675,24 @@ def run_published(resolved, published, output, catalog, mode='controlled', *, lo
     return result  # The campaign owns persistence after analysis and TCP collection.
 
 
-def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts):
+def _run_published(resolved, published, output, catalog, mode, *, log_sample_hosts, defer_verification=False):
     p = resolved['protocol']
+    options = {'defer_verification':True} if defer_verification else {}
     logs = {} if log_sample_hosts is None else {'log_sample_hosts': log_sample_hosts}
     if p in ('delugi', 'raptr'):
         import common_sustained_remote as common
         if p=='delugi':
-            return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode,persist_result=False)
-        return common.run_raptr(resolved,published,output,network_mode=mode,persist_result=False,**logs)
+            return common.run_delugi(resolved,published,catalog['common']['local_verifier'],output,network_mode=mode,persist_result=False,**options)
+        return common.run_raptr(resolved,published,output,network_mode=mode,persist_result=False,**logs,**options)
     if p=='commit-moonshot':
         import moonshot_remote
         if resolved['effective'].get('dissemination')=='simpleit':
             published=dict(published,lane_dealer=catalog[p]['lane_dealer'])
-        return moonshot_remote.run(resolved,published,output,network_mode=mode,persist_result=False)
+        return moonshot_remote.run(resolved,published,output,network_mode=mode,persist_result=False,**options)
     values = native_settings(resolved)
     if mode!='controlled':
         values['network']['mode']=mode
-    return remote_native.execute(remote_native.plan(published,values),output,persist_result=False,**logs)
+    return remote_native.execute(remote_native.plan(published,values),output,persist_result=False,**logs,**options)
 
 
 class Backend:
@@ -743,7 +744,7 @@ class Backend:
         lease=self.leases[nodes]
         return (datetime.fromisoformat(lease.state['expires_at'].replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()
 
-    def publish(self,nodes,protocol):
+    def publish(self,nodes,protocol,*,transfer=None):
         key=(nodes,'common' if protocol in ('delugi','raptr') else protocol)
         if key in self.publications:return self.publications[key]
         selected=self.catalog[key[1]];out=self.root/f'publication-{nodes}-{key[1]}'
@@ -770,11 +771,12 @@ class Backend:
                     raise ValueError('cached common publication differs from the selected release')
         elif key[1]=='common':
             r=read(selected['publication'])
-            record=aliyun_bench.publish(self.inventories[nodes],r['archive'],r['sha256'],r['binary_sha256'],out,compact=True)
+            record=aliyun_bench.publish(self.inventories[nodes],r['archive'],r['sha256'],r['binary_sha256'],out,
+                                        compact=True,transfer=transfer)
         elif 'unified_archive' in selected:
             import unified_publication
             record=unified_publication.publish(self.inventories[nodes],selected['unified_archive'],protocol,out,
-                                               expected_sha256=selected['sha256'])
+                                               expected_sha256=selected['sha256'],transfer=transfer)
         else:
             plan=prep.create_plan(self.inventories[nodes],artifacts=selected['archive'])
             record=prep.execute_plan(plan,out)
@@ -812,6 +814,17 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
     testbeds = authorization.get('settings', {}).get('testbeds', {})
     required = {str(n):testbeds[str(n)]['bandwidth_test'] for n in plan['config']['committees']
                 if 'bandwidth_test' in testbeds.get(str(n), {})}
+    deferred = authorization.get('offline_verifiers')
+    if deferred:
+        import offline_campaign
+        offline_campaign.validate_schedule(plan)
+        if (authorization.get('kind') != 'delugi-fabric-run-v1'
+                or authorization['settings']['keep_alive'] is not False
+                or set(deferred) != set(plan['config']['protocols'])):
+            raise ValueError('offline captures require an owned, terminating Aliyun campaign')
+        identity['offline_verifiers'] = deferred
+        identity['network_qualification'] = 'skipped-provider-limit-only'
+        required = {}
     if required:
         identity['bandwidth_requirements'] = required
     with cloud.lease_lock(output/'campaign'):
@@ -841,14 +854,14 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
         # A controller may disappear during the metered probe, or between the
         # final result and teardown. Never replay traffic on ambiguous state.
         for key, fleet in state['fleets'].items():
-            if key in required and fleet.get('state') in ('acquiring','active','qualifying'):
+            if (key in required or deferred) and fleet.get('state') in ('acquiring','active','qualifying'):
                 state['fleets'][key] = backend.release(int(key))
                 state['status'] = 'interrupted'
                 retain_unrun(state,plan)
                 table(state['rows'],output/'results.csv')
                 aliyun_bench.save(state_path,state)
                 raise RuntimeError('interrupted WAN campaign cleaned up without replaying the probe')
-        if state['status'] in ('failed','interrupted'):
+        if state['status'] in ('failed','interrupted','awaiting_verification'):
             return state
         if state.get('sweep_schema') != 1:
             if state['status'] in ('completed','completed_with_unrun_cells'):
@@ -865,7 +878,10 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                     backend.acquire(n)
                     state['fleets'][str(n)]={'state':'active'};aliyun_bench.save(state_path,state)
                     # Publish once, before any measurement, then reuse artifacts.
-                    for p in plan['config']['protocols']:backend.publish(n,p)
+                    if hasattr(backend, 'publish_all'):
+                        backend.publish_all(n, plan['config']['protocols'])
+                    else:
+                        for p in plan['config']['protocols']:backend.publish(n,p)
                     if str(n) in required:
                         state['fleets'][str(n)] = {'state':'qualifying'}
                         aliyun_bench.save(state_path,state)
@@ -940,6 +956,12 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                                 previous = state['rows'][-1]['meter']['after'] if state['rows'] else None
                                 before = refinement_budget.sample(refinement_meter(), previous)
                             observed = backend.run(resolved, directory)
+                            if deferred and observed.get('status') != 'failed':
+                                offline_campaign.seal(plan, state, observed, row, directory)
+                                state['rows'].append(row)
+                                state['active_trial'] = None
+                                aliyun_bench.save(state_path, state)
+                                continue
                             path = directory / 'result.json'
                             result, metrics = _analyze_trial(plan, state, observed, row, resolved['effective'], directory)
                             if path.is_symlink():
@@ -982,7 +1004,9 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                                 isolated_failure=row['status'] == 'failed')
                 finally:
                     state['fleets'][str(n)]=backend.release(n);aliyun_bench.save(state_path,state)
-            if any(r['status'] == 'failed' for r in state['rows']):
+            if deferred:
+                state['status'] = 'awaiting_verification'
+            elif any(r['status'] == 'failed' for r in state['rows']):
                 state['status'] = 'completed_with_failures'
             else:
                 state['status']='completed' if all(r['status'] in ('passed','completed') for r in state['rows']) else 'completed_with_unrun_cells'
@@ -994,12 +1018,19 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
         finally:
             table(state['rows'],output/'results.csv')
             aliyun_bench.save(state_path,state)
-            state['reports']=sweep_results.export_reports(state,output,plan=plan)
-            try:
-                from campaign_plot import render
-                state['plots']=render(state,output/'figures')
-            except ImportError:
-                state['plots']={'status':'dependency_missing','next':'install benchmark/requirements-campaign.txt and run scripts/campaign_plot.py on state.json'}
-            except Exception as error:state['plots']={'status':'failed','error':str(error)}
-            aliyun_bench.save(state_path,state)
+            if not deferred:
+                export(state, output)
         return state
+
+
+def export(state, output):
+    import sweep_results
+    plan = read(output/'plan.json')
+    state['reports']=sweep_results.export_reports(state,output,plan=plan)
+    try:
+        from campaign_plot import render
+        state['plots']=render(state,output/'figures')
+    except ImportError:
+        state['plots']={'status':'dependency_missing','next':'install benchmark/requirements-campaign.txt and run scripts/campaign_plot.py on state.json'}
+    except Exception as error:state['plots']={'status':'failed','error':str(error)}
+    aliyun_bench.save(output/'state.json',state)

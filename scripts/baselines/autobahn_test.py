@@ -199,6 +199,18 @@ class NativeBatchTests(unittest.TestCase):
                 ledger = json.loads(expected)
                 self.assertEqual([r["origin"] for r in ledger["outputs"]], [1, 0])
                 self.assertEqual(ledger["origin_stages"]["covered"], 1)
+            args.defer_stages = True
+            args.output.unlink()
+            with patch.object(cohort.threading.Thread, "start", lambda thread: thread.run()), \
+                    patch.object(cohort.socket, "create_connection"), \
+                    patch.object(cohort.time, "clock_gettime_ns", side_effect=range(1000, 130000, 1000)), \
+                    patch.object(cohort.time, "thread_time_ns", return_value=0), \
+                    patch.object(cohort.time, "sleep"), (root/"outputs.spool").open("x") as f, \
+                    patch.object(cohort, "origin_stages", side_effect=AssertionError("live analysis")):
+                cohort.collect(args, output_journal=cohort.OutputJournal(f))
+            self.assertFalse(args.output.exists())
+            cohort.replay_ledger(root, args.output, "autobahn", args.origin, "test", 0, 100)
+            self.assertEqual(args.output.read_bytes(), expected)
 
     def test_bursty_journal_is_verified_once_and_repeated_batches_remain_eligible(self):
         with tempfile.TemporaryDirectory() as tmp:

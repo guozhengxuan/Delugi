@@ -338,12 +338,15 @@ class MoonshotRemoteTest(unittest.TestCase):
                 self.assertEqual([x.name for x in (root / "keys").iterdir()], [] if not replica else ["node-2.json"])
                 self.assertFalse(any("key" in name for name in remote.evidence_names(replica)))
 
-    def fixture(self, case="healthy", fault=None):
+    def fixture(self, case="healthy", fault=None, *, deferred=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         output = base / "controller"
         resolved = campaign(case)
+        if deferred:
+            resolved["effective"]["duration"]["drain_s"] = 5
+            resolved["effective"]["network"].update(added_one_way_delay_ms=0, validator_egress_mbps=1000)
         selected = hosts()
         active = resolved["allocation"]["honest_origins"]
         roots = [base / f"host-{i}" for i in range(4)]
@@ -367,6 +370,8 @@ class MoonshotRemoteTest(unittest.TestCase):
             return f"{i:064x}"
 
         def verify(argv, directory, name, timeout):
+            if deferred:
+                owner.assertFalse(any(path.exists() for path in roots), "verification started before release")
             index = json.loads((directory / remote.ARCHIVE).read_bytes())
             i = index["observers"][0]
             if fault == "bad-signature" and i == 2:
@@ -398,12 +403,8 @@ class MoonshotRemoteTest(unittest.TestCase):
 
             def upload(self, source, target):
                 target = Path(target)
-                if target.suffix == ".jsonl":
-                    owner.assertEqual(target.name, f"{self.i}.jsonl")
-                    target = self.directory / "ingress" / target.name
-                else:
-                    owner.assertIn(target.name, (remote.CONFIG, "supervisor.json"))
-                    target = self.directory / target.name
+                owner.assertIn(target.name, (remote.CONFIG, "supervisor.json"))
+                target = self.directory / target.name
                 shutil.copyfile(source, target)
 
             def command(self, argv, **kwargs):
@@ -455,14 +456,38 @@ class MoonshotRemoteTest(unittest.TestCase):
              patch.object(local, "clock_us", lambda: (thread.i + 1) * 10**12), \
              patch.object(native, "check_artifacts", return_value={}), \
              patch.object(native, "checked_root", lambda request: roots[request["host"]["replica"]]), \
-             patch.object(remote.remote_worker, "owned_state", lambda path, nonce: json.loads(path.read_bytes())):
-            result = remote.run(resolved, PUBLICATION, output, connection_factory=Connection)
+             patch.object(remote.remote_worker, "owned_state", lambda path, nonce: json.loads(path.read_bytes())), \
+             patch.object(native, "fleet_runtime", install), \
+             patch.object(native.adaptive_drain, "remote", return_value={"ready": [], "release_sent": []}):
+            result = remote.run(resolved, PUBLICATION, output, connection_factory=Connection,
+                                network_mode="observed-wan-v1" if deferred else "controlled",
+                                defer_verification=deferred)
         self.assertEqual(armed, set(active), result.get("error"))
         self.assertTrue(result["network"]["cleared"])
         self.assertFalse(any((root / "keys").exists() for root in roots))
         self.assertFalse(list(output.rglob("node-*.json")))
         self.assertNotIn("test-secret", (output / "result.json").read_text())
+        if deferred:
+            self.assertEqual(result["status"], "captured", result.get("error"))
+            self.assertNotIn("reduction", result)
+            for root in roots:
+                shutil.rmtree(root)
+            with patch.object(remote.unified_publication, "validate_binding"), \
+                 patch.object(remote.native_capture, "verifier", return_value={"cli": "/local/verified-cli"}), \
+                 patch.object(local, "run_json_cli", verify):
+                result = remote.verify_captured(output, json.loads(json.dumps(result)), {})
         return result, output
+
+    def test_offline_verification_requires_all_replicas_and_signed_materialization(self):
+        result, output = self.fixture(deferred=True)
+        self.assertEqual(result["status"], "completed")
+        cohort = result["reduction"]["cohort"]
+        self.assertEqual((cohort["scheduled"], cohort["admitted"], cohort["completed"]), (8, 7, 6))
+        self.assertFalse(list(output.glob("replay-*")))
+        with self.assertRaisesRegex(ValueError, "invalid native signature"):
+            self.fixture(deferred=True, fault="bad-signature")
+        with self.assertRaises(ValueError):
+            self.fixture(deferred=True, fault="tamper")
 
     def test_nonzero_exit_keeps_stderr_and_separates_cleanup_from_trial_success(self):
         result, output = self.fixture(fault="validator-exit")

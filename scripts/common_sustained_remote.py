@@ -190,6 +190,23 @@ class DelugiDeployment(RemoteDeployment):
     configure_network=NativeNetwork.configure_network
     clear_network=NativeNetwork.clear_network
 
+    def prepare(self, config, directory):
+        if not getattr(self, 'defer_verification', False):
+            return super().prepare(config, directory)
+        # Share one authenticated session per host for short setup commands.
+        # The trial's long-lived control tunnels own separate connections.
+        with cloud.campaign_connections() as connect:
+            self._setup_connections = connect
+            try:
+                return super().prepare(config, directory)
+            finally:
+                self._setup_connections = None
+
+    def control_command(self, host, arguments):
+        if getattr(self, '_setup_connections', None):
+            return self._setup_connections(host).argv(arguments)
+        return super().control_command(host, arguments)
+
     def evidence_shards(self, origins, snapshots=None, frozen_at=None):
         if snapshots is not None:
             self.frozen_rows = {i: snapshots[i]['executed_count'] for i in origins}
@@ -211,6 +228,13 @@ class DelugiDeployment(RemoteDeployment):
             return json.loads(self.execute(host, command, input=data, timeout=deadline).stdout)
         return all_ok([self.hosts[i] for i in origins], invoke, 'Delugi replica evidence')
 
+    def download_shards(self, origins, output):
+        from common_capture import download
+        with cloud.campaign_connections() as connect:
+            return all_ok([self.hosts[i] for i in origins],
+                lambda h: download(output, h, connect(h), 'delugi', self.nonce,
+                    evidence_policy.limits(self.frozen_rows[h['replica']])['rpc_s']), 'Delugi capture')
+
     def origin_stages(self, origins, snapshots, warmup, duration):
         def collect(host):
             i = host['replica']
@@ -226,7 +250,7 @@ class DelugiDeployment(RemoteDeployment):
         return [values[i] for i in origins]
 
 
-def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled', persist_result=True):
+def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlled', persist_result=True, defer_verification=False):
     from compact_campaign import delugi_compression, delugi_compact_vote
     from run_network import verify_shared_delugi_build, archive_shared_delugi_build
     from spec_provenance import archive_current_spec as archive_spec, verify_spec_unchanged
@@ -257,6 +281,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     if case=='missing-data':fault=dict(fault_replica=0,fault_after=0,fault_duration=e['duration']['measure_s'],fault_peers=[1],
         fault_batches=3,fault_batch_transactions=1,fault_payload_bytes=e['useful_transaction_bytes'])
     deployment=DelugiDeployment(hosts)
+    deployment.defer_verification = deployment.skip_observation = defer_verification
     result=delugi.run_trial(binary,output/'trial',e['total_honest_input_tps'],e['duration'].get('warmup_s',0),e['duration']['measure_s'],
         useful_bytes=e['useful_transaction_bytes'],batch_ms=e['batching']['max_wait_ms'],
         max_batch_transactions=e['batching']['max_transactions'],bound_ms=e['timing']['Delta_ms'],
@@ -268,6 +293,8 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         deployment=deployment,transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)
     result['artifact']=artifact;result['specification']=selected
+    if defer_verification:
+        result['nonce'] = deployment.nonce
     replicas = set(range(resolved['nodes']))
     children = {c['id']: c for c in result.get('children', [])}
     machine = result.get('deployment', {}).get('machines', {})
@@ -305,7 +332,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
                            and a['accepted_start_unix_us'] == sample['requested_start_unix_us']
                            for a, sample in zip(acks, samples)))
         if started:
-            phase = ('postprocess' if result.get('status') == 'passed' else
+            phase = ('postprocess' if result.get('status') in ('passed', 'captured') else
                      'verification' if 'drain_seconds' in result else 'workload')
             failure_logs.confirm_cleanup(result, replicas, deployment.network_evidence,
                                          protocol='delugi', phase=phase)
@@ -313,8 +340,9 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
             if alignment:
                 result['startup_failure'] = 'incomplete or inconsistent accepted load epochs'
             failure_logs.confirm_cleanup(result, replicas, deployment.network_evidence)
-    verify_shared_delugi_build(binary,receipt,delugi.STORAGE_PROFILES[1])
-    verify_spec_unchanged(selected)
+    if result.get('status') != 'captured':
+        verify_shared_delugi_build(binary,receipt,delugi.STORAGE_PROFILES[1])
+        verify_spec_unchanged(selected)
     # archive_spec records its source identities; the campaign also revalidates
     # the selected snapshot before every trial.
     if persist_result:
@@ -324,11 +352,11 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
 
 
 def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
-              log_sample_hosts=None, persist_result=True):
+              log_sample_hosts=None, persist_result=True, defer_verification=False):
     if connection_factory is cloud.Connection:
         with cloud.campaign_connections() as factory:
             return run_raptr(resolved, inventory, output, factory, network_mode=network_mode,
-                             log_sample_hosts=log_sample_hosts, persist_result=persist_result)
+                             log_sample_hosts=log_sample_hosts, persist_result=persist_result, defer_verification=defer_verification)
     output=Path(output);output.mkdir(mode=0o700,parents=True,exist_ok=False)
     hosts=copy.deepcopy(inventory['hosts']);n=resolved['nodes'];e=resolved['effective']
     if len(hosts)!=n or n not in worker.SHARED_COMMITTEES:raise ValueError('exact sustained committee required')
@@ -370,14 +398,15 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 'configuration_sha256':config_hash,'budget':h['budget'],'timeout_seconds':max(600, 420 + policy['finalize_s']),
                 'keys_hex':{name:keys['files_hex'][name] for name in (f'key-{i}.json','committee.json','genesis-ledger.bcs')}}
         # NativeNetwork runs its helpers and writes echo state under controller/scripts.
-        all_ok(hosts, lambda h: rpc(h, 'stage-raptr-network', artifact=h['artifact']['directory']),
-               'Raptr network helpers')
+        if not defer_verification:
+            all_ok(hosts, lambda h: rpc(h, 'stage-raptr-network', artifact=h['artifact']['directory']),
+                   'Raptr network helpers')
         endpoints=[{'replica':h['replica'],'peer':[{'ip':h['advertised'].rsplit(':',1)[0],
             'port':int(h['advertised'].rsplit(':',1)[1])}]} for h in hosts]
         # NativeNetwork requires declared binary metadata for inventory validation.
         for h in hosts:h['binary']={'path':h['artifact']['directory']+'/node','sha256':h['artifact']['binary_sha256']}
         network=NativeNetwork({'hosts':hosts,'nonce':nonce,'endpoints':endpoints,
-            'network':network_settings(e, network_mode)},root,connections)
+            'network':network_settings(e, network_mode), 'defer_verification':defer_verification},root,connections)
         result['network']=network.configure_network()
         result['prepared']=all_ok(hosts,lambda h:rpc(h,'prepare',**requests[h['replica']]),'prepare')
         # Do not retain controller copies of private ceremony keys in any receipt.
@@ -415,25 +444,20 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 raise RuntimeError('native sustained completion/cleanup failed')
             return summary
         result['completion']=_poll_raptr(selected,completion,'finite completion',timeout=policy['finalize_s']+100,interval=.5)
+        if defer_verification:
+            from common_capture import download
+            if 'adaptive_drain' not in result:
+                raise ValueError('post-release capture requires healthy adaptive drain')
+            result['warmup_us'] = warmup * 1_000_000
+            result['committee_sha256'] = prep.sha(public/'committee.json')
+            result['transfers'] = all_ok(selected,
+                lambda h: download(output, h, connections[h['replica']], 'raptr', nonce, policy['rpc_s']),
+                'Raptr evidence download')
+            result['status'] = 'captured'
+            return result
         if 'adaptive_drain' in result:
-            import replica_evidence
             auth = _verify_raptr_hosts(selected, rpc, result, local_summary=True, warmup_us=warmup*1_000_000)
-            result['authentication'] = auth
-            local = [auth[i].pop('local_summary') for i in correct]
-            if any(auth[i].get('verified') is not True or s['config_sha256'] != config_hash or auth[i]['signer'] != i
-                   or s['report']['binding'] != auth[i]['receipt_sha256'] for i,s in enumerate(local)):
-                raise ValueError('Raptr local verification binding differs')
-            stages = [auth[i]['origin_stages'] for i in correct] if config.get('latency_trace') else None
-            cohort = replica_evidence.finish(result, [s['report'] for s in local], 'raptr', config['run_id'],
-                config['finite_workload']['counts'], config['measurement_duration_ms']*1000,
-                config['finite_workload']['useful_bytes'], stages, warmup_us=warmup*1_000_000)
-            totals = {k:sum(s['counts'][k] for s in local) for k in
-                      ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
-            _require_raptr_progress(result, correct, local)
-            result['reduction'] = dict(cohort=cohort, populations=totals,
-                per_origin={str(i):s['counts'] for i,s in enumerate(local)},
-                traffic={str(i):s['traffic'] for i,s in enumerate(local)})
-            result['status'] = 'completed'
+            finish_raptr(result, auth, config, config_hash, correct, warmup*1_000_000)
             return result
         result['authentication']=_verify_raptr_hosts(selected, rpc, result)
         if case=='silent-first-leader':
@@ -500,7 +524,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 and all(row.get('cleanup_confirmed') is True and row.get('status') in ('completed', 'failed')
                         and not unexpected_error(row) and failure_logs.stopped(row, nonce) for row in clean.values())):
             if 'arm' in result:
-                phase = ('postprocess' if result['status'] == 'completed' else
+                phase = ('postprocess' if result['status'] in ('completed', 'captured') else
                          'verification' if 'completion' in result else 'workload')
                 failure_logs.confirm_cleanup(result, clean, result.get('network'), protocol='raptr', phase=phase)
             elif result.get('process_failures'):
@@ -509,3 +533,24 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             import trial_storage
             trial_storage.write_result(output/'result.json', result)
     return result
+
+
+
+def finish_raptr(result, auth, config, config_hash, correct, warmup_us):
+    import replica_evidence
+    result['authentication'] = auth
+    local = [auth[i].pop('local_summary') for i in correct]
+    if any(auth[i].get('verified') is not True or s['config_sha256'] != config_hash or auth[i]['signer'] != i
+           or s['report']['binding'] != auth[i]['receipt_sha256'] for i,s in enumerate(local)):
+        raise ValueError('Raptr local verification binding differs')
+    stages = [auth[i]['origin_stages'] for i in correct] if config.get('latency_trace') else None
+    cohort = replica_evidence.finish(result, [s['report'] for s in local], 'raptr', config['run_id'],
+        config['finite_workload']['counts'], config['measurement_duration_ms']*1000,
+        config['finite_workload']['useful_bytes'], stages, warmup_us=warmup_us)
+    totals = {k:sum(s['counts'][k] for s in local) for k in
+              ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
+    _require_raptr_progress(result, correct, local)
+    result['reduction'] = dict(cohort=cohort, populations=totals,
+        per_origin={str(i):s['counts'] for i,s in enumerate(local)},
+        traffic={str(i):s['traffic'] for i,s in enumerate(local)})
+    result['status'] = 'completed'

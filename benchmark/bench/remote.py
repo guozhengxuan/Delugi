@@ -45,7 +45,41 @@ class Backend:
         if guard:
             guard()
 
-    def publish(self,nodes,protocol):
+    def publish_all(self, nodes, protocols):
+        testbed = self.settings.data['testbeds'][str(nodes)]
+        if (self.settings.data.get('provider', 'aliyun') != 'aliyun'
+                or not testbed.get('lease_plans') or not testbed.get('overlay')):
+            return {p: self.publish(nodes, p) for p in protocols}
+        import regional_publication
+        from concurrent.futures import ThreadPoolExecutor
+        try:
+            manager = self.managers[nodes]
+            nonce = manager.record['overlay_nonce']
+            inventory = self.inventories[nodes]
+            self._require_live(nodes)
+            # Capture mode omits the active bandwidth probe. Keep its separate
+            # interpreter integrity gate, overlapping it with publication.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                runtime = None
+                if self.authorization.get('offline_verifiers') and fleet_python.requires_alignment(
+                        nodes, (read(path) for path in testbed['lease_plans'])):
+                    runtime = pool.submit(fleet_python.verify, inventory['hosts'], manager.root, nonce,
+                                          nodes=nodes, recheck=True)
+                def guard():
+                    self._require_live(nodes)
+                    if runtime is not None and runtime.done():
+                        runtime.result()
+                records = regional_publication.publish_all(
+                    inventory, testbed['overlay'], nonce, protocols,
+                    lambda p, transfer: self.publish(nodes, p, transfer=transfer), guard)
+                if runtime is not None:
+                    runtime.result()
+                return records
+        except BaseException:
+            self.failed = True
+            raise
+
+    def publish(self,nodes,protocol,*,transfer=None):
         self._require_live(nodes)
         key='common' if protocol in ('delugi','raptr') else protocol
         try:
@@ -56,7 +90,7 @@ class Backend:
                 publisher=execution.Backend({'catalog':self.authorization['catalog']},directory)
                 publisher.inventories[nodes]=self.inventories[nodes]
                 self.publishers[nodes,key]=publisher
-            return self.publishers[nodes,key].publish(nodes,protocol)
+            return self.publishers[nodes,key].publish(nodes,protocol,transfer=transfer)
         except BaseException:
             self.failed=True;raise
 
@@ -97,7 +131,8 @@ class Backend:
         try:
             self._require_live(n)
             result=execution.run_published(resolved,published,output,self.catalog,mode,
-                log_sample_hosts=self.authorization.get('log_sample_hosts'), persist_result=False)
+                log_sample_hosts=self.authorization.get('log_sample_hosts'), persist_result=False,
+                **({'defer_verification': True} if self.authorization.get('offline_verifiers') else {}))
             if result.get('status')=='failed':self.failed=True
             return result
         except BaseException:
@@ -162,6 +197,8 @@ def _rollback_new_testbeds(managers):
 class Bench:
     refinement_meter = None
     trial_admission = None
+    post_release = False
+    offline_verifiers = None
 
     def __init__(self,settings='settings.json',params='parameters.json',*,manager_factory=InstanceManager,backend_factory=Backend):
         self.settings=Settings(settings)
@@ -177,7 +214,7 @@ class Bench:
         for n in self.plan['config']['committees']:
             t = self.settings.data['testbeds'][str(n)]
             if t['lease_plans']:
-                probe_s = wan_bandwidth.timeout_s(t['bandwidth_test']) if 'bandwidth_test' in t else 0
+                probe_s = wan_bandwidth.timeout_s(t['bandwidth_test']) if not self.post_release and 'bandwidth_test' in t else 0
                 execution.check_lease_window(self.plan,n,[cloud.validate_plan(read(p)) for p in t['lease_plans']],
                     self.settings.data['timeouts']['minimum_remaining_s'],observed_wan=t['network_mode']=='observed-wan-v1',
                     bandwidth_probe_s=probe_s)
@@ -189,6 +226,16 @@ class Bench:
             if resolved['protocol'] in (*execution.NATIVE, 'autobahn-blips'):
                 execution.native_settings(resolved)
         bindings=execution.validate_artifacts(self.plan['config'],{p:catalog[p] for p in selected})
+        if self.post_release:
+            import offline_campaign
+            if self.settings.provider == 'gcp' or any(
+                    self.settings.data['testbeds'][str(n)]['network_mode'] != 'observed-wan-v1'
+                    for n in self.plan['config']['committees']):
+                raise ValueError('post-release capture requires the observed Aliyun WAN')
+            checked = offline_campaign.verifiers(self.plan, catalog)
+            if self.offline_verifiers is not None and self.offline_verifiers != checked:
+                raise ValueError('offline verifier changed after planning')
+            self.offline_verifiers = checked
         return bindings
 
     def lifecycle(self,action):
@@ -226,7 +273,9 @@ class Bench:
         with _rollback_new_testbeds(backend.managers):
             for n in self.plan['config']['committees']:
                 backend.acquire(n)
-                records[str(n)]={p:backend.publish(n,p) for p in self.plan['config']['protocols']}
+                protocols = self.plan['config']['protocols']
+                records[str(n)] = (backend.publish_all(n, protocols) if hasattr(backend, 'publish_all') else
+                                   {p:backend.publish(n,p) for p in protocols})
         return {'status':'installed','committees':list(records),'reuses_publications':True}
 
     def _require_supervisor(self):
@@ -255,6 +304,8 @@ class Bench:
             'settings':copy.deepcopy(self.settings.data),
             'controller_sources':{str(p.relative_to(ROOT)):prep.sha(p) for folder in ('benchmark','scripts')
                                   for p in sorted((ROOT/folder).rglob('*.py'))}}
+        if self.post_release:
+            auth['offline_verifiers'] = self.offline_verifiers
         if log_sample_hosts is not None:
             auth['log_sample_hosts'] = log_sample_hosts
         if deployment is not None:
@@ -270,6 +321,10 @@ class Bench:
         state=execution.execute(self.plan,auth,output,validate=validate,backend_factory=backend,
             minimum_remaining_s=self.settings.data['timeouts']['minimum_remaining_s'],
             refinement_meter=self.refinement_meter, trial_admission=self.trial_admission)
+        return self.outcome(state, output)
+
+    @staticmethod
+    def outcome(state, output):
         skipped = sum(row['status'] == 'not_run' for row in state['rows'])
         return {'status':state['status'],'output':str(output),'runs':len(state['rows']) - skipped,'not_run':skipped,
                 'failed_trials':[row['trial_id'] for row in state['rows'] if row['status'] == 'failed'],

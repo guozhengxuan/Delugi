@@ -2,11 +2,12 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import remote_native as remote
@@ -127,6 +128,56 @@ class MysticetiEvidenceTests(unittest.TestCase):
         self.assertEqual(reply['report']['protocol'], 'mysticeti-c')
         self.assertNotIn('request_id', json.dumps(reply))
         self.assertFalse((host/'cohorts').exists())
+
+    def test_capture_then_replay_real_signed_wals_without_worker_or_ssh(self):
+        plan = dict(protocol='mysticeti', nonce='trial', defer_verification=True,
+                    hosts=[dict(replica=i, budget={}) for i in range(2)], settings=self.cfg,
+                    build_recipe=dict(kind=remote.unified.KIND), pin={},
+                    runtime_sources={p: remote.prep.sha(remote.prep.ROOT/p) for p in remote.RUNTIME_FILES})
+        remote.prep.json_file(self.base/'plan.json', plan)
+        preflight = dict(python_sha256='e'*64)
+        result = dict(hosts={0: preflight, 1: preflight}, configuration_archives={}, status='captured',
+                      nonce='trial', plan_sha256=remote.prep.sha(self.base/'plan.json'),
+                      network=dict(backend='observed-provider-wan-v1', synthetic_network_changes=False,
+                                   cleanup=dict(synthetic_network_changes=False)),
+                      adaptive_drain=dict(ready=[0,1], release_sent=[0,1]), transfers={}, cleanup={})
+        for i in range(2):
+            host, req = self.fixture(i, shorter=bool(i))
+            req.update(defer_verification=True, plan_sha256=result['plan_sha256'])
+            remote.proofs.freeze_mysticeti(host, [])
+            remote.prep.json_file(host/'result.json', dict(status='captured', replica=i,
+                                   preflight=preflight, epoch_monotonic_ns=100))
+            remote.prep.json_file(host/'process.json', dict(nonce='trial', binary_sha256='e'*64,
+                                  owned_group_cleanup=dict(group_empty=True), exit_code=0, timed_out=False))
+            committee = remote.prep.sha(host/'fixture/genesis/committee.yaml')
+            result['configuration_archives'][str(i)] = dict(committee_sha256=committee)
+            (host/'fixture/genesis/private-config-0.yaml').write_text('must stay on host')
+
+            def dispatch(command, **kwargs):
+                remote.export_evidence(json.loads(kwargs['input']), kwargs['stdout'])
+
+            conn = Mock()
+            conn.command.side_effect = dispatch
+            with patch.object(remote, 'checked_root', return_value=host):
+                result['transfers'][i] = remote.native_capture.download(self.base, i, conn, [], req, 30)
+            result['cleanup'][i] = dict(state='finished', exit_code=0)
+            shutil.rmtree(host)
+        remote.failure_logs.confirm_cleanup(result, [0,1], result['network'],
+            protocol='mysticeti-c', phase='postprocess')
+        with patch.object(remote.unified, 'validate_binding'), patch.object(remote.Connection, 'command',
+                side_effect=AssertionError('SSH attempted after release')):
+            finished = remote.verify_captured(self.base, json.loads(json.dumps(result)), None)
+            self.assertEqual(finished['status'], 'completed')
+            self.assertEqual(finished['cohort']['admission_to_output']['p50']['value_ms'], 199.901)
+            self.assertEqual(finished['agreement']['native_order_fidelity']['status'], 'verified')
+            tampered = deepcopy(result)
+            tampered['transfers'][1]['sha256'] = '0'*64
+            with self.assertRaisesRegex(ValueError, 'hash differs'):
+                remote.verify_captured(self.base, tampered, None)
+            del result['transfers'][1]
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                remote.verify_captured(self.base, result, None)
+        self.assertFalse(list(self.base.glob('replay-*')))
 
     def test_late_append_is_replayed_but_censored_at_deadline(self):
         result = self.reduce(*self.prepare(late=True))

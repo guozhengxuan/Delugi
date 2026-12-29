@@ -195,7 +195,11 @@ class Settings:
                     rate = leases[0]['internet_max_bandwidth_out']
                     if plan['config']['network']['validator_egress_mbps'] != rate:
                         raise ValueError(f'shared EIP meter and benchmark must both use {rate} Mbps')
-                    t['bandwidth_test'] = wan_bandwidth.settings(t.get('bandwidth_test'))
+                    if all(p.get('monitored_budget') for p in leases):
+                        # Historical settings can carry a probe. Never send it on a monitored lease.
+                        t.pop('bandwidth_test', None)
+                    else:
+                        t['bandwidth_test'] = wan_bandwidth.settings(t.get('bandwidth_test'))
             if 'bandwidth_test' in t and t['bandwidth_test']['port'] in self.data['ports'].values():
                 raise ValueError('bandwidth test requires a separate port')
         return plan,resolved
@@ -322,8 +326,18 @@ def initialize(directory, loom, lease_paths=(), inventory=None, state_directory=
             # Inputs must exist before authorization. The single-use supervisor
             # exclusively creates its own separate state tree upon launch.
             data['state_directory'] = str(private/'monitored-run')
+            del testbed['bandwidth_test']
+            # New templates only. Never rewrite a selected workload or approval.
+            params['bench'].pop('refinement', None)
+            if n == 4:
+                protocols = [p for p in params['bench']['protocols'] if p != 'simpleit-dispersed']
+                params['bench'].update(protocols=protocols+['commit-moonshot'], drain=5, faults=0,
+                                       cases=['healthy'], fault_rate=None)
+                options = params['node']['protocol_options']
+                options.pop('simpleit-dispersed', None)
+                options['commit-moonshot'] = read(ROOT/'benchmark/parameters.monitored-n31.example.json')[
+                    'node']['protocol_options']['commit-moonshot']
             if n in cloud.POOLED_LAYOUTS:
-                testbed['bandwidth_test'] = wan_bandwidth.settings(dict(warmup_s=1, measure_s=3))
                 data['timeouts']['minimum_remaining_s'] = leases[0]['monitored_budget'].get('minimum_remaining_s', 600)
     cloud.save(directory/'settings.json',data);cloud.save(directory/'parameters.json',params)
     return {'settings':str(directory/'settings.json'),'parameters':str(directory/'parameters.json'),

@@ -40,6 +40,17 @@ class Echo:
 
 
 class NativeWanEchoTest(unittest.TestCase):
+    def test_aliyun_capture_does_not_spawn_bandwidth_or_delay_probes(self):
+        network = self.network(31)
+        network.skip_observation = True
+        report = network.configure_network()
+        self.assertFalse(report['bandwidth_calibrated'])
+        self.assertFalse(report['synthetic_network_changes'])
+        self.assertIsNone(report['observed_rtt'])
+        self.assertEqual(network.clear_network(), {'synthetic_network_changes': False})
+        self.assertEqual(self.probes, [])
+        self.check_cleanup(network, 0)
+
     def network(self, size=4, roles=3):
         hosts = [dict(replica=i, ssh=f'user@host-{i}', network_interface='eth0',
                       identity_file=__file__, known_hosts_file=__file__, python_executable='/usr/bin/python3',

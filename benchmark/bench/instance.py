@@ -5,10 +5,13 @@ its authenticated host keys, and its publications until explicit destruction or
 its provider-enforced expiry. This module never deletes a shared VPC or keypair.
 """
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Event
 import time
 import uuid
 from .config import read, ROOT, shared_fleet
@@ -184,36 +187,15 @@ class InstanceManager:
                 raise
 
     def _acquire(self):
-        from alibaba_host_keys import inspect_keys
-        timeout=self.settings.data['timeouts']
         leases=[cloud.Lease(p) for p in self.record['leases']]
         if shared_fleet([l.plan for l in leases], self.selected):
             self._shared_preflight(leases)
-        all_instances=[];known_parts=[]
-        for i,lease in enumerate(leases):
-            if not lease.state.get('batches') or any('ids' not in b for b in lease.state['batches']):
-                lease.launch(lease.plan['maximum_instances'])
-            deadline=time.monotonic()+timeout['provision_s']
-            while time.monotonic()<deadline:
-                live=lease.refresh()
-                if len(live)==lease.plan['maximum_instances'] and all(x['Status']=='Running' for x in live):break
-                time.sleep(timeout['poll_s'])
-            else:raise TimeoutError('saved fleet did not become Running')
-            if cloud.shared(lease.plan) and not lease.state.get('shared_network', {}).get('ready'):
-                live=lease.attach_network()
-                deadline=time.monotonic()+timeout['provision_s']
-            auth=self.root/f'host-auth-{i}'
-            while time.monotonic()<deadline:
-                if inspect_keys(lease.path,auth)['status']=='verified':break
-                time.sleep(timeout['poll_s'])
-            else:raise TimeoutError('provider-authenticated host keys not ready')
-            known_parts.append((auth/'known_hosts').read_text())
-            regional=[(lease,x) for x in sorted(live,key=lambda x:x['InstanceId'])]
-            self._authenticated_region(regional, auth/'known_hosts', len(all_instances))
-            all_instances.extend(regional)
+        regions,prepared=self._provision(leases)
+        all_instances=[row for region, _ in regions for row in region]
+        known_parts=[path.read_text() for _, path in regions]
         known=self.root/'known_hosts';known.write_text(''.join(known_parts));known.chmod(0o600)
         hosts=self._hosts(all_instances,known)
-        if self.selected['overlay']:self._overlay(hosts,leases)
+        if self.selected['overlay']:self._overlay(hosts,leases,prepared=prepared)
         else:
             for lease in leases:lease.peers()
         inventory={'schema':1,'hosts':hosts}
@@ -221,8 +203,108 @@ class InstanceManager:
         self.record.update(status='ready',expires_at=min(l.state['expires_at'] for l in leases));self.save()
         return inventory
 
+    def _provision(self, leases):
+        """Dispatch every region once. Only meter enrollment has a single writer."""
+        offsets, count = [], 0
+        for lease in leases:
+            offsets.append(count)
+            count += lease.plan['maximum_instances']
+        if count != self.nodes or not leases:
+            raise ValueError('wrong fleet size before regional dispatch')
+        align = fleet_python.requires_alignment(self.nodes, (l.plan for l in leases))
+        stopped, errors = Event(), SimpleQueue()
+        monitor = cloud.budget_monitor.get()
+        regions, prepared = [None] * len(leases), set()
+
+        def provision(i, lease):
+            # ContextVars do not automatically follow ThreadPoolExecutor work.
+            # Revoke the authority to allocate on any sibling's failure.
+            token = cloud.budget_monitor.set(
+                lambda p: not stopped.is_set() and monitor is not None and monitor(p))
+            try:
+                return self._provision_region(i, lease, stopped)
+            finally:
+                cloud.budget_monitor.reset(token)
+
+        def guarded(operation, *args, **kwargs):
+            try:
+                return operation(*args, **kwargs)
+            except BaseException as error:
+                # The coordinator may be waiting for a meter acknowledgement.
+                # Revoke sibling allocations immediately, keeping the first cause.
+                errors.put(error)
+                stopped.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=len(leases)) as providers:
+            packages = ThreadPoolExecutor(max_workers=self.nodes)
+            try:
+                pending = {providers.submit(guarded, provision, i, lease): ('region', i)
+                           for i, lease in enumerate(leases)}
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for task in done:
+                        if stopped.is_set():
+                            raise errors.get_nowait()
+                        action, i = pending.pop(task)
+                        result = task.result()
+                        if action == 'package':
+                            prepared.add(i)
+                            continue
+                        regional, known = regions[i] = result
+                        hosts = self._authenticated_region(regional, known, offsets[i])
+                        # Only the pooled supervisor returns hosts here, after
+                        # charging their first NIC sample. Other fleets install
+                        # behind the original full-inventory gate.
+                        for h in hosts or ():
+                            if stopped.is_set():
+                                raise errors.get_nowait()
+                            future = packages.submit(guarded, aliyun_packages.install, prep.Connection(h), h,
+                                self.root, align=align, timeout=self.settings.data['timeouts']['install_s'],
+                                cancelled=stopped)
+                            pending[future] = ('package', h['replica'])
+            finally:
+                # Join every provider mutation before rollback. An ongoing SSH
+                # install must not delay destruction or initiate any further work.
+                stopped.set()
+                packages.shutdown(wait=False, cancel_futures=True)
+        return regions, prepared
+
+    def _provision_region(self, i, lease, stopped):
+        from alibaba_host_keys import inspect_keys
+        timeout = self.settings.data['timeouts']
+        def check():
+            if stopped.is_set():
+                raise RuntimeError('regional setup cancelled')
+            cloud.require_monitor(lease.plan)
+        check()
+        if not lease.state.get('batches') or any('ids' not in b for b in lease.state['batches']):
+            lease.launch(lease.plan['maximum_instances'])
+        deadline = time.monotonic() + timeout['provision_s']
+        while time.monotonic() < deadline:
+            check()
+            live = lease.refresh()
+            if len(live) == lease.plan['maximum_instances'] and all(x['Status']=='Running' for x in live):
+                break
+            stopped.wait(timeout['poll_s'])
+        else:
+            raise TimeoutError('saved fleet did not become Running')
+        if cloud.shared(lease.plan) and not lease.state.get('shared_network', {}).get('ready'):
+            check()
+            live = lease.attach_network()
+            deadline = time.monotonic() + timeout['provision_s']
+        auth = self.root / f'host-auth-{i}'
+        while time.monotonic() < deadline:
+            check()
+            if inspect_keys(lease.path, auth)['status'] == 'verified':
+                break
+            stopped.wait(timeout['poll_s'])
+        else:
+            raise TimeoutError('provider-authenticated host keys not ready')
+        return [(lease, x) for x in sorted(live, key=lambda x: x['InstanceId'])], auth/'known_hosts'
+
     def _authenticated_region(self, instances, known, offset):
-        """A monitored worker may require a valid NIC sample before the next lease."""
+        """A pooled supervisor returns regional hosts once their meter is active."""
 
     def _hosts(self, all_instances, known, offset=0):
         ssh=self.settings.data['ssh']
@@ -269,7 +351,7 @@ class InstanceManager:
         if not report['passed']:
             raise ValueError(', '.join(report['blockers']))
 
-    def _overlay(self, hosts, leases):
+    def _overlay(self, hosts, leases, *, prepared=None):
         from common_sustained_remote import all_ok
         overlay=self.selected['overlay'];nonce=self.record['overlay_nonce'];iface=wan_overlay.identity(nonce)[0]
         def placement():
@@ -281,39 +363,54 @@ class InstanceManager:
             return json.loads(prep.Connection(h).command([h['python_executable'],helper],
                 input=json.dumps(request),text=True,capture_output=True,timeout=self.settings.data['timeouts']['install_s']).stdout)
         align = fleet_python.requires_alignment(self.nodes, (lease.plan for lease in leases))
+        if prepared and prepared != set(range(self.nodes)):
+            raise ValueError('incomplete regional package setup')
         def install(h):
             c=prep.Connection(h)
-            aliyun_packages.install(c, h, self.root, align=align,
-                                    timeout=self.settings.data['timeouts']['install_s'])
+            if not prepared:
+                aliyun_packages.install(c, h, self.root, align=align,
+                                        timeout=self.settings.data['timeouts']['install_s'])
             c.upload(ROOT/'scripts/wan_overlay.py',helper)
             return rpc(h,'key')
         public=all_ok(hosts,install,'overlay preparation')
         if align:
             fleet_python.verify(hosts, self.root, nonce, nodes=self.nodes)
-        # A regional group needs the union of its hosts' inbound /32 sources.
-        # The group drops intra-group traffic too. Never open local EIPs.
-        for lease in leases:
+        def refresh(lease):
+            lease.state = read(lease.path)
+            if (lease.state['plan'] != lease.plan or not lease.state.get('inner_policy_drop')
+                    or not lease.state.get('security_group')):
+                raise ValueError('expected the isolated regional security group')
+            lease._refresh()
+
+        def authorize(lease):
+            # A regional group needs the union of its hosts' inbound /32
+            # sources. It drops intra-group traffic too. Never open local EIPs.
             local_ids={x['InstanceId'] for x in lease.state['instances']}
             peers=sorted(overlay_endpoint(lease.plan['region'], p)[1] for p in members.values()
                          if len(local_ids)>1 or p['instance_id'] not in local_ids)
             intent={'peers':peers,'port':overlay['port']}
-            with cloud.lease_lock(lease.path):
-                lease.state=read(lease.path)
-                if (lease.state['plan'] != lease.plan or not lease.state.get('inner_policy_drop')
-                        or not lease.state.get('security_group')):
-                    raise ValueError('expected the isolated regional security group')
-                lease._refresh()
-                if placement() != members:
-                    raise ValueError('overlay placement changed during setup')
-                old=lease.state.get('benchmark_overlay')
-                if old and old!=intent:raise ValueError('saved overlay firewall intent changed')
-                lease.state['benchmark_overlay']=intent;cloud.save(lease.path,lease.state)
-                m=lease.models;port=str(overlay['port'])
-                permissions=[m.AuthorizeSecurityGroupRequestPermissions(ip_protocol='UDP',port_range=port+'/'+port,
-                    source_cidr_ip=ip+'/32',description='Delugi exact benchmark overlay peer') for ip in peers]
-                for offset in range(0,len(permissions),100):
-                    lease.call('authorize_security_group',m.AuthorizeSecurityGroupRequest(region_id=lease.plan['region'],
-                        security_group_id=lease.state['security_group'],permissions=permissions[offset:offset+100]))
+            old=lease.state.get('benchmark_overlay')
+            if old and old!=intent:raise ValueError('saved overlay firewall intent changed')
+            lease.state['benchmark_overlay']=intent;cloud.save(lease.path,lease.state)
+            m=lease.models;port=str(overlay['port'])
+            permissions=[m.AuthorizeSecurityGroupRequestPermissions(ip_protocol='UDP',port_range=port+'/'+port,
+                source_cidr_ip=ip+'/32',description='Delugi exact benchmark overlay peer') for ip in peers]
+            for offset in range(0,len(permissions),100):
+                guard = getattr(self, 'require_live', None)
+                if guard:
+                    guard()
+                lease.call('authorize_security_group',m.AuthorizeSecurityGroupRequest(region_id=lease.plan['region'],
+                    security_group_id=lease.state['security_group'],permissions=permissions[offset:offset+100]))
+
+        # Pin the whole placement while independent SDK clients re-read their
+        # resources. No firewall opens unless every region still matches.
+        with ExitStack() as locks, ThreadPoolExecutor(max_workers=len(leases)) as pool:
+            for lease in leases:
+                locks.enter_context(cloud.lease_lock(lease.path))
+            list(pool.map(refresh, leases))
+            if placement() != members:
+                raise ValueError('overlay placement changed during setup')
+            list(pool.map(authorize, leases))
         def configure(h):
             peers=[]
             for replica, peer in members.items():

@@ -25,6 +25,7 @@ import deployment_prepare as prep
 import failure_logs
 import evidence_progress as evidence_policy
 import moonshot_budget
+import native_capture
 import remote_native as native
 import remote_worker
 import runtime_evidence
@@ -193,7 +194,10 @@ def rpc(request):
     i = request["host"]["replica"]
     if action == "prepare":
         identity = native.check_artifacts(request)
-        return {"identity": identity, "public_key": public_member(root, request)}
+        member = public_member(root, request)
+        ingress = local.write_origin_ingress(root, request["run_id"], request["settings"], i)
+        return {"identity": identity, "public_key": member,
+                "ingress": {k: ingress[k] for k in ("origin", "count", "sha256")}}
     if action == "cleanup":
         # Key removal is independent of the process state, even after failed startup.
         keys = root / "keys"
@@ -234,45 +238,61 @@ def rpc(request):
         state = native.rpc(request | {"action": "cleanup"})
         if state != {"state": "finished", "exit_code": 0}:
             raise ValueError("Moonshot process did not finish cleanly")
-        index = archive_index(request, prep.sha(root / "arm.json"))
-        native.publish_startup(root, ARCHIVE, index)
-        verified = local.run_json_cli([request["host"]["binary"]["path"], "--protocol", PROFILE, "--config", CONFIG,
-                                       "--verify-workload-archive", ARCHIVE], root, REPLAY, evidence_policy.replay_seconds(request["settings"]))
-        if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
-                or set(verified["observers"]) != {str(i)}):
-            raise ValueError("unexpected Moonshot replica replay identity")
-        arm = json.loads((root / "arm.json").read_bytes())
-        member = json.loads((root / CONFIG).read_bytes())["nodes"][i]
-        evidence = {} if request.get("local_summary") else None
-        report = local.replica_stages(root, i, request["nonce"], arm, verified["observers"][str(i)],
-                                      request["settings"], member["ingress_sha256"], evidence=evidence)
-        if evidence is not None:
-            ready = request["expected_ready"]
-            startup = request["expected_arm"]
-            process = json.loads((root/"process.json").read_bytes())
-            summary = verified["observers"][str(i)]
-            if (index != archive_index(request, startup["sha256"]) or startup["arm"] != arm
-                    or prep.sha(root/CONFIG) != request["config_sha256"]
-                    or json.loads((root/f"observer-{i}/ready.json").read_bytes()) != ready
-                    or process["pid"] != ready["pid"] or process["nonce"] != request["nonce"]
-                    or process["binary_sha256"] != request["host"]["binary"]["sha256"]
-                    or summary.get("verified_proof_summaries") is not True
-                    or prep.sha(root/f"observer-{i}/evidence.json") != summary["evidence_sha256"]):
-                raise ValueError("Moonshot local replay identity or cleanup mismatch")
-            if lanes:
-                lane_hash = prep.sha(root/f"observer-{i}/lanes.bin")
-                if (lane_hash != evidence["traffic"]["lane_metrics"]["evidence_sha256"]
-                        or prep.sha(root/"keys"/PUBLIC) != request["settings"]["lanes"]["public_sha256"]):
-                    raise ValueError("Moonshot lane proof archive or dealer public file changed after replay")
-                evidence["lane_archive_sha256"] = lane_hash
-            return dict(evidence, origin_stages=report, receipt=summary, index=index)
-        return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout")), "origin_stages": report}
+        return verify_frozen(root, request, request["host"]["binary"]["path"])
     raise ValueError("unexpected Moonshot control action")
+
+
+def verify_frozen(root, request, binary):
+    i = request["host"]["replica"]
+    lanes = request["settings"].get("dissemination") == "simpleit"
+    index = archive_index(request, prep.sha(root / "arm.json"))
+    native.publish_startup(root, ARCHIVE, index)
+    verified = local.run_json_cli([str(binary), "--protocol", PROFILE, "--config", CONFIG,
+                                   "--verify-workload-archive", ARCHIVE], root, REPLAY, evidence_policy.replay_seconds(request["settings"]))
+    if (verified["run_id"] != request["run_id"] or verified["verified_observers"] != [i]
+            or set(verified["observers"]) != {str(i)}):
+        raise ValueError("unexpected Moonshot replica replay identity")
+    arm = json.loads((root / "arm.json").read_bytes())
+    member = json.loads((root / CONFIG).read_bytes())["nodes"][i]
+    evidence = {} if request.get("local_summary") else None
+    report = local.replica_stages(root, i, request["nonce"], arm, verified["observers"][str(i)],
+                                  request["settings"], member["ingress_sha256"], evidence=evidence)
+    if evidence is not None:
+        ready = request["expected_ready"]
+        startup = request["expected_arm"]
+        process = json.loads((root/"process.json").read_bytes())
+        summary = verified["observers"][str(i)]
+        if (index != archive_index(request, startup["sha256"]) or startup["arm"] != arm
+                or prep.sha(root/CONFIG) != request["config_sha256"]
+                or json.loads((root/f"observer-{i}/ready.json").read_bytes()) != ready
+                or process["pid"] != ready["pid"] or process["nonce"] != request["nonce"]
+                or process["binary_sha256"] != request["host"]["binary"]["sha256"]
+                or summary.get("verified_proof_summaries") is not True
+                or prep.sha(root/f"observer-{i}/evidence.json") != summary["evidence_sha256"]):
+            raise ValueError("Moonshot local replay identity or cleanup mismatch")
+        if lanes:
+            lane_hash = prep.sha(root/f"observer-{i}/lanes.bin")
+            if (lane_hash != evidence["traffic"]["lane_metrics"]["evidence_sha256"]
+                    or prep.sha(root/"keys"/PUBLIC) != request["settings"]["lanes"]["public_sha256"]):
+                raise ValueError("Moonshot lane proof archive or dealer public file changed after replay")
+            evidence["lane_archive_sha256"] = lane_hash
+        return dict(evidence, origin_stages=report, receipt=summary, index=index)
+    return {"index": index, "replay_sha256": prep.sha(root / (REPLAY + ".stdout")), "origin_stages": report}
 
 
 def export(request, stream):
     root = native.checked_root(request)
     i = request["host"]["replica"]
+    if request.get("defer_verification"):
+        if request["protocol"] != PROFILE or i not in request["settings"]["active"]:
+            raise ValueError("unexpected Moonshot capture observer")
+        native.check_artifacts(request)
+        names = [CONFIG, "arm.json", "process.json",
+                 *[f"observer-{i}/{n}" for n in ("ready.json", "final.json", "output.jsonl", "evidence.json")]]
+        if request["settings"].get("dissemination") == "simpleit":
+            names.extend([f"observer-{i}/lanes.bin", "keys/" + PUBLIC])
+        native_capture.send(root, names, stream, ownership(request))
+        return
     if (request["protocol"] != PROFILE or i not in request["settings"]["active"]
             or request["settings"].get("dissemination") == "simpleit"):
         raise ValueError("unexpected Moonshot observer")
@@ -374,14 +394,20 @@ def check_distribution_summary(settings, stages, traffic, *, warmup_admitted=0, 
         raise ValueError("inconsistent Moonshot dissemination evidence")
 
 
-def run(resolved, published, output, *, network_mode="controlled", connection_factory=None, persist_result=True):
+def run(resolved, published, output, *, network_mode="controlled", connection_factory=None, persist_result=True,
+        defer_verification=False):
     from common_sustained_remote import all_ok, every
     if connection_factory is None:
         from aliyun_bench import campaign_connections
         with campaign_connections(prep.Connection) as factory:
             return run(resolved, published, output, network_mode=network_mode, connection_factory=factory,
-                       persist_result=persist_result)
+                       persist_result=persist_result, defer_verification=defer_verification)
     selected = plan(resolved, published, network_mode)
+    if defer_verification:
+        if (network_mode != "observed-wan-v1" or selected["settings"]["case"] != "healthy"
+                or selected["settings"]["drain_ms"] != 5000):
+            raise ValueError("Moonshot deferred capture requires healthy adaptive drain on the WAN")
+        selected["defer_verification"] = True
     hosts, settings, run_id = selected["hosts"], selected["settings"], selected["run_id"]
     lanes = settings.get("dissemination") == "simpleit"
     if lanes:
@@ -420,14 +446,22 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
 
     def prepare(host):
         i = host["replica"]
-        install(connections[i], root, requests[i], upload, selected["runtime"]["sha256"])
+        installer = native.fleet_runtime if defer_verification else install
+        installer(connections[i], root, requests[i], upload, selected["runtime"]["sha256"])
         return control(host, "prepare")
 
     try:
-        ingress = local.write_ingress(output, run_id, settings)
+        # Compute the independent controller commitments during host setup.
+        # Only the compact schedule and fresh run ID travel over SSH.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            expected = pool.submit(local.write_ingress, output, run_id, settings)
+            with native.runtime_upload(runtime) as upload:
+                result["prepared"] = all_ok(hosts, prepare, "private Moonshot preparation")
+            ingress = expected.result()
         result["ingress"] = ingress
-        with native.runtime_upload(runtime) as upload:
-            result["prepared"] = all_ok(hosts, prepare, "private Moonshot preparation")
+        for i, row in enumerate(ingress):
+            if result["prepared"][i]["ingress"] != {k: row[k] for k in ("origin", "count", "sha256")}:
+                raise ValueError(f"Moonshot origin {i} generated a different schedule")
         members = [result["prepared"][i]["public_key"] for i in range(len(hosts))]
         if len(set(members)) != len(hosts) or any(len(bytes.fromhex(x)) != 32 for x in members):
             raise ValueError("invalid or duplicate Moonshot public keys")
@@ -453,7 +487,6 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             supervisor_path = output / f"supervisor-{i}.json"
             prep.json_file(supervisor_path, supervisor)
             connections[i].upload(output / CONFIG, str(root / CONFIG))
-            connections[i].upload(ingress[i]["path"], str(root / config["nodes"][i]["ingress_path"]))
             connections[i].upload(supervisor_path, str(root / "supervisor.json"))
 
         all_ok(active, deploy, "Moonshot validator deployment")
@@ -505,6 +538,8 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                     result["adaptive_drain"] = adaptive_drain.remote(connections,
                         {i: root/f"observer-{i}" for i in settings["active"]}, config["duration_us"]/1e6+10)
                 result["resources"] = all_ok(active, lambda h: futures[h["replica"]].result(), "Moonshot completion")
+                if any("affinity" in h["budget"] for h in hosts):
+                    result["cpu_resources"] = dict(result["resources"])
             except BaseException:
                 # An earlier startup or control error can require stopping
                 # perfectly healthy validators. Don't count those as crashes.
@@ -513,31 +548,24 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                                        if isinstance(row, dict) and row.get("state") == "finished"}
                 raise
 
+        if defer_verification:
+            if "adaptive_drain" not in result:
+                raise ValueError("deferred Moonshot replay requires complete drain evidence")
+            def capture(host):
+                i = host["replica"]
+                command = [native.interpreter(host), str(root / HELPER), "_export"]
+                return native_capture.download(output, i, connections[i], command,
+                    dict(requests[i], defer_verification=True), max(900, policy["rpc_s"]))
+            result["transfers"] = all_ok(active, capture, "Moonshot evidence download")
+            result["status"] = "captured"
+            return result
         if "adaptive_drain" in result:
-            import replica_evidence
             def verify_summary(host):
                 i = host["replica"]
                 return control(host, "verify", local_summary=True,
                                expected_ready=result["ready"][i], expected_arm=result["arms"][i])
             auth = all_ok(active, verify_summary, "Moonshot replica replay")
-            result["authentication"] = auth
-            ids = settings["active"]
-            reports = [auth[i].pop("report") for i in ids]
-            stages = [auth[i].pop("origin_stages") for i in ids]
-            for i in ids:
-                if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
-                        or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
-                    raise ValueError("Moonshot report differs from signed replay")
-                check_distribution_summary(settings, stages[i], auth[i]["traffic"],
-                                           warmup_admitted=reports[i].get("warmup", {}).get("admitted", 0),
-                                           signer=members[i], replay=auth[i])
-            cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
-                settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages,
-                warmup_us=settings.get("warmup_us", 0))
-            result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})
-            result["agreement"] = cohort["agreement"]
-            result["status"] = "completed"
-            return result
+            return finish_summary(result, requests, auth, config, selected, members)
         if lanes:
             raise ValueError("Moonshot threshold lanes require healthy adaptive drain")
         result["authentication"] = all_ok(active, lambda h: control(h, "verify"), "signed Moonshot replay")
@@ -617,7 +645,7 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
                 and all(row.get("state") == "finished" and type(row.get("exit_code")) is int
                         and row.get("key_removed") is True for row in clean.values())):
             if "arms" in result:
-                phase = ("postprocess" if result["status"] == "completed" else
+                phase = ("postprocess" if result["status"] in ("completed", "captured") else
                          "verification" if "resources" in result else "workload")
                 failure_logs.confirm_cleanup(result, clean, result.get("network"), protocol=PROFILE, phase=phase)
             elif result.get("process_failures"):
@@ -626,6 +654,74 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             import trial_storage
             trial_storage.write_result(output / "result.json", result)
     return result
+
+
+def finish_summary(result, requests, auth, config, selected, members):
+    import replica_evidence
+    settings = result["controls"]
+    result["authentication"] = auth
+    ids = settings["active"]
+    reports = [auth[i].pop("report") for i in ids]
+    stages = [auth[i].pop("origin_stages") for i in ids]
+    for i in ids:
+        if (reports[i]["binding"] != auth[i]["receipt"]["final_sha256"]
+                or auth[i]["index"] != archive_index(requests[i], result["arms"][i]["sha256"])):
+            raise ValueError("Moonshot report differs from signed replay")
+        check_distribution_summary(settings, stages[i], auth[i]["traffic"],
+                                   warmup_admitted=reports[i].get("warmup", {}).get("admitted", 0),
+                                   signer=members[i], replay=auth[i])
+    cohort = replica_evidence.finish(result, reports, PROFILE, selected["nonce"],
+        settings["allocation"]["counts"], config["duration_us"], settings["useful_bytes"], stages,
+        warmup_us=settings.get("warmup_us", 0))
+    result["reduction"] = dict(cohort=cohort, traffic={str(i):auth[i]["traffic"] for i in ids})
+    result["agreement"] = cohort["agreement"]
+    result["status"] = "completed"
+    return result
+
+
+def verify_captured(output, result, binding):
+    """Replay all origin logs using the authority keys and schedules selected at arm."""
+    output = Path(output).resolve(strict=True)
+    selected = native_capture.load_plan(output, result, ("prepared", "ready", "arms", "resources"))
+    settings, hosts = result["controls"], selected["hosts"]
+    ids = list(range(len(hosts)))
+    if (selected["protocol"] != PROFILE or selected["run_id"] != result["run_id"]
+            or settings["active"] != ids or "adaptive_drain" not in result
+            or not failure_logs.confirmed(result, PROFILE, len(ids))):
+        raise ValueError("invalid Moonshot replay identity or process isolation")
+    unified_publication.validate_binding(selected, PROFILE)
+    binary = native_capture.verifier(PROFILE, binding, selected["pin"])["cli"]
+    expected = selected["settings"]
+    if expected.get("dissemination") == "simpleit":
+        expected = dict(expected, lanes=dict(expected["lanes"], public_sha256=prep.sha(output/"keys"/PUBLIC)))
+        if prep.sha(binary) != selected["lane_dealer"]["binary_sha256"]:
+            raise ValueError("Moonshot verifier differs from the trusted lane dealer")
+    members = [result["prepared"][i]["public_key"] for i in ids]
+    config = local.native_configuration(settings, output, selected["run_id"], members,
+        [h["advertised"] for h in hosts], result["ingress"], relative_paths=True)
+    if (expected != settings or prep.sha(output/CONFIG) != result["configuration_sha256"]
+            or json.loads((output/CONFIG).read_bytes()) != config):
+        raise ValueError("Moonshot verification configuration differs from armed plan")
+    requests = {i: dict(nonce=selected["nonce"], run_id=selected["run_id"], settings=settings,
+                        host=hosts[i], plan_sha256=result["plan_sha256"], config_sha256=result["configuration_sha256"],
+                        local_summary=True, expected_ready=result["ready"][i], expected_arm=result["arms"][i])
+                for i in ids}
+
+    def replay(i):
+        request = requests[i]
+        with native_capture.extracted(output, i, result["transfers"][i], ownership(request)) as (root, _):
+            process = native.bounded_json(root/"process.json")
+            if (process["exit_code"] != 0 or process["owned_group_cleanup"]["group_empty"] is not True
+                    or process.get("timed_out") or process["pid"] != result["resources"][i]["pid"]
+                    or result["cleanup"][i] != {"state": "finished", "exit_code": 0, "key_removed": True}
+                    or prep.sha(root/CONFIG) != result["configuration_sha256"]):
+                raise ValueError("invalid Moonshot supervisor or configuration binding")
+            (root / "ingress").mkdir(mode=0o700)
+            os.link(output / "ingress" / f"{i}.jsonl", root / "ingress" / f"{i}.jsonl")
+            return i, verify_frozen(root, request, binary)
+
+    auth = dict(native.host_stage(ids, replay, min(2, len(ids))))
+    return finish_summary(result, requests, auth, config, selected, members)
 
 
 if __name__ == "__main__":

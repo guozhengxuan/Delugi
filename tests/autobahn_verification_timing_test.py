@@ -19,17 +19,26 @@ class VerificationTiming(unittest.TestCase):
         self.root = Path(directory.name)
         self.log = self.root / "verification.stderr"
 
-    def host(self, *, profile="autobahn", reject=False):
+    def host(self, *, profile="autobahn", reject=False, deferred=False):
         cfg = dict(startup_seconds=1, duration=1, warmup=0, drain=5, case="healthy",
                    crypto_meter="off", threshold_signatures=True, correct=list(range(4)),
                    faulty=[], rates=[100]*4, omit_replica=None, pause_replica=None)
         request = {"protocol": profile, "settings": cfg, "nonce": "a"*32, "ips": [],
                    "build_recipe": {"kind": remote.unified.KIND}, "endpoint": {"control_port": None},
                    "host": {"replica": 0, "native_binaries": {"cli": {"path": "private-command"}}}}
+        if deferred:
+            request.update(defer_verification=True, plan_sha256="b"*64)
         launches = []
-        for role in ("primary", "worker-0"):
-            remote.prep.json_file(self.root / "observer" / role / "io.json", {"written_bytes": 1})
-            launches.append((role, [role], {}))
+        roles = ("primary", "worker-0")
+        def sample(epoch):
+            for pid, role in enumerate(roles):
+                row = dict(written_bytes=1, observer_pid=pid, observer_ready=True, observer_epoch_ns=epoch)
+                if role == "primary" and epoch:
+                    row["role_epoch_ns"] = epoch
+                remote.prep.json_file(self.root / "observer" / role / "io.json", row)
+        sample(0)
+        for role in roles:
+            launches.append((role, [role], {"BENCHMARK_EPOCH_NS": "1234"}))
         processes = [Mock(pid=i, **{"poll.return_value": None, "wait.return_value": 0}) for i in range(3)]
         proof = Mock(return_value={"proof": "ok"})
         if reject:
@@ -43,9 +52,23 @@ class VerificationTiming(unittest.TestCase):
             stub(remote.native, "launches", return_value=launches)
             stub(remote.native, "fault_environment", return_value={})
             stub(remote.native, "application", return_value=["application"])
-            stub(remote.subprocess, "Popen", side_effect=processes)
+            spawn = stub(remote.subprocess, "Popen", side_effect=processes)
             stub(remote.socket, "create_connection", return_value=nullcontext())
-            stub(remote.time, "clock_gettime_ns", side_effect=range(0, 100_000_000_000, 2_000_000_000))
+            if deferred:
+                clock = [100_000_000]
+                def sleep(seconds):
+                    clock[0] += int(1e9 * seconds)
+                    if (self.root / "readiness.json").exists() and not (self.root / "arm.json").exists():
+                        observed = remote.rpc(request | {"action":"readiness"})
+                        remote.rpc(request | {"action":"arm", "readiness_sha256":observed["readiness_sha256"]})
+                    elif (self.root / "observer/epoch.json").exists() and spawn.call_count == 2:
+                        sample(json.loads((self.root / "observer/epoch.json").read_bytes()))
+                    elif spawn.call_count == 3:
+                        clock[0] += 2_000_000_000
+                stub(remote.time, "clock_gettime_ns", side_effect=lambda *_: clock[0])
+                stub(remote.time, "sleep", side_effect=sleep)
+            else:
+                stub(remote.time, "clock_gettime_ns", side_effect=range(0, 100_000_000_000, 2_000_000_000))
             stub(remote.os, "kill")
             stub(remote.proofs, "await_stopped")
             stub(remote.proofs, "capture_threshold", return_value={})
@@ -53,6 +76,17 @@ class VerificationTiming(unittest.TestCase):
             stub(remote.proofs, "autobahn_stages", return_value={})
             stub(remote.native, "archive_ledger", new=archive)
             code = remote.run_host(request)
+        if deferred:
+            self.assertEqual(code, 0)
+            proof.assert_not_called()
+            archive.assert_not_called()
+            for role, call in zip(roles, spawn.call_args_list[:2], strict=True):
+                env = call.kwargs["env"]
+                self.assertNotIn("BENCHMARK_EPOCH_NS", env)
+                self.assertEqual(env["BENCHMARK_EPOCH_ROLE"], role)
+                self.assertEqual(env["BENCHMARK_EPOCH_FILE"], str(self.root/"observer/epoch.json"))
+            self.assertTrue(all(p.kill.called for p in processes[:2]))
+            return json.loads((self.root / "result.json").read_text())
         proof.assert_called_once()
         self.assertEqual(processes[-1].wait.call_args_list[0].kwargs, {"timeout": 120})
         self.assertEqual(archive.call_count, int(not reject))
@@ -60,6 +94,35 @@ class VerificationTiming(unittest.TestCase):
         result = json.loads((self.root / "result.json").read_text())
         self.assertEqual(result["status"], "failed" if reject else "completed")
         return result
+
+    def test_capture_freezes_writers_without_running_verification(self):
+        result = self.host(deferred=True)
+        self.assertEqual(result["status"], "captured")
+        epoch = result["epoch_monotonic_ns"]
+        self.assertEqual(epoch, result["startup"]["armed_monotonic_ns"] + 1_000_000_000)
+        self.assertLess(result["startup"]["observer_ack_monotonic_ns"], epoch)
+        self.assertEqual(result["traffic"]["processes"][0]["role_epoch_ns"], epoch)
+        self.assertTrue(all(row["observer_epoch_ns"] == epoch for row in result["traffic"]["processes"]))
+        self.assertNotIn("cohort_archive", result)
+        self.assertFalse((self.root / "cohorts").exists())
+        self.assertEqual({json.loads(row)["phase"] for row in self.log.read_text().splitlines()},
+                         {"await_stopped", "wait_ledger"})
+
+    def test_both_autobahn_clock_receipts_must_match_epoch_process_and_deadline(self):
+        pids = {"primary": 1, "worker-0": 2}
+        for role, pid in pids.items():
+            row = dict(observer_pid=pid, observer_ready=True, observer_epoch_ns=100, role_epoch_ns=100)
+            remote.prep.json_file(self.root/"observer"/role/"io.json", row)
+        self.assertTrue(remote.autobahn_clocks(self.root, pids, 100))
+        with self.assertRaisesRegex(ValueError, "process differs"):
+            remote.autobahn_clocks(self.root, dict(pids, primary=999), 100)
+        with self.assertRaisesRegex(ValueError, "epoch differs"):
+            remote.autobahn_clocks(self.root, pids, 99)
+        remote.prep.json_file(self.root/"observer/worker-0/io.json", dict(row, observer_epoch_ns=0))
+        self.assertFalse(remote.autobahn_clocks(self.root, pids, 100))
+        with patch.object(remote.time,"clock_gettime_ns",return_value=100), \
+             self.assertRaisesRegex(RuntimeError,"clock deadline"):
+            remote.release_autobahn_clock(self.root, {}, [], pids, 100)
 
     def test_autobahn_phase_order_and_cpu_accounting(self):
         result = self.host()

@@ -25,6 +25,7 @@ import time
 import uuid
 
 import adaptive_drain
+import native_capture
 import deployment_prepare as prep
 import failure_logs
 import evidence_progress as evidence_policy
@@ -90,6 +91,70 @@ def install_runtime(connection, python, root, upload, runtime_sha, *, timeout=18
     connection.upload(wire, str(root / "runtime.tar.gz"))
     connection.command([python, "-c", _UNPACK_RUNTIME, str(root), runtime_sha, str(size)],
                        capture_output=True, timeout=timeout)
+
+
+# Cache immutable controller *source* only on the ephemeral fleet. Each new
+# worker still receives a private directory and rechecks the complete unpacked
+# inventory. No validator data, secrets or Python bytecode enter the cache.
+_FLEET_RUNTIME = """import gzip,hashlib,json,os,shutil,sys,tarfile
+from pathlib import Path
+root, nonce, plan, expected, size, action = sys.argv[1:]
+root, size = Path(root), int(size)
+if sys.version_info < (3,11) or root.name != 'delugi-native-' + nonce:
+    raise ValueError('invalid native bootstrap')
+cache = root.parent / ('delugi-runtime-' + str(os.getuid()))
+cache.mkdir(mode=0o700, exist_ok=True)
+if cache.is_symlink() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o077:
+    raise ValueError('unowned runtime cache')
+cached = cache / (expected + '.tar')
+raw = root / 'runtime.tar'
+if action == 'create':
+    root.mkdir(mode=0o700)
+    (root/'incoming').mkdir()
+    (root/'owner.json').write_text(json.dumps({'nonce':nonce, 'plan_sha256':plan}))
+    if cached.is_symlink():
+        raise ValueError('linked runtime cache entry')
+    if not cached.exists():
+        print('missing')
+        raise SystemExit
+    if not cached.is_file() or cached.stat().st_size != size:
+        raise ValueError('invalid cached runtime')
+    source = cached.open('rb')
+else:
+    source = gzip.GzipFile(fileobj=sys.stdin.buffer, mode='rb')
+digest = hashlib.sha256()
+with source, raw.open('xb') as dst:
+    while block := source.read(1048576):
+        if dst.tell()+len(block)>size:
+            raise ValueError('oversized native runtime')
+        digest.update(block)
+        dst.write(block)
+    if dst.tell() != size or digest.hexdigest() != expected:
+        raise ValueError('native runtime identity changed')
+if action == 'upload':
+    os.link(raw, cached)
+# Read the extractor only after authenticating the source archive.
+with tarfile.open(raw, 'r:') as archive:
+    (root/'deployment_prepare.py').write_bytes(archive.extractfile('scripts/deployment_prepare.py').read())
+sys.path.insert(0,str(root))
+import deployment_prepare
+(root/'controller').mkdir(mode=0o700)
+deployment_prepare.unpack_verified(raw,root/'controller',expected)
+print('installed')
+"""
+
+
+def fleet_runtime(connection, root, request, upload, runtime_sha):
+    wire, size = upload
+    args = [interpreter(request["host"]), "-I", "-B", "-c", _FLEET_RUNTIME, str(root),
+            request["nonce"], request["plan_sha256"], runtime_sha, str(size)]
+    status = connection.command(args + ["create"], capture_output=True, timeout=90).stdout.strip()
+    if status == b"missing":
+        with wire.open("rb") as stream:
+            status = connection.command(args + ["upload"], capture_output=True, stdin=stream,
+                                        timeout=180).stdout.strip()
+    if status != b"installed":
+        raise ValueError("no verified fleet runtime receipt")
 
 
 def interpreter(host):
@@ -272,20 +337,81 @@ def startup_record(root, name, request):
     return row
 
 
+def arm_barrier(request):
+    protocol = request.get("protocol", "")
+    # Only deferred Autobahn uses its observer clock latch. Other profiles
+    # keep the fixed epoch in the native processes' launch environment.
+    return (protocol == "shoal" or protocol.startswith("simpleit")
+            or (protocol in ("mysticeti", "autobahn") and request.get("defer_verification") is True))
+
+
+def autobahn_clocks(root, pids, epoch):
+    """Read the primary and worker's independently published local clock IDs."""
+    for role in ("primary", "worker-0"):
+        path = root / "observer" / role / "io.json"
+        if not path.exists():
+            return False
+        row = bounded_json(path)
+        if row.get("observer_pid") != pids[role]:
+            raise ValueError("Autobahn observer process differs")
+        if row.get("observer_ready") is not True:
+            return False
+        observed = row.get("observer_epoch_ns")
+        if epoch and observed == 0:
+            return False
+        if observed != epoch or (epoch and role == "primary" and row.get("role_epoch_ns") != epoch):
+            raise ValueError("Autobahn observer epoch differs")
+    return True
+
+
+def release_autobahn_clock(root, request, processes, pids, epoch):
+    publish_startup(root / "observer", "epoch.json", epoch)
+    while True:
+        check_startup_abort(root, request)
+        if any(p.poll() is not None for p in processes):
+            raise RuntimeError("Autobahn exited while arming observer clocks")
+        ready = autobahn_clocks(root, pids, epoch)
+        now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        if now >= epoch:
+            raise RuntimeError("Autobahn missed its observer clock deadline")
+        if ready:
+            return now
+        time.sleep(.01)
+
+
 def check_startup_abort(root, request):
     if (root / "abort.json").exists():
         startup_record(root, "abort.json", request)
-        raise RuntimeError("native Shoal startup was aborted by the controller")
+        raise RuntimeError("native startup was aborted by the controller")
 
 
 def prepare_and_arm_shoal(root, request, processes, events, result, started_ns, observer=None):
     """Prepare without arrivals, then accept the controller's committee barrier."""
     cfg = request["settings"]
     deadline = started_ns + cfg["startup_seconds"] * 1_000_000_000
-    readiness = native.ShoalReadiness(root, request["host"]["replica"],
-                                     request["endpoint"]["control_port"], started_ns, cfg["crypto_meter"],
-                                     observer_plan=observer.plan if observer is not None else None)
-    result["startup"] = {"policy": "all-host native bootstrap, validated counters and REST200 before host-local arm",
+    port = request["endpoint"]["control_port"]
+    autobahn = request.get("protocol") == "autobahn"
+    if autobahn or request.get("protocol") == "mysticeti":
+        if autobahn:
+            policy = "all-host Autobahn ingress listeners and clock observers before host-local epoch"
+            port = 9004 + 6 * request["host"]["replica"]
+            pids = {role: p.pid for role, p in zip(("primary", "worker-0"), processes, strict=True)}
+        else:
+            policy = "all-host Mysticeti control listeners before host-local arrivals.start"
+        def observe():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                    pass
+            except OSError:
+                return {"ready": False, "control_port": port}
+            if autobahn:
+                return {"ready": autobahn_clocks(root, pids, 0), "control_port": port, "observer_pids": pids}
+            return {"ready": True, "control_port": port}
+    else:
+        policy = "all-host native bootstrap, validated counters and REST200 before host-local arm"
+        observe = native.ShoalReadiness(root, request["host"]["replica"], port, started_ns, cfg["crypto_meter"],
+                                        observer_plan=observer.plan if observer is not None else None).observe
+    result["startup"] = {"policy": policy,
                          "prepare_started_monotonic_ns": started_ns, "prepare_deadline_monotonic_ns": deadline,
                          "arm_deadline_monotonic_ns": deadline + cfg["startup_seconds"] * 1_000_000_000}
     events.append({"event": "prepare_started", "monotonic_ns": started_ns})
@@ -293,11 +419,11 @@ def prepare_and_arm_shoal(root, request, processes, events, result, started_ns, 
         check_startup_abort(root, request)
         if any(p.poll() is not None for p in processes):
             raise RuntimeError("native process exited during preparation")
-        observed = readiness.observe()
+        observed = observe()
         now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         result["startup"]["readiness"] = observed
         if now >= deadline:
-            raise RuntimeError("native Shoal preparation timed out before the workload was armed")
+            raise RuntimeError("native preparation timed out before the workload was armed")
         if observed["ready"]:
             break
         time.sleep(.05)
@@ -311,7 +437,7 @@ def prepare_and_arm_shoal(root, request, processes, events, result, started_ns, 
             raise RuntimeError("native process exited while awaiting committee arm")
         now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         if now >= result["startup"]["arm_deadline_monotonic_ns"]:
-            raise RuntimeError("native Shoal committee arm timed out; no workload admitted")
+            raise RuntimeError("native committee arm timed out; no workload admitted")
         if (root / "arm.json").exists():
             intent = startup_record(root, "arm.json", request)
             now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
@@ -320,13 +446,16 @@ def prepare_and_arm_shoal(root, request, processes, events, result, started_ns, 
                     or not prepared["prepared_monotonic_ns"] <= intent["requested_monotonic_ns"] <= now
                     or intent.get("readiness_sha256") != prep.sha(root / "readiness.json")):
                 raise ValueError("native arm does not bind this preparation receipt")
-            observed = readiness.observe()
+            observed = observe()
             if not observed["ready"]:
-                raise RuntimeError("native Shoal readiness was lost before arm")
+                raise RuntimeError("native readiness was lost before arm")
             now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             if now >= result["startup"]["arm_deadline_monotonic_ns"]:
-                raise RuntimeError("native Shoal committee arm missed its deadline")
-            epoch = now + 100_000_000
+                raise RuntimeError("native committee arm missed its deadline")
+            epoch = now + (1_000_000_000 if autobahn else 100_000_000)
+            if autobahn:
+                result["startup"]["observer_ack_monotonic_ns"] = release_autobahn_clock(
+                    root, request, processes, pids, epoch)
             result["startup"].update(arm_intent=intent, armed_monotonic_ns=now, arm_readiness=observed,
                                      epoch_monotonic_ns=epoch)
             events.append({"event": "armed", "monotonic_ns": now, "epoch_monotonic_ns": epoch})
@@ -388,7 +517,7 @@ def rpc(request):
             raise ValueError("native diagnostic identity differs")
         return failure_logs.remote(root, saved["host"]["replica"], saved["nonce"], saved["plan_sha256"])
     if action in ("readiness", "arm"):
-        if request["protocol"] != "shoal" and not request['protocol'].startswith('simpleit'):raise ValueError("prepare/arm is unsupported by this native adapter")
+        if not arm_barrier(request):raise ValueError("prepare/arm is unsupported by this native adapter")
         check_startup_abort(root, request)
         if (root / "result.json").exists():
             return {"state": "finished", "result_status": bounded_json(root / "result.json")["status"]}
@@ -409,7 +538,13 @@ def rpc(request):
         return intent
     if action=="generate":
         check_artifacts(request)
-        selected=native.generate(request["protocol"],root,request["ips"],{name:row["path"] for name,row in request["host"]["native_binaries"].items()},request["settings"],request["nonce"])
+        generator = native.generate
+        options = {}
+        if request["protocol"] == "simpleit-mempool" and request.get("defer_verification"):
+            from baselines import simpleit_remote
+            generator = simpleit_remote.generate
+            options["portable"] = True
+        selected=generator(request["protocol"],root,request["ips"],{name:row["path"] for name,row in request["host"]["native_binaries"].items()},request["settings"],request["nonce"], **options)
         generated={str(i):archive_selected(root,[str(path.relative_to(root)) for path in names],root/f"configuration-{i}.tar","native-configuration",{"replica":i,"nonce":request["nonce"]}) for i,names in enumerate(selected)}
         if request["protocol"] == "mysticeti":
             committee = prep.sha(root/"fixture/genesis/committee.yaml")
@@ -466,7 +601,7 @@ def rpc(request):
     if action=="cleanup":
         # A cancellation tombstone also covers a dispatched worker that has not
         # written process.json yet. It must never start arrivals after cleanup.
-        if (request.get("protocol") == "shoal" or request.get('protocol','').startswith('simpleit')) and not (root / "abort.json").exists():
+        if arm_barrier(request) and not (root / "abort.json").exists():
             publish_startup(root, "abort.json", startup_identity(request) | {"state": "abort_requested",
                 "requested_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC)})
         state_path=root/"process.json"
@@ -559,13 +694,14 @@ def run_host(request):
         (root/'fixture/genesis'/f'storage-{index}').mkdir(mode=0o700)
     # Clock origin is selected on this host, never copied from the controller.
     startup_started=time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    epoch=None if protocol=="shoal" else startup_started+cfg["startup_seconds"]*1_000_000_000
+    barrier=arm_barrier(request)
+    epoch=None if barrier else startup_started+cfg["startup_seconds"]*1_000_000_000
     entries=native.launches(protocol,root,index,{name:row["path"] for name,row in request["host"]["native_binaries"].items()},cfg,sys.executable,epoch)
     processes=[];logs=[];app=None;admitted=None;observer=None;pool=None;events=[];result={"status":"failed","replica":index,"epoch_monotonic_ns":epoch,"preflight":preflight,"comparison_eligible":False}
     verification_fd = None
     (root/"logs").mkdir()
     args=native.SimpleNamespace(**cfg,faulty_replica=cfg["faulty"],nodes=len(cfg["rates"]))
-    result["omission_schedule"]=native.native_faults.arm(args,root,epoch) if protocol!="shoal" and index==cfg["omit_replica"] else None
+    result["omission_schedule"]=native.native_faults.arm(args,root,epoch) if not barrier and index==cfg["omit_replica"] else None
     def launch(name,argv,values):
         output=(root/"logs"/(name+".log")).open("wb");logs.append(output)
         env=native.child_environment(protocol,values)
@@ -578,11 +714,14 @@ def run_host(request):
             observer=native.ShoalObserver(root,index,cfg)
         for name,argv,env in entries:
             env.update(native.fault_environment(protocol,root,index,name,cfg,request["ips"]))
+            if protocol=="autobahn" and barrier:
+                env.pop("BENCHMARK_EPOCH_NS", None)
+                env.update(BENCHMARK_EPOCH_FILE=str(root/"observer/epoch.json"), BENCHMARK_EPOCH_ROLE=name)
             if observer is not None:env.update(observer.environment())
             launch(name,argv,env)
         control=request["endpoint"]["control_port"]
         port=control if control is not None else 9004+6*index
-        while protocol!="shoal":
+        while not barrier:
             if any(p.poll() is not None for p in processes):raise RuntimeError("native process exited before readiness")
             try:
                 with socket.create_connection(("127.0.0.1",port),timeout=.2):pass
@@ -590,14 +729,16 @@ def run_host(request):
             except OSError:
                 if time.clock_gettime_ns(time.CLOCK_MONOTONIC)>=epoch:raise RuntimeError("native startup missed declared host-local epoch")
                 time.sleep(.05)
-        if protocol=="shoal":
+        if barrier:
             epoch=prepare_and_arm_shoal(root,request,processes,events,result,startup_started,observer)
             result["epoch_monotonic_ns"]=epoch
-            observer.arm(epoch)
+            if observer is not None:observer.arm(epoch)
             result["omission_schedule"]=native.native_faults.arm(args,root,epoch) if index==cfg["omit_replica"] else None
             if time.clock_gettime_ns(time.CLOCK_MONOTONIC)>=epoch:
-                raise RuntimeError("native Shoal missed the armed local epoch before ingress")
+                raise RuntimeError("native missed the armed local epoch before ingress")
         app_argv=native.application(protocol,root,index,cfg,sys.executable,epoch)
+        if protocol == "autobahn" and request.get("defer_verification"):
+            app_argv.append("--defer-stages")
         native_processes=list(processes)
         if app_argv:app=launch("application",app_argv,{})
         if protocol=="shoal":
@@ -689,30 +830,16 @@ def run_host(request):
             with _verification_phase(verification_fd, "wait_ledger"):
                 if app.wait(timeout=evidence_policy.limits(evidence_policy.population(cfg))["finalize_s"])!=0:
                     raise RuntimeError("native application failed")
-        frozen_us=None
-        if in_tree and protocol=="mysticeti":
-            result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
-            frozen_us=result["native_output"]["frozen_us"]
-        if cfg.get("threshold_signatures"):
-            with _verification_phase(verification_fd, "capture_threshold"):
-                result["threshold_metrics"]=proofs.capture_threshold(root,index)
-        if in_tree and protocol.startswith("autobahn") and index in cfg["correct"]:
-            with _verification_phase(verification_fd, "check_validator_logs"):
-                threshold.check_validator_logs((root/"logs").glob("*.log"))
-            with _verification_phase(verification_fd, "verify_autobahn"):
-                result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
-                    request["host"]["native_binaries"]["cli"]["path"])
-            with _verification_phase(verification_fd, "origin_stages"):
-                result["origin_stages"]=proofs.autobahn_stages(result["native_output"],index,protocol,request["nonce"])
-        # The compact Mysticeti reducer reads the sealed, WAL-verified journal
-        # directly. Do not duplicate every peer's transaction in a second DB.
-        if not compact_mysticeti:
-            with _verification_phase(verification_fd, "archive_ledger"):
-                archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
-                    protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
-            if observer is not None:result["native_observer"]=observer.evidence()
-            result["cohort_archive"]={"path":"cohorts/index.json","sha256":archive.index_sha256,"schema":2}
-        result.update(status="completed",clock="origin ingress and materialization on this host only")
+        if request.get("defer_verification"):
+            # Capture the sealed output before any materialization replay. A
+            # stopped validator must not append records on its way out.
+            for p in native_processes:
+                p.kill()
+            for p in native_processes:
+                p.wait(timeout=5)
+            result["status"] = "captured"
+        else:
+            verify_frozen(root, request, result, verification_fd, observer, admitted)
     except BaseException as error:
         result["error"]=f"{type(error).__name__}: {error}"
         result["native_exit_codes"]={name:code for (name,_,_),p in zip(entries,processes)
@@ -734,7 +861,56 @@ def run_host(request):
         (root/"host-events.jsonl").write_text("".join(json.dumps(row)+"\n" for row in events))
         result["finished_monotonic_ns"]=time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         prep.json_file(root/"result.json",result)
-    return 0 if result["status"]=="completed" else 1
+    return 0 if result["status"] in ("completed", "captured") else 1
+
+
+def verify_frozen(root, request, result, verification_fd=None, observer=None, admitted=None, ceremony=None):
+    protocol, index, cfg = request["protocol"], request["host"]["replica"], request["settings"]
+    in_tree = request.get("build_recipe", {}).get("kind") == unified.KIND
+    compact_mysticeti = in_tree and protocol == "mysticeti" and compact_drain(protocol, cfg)
+    epoch = result["epoch_monotonic_ns"]
+    frozen_us=None
+    if in_tree and protocol=="mysticeti":
+        result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
+        frozen_us=result["native_output"]["frozen_us"]
+    if cfg.get("threshold_signatures"):
+        with _verification_phase(verification_fd, "capture_threshold"):
+            if ceremony is None:
+                result["threshold_metrics"]=proofs.capture_threshold(root,index)
+            else:
+                public = root / "fixture" / threshold.PUBLIC
+                if prep.sha(public) != ceremony["threshold_public_sha256"]:
+                    raise ValueError("Autobahn public keys changed since ceremony")
+                shutil.copyfile(public, root / "observer" / threshold.PUBLIC)
+                result["threshold_metrics"]=threshold.metrics(
+                    root / "observer", ceremony["authority"], ceremony["threshold_public_sha256"])
+    if in_tree and protocol.startswith("autobahn") and index in cfg["correct"]:
+        with _verification_phase(verification_fd, "check_validator_logs"):
+            threshold.check_validator_logs((root/"logs").glob("*.log"))
+        if request.get("defer_verification"):
+            startup = result["startup"]
+            if (not startup["armed_monotonic_ns"] <= startup["observer_ack_monotonic_ns"] < epoch
+                    or startup["epoch_monotonic_ns"] != epoch
+                    or json.loads((root/"observer/epoch.json").read_bytes()) != epoch
+                    or not autobahn_clocks(root, startup["arm_readiness"]["observer_pids"], epoch)):
+                raise ValueError("unconfirmed Autobahn observer clock")
+            deadline = round((cfg["duration"] + cfg["warmup"] + cfg["drain"]) * 1_000_000)
+            native.autobahn_cohort.replay_ledger(root/"observer", root/"ledger.json", protocol,
+                                                 index, request["nonce"], epoch, deadline)
+        with _verification_phase(verification_fd, "verify_autobahn"):
+            result["native_output"]=proofs.verify_autobahn(root,index,cfg,protocol,
+                request["host"]["native_binaries"]["cli"]["path"])
+        with _verification_phase(verification_fd, "origin_stages"):
+            result["origin_stages"]=proofs.autobahn_stages(result["native_output"],index,protocol,request["nonce"])
+    # The compact Mysticeti reducer reads the sealed, WAL-verified journal
+    # directly. Do not duplicate every peer's transaction in a second DB.
+    if not compact_mysticeti:
+        with _verification_phase(verification_fd, "archive_ledger"):
+            archive=observer.archive(epoch,admitted) if observer is not None else native.archive_ledger(
+                protocol,root,index,cfg,epoch,admitted,frozen_us=frozen_us)
+        if observer is not None:result["native_observer"]=observer.evidence()
+        result["cohort_archive"]={"path":"cohorts/index.json","sha256":archive.index_sha256,"schema":2}
+    result.update(status="completed",clock="origin ingress and materialization on this host only")
 
 
 class Connection(prep.Connection):
@@ -806,11 +982,12 @@ def host_stage(items, operation, workers):
         return list(pool.map(operation, items))
 
 
-def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None, persist_result=True):
+def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None, persist_result=True, defer_verification=False):
     if connection_factory is Connection:
         from aliyun_bench import campaign_connections
         with campaign_connections(Connection) as factory:
-            return execute(selected, output, factory, log_sample_hosts=log_sample_hosts, persist_result=persist_result)
+            return execute(selected, output, factory, log_sample_hosts=log_sample_hosts, persist_result=persist_result,
+                           defer_verification=defer_verification)
     if selected["protocol"] not in PROTOCOLS:raise ValueError("unsupported native protocol")
     prep.validate_hosts({"schema":1,"hosts":selected["hosts"]})
     for host in selected["hosts"]:interpreter(host)
@@ -833,6 +1010,11 @@ def execute(selected, output, connection_factory=Connection, *, log_sample_hosts
     else:
         if selected["pin"]!=pin_for(selected["protocol"]):raise ValueError("native patch/pin changed after planning")
         if build_recipe!=prep.recipe(selected["protocol"],build_recipe["jobs"],build_recipe["toolchain"]):raise ValueError("native build recipe differs from fixed reviewed commands")
+    if defer_verification:
+        if (not in_tree or selected["protocol"] not in ("simpleit-mempool", "autobahn", "mysticeti")
+                or not compact_drain(selected["protocol"], cfg) or not observed_wan(selected.get("network"))):
+            raise ValueError("deferred native capture requires a healthy unified WAN campaign")
+        selected = dict(selected, defer_verification=True)
     prep.json_file(output/"plan.json",selected);plan_hash=prep.sha(output/"plan.json")
     root=root_for(selected["nonce"]);connections={};requests={}
     archive_selected(prep.ROOT,RUNTIME_FILES,output/"runtime.tar","native-runtime")
@@ -842,6 +1024,8 @@ def execute(selected, output, connection_factory=Connection, *, log_sample_hosts
         if in_tree:
             binding={key:selected[key] for key in ("publication_nonce","archive_sha256")}
             host={key:host[key] for key in ("replica","binary","native_binaries","python_executable")}
+        if defer_verification:
+            binding["defer_verification"] = True
         return {**binding,"nonce":selected["nonce"],"plan_sha256":plan_hash,"protocol":selected["protocol"],"host":host,
             "pin":selected["pin"],"build_recipe":build_recipe,"source_bundle_sha256":selected["source_bundle_sha256"],"settings":selected["settings"],
             "endpoint":selected["endpoints"][host["replica"]],"ips":[row["peer"][0]["ip"] for row in selected["endpoints"]]}
@@ -855,6 +1039,8 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
 """
     result={"status":"failed","comparison_eligible":False,"nonce":selected["nonce"],"hosts":{}};network=None
     launched=False
+    if defer_verification:
+        result["plan_sha256"] = plan_hash
     if selected["protocol"].startswith("autobahn"):
         result.update(signature_mode=threshold.mode(cfg.get("threshold_signatures",False)),
                       use_fast_path=cfg["use_fast_path"],native_qc_binds_lane_tip_map=False)
@@ -872,8 +1058,11 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             # Register only hosts actually attempted. The stage joins all
             # workers before any other stage iterates these dictionaries.
             requests[i], connections[i] = request, connection
-            connection.command([interpreter(host),"-c",bootstrap,str(root),selected["nonce"],plan_hash],capture_output=True)
-            install_runtime(connection, interpreter(host), root, upload, runtime_hash)
+            if defer_verification:
+                fleet_runtime(connection, root, request, upload, runtime_hash)
+            else:
+                connection.command([interpreter(host),"-c",bootstrap,str(root),selected["nonce"],plan_hash],capture_output=True)
+                install_runtime(connection, interpreter(host), root, upload, runtime_hash)
             return i, connection.rpc_native(root, request | {"action":"preflight"})
 
         with runtime_upload(output / "runtime.tar") as upload:
@@ -890,14 +1079,14 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 connections[i].upload(stream.name,str(root/"configuration.tar"))
             connections[i].rpc_native(root,requests[i]|{"action":"install","replica":i,"sha256":generated[str(i)]["sha256"]})
         # All private downloads share the ceremony host's SSH connection.
-        host_stage(sorted(i for i in connections if i != 0), install_member, min(workers, 4))
+        host_stage(sorted(i for i in connections if i != 0), install_member, min(workers, 8 if defer_verification else 4))
         result['ceremony_sealed']=connections[0].rpc_native(root,requests[0]|{'action':'seal_configuration','sha256':generated['0']['sha256']})
         if result['ceremony_sealed'].get('sealed') is not True:raise ValueError('ceremony secrets were not sealed')
         if selected.get("network"):
             network=NativeNetwork(selected,root,connections)
             result["network"]=network.configure_network()
         runtime_limit=sum(cfg[k] for k in ("warmup","duration","drain","startup_seconds"))+30
-        if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):runtime_limit+=cfg["startup_seconds"]
+        if arm_barrier(selected):runtime_limit+=cfg["startup_seconds"]
         if in_tree or selected['protocol'].startswith('simpleit'):
             result['evidence_limits'] = evidence_policy.limits(evidence_policy.population(cfg))
             runtime_limit += result['evidence_limits']['supervisor_tail_s']
@@ -924,7 +1113,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             started=time.monotonic_ns();futures={i:pool.submit(launch,i) for i in connections}
             launched=True
             startup_error=None
-            if selected["protocol"]=="shoal" or selected['protocol'].startswith('simpleit'):
+            if arm_barrier(selected):
                 result["startup"]={}
                 try:
                     arm_prepared_shoal(connections,requests,root,futures,result["startup"])
@@ -961,6 +1150,16 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 # reduction. Keep the same compact transfer policy and fetch
                 # only the private crash diagnostics in the cleanup path.
                 raise RuntimeError("native supervisor failed; compact reduction unavailable")
+            if defer_verification:
+                def capture(i):
+                    host = selected["hosts"][i]
+                    command = [interpreter(host), str(root/"controller/scripts/remote_native.py"), "_export"]
+                    receipt = native_capture.download(output, i, connections[i], command, requests[i],
+                                                      max(900, result["evidence_limits"]["rpc_s"]))
+                    return i, receipt
+                result["transfers"] = dict(host_stage(connections, capture, len(connections)))
+                result["status"] = "captured"
+                return result
             import replica_evidence
             def summary(i):
                 reply = connections[i].rpc_native(root, requests[i] | {"action":"summary"})
@@ -1092,7 +1291,7 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                         for row in result["cleanup"].values())):
             profile = "mysticeti-c" if selected["protocol"] == "mysticeti" else selected["protocol"]
             if profile in failure_logs.TRIAL_PROTOCOLS and "dispatch" in result and "startup_failure" not in result:
-                phase = ("postprocess" if result["status"] == "completed" else
+                phase = ("postprocess" if result["status"] in ("completed", "captured") else
                          "workload" if result["dispatch"]["failures"] else "verification")
                 failure_logs.confirm_cleanup(result, result["cleanup"], result.get("network"),
                                              protocol=profile, phase=phase)
@@ -1102,6 +1301,59 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         if persist_result:
             import trial_storage
             trial_storage.write_result(output/"result.json", result)
+    return result
+
+
+def verify_captured(output, result, binding):
+    """Run the same local signature, WAL, cohort and agreement gates after release."""
+    import replica_evidence
+    output = Path(output).resolve(strict=True)
+    plan = native_capture.load_plan(output, result, ("hosts",))
+    cfg, protocol = plan["settings"], plan["protocol"]
+    profile = "mysticeti-c" if protocol == "mysticeti" else protocol
+    if (protocol not in ("mysticeti", "autobahn", "simpleit-mempool")
+            or not compact_drain(protocol, cfg) or "adaptive_drain" not in result
+            or plan["runtime_sources"] != {n: prep.sha(prep.ROOT/n) for n in RUNTIME_FILES}
+            or not failure_logs.confirmed(result, profile, len(plan["hosts"]))):
+        raise ValueError("invalid native replay profile, source or process isolation")
+    unified.validate_binding(plan, profile)
+    binaries = native_capture.verifier(profile, binding, plan["pin"])
+    generated = result["configuration_archives"]
+
+    def replay(i):
+        metadata = dict(protocol=protocol, nonce=plan["nonce"], replica=i, plan_sha256=result["plan_sha256"])
+        request = dict(metadata, settings=cfg, defer_verification=True, build_recipe=plan["build_recipe"],
+                       host=dict(replica=i, native_binaries={k: {"path": str(v)} for k, v in binaries.items()}))
+        with native_capture.extracted(output, i, result["transfers"][i], metadata) as (root, receipt):
+            state = bounded_json(root / "result.json")
+            process = bounded_json(root / "process.json")
+            if (state["replica"] != i or state["status"] != "captured" or state["preflight"] != result["hosts"][i]
+                    or process["nonce"] != plan["nonce"] or process["binary_sha256"] != state["preflight"]["python_sha256"]
+                    or process["timed_out"] or process["exit_code"] != 0
+                    or process["owned_group_cleanup"]["group_empty"] is not True
+                    or result["cleanup"][i] != {"state": "finished", "exit_code": 0}):
+                raise ValueError("native capture supervisor or host identity differs")
+            if protocol == "simpleit-mempool":
+                from baselines import simpleit_remote
+                prepared = result["startup"]["prepared"]
+                ready = prepared[str(i) if str(i) in prepared else i]["readiness"]["native"]
+                if (ready != bounded_json(root / f"fixture/observer-{i}/ready.json")
+                        or ready["configuration_sha256"] != prep.sha(root / f"fixture/workload-{i}.json")):
+                    raise ValueError("Simple-IT readiness differs from the launched workload")
+                simpleit_remote.verify_frozen(root, request, state)
+            else:
+                verify_frozen(root, request, state, ceremony=generated[str(i)])
+            report = replica_evidence.native_report(root, request, state)
+            if report["binding"]["plan_sha256"] != result["plan_sha256"]:
+                raise ValueError("wrong replica evidence plan")
+            result["hosts"][i].update(result=state, evidence=receipt)
+            return report
+
+    # CPU and temporary disk on one workstation are shared across all replicas.
+    reports = host_stage(cfg["correct"], replay, min(2, len(cfg["correct"])))
+    replica_evidence.native_finish(result, protocol, cfg, plan["nonce"], generated, reports)
+    result["status"] = "completed"
+    result["remote_evidence_policy"] = "frozen archives transferred, replayed on controller after release"
     return result
 
 
@@ -1122,6 +1374,25 @@ def export_evidence(request, output):
     if request['protocol'].startswith('simpleit'):
         from baselines import simpleit_remote
         names = list(dict.fromkeys(names + simpleit_remote.evidence_files(root, request['host']['replica'])))
+    if request.get("defer_verification"):
+        i = request["host"]["replica"]
+        if (result["status"] != "captured" or result["replica"] != i
+                or not compact_drain(request["protocol"], request["settings"])):
+            raise ValueError("unsealed native capture")
+        # Only the public committee and this replica's WAL may leave genesis.
+        # Never export private dealer/TLS or validator signing keys.
+        if request["protocol"] == "mysticeti":
+            names += ["fixture/genesis/committee.yaml", f"fixture/genesis/storage-{i}/wal"]
+        elif request["protocol"] == "autobahn":
+            names += ["fixture/committee.json"]
+            if request["settings"].get("threshold_signatures"):
+                names.append("fixture/" + threshold.PUBLIC)
+        elif request["protocol"] != "simpleit-mempool":
+            raise ValueError("unsupported native capture protocol")
+        names.append("process.json")
+        native_capture.send(root, names, output, dict(protocol=request["protocol"], nonce=request["nonce"],
+            replica=i, plan_sha256=request["plan_sha256"]))
+        return
     options = runtime_evidence.log_options(request.get("omit_process_logs", False))
     if options:
         if result["status"] != "completed" or not can_sample_logs(request["settings"]):

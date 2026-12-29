@@ -118,6 +118,24 @@ def scheduled_request(run_id, origin, sequence, useful_bytes, offset_us):
     }
 
 
+def write_origin_ingress(directory, run_id, settings, origin):
+    """Produce the same canonical schedule on an origin or the controller."""
+    plan = settings["allocation"]
+    counts = plan["counts"]
+    if type(origin) is not int or not 0 <= origin < len(counts) or len(bytes.fromhex(run_id)) != 32:
+        raise ValueError("invalid Moonshot ingress owner or run ID")
+    count = counts[origin]
+    path = directory / "ingress" / f"{origin}.jsonl"
+    if count * (2 * settings["useful_bytes"] + 296) > shutil.disk_usage(directory).free:
+        raise ValueError("insufficient storage for the selected origin ingress")
+    with path.open("xb") as stream:
+        for sequence in range(count):
+            offset = arrival_offset_us(plan, origin, sequence)
+            row = scheduled_request(run_id, origin, sequence, settings["useful_bytes"], offset)
+            stream.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+    return {"origin": origin, "path": str(path), "sha256": digest(path), "count": count}
+
+
 def write_ingress(directory, run_id, settings):
     if len(bytes.fromhex(run_id)) != 32:
         raise ValueError("expected a 32-byte run ID")
@@ -127,16 +145,7 @@ def write_ingress(directory, run_id, settings):
         raise ValueError("insufficient local storage for the selected ingress files")
     destination = directory / "ingress"
     destination.mkdir()
-    result = []
-    for origin, count in enumerate(plan["counts"]):
-        path = destination / f"{origin}.jsonl"
-        with path.open("xb") as stream:
-            for sequence in range(count):
-                offset = arrival_offset_us(plan, origin, sequence)
-                row = scheduled_request(run_id, origin, sequence, settings["useful_bytes"], offset)
-                stream.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-        result.append({"origin": origin, "path": str(path), "sha256": digest(path), "count": count})
-    return result
+    return [write_origin_ingress(directory, run_id, settings, i) for i in range(len(plan["counts"]))]
 
 
 def launch(cli, config_path, replica, directory, processes, *, env=None):

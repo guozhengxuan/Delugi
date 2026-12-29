@@ -2,21 +2,23 @@
 
 Choose the per-validator public rate with `internet_max_bandwidth_out` in
 every regional lease. Fabric imports that rate into `node.egress_mbps`.
-All regions, the workload, the provider readbacks and the WAN check must
-agree. Changing the rate requires a new workload digest and authorization.
+All regions, the workload and the provider readbacks must agree. Changing
+the rate requires a new workload digest and authorization. The Aliyun
+`fab monitored` path checks the configured bandwidth and omits the active
+all-peer bandwidth probe. Report this rate as a configured peak. Sustained
+throughput and latency under load require separate measurements.
 The examples below use 1,000 Mbps unless otherwise stated.
 
 For the 31-host pilot at 500 Mbps, set every lease to 500 and retain
 two EIPs per package. The controller orders fifteen 1,000 Mbps packages
 and one 500 Mbps singleton in Frankfurt. It verifies each paired EIP's
 500 Mbps secondary limit and the singleton's package limit. Intra-region
-peers still use private VPC addresses. The 1 s warmup and 3 s measured
-probe offer at most 7.75 decimal GB across 930 directed paths. Each node
-must deliver at least 400 Mbps in each direction across regions. At this
-rate the ordinary full-lease reservation is 225 decimal GB per node-hour.
+peers still use private VPC addresses. At this rate the ordinary full-lease
+reservation is 225 decimal GB per node-hour.
 The pooled monitor keeps the same monetary and time limits.
 
-The [50-validator parameters](parameters.shared-1gbps.example.json) select
+For an ordinary, fully reserved sweep, the
+[50-validator parameters](parameters.shared-1gbps.example.json) select
 Delugi recovery with original proposals (`proposal_compression = off`),
 default Raptr, Simple-IT with threshold lanes and signature-free ordering,
 Commit Moonshot, and threshold Autobahn with its fast path disabled.
@@ -129,12 +131,14 @@ validators for one hour. It contains no authorization to spend.
 Aliyun [meters the larger direction per package](https://help.aliyun.com/zh/internet-shared-bandwidth/product-overview/pay-by-dominant-data-transfer).
 Use the higher of the reviewed account price and the planning floor. Reserve
 450 decimal GB per validator-hour over the full lease, including setup,
-probe, collection and drain. Multiply the last column by the lease duration
+collection and drain. Multiply the last column by the lease duration
 and add the separately authorized compute, disk and margin budgets. This is
 a conservative reservation. Actual usage, CDT terms, EIP charges and time
 until confirmed deletion determine the bill. The ledger cannot enforce a
 provider-side spending limit. Leave time for Linux setup, publication, startup,
-verification, retries and teardown beyond the trial windows.
+evidence transfer, retries and teardown beyond the trial windows. Estimate
+the bytes to download from **all** replicas, including journals and traces.
+Use the full expected transfer in the monitored budget projections.
 
 ### Monitored 50-host diagnostic
 
@@ -147,7 +151,9 @@ monitor requires one region of seven and four of six, in any order.
 The pilot uses five healthy trials at 2,000 aggregate tx/s, 25 useful bytes,
 30 s of load and up to 5 s of drain. Simple-IT uses signature-free dissemination
 and ordering. Autobahn uses threshold signatures with its fast path off.
-Budget-aware refinement is available only on the 50-host pooled profile.
+The monitored path runs a fixed grid of healthy trials with a five-second
+adaptive drain. Choose any further rates after local verification, using
+a new authorization for a new fleet.
 
 The [eight-trial 31-host continuation](ALIYUN_EIGHT.md) has its own
 55-minute policy and reconciled carry-in. Both require a fresh binding.
@@ -159,7 +165,7 @@ reservation. Use the [diagnostic workload](parameters.monitored-n50.example.json
 and [stage analysis](SWEEPS.md#replica-local-latency-decomposition). Prepare
 the Linux release artifacts separately, outside the paid test window.
 
-Run `fab plan --workload-only --params parameters.monitored-n50.example.json`
+Run `fab plan --workload-only --params parameters.monitored-n50.example.json --refine-points 0`
 from `benchmark/` and copy the resulting plan digest into a private
 authorization file. Its full contents have this form.
 
@@ -188,33 +194,41 @@ a fresh ledger to the new authorization. Include `replacement_authorization`
 set to true, `prior_teardown_sha256` identifying the deletion audit and
 `prior_setup_fen` covering the earlier attempt. Regional shares still lock
 the full envelope. The live meter adds the reserve to every estimate,
-including refinement checks. For example, a ¥25 reserve leaves a ¥310
+including trial admission checks. For example, a ¥25 reserve leaves a ¥310
 stop for the new fleet within the combined ¥335 stop. This never retries a
 failed deployment automatically.
 
-`fab init` for these plans selects the diagnostic parameters, a 1 s warmup
-and 3 s measured WAN bandwidth check, a 600 s minimum remaining lease guard
-and a separate, unused `monitored-run` state directory. Validate the budget
-and workload **offline** before any launch.
+`fab init` for these plans selects the diagnostic parameters, a 600 s
+minimum remaining lease guard and a separate, unused `monitored-run` state
+directory. Validate the budget and workload **offline** before any launch.
+Use the same overrides for planning, checking and execution.
 
 ```sh
 fab monitored --check-only --settings "$WORK/settings.json" \
-  --params "$WORK/parameters.json" --authorization "$WORK/authorization.json"
+  --params "$WORK/parameters.json" --refine-points 0 --authorization "$WORK/authorization.json"
 ```
 
 The check leaves the run directory unused. It does not check live availability,
 artifacts or SSH connectivity. Removing `--check-only` starts a paid campaign
 and requires a separate decision to deploy. The supervisor checks artifacts,
 the controller address, quotes and quotas before the associated provisioning
-steps. The only run name is `sweep`. It requests one sampled process log host
-per eligible trial. The five-second adaptive drain uses replica-local
-verification and aggregation. Retain the compact reports before cleanup.
-The [adaptive controller](SWEEPS.md#budget-aware-refinement) checks spend
-and time again before each extra rate. The meter assumes no CDT credit.
+steps. The only run name is `sweep`. The meter assumes no CDT credit.
 
-After each region authenticates, the supervisor requires a sample from all
-hosts acquired so far before proceeding. All sessions must provide a
-verified sample within 900 s. This setup window is part of the total
+After the aggregate budget and quota checks, the controller dispatches
+all five regions in parallel. Each region uses its own lease, client tokens
+and acquisition calls. Each reservation is recorded in the shared ledger
+before dispatching its paid request. A failed setup cancels further
+allocations and rolls back the owned fleet. A provider call that has
+already started can still incur charges.
+
+Each region joins the meter as soon as its SSH keys are authenticated.
+The supervisor checks a new physical NIC sample from the entire enrolled
+set, including the joining region, before allowing its package installation.
+Installation can overlap the other regions' acquisition. Replica IDs and
+regional prices always follow the planned placement. Read `traffic.jsonl`
+by the explicit `replica` field because sessions appear in enrollment order.
+All sessions must provide a verified sample within 900 s, and peer access
+remains closed until the whole fleet has joined. This setup window is part of the total
 campaign limit. The 600 s remaining-lease guard applies separately. A late
 authentication response after cancellation cannot open another enrollment
 gate. On this fresh Ubuntu fleet, network setup also asks apt to bring the
@@ -241,12 +255,22 @@ and lock path. Standard error is represented by its length and SHA-256 to
 avoid retaining sensitive repository or SSH details. A failed host stops
 the fleet before the Python check or peer access.
 
-Before the bandwidth probe, Fabric records `python-before-wan.json` and
-compares all private copies with the installation receipts. Normal OS updates
+During publication, Fabric records `python-before-wan.json` and compares
+all private copies with the installation receipts. Normal OS updates
 can continue. Replacing the system Python no longer replaces the benchmark
 interpreter. The launcher still verifies its declared executable on each
 host. System shared libraries remain host-managed. The private copies are
 removed with the system disks.
+
+Fabric sends a verified copy of each distinct release to one host per
+region. The other hosts retrieve it through their regional private tunnels
+and check the expected digest. Delugi and Raptr reuse the common release.
+After each trial the controller retrieves the required evidence from every
+replica, checks transfer integrity and process isolation, and seals the
+capture. After the last transfer it releases the fleet. The controller
+checks the bound leases for closure before running output verification,
+reduction and plotting locally. A capture alone establishes no performance
+result. An interrupted transfer cannot establish a completed trial.
 
 The estimate charges all machines from startup for at least 120 s.
 It uses the larger physical RX or TX delta per host and interval at its
@@ -332,8 +356,10 @@ fab plan --settings "$WORK/settings.json" --params "$WORK/parameters.json" --out
    selected endpoint for each directed pair. Existing all-public testbeds
    must be retired before using this configuration. External inventories
    keep their operator-managed routing.
-3. Before the first trial on each acquired fleet, workers simultaneously send
-   on all 2,450 directed TCP paths. The defaults in
+3. The active WAN qualification in this step and step 4 applies to
+   **ordinary `fab remote` sweeps** with a configured bandwidth test.
+   Monitored Aliyun sweeps skip these two steps. For 50 hosts, workers
+   simultaneously send on all 2,450 directed TCP paths. The defaults in
    `testbeds["50"].bandwidth_test` use overlay port 19661, `warmup_s=2`,
    `measure_s=5` and `minimum_percent=80`. At most 43.75 GB of application
    payload is offered across all senders including warmup. On a mixed mesh,

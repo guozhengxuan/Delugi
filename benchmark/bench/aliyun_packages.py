@@ -61,7 +61,7 @@ def diagnose(phase, code, stderr):
     return 'unclassified_error', None
 
 
-def install(connection, host, directory, *, align, timeout):
+def install(connection, host, directory, *, align, timeout, cancelled=None):
     replica = host['replica']
     path = directory/'package-install'/f'{replica}.json'
     mode = 'align' if align else 'network'
@@ -81,6 +81,8 @@ def install(connection, host, directory, *, align, timeout):
 
     for phase, delays in _BACKOFF.items():
         for number, delay in enumerate((*delays, None), start=1):
+            if cancelled is not None and cancelled.is_set():
+                fail('cancelled')
             attempt = dict(phase=phase, number=number)
             attempts.append(attempt)
             save('running')
@@ -112,5 +114,8 @@ def install(connection, host, directory, *, align, timeout):
                 fail('deadline')
             attempt['retry_after_s'] = delay
             save('waiting')
-            time.sleep(delay)
+            if cancelled is None:
+                time.sleep(delay)
+            elif cancelled.wait(delay):
+                fail('cancelled')
     save('completed')

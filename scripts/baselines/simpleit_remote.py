@@ -146,7 +146,7 @@ def check_scope(fixture, i, cfg, run):
     return name, key_hash
 
 
-def generate(protocol,root,ips,binaries,cfg,run_id):
+def generate(protocol,root,ips,binaries,cfg,run_id, *, portable=False):
     from run_simpleit_local import DEFAULT_ROUND_TIMEOUT_MULTIPLIER, prepare, public_configuration
     from run_raptr_shared_local import atomic_json
     root=Path(root);fixture=root/'fixture';fixture.mkdir(mode=0o700)
@@ -159,9 +159,21 @@ def generate(protocol,root,ips,binaries,cfg,run_id):
         useful_bytes=cfg['useful_bytes'],batch_bytes=cfg['batch_bytes'],delta_ms=cfg['bound_ms'],
         round_timeout_multiplier=cfg.get('round_timeout_multiplier',DEFAULT_ROUND_TIMEOUT_MULTIPLIER),
         case=cfg['case'],addresses=addresses,run_id=run_id+run_id,**controls)
+    # Sign the relocatable observer path from the start. Replay must never
+    # edit the signed workload or depend on the validator's absolute path.
+    if portable:
+        for i, path in enumerate(map(Path, run['configurations'])):
+            config = json.loads(path.read_bytes())
+            config['directory'] = f'fixture/observer-{i}'
+            atomic_json(path, config)
     atomic_json(fixture/'remote-run.json',run)
     if controls.get('threshold_signatures'):
         public, _ = public_configuration(run, fixture)
+        if portable:
+            manifest = json.loads(public.read_bytes())
+            for i, replica in enumerate(manifest['replicas']):
+                replica.update(workload=f'fixture/workload-{i}.json', output=f'fixture/observer-{i}')
+            atomic_json(public, manifest)
     selected=[]
     for i in range(len(ips)):
         tls=fixture/'private-tls'/f'node-{i}'
@@ -177,8 +189,6 @@ def generate(protocol,root,ips,binaries,cfg,run_id):
 
 def run_host(request,root,preflight):
     import remote_native as remote
-    from baselines import native_cohort_store
-    from run_raptr_sustained import journal
     root=Path(root);fixture=root/'fixture';cfg=request['settings'];i=request['host']['replica']
     run=json.loads((fixture/'remote-run.json').read_text());config=fixture/f'workload-{i}.json'
     binary=request['host']['native_binaries']['node']['path'];observer=fixture/f'observer-{i}'
@@ -233,71 +243,14 @@ def run_host(request,root,preflight):
                 # The atomic final file denotes frozen observer state. Stop the
                 # native process before offline work; its cleanup is still owned.
                 os.kill(process.pid,signal.SIGSTOP)
-                if cfg.get('threshold_signatures'):
-                    # The unified verifier runs native signed-workload verification
-                    # and replays the authenticated, signature-free DECIDE transcript.
-                    result['threshold_metrics']=threshold.metrics(fixture/f'threshold-{i}',name,key_hash)
-                    command=[request['host']['native_binaries']['cli']['path'],'--protocol',request['protocol'],
-                             '--config',str(fixture/'public-config.json'),'--verify-workload-ledger',str(observer/'final.json')]
+                if request.get('defer_verification'):
+                    remote.proofs.await_stopped([process])
+                    # Never resume a frozen writer before the transfer.
+                    process.kill()
+                    process.wait(timeout=5)
+                    result['status'] = 'captured'
                 else:
-                    command=[binary,'verify_evaluation','--configuration',str(config),'--directory',str(observer)]
-                # The embedded transcript checker invokes python3 by name. Bind
-                # it to the preflighted interpreter even on hosts whose system
-                # python3 predates hashlib.file_digest (Python 3.11).
-                with tempfile.TemporaryDirectory(dir=root) as tools:
-                    verify_env=threshold.clean_environment()
-                    if cfg.get('threshold_signatures'):
-                        (Path(tools)/'python3').symlink_to(sys.executable)
-                        verify_env['PATH']=tools+os.pathsep+verify_env.get('PATH',os.defpath)
-                    verified=subprocess.run(command,env=verify_env,capture_output=True,text=True,timeout=replay_seconds(cfg))
-                (root/'verification.stdout').write_text(verified.stdout);(root/'verification.stderr').write_text(verified.stderr)
-                if verified.returncode:raise ValueError('typed native Simple-IT verification failed')
-                result['native_verification']=json.loads(verified.stdout)
-                proof=result['native_verification']
-                if proof.get('verified') is not True or proof.get('id')!=i:
-                    raise ValueError('Simple-IT verification does not match the running validator')
-                if cfg.get('threshold_signatures') and (proof['run_id']!=run['run_id'] or
-                        proof['variant']!=request['protocol'] or proof['distinct_decide_quorums']<1):
-                    raise ValueError('Simple-IT DECIDE quorum replay failed')
-                body=json.loads((observer/'final.json').read_text())['body']
-                # The unified ledger verifier returns DECIDE counts. Preserve the
-                # signed population fields used by the remote offered-rate reducer.
-                proof['populations']=body['populations']
-                stages = None
-                if request['protocol'] == 'simpleit-mempool' and i in cfg['correct']:
-                    if body['run_id'] != request['nonce'] * 2:
-                        raise ValueError('Simple-IT timing observer belongs to another run')
-                    decisions = observer/'decisions.jsonl'
-                    stages = MempoolStages(i, request['nonce'], journal(decisions) if decisions.is_file() else (),
-                                            window_start_us=epoch+cfg.get('discard_prefix_s', 0)*1_000_000)
-                store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
-                try:
-                    store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),
-                        'observed_us':body['deadline_us'],'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
-                    for row in journal(observer/'requests.jsonl',max_line=16384):
-                        if stages is not None:
-                            stages.request(row)
-                        store.put(i,'requests',{k:row[k] for k in ('origin','sequence','request_id','useful_bytes','scheduled_us','admitted_us','batch_ready_us','materialized_us')}|{'rejected_us':row['rejected_us'] or row['cancelled_us']})
-                    ordinal=last_round=0
-                    for row in journal(observer/'output.jsonl'):
-                        if stages is not None:
-                            stages.output(row)
-                        last_round=row['round']
-                        seen=[tx for tx in row['transactions'] if tx['first_seen']]
-                        if seen:
-                            store.put(i,'batches',{'exact_batch_id':row['header'],'payload_bytes':len(bytes.fromhex(row['native_header_bincode_hex'])),'materialized_us':row['materialized_us']})
-                        for tx in seen:
-                            store.put(i,'outputs',{'request_id':tx['request_id'],'origin':tx['origin'],'sequence':tx['sequence'],
-                                'useful_bytes':cfg['useful_bytes'],'output_index':ordinal,'exact_batch_id':row['header'],'materialized_us':row['materialized_us']});ordinal+=1
-                    if last_round<4:raise ValueError('native round-4 progress absent')
-                    proof['last_round']=last_round
-                    if stages is not None:
-                        result['origin_stages'] = stages.report(body)
-                    archive=store.archive(root/'cohorts')
-                finally:store.close()
-                result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],
-                    cohort_archive={'path':'cohorts/index.json','sha256':archive.index_sha256,'schema':2},
-                    evidence_sha256={path:remote.prep.sha(root/path) for path in evidence_files(root,i)})
+                    verify_frozen(root, request, result)
     except BaseException as error:
         result.update(status='failed',error=f'{type(error).__name__}: {error}')
         # Inspect before our own cleanup signals. A replay failure of a frozen
@@ -311,7 +264,96 @@ def run_host(request,root,preflight):
             except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
         (root/'host-events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
         remote.prep.json_file(root/'result.json',result)
-    return 0 if result['status']=='completed' else 1
+    return 0 if result['status'] in ('completed', 'captured') else 1
+
+
+def verify_frozen(root, request, result):
+    """Replay the immutable signed ledgers on the worker or after teardown."""
+    import remote_native as remote
+    from baselines import native_cohort_store
+    from run_raptr_sustained import journal
+    fixture = root/'fixture'
+    cfg = request['settings']
+    i = request['host']['replica']
+    run = json.loads((fixture/'remote-run.json').read_bytes())
+    config = fixture/f'workload-{i}.json'
+    observer = fixture/f'observer-{i}'
+    binary = request['host']['native_binaries']['node']['path']
+    epoch = result['epoch_monotonic_ns'] // 1000
+    if request['protocol'] == 'simpleit-mempool':
+        name, key_hash = check_scope(fixture, i, cfg, run)
+    if cfg.get('threshold_signatures'):
+        # The unified verifier runs native signed-workload verification
+        # and replays the authenticated, signature-free DECIDE transcript.
+        ledger = observer/'final.json'
+        if request.get('defer_verification'):
+            ledger = ledger.relative_to(root)
+            replica = json.loads((fixture/'public-config.json').read_bytes())['replicas'][i]
+            if (replica['workload'] != f'fixture/workload-{i}.json' or replica['output'] != str(ledger.parent)
+                    or replica['workload_sha256'] != remote.prep.sha(config)):
+                raise ValueError('Simple-IT public replay paths or workload digest changed')
+        result['threshold_metrics']=threshold.metrics(fixture/f'threshold-{i}',name,key_hash)
+        command=[request['host']['native_binaries']['cli']['path'],'--protocol',request['protocol'],
+                 '--config',str(fixture/'public-config.json'),'--verify-workload-ledger',str(ledger)]
+    else:
+        command=[binary,'verify_evaluation','--configuration',str(config),'--directory',str(observer)]
+    # The embedded transcript checker invokes python3 by name. Bind
+    # it to the preflighted interpreter even on hosts whose system
+    # python3 predates hashlib.file_digest (Python 3.11).
+    with tempfile.TemporaryDirectory(dir=root) as tools:
+        verify_env=threshold.clean_environment()
+        if cfg.get('threshold_signatures'):
+            (Path(tools)/'python3').symlink_to(sys.executable)
+            verify_env['PATH']=tools+os.pathsep+verify_env.get('PATH',os.defpath)
+        verified=subprocess.run(command,cwd=root,env=verify_env,capture_output=True,text=True,timeout=replay_seconds(cfg))
+    (root/'verification.stdout').write_text(verified.stdout);(root/'verification.stderr').write_text(verified.stderr)
+    if verified.returncode:raise ValueError('typed native Simple-IT verification failed')
+    result['native_verification']=json.loads(verified.stdout)
+    proof=result['native_verification']
+    if proof.get('verified') is not True or proof.get('id')!=i:
+        raise ValueError('Simple-IT verification does not match the running validator')
+    if cfg.get('threshold_signatures') and (proof['run_id']!=run['run_id'] or
+            proof['variant']!=request['protocol'] or proof['distinct_decide_quorums']<1):
+        raise ValueError('Simple-IT DECIDE quorum replay failed')
+    body=json.loads((observer/'final.json').read_text())['body']
+    # The unified ledger verifier returns DECIDE counts. Preserve the
+    # signed population fields used by the remote offered-rate reducer.
+    proof['populations']=body['populations']
+    stages = None
+    if request['protocol'] == 'simpleit-mempool' and i in cfg['correct']:
+        if body['run_id'] != request['nonce'] * 2:
+            raise ValueError('Simple-IT timing observer belongs to another run')
+        decisions = observer/'decisions.jsonl'
+        stages = MempoolStages(i, request['nonce'], journal(decisions) if decisions.is_file() else (),
+                                window_start_us=epoch+cfg.get('discard_prefix_s', 0)*1_000_000)
+    store=native_cohort_store.NativeStore(root/'native-cohort-stage.sqlite',population_profile=cfg.get('population_profile'))
+    try:
+        store.metadata[i]={'window_start_us':epoch,'window_end_us':epoch+round(cfg['duration']*1e6),
+            'observed_us':body['deadline_us'],'batch_ready_available':True,'batch_ready_precedes_materialization':True,'output_index_base':0}
+        for row in journal(observer/'requests.jsonl',max_line=16384):
+            if stages is not None:
+                stages.request(row)
+            store.put(i,'requests',{k:row[k] for k in ('origin','sequence','request_id','useful_bytes','scheduled_us','admitted_us','batch_ready_us','materialized_us')}|{'rejected_us':row['rejected_us'] or row['cancelled_us']})
+        ordinal=last_round=0
+        for row in journal(observer/'output.jsonl'):
+            if stages is not None:
+                stages.output(row)
+            last_round=row['round']
+            seen=[tx for tx in row['transactions'] if tx['first_seen']]
+            if seen:
+                store.put(i,'batches',{'exact_batch_id':row['header'],'payload_bytes':len(bytes.fromhex(row['native_header_bincode_hex'])),'materialized_us':row['materialized_us']})
+            for tx in seen:
+                store.put(i,'outputs',{'request_id':tx['request_id'],'origin':tx['origin'],'sequence':tx['sequence'],
+                    'useful_bytes':cfg['useful_bytes'],'output_index':ordinal,'exact_batch_id':row['header'],'materialized_us':row['materialized_us']});ordinal+=1
+        if last_round<4:raise ValueError('native round-4 progress absent')
+        proof['last_round']=last_round
+        if stages is not None:
+            result['origin_stages'] = stages.report(body)
+        archive=store.archive(root/'cohorts')
+    finally:store.close()
+    result.update(status='completed',traffic=body['traffic'],payload_fault=body['payload_fault'],
+        cohort_archive={'path':'cohorts/index.json','sha256':archive.index_sha256,'schema':2},
+        evidence_sha256={path:remote.prep.sha(root/path) for path in evidence_files(root,i)})
 
 
 def evidence_files(root,replica):

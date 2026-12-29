@@ -60,10 +60,10 @@ def hash_json(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def parallel(items, function):
+def parallel(items, function, *, workers=4):
     """Wait for and inspect EVERY action, including after the first failure."""
     values, errors = {}, {}
-    with ThreadPoolExecutor(max_workers=min(len(items), 4)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(items), workers)) as pool:
         futures = {pool.submit(function, item): item['replica'] for item in items}
         for future in as_completed(futures):
             key = futures[future]
@@ -154,14 +154,15 @@ class Connection(placement.Connection):
         super().__init__(host)
         self.control_path = control_path
 
+    def argv(self, arguments):
+        options = [] if self.control_path is None else [
+            '-o', 'ControlMaster=auto', '-o', 'ControlPersist=60', '-o', 'ControlPath='+str(self.control_path)]
+        return ssh_arguments(self.host) + options + ['-o', 'ForwardAgent=no', self.host['ssh'], shlex.join(arguments)]
+
     def command(self, arguments, **kwargs):
         kwargs.setdefault('timeout', 60)
-        if self.control_path is not None:
-            options = ['-o', 'ControlMaster=auto', '-o', 'ControlPersist=60',
-                       '-o', 'ControlPath='+str(self.control_path)]
-            return subprocess.run(ssh_arguments(self.host)+options+[self.host['ssh'], shlex.join(arguments)],
-                                  check=True, **kwargs)
-        return super().command(arguments, **kwargs)
+        kwargs.setdefault('check', True)
+        return subprocess.run(self.argv(arguments), **kwargs)
 
     def rpc(self, request):
         helper = self.host['artifact']['directory'] + '/source/scripts/common_cloud_worker.py'
@@ -400,17 +401,19 @@ def campaign_connections(connection_type=Connection):
         try:
             yield factory
         finally:
-            errors = []
-            for host, path in hosts.values():
+            def close(item):
+                host, path = item
                 if not path.exists():
-                    continue
+                    return None
                 try:
                     closed = subprocess.run(ssh_arguments(host)+['-S', str(path), '-O', 'exit', host['ssh']],
                                             capture_output=True, text=True, timeout=10)
                     if closed.returncode and path.exists():
-                        errors.append(host['replica'])
+                        return host['replica']
                 except Exception:
-                    errors.append(host['replica'])
+                    return host['replica']
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                errors = sorted(i for i in pool.map(close, hosts.values()) if i is not None)
             if errors:
                 raise RuntimeError(f'owned SSH session cleanup failed for replicas {errors}')
 
@@ -443,7 +446,13 @@ def campaign(plan, output, connection_factory=Connection):
     return result
 
 
-def publish(inventory, archive, expected_sha, binary_sha, output, connection_factory=Connection, *, compact=False):
+def publish(inventory, archive, expected_sha, binary_sha, output, connection_factory=Connection, *,
+            compact=False, transfer=None):
+    if transfer is not None:
+        connection_factory = transfer.connect
+    elif connection_factory is Connection:
+        with campaign_connections() as factory:
+            return publish(inventory, archive, expected_sha, binary_sha, output, factory, compact=compact)
     if compact:
         placement.validate_hosts(inventory)
         if len(inventory['hosts']) not in worker.SHARED_COMMITTEES:
@@ -473,16 +482,20 @@ with tarfile.open(archive,'r:gz') as t:
 os.chmod(root/'node',0o700)
 (root/'archive.sha256').write_text(expected)
 '''
+    incoming = root+'.tar.gz'
+    if transfer is not None:
+        transfer.distribute(archive, incoming, expected_sha)
+
     def one(host):
         connection=connection_factory(host)
-        incoming=root+'.tar.gz'
-        connection.upload(archive,incoming)
+        if transfer is None:
+            connection.upload(archive,incoming)
         connection.command([connection.python(),'-c',bootstrap,incoming,root,expected_sha],capture_output=True,timeout=180)
         h=copy.deepcopy(host);h['artifact']={'directory':root,'archive_sha256':expected_sha,'binary_sha256':binary_sha}
         check=connection_factory(h).preflight()
         save(output/f'host-{h["replica"]}.json',check)
         return h
-    hosts, errors=parallel(inventory['hosts'],one)
+    hosts, errors=parallel(inventory['hosts'],one, workers=transfer.workers if transfer else 16)
     result={'schema':1,'status':'failed' if errors else 'published','hosts':[hosts[i] for i in sorted(hosts)],'errors':errors,
             'comparison_eligible':False}
     save(output/'inventory.json',result)

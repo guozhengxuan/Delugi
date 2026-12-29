@@ -76,16 +76,26 @@ def _totals(samples):
 class TrafficWatch:
     """Single-use context. Any poll or enrollment error invalidates the watch."""
 
-    @staticmethod
-    def _hosts(hosts):
-        hosts = sorted(hosts, key=lambda h: h['replica'])
-        if (not hosts or len({h['ssh'] for h in hosts}) != len(hosts)
-                or any(type(h['replica']) is not int or h['replica'] != i or not h['region']
-                       for i, h in enumerate(hosts))):
+    def _hosts(self, hosts):
+        # Independent regions join in readiness order. Keep the session index
+        # stable without changing the plan's replica numbers in the receipts.
+        hosts = list(hosts)
+        replicas = [h['replica'] for h in hosts]
+        if (not hosts or len({h['ssh'] for h in hosts}) != len(hosts) or len(set(replicas)) != len(hosts)
+                or any(type(h['replica']) is not int or not h['region'] for h in hosts)):
             raise ValueError('traffic watch needs unique replica hosts and regions')
+        if self.replica_regions is None:
+            if sorted(replicas) != list(range(len(hosts))):
+                raise ValueError('traffic watch needs contiguous replica numbers')
+            return sorted(hosts, key=lambda h: h['replica'])
+        if any(not 0 <= i < len(self.replica_regions) or self.replica_regions[i] != h['region']
+               for i, h in zip(replicas, hosts)):
+            raise ValueError('traffic watch placement differs from plan')
         return hosts
 
-    def __init__(self, hosts, interface, receipt_path, *, startup_s=15, timeout_s=4, max_gap_s=6, gcp=False):
+    def __init__(self, hosts, interface, receipt_path, *, startup_s=15, timeout_s=4, max_gap_s=6,
+                 gcp=False, replica_regions=None):
+        self.replica_regions = replica_regions
         self.hosts = self._hosts(hosts)
         self.gcp = gcp
         interfaces = interface if gcp else [interface] * len(hosts)
@@ -166,12 +176,13 @@ class TrafficWatch:
             while selector.get_map():
                 remaining = (deadline - time.monotonic_ns()) / 1e9
                 if remaining <= 0:
-                    pending = sorted(key.data for key in selector.get_map().values())
+                    slots = [key.data for key in selector.get_map().values()]
+                    pending = sorted(self.hosts[i]['replica'] for i in slots)
                     # Keep the selector, challenge and partial lines intact.
                     # One absolute extension, never a new request or a stale sample.
-                    regions = {self.hosts[i]['region'] for i in pending}
+                    regions = {self.hosts[i]['region'] for i in slots}
                     if len(regions) == 1 and deadline < hard_deadline:
-                        delayed = pending
+                        delayed = (next(iter(regions)), pending)
                         deadline = hard_deadline
                         continue
                     sequence = self.last['sequence'] + 1 if self.last else 1
@@ -184,10 +195,11 @@ class TrafficWatch:
                     continue
                 for key, _ in events:
                     i = key.data
+                    replica = self.hosts[i]['replica']
                     data = os.read(key.fd, 256)
                     lines[i] += data
                     if not data or len(lines[i]) > 256:
-                        raise RuntimeError(f'traffic heartbeat lost or oversized for replica {i}')
+                        raise RuntimeError(f'traffic heartbeat lost or oversized for replica {replica}')
                     if b'\n' in data:
                         if not lines[i].endswith(b'\n') or lines[i].count(b'\n') != 1:
                             raise RuntimeError('unexpected traffic heartbeat data')
@@ -195,7 +207,7 @@ class TrafficWatch:
                         if sample['boot_id'] in boots:
                             raise RuntimeError('duplicate host boot identity')
                         boots.add(sample['boot_id'])
-                        samples[i] = dict(sample, replica=i, region=self.hosts[i]['region'])
+                        samples[i] = dict(sample, replica=replica, region=self.hosts[i]['region'])
                         selector.unregister(key.fd)
         if any(proc.poll() is not None for proc in self.children):
             raise RuntimeError('traffic monitor SSH session ended')
@@ -229,10 +241,10 @@ class TrafficWatch:
             for totals in (row, *regions.values()):
                 totals.pop('traffic_fen')
         if delayed is not None:
-            row['delayed_region'] = self.hosts[delayed[0]]['region']
-            row['delayed_replicas'] = delayed
-            if len(delayed) == 1:
-                row['delayed_replica'] = delayed[0]  # Legacy single-host readers.
+            row['delayed_region'], replicas = delayed
+            row['delayed_replicas'] = replicas
+            if len(replicas) == 1:
+                row['delayed_replica'] = replicas[0]  # Legacy single-host readers.
             row['poll_duration_ms'] = (row['monotonic_ns'] - start) / 1e6
             deadline = hard_deadline
         self.receipt.write(json.dumps(row, separators=(',', ':')) + '\n')

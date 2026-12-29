@@ -244,6 +244,23 @@ def write_ledger(path, ledger, output_journal=None):
         out.write("}\n")
 
 
+def replay_ledger(observer, destination, protocol, origin, run_id, epoch_ns, deadline):
+    """Join frozen timestamps and spool in their original append order on the controller."""
+    if destination.exists():
+        raise ValueError("Autobahn ledger destination already exists")
+    ledger = json.loads((observer/"ledger-inputs.json").read_bytes())
+    count = ledger.pop("frozen_output_count")
+    if type(count) is not int or count != ledger["compact_receipt"]["output_count"]:
+        raise ValueError("Autobahn frozen output count disagrees with the compact receipt")
+    ledger["origin_stages"] = origin_stages(ledger, protocol, origin, run_id)
+    ledger["origin_stages"].update(primary_roles(
+        observer/"role-snapshot.json", epoch_ns, deadline, ledger["observed_us"]))
+    with (observer/"outputs.spool").open("r", encoding="utf-8") as stream:
+        journal = OutputJournal(stream)
+        journal.count = count
+        write_ledger(destination, ledger, journal)
+
+
 def collect(args, *, output_journal=None):
     now = lambda: max(0,(time.clock_gettime_ns(time.CLOCK_MONOTONIC)-args.epoch_ns)//1000)
     deadline = args.warmup_us+args.duration_us+args.drain_us
@@ -490,6 +507,17 @@ def collect(args, *, output_journal=None):
                             pending_headers=len(headers)-pending, front_queued=len(queued),
                             front_unobserved=len(front)-len(queued))
         ledger["materializer"] = materializer
+        if getattr(args, "defer_stages", False):
+            # The observer must validate bytes and timestamp each output live.
+            # Preserve the full append journal plus the origin's timing inputs.
+            # Do not build a second copy of all peer outputs during the lease.
+            output_journal.flush()
+            ledger["frozen_output_count"] = output_journal.count
+            snapshot = args.observer_dir / "primary" / "io.json"
+            if snapshot.is_file():
+                shutil.copyfile(snapshot, args.observer_dir / "role-snapshot.json")
+            write_ledger(args.observer_dir / "ledger-inputs.json", ledger)
+            return None
         ledger["origin_stages"] = origin_stages(ledger, args.stage_protocol, args.origin, args.stage_run_id)
         ledger["origin_stages"].update(primary_roles(
             args.observer_dir / "primary" / "io.json", args.epoch_ns, deadline, ledger["observed_us"]))
@@ -510,8 +538,15 @@ def main():
     p.add_argument('--honest-origins')
     p.add_argument('--stage-protocol', choices=('autobahn', 'autobahn-blips'))
     p.add_argument('--stage-run-id')
+    p.add_argument('--defer-stages', action='store_true')
     args=p.parse_args()
-    if args.cohort_observer == "full":
+    if args.defer_stages:
+        if args.cohort_observer != "full" or not args.stage_run_id or args.stage_protocol != "autobahn":
+            raise ValueError("deferred capture requires a full Autobahn observer")
+        args.observer_dir.mkdir(mode=0o700, exist_ok=True)
+        with (args.observer_dir/"outputs.spool").open("x", encoding="utf-8") as stream:
+            collect(args, output_journal=OutputJournal(stream))
+    elif args.cohort_observer == "full":
         with tempfile.TemporaryFile("w+", encoding="utf-8", dir=args.output.parent) as stream:
             collect(args, output_journal=OutputJournal(stream))
     else:

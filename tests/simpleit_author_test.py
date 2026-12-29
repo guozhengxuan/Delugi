@@ -111,6 +111,22 @@ class SimpleITAuthor(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "scope"):
                 simpleit_remote.check_scope(fixture, 0, cfg, run)
 
+            # Archive relocation must not change any signed workload bytes.
+            # The native verifier checks all three path and digest bindings.
+            worker = Path(temp) / "ephemeral"
+            worker.mkdir()
+            simpleit_remote.generate(PROTOCOL, worker, [f"127.0.0.{i+1}" for i in range(4)],
+                                     {"node": "node", "cli": "cli"}, cfg, "1"*32, portable=True)
+            replay = Path(temp) / "replay"
+            worker.rename(replay)
+            public = json.loads((replay/"fixture/public-config.json").read_bytes())
+            for i, replica in enumerate(public["replicas"]):
+                self.assertEqual(replica["output"], f"fixture/observer-{i}")
+                path = replay / replica["workload"]
+                self.assertEqual(path, replay/f"fixture/workload-{i}.json")
+                self.assertEqual(replica["workload_sha256"], runner.owned.sha256(path))
+                self.assertEqual(json.loads(path.read_bytes())["directory"], replica["output"])
+
     def test_one_strong_phase_for_all_committee_sizes(self):
         for n in (4, 6, 31, 50):
             run = dict(CONTROLS, nodes=n, case="healthy", threshold_public_sha256=KEY,

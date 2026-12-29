@@ -36,7 +36,7 @@ pub mod observer {
         ts.tv_sec as u64*1_000_000_000+ts.tv_nsec as u64
     }
     pub fn now_us()->u64 {
-        monotonic_ns().saturating_sub(parameter("BENCHMARK_EPOCH_NS"))/1000
+        monotonic_ns().saturating_sub(crate::stages::epoch_ns())/1000
     }
     fn directory()->Option<&'static PathBuf> {
         let dir=DIRECTORY.get_or_init(||std::env::var_os("BENCHMARK_OBSERVER_DIR").map(|p|{let p=PathBuf::from(p);fs::create_dir_all(&p).expect("observer directory");p})).as_ref();

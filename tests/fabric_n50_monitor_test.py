@@ -43,6 +43,7 @@ class FabricBudgetImport(unittest.TestCase):
         cloud.save(fixture.loom,loom)
         params = read(config.ROOT/f'benchmark/parameters.monitored-n{nodes}.example.json')
         params['node']['egress_mbps'] = mbps
+        params['bench'].pop('refinement', None)
         auth = dict(plan_sha256=plan_for(params)['plan_sha256'], budget_fen=35000, monitored_budget=cloud.N50_POLICY)
         cloud.save(root/'auth.json', auth)
         digest = campaign_budget.digest(auth)
@@ -61,7 +62,7 @@ class FabricBudgetImport(unittest.TestCase):
         files = config.initialize(root/'campaign', fixture.loom, paths, state_directory=root/'private')
         self.assertEqual(read(files['parameters']), params)
         settings = read(files['settings'])
-        self.assertEqual(settings['testbeds'][str(nodes)]['bandwidth_test']['measure_s'],3)
+        self.assertNotIn('bandwidth_test', settings['testbeds'][str(nodes)])
         with patch.object(monitored,'supervise',side_effect=AssertionError('no launch')), \
                 patch.object(monitored,'direct_controller',side_effect=AssertionError('no network')), \
                 patch.object(fabfile,'show') as show:
@@ -70,7 +71,9 @@ class FabricBudgetImport(unittest.TestCase):
             self.assertEqual(show.call_args.args[0]['budget_fen'], 35000)
             if nodes == 50:
                 self.assertEqual(params['bench']['rate'], [10000, 25000, 50000, 100000])
-                self.assertEqual(params['bench']['refinement']['max_points'], 2)
+                self.assertNotIn('refinement', params['bench'])
+                self.assertFalse(show.call_args.args[0]['bandwidth_probe'])
+                self.assertEqual(show.call_args.args[0]['verification'], 'after_release')
             else:
                 self.assertEqual(params['bench']['rate'], [2000])
                 self.assertNotIn('refinement', params['bench'])
