@@ -363,6 +363,25 @@ impl Config {
         self.mempool_policy.unwrap_or_default()
     }
 
+    /// Gate the opt-in publication benchmark after normal membership, address,
+    /// finite load, and deployment-profile validation. The regular signed
+    /// archive verifier never reads environment variables or alters a run.
+    pub(crate) fn validate_publication_benchmark(&self) -> Result<()> {
+        ensure!(
+            self.schema == 2
+                && self.sustained_workload.as_ref().is_some_and(|load| {
+                    load.total_honest_input_tps > 0
+                        && load.honest_origins.len() == self.addresses.len()
+                })
+                && self.batch_policy == BatchPolicy::Native
+                && self.payload_fault.is_none()
+                && self.rotating_omission.is_none()
+                && self.materialization_delay_ms == 0,
+            "publication benchmark requires native sustained load at every member without other fault injectors"
+        );
+        Ok(())
+    }
+
     // Apply at startup, not historical replay. Earlier signed runs did not
     // declare their queue and could use the retained adapter with other limits.
     pub(crate) fn validate_pool_limits(&self) -> Result<()> {
@@ -487,7 +506,7 @@ impl Config {
             config.delta_ms > 0
                 && config.delta_ms <= 60_000
                 && config.measurement_duration_ms > 0
-                && config.measurement_duration_ms <= (if figure4 { 100_000 } else { 60_000 })
+                && config.measurement_duration_ms <= (if figure4 { 180_000 } else { 60_000 })
                 && config.drain_ms <= (if figure4 { 21_000 } else { 60_000 })
                 && config.materialization_delay_ms <= 60_000,
             "invalid finite timing bounds"
@@ -760,12 +779,12 @@ mod deployment_tests {
             "addresses": (8000..8020).map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>(),
             "deployment_profile": FIGURE4_PROFILE,
             "key_directory": "keys", "output_directory": "out", "arm_path": "arm.json",
-            "measurement_duration_ms": 100_000, "drain_ms": 21_000, "delta_ms": 200,
-            "finite_workload": {"counts": vec![18_000; 20], "useful_bytes": 30,
+            "measurement_duration_ms": 180_000, "drain_ms": 21_000, "delta_ms": 200,
+            "finite_workload": {"counts": vec![32_400; 20], "useful_bytes": 30,
                                 "interval_us": 0, "start_delay_ms": 0},
             "sustained_workload": {"total_honest_input_tps": 3600,
                                    "honest_origins": (0..20).collect::<Vec<_>>(),
-                                   "spool_limit_bytes": 200_000_000}
+                                   "spool_limit_bytes": 300_000_000}
         });
         let parsed = Config::parse(&serde_json::to_vec(&valid).unwrap(), 19).unwrap();
         assert_eq!(
@@ -775,7 +794,7 @@ mod deployment_tests {
         for (name, bad) in [
             ("deployment_profile", json!(null)),
             ("mempool_policy", json!("retained")),
-            ("measurement_duration_ms", json!(100_001)),
+            ("measurement_duration_ms", json!(180_001)),
             ("drain_ms", json!(21_001)),
         ] {
             let mut changed = valid.clone();
@@ -842,6 +861,61 @@ mod deployment_tests {
         assert!(policy(&value).is_err());
         Ok(())
     }
+    #[test]
+    fn publication_benchmark_accepts_only_healthy_native_sustained_placements() -> Result<()> {
+        use serde_json::json;
+        for (n, profile) in [
+            (4_u32, None),
+            (4, Some("private-ipv4-n4-v1")),
+            (10, Some("private-ipv4-n10-n50-v1")),
+            (31, Some("private-ipv4-3f1-v1")),
+            (50, Some("private-ipv4-n10-n50-v1")),
+        ] {
+            let addresses: Vec<_> = (0..n)
+                .map(|i| {
+                    if profile.is_some() {
+                        format!("10.0.0.{}:8000", i + 1)
+                    } else {
+                        format!("127.0.0.1:{}", 8000 + i)
+                    }
+                })
+                .collect();
+            let value = json!({
+                "schema": 2, "epoch": 1, "run_id": "00".repeat(32),
+                "addresses": addresses, "deployment_profile": profile,
+                "key_directory": "keys", "output_directory": "out", "arm_path": "arm.json",
+                "measurement_duration_ms": 60_000, "drain_ms": 15_000, "delta_ms": 2000,
+                "finite_workload": {"counts": vec![60; n as usize], "useful_bytes": 256,
+                                    "interval_us": 0, "start_delay_ms": 0},
+                "sustained_workload": {"total_honest_input_tps": n,
+                                       "honest_origins": (0..n).collect::<Vec<_>>(),
+                                       "spool_limit_bytes": 1_000_000}
+            });
+            let config = Config::parse(&serde_json::to_vec(&value)?, n - 1)?;
+            config.validate_publication_benchmark()?;
+            let mut invalid = config.clone();
+            invalid.materialization_delay_ms = 1;
+            assert!(invalid.validate_publication_benchmark().is_err());
+            let mut invalid = config.clone();
+            invalid.batch_policy = BatchPolicy::ProofsOnly;
+            assert!(invalid.validate_publication_benchmark().is_err());
+            let mut invalid = config.clone();
+            invalid.payload_fault = Some(PayloadFault {
+                node: 0,
+                drop_initial_batch_messages: 1,
+            });
+            assert!(invalid.validate_publication_benchmark().is_err());
+            let mut invalid = config.clone();
+            invalid.sustained_workload.as_mut().unwrap().honest_origins.pop();
+            assert!(invalid.validate_publication_benchmark().is_err());
+            let mut invalid = config;
+            invalid.schema = 1;
+            invalid.sustained_workload = None;
+            assert!(invalid.validate_publication_benchmark().is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn private_placement_is_explicit_and_has_distinct_hosts() {
         let peers: Vec<SocketAddr> = (1..=4)

@@ -191,6 +191,15 @@ def prepare(request):
                 load = config.get('sustained', {})
                 if not load.get('global_arrivals') or load.get('warmup_ms') != 0 or not 0 < load.get('measurement_ms', 0) <= 60_000:
                     raise ValueError('compact Delugi requires the shared global schedule and finite window')
+        if 'publication_test' in request:
+            from robustness import wan_publication
+            if (request['protocol'] != 'raptr' or request.get('evaluation_profile') != COMPACT
+                    or config.get('payload_fault') or config.get('rotating_omission')
+                    or config['sustained_workload'].get('honest_origins') != list(range(members))
+                    or config['drain_ms'] <= 5000):
+                raise ValueError('publication trials require isolated Raptr sustained replay')
+            wan_publication.validate(request['publication_test'], members, 'raptr',
+                                     config['measurement_duration_ms'] * 1000)
         allowed = ({f'replica-{request["replica"]}.key'} if request['protocol'] == 'delugi'
                    else {f'key-{request["replica"]}.json', 'committee.json', 'genesis-ledger.bcs'})
         if set(request.get('keys_hex', {})) != allowed:
@@ -222,6 +231,10 @@ def prepare(request):
         with os.fdopen(os.open(root / 'config.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
             out.write(config_text)
         saved = {k: v for k, v in request.items() if k not in ('keys_hex', 'config_text', 'action')}
+        if 'publication_test' in request:
+            wan_publication.stage(root/'publication', request['publication_test'],
+                                  request['replica'], members, 'raptr')
+            saved['publication_schedule_sha256'] = digest(root/'publication/schedule.txt')
         saved['artifact'] = str(artifact)
         write(root / 'request.json', saved, exclusive=True)
         return {'prepared': True, 'nonce': request['nonce'], 'replica': request['replica'],
@@ -256,6 +269,22 @@ def _check_storage(root, request):
         raise ValueError('owned process log exceeded sampled log envelope')
 
 
+def _validator_environment(root, request):
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy')
+           and not k.startswith(('RAPTR_', 'BENCHMARK_'))
+           and k not in ('DELUGI_LOCAL_OMISSION_DIR', 'DELUGI_BENCH_PUBLICATION_DIR')}
+    if 'publication_test' in request:
+        from robustness import wan_publication
+        folder = root/'publication'
+        expected = wan_publication.schedule(request['publication_test'],
+            len(read(root/'config.json')['addresses']), 'raptr')
+        wan_publication._check_source(folder, expected)
+        if digest(folder/'schedule.txt') != request['publication_schedule_sha256']:
+            raise ValueError('Raptr publication schedule changed')
+        env[wan_publication.ENV] = str(folder)
+    return env
+
+
 def supervise(nonce):
     root = root_for(nonce)
     child = cgroup = None
@@ -283,8 +312,7 @@ def supervise(nonce):
                 resource.setrlimit(resource.RLIMIT_FSIZE, (maximum, maximum))
                 if cgroup is not None:
                     (cgroup / 'cgroup.procs').write_text(str(os.getpid()))
-            env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy')
-                   and not k.startswith(('RAPTR_', 'BENCHMARK_'))}
+            env = _validator_environment(root, request)
             with (root / 'node.stdout').open('xb') as out, (root / 'node.stderr').open('xb') as err:
                 child = subprocess.Popen([str(binary), '--protocol', request['protocol'], '--config', str(root / 'config.json'),
                                           '--id', str(request['replica'])], cwd=root, env=env,
@@ -452,6 +480,11 @@ def export(request):
     # Abort may win the prepare race, leaving only a tombstone and a confirmed
     # cleanup receipt. Export that bounded diagnostic without requiring a run.
     saved = read(root / 'request.json') if (root / 'request.json').exists() else {}
+    if 'publication_test' in saved:
+        from robustness import wan_publication
+        if saved['protocol'] != 'raptr' or summary['status'] != 'completed':
+            raise ValueError('publication export requires completed Raptr process')
+        names.extend('publication/'+name for name in ('schedule.txt', *wan_publication.names(saved['replica'])))
     options = runtime_evidence.log_options(request.get('omit_process_logs', False))
     if options:
         if (saved.get('evaluation_profile') != COMPACT or saved.get('protocol') != 'raptr'

@@ -94,7 +94,7 @@ def _trace_summary(fd, name):
         json.dump(header, dest, allow_nan=False)
 
 
-def _retire(fd, parts, receipt):
+def _retire(fd, parts, receipt, *, keep_measurements=False):
     """Anchor every operation to an open directory, even for nested stores."""
     device = os.fstat(fd).st_dev
     changed = False
@@ -108,7 +108,7 @@ def _retire(fd, parts, receipt):
                 try:
                     if os.fstat(child).st_dev != device:
                         continue
-                    emptied = _retire(child, (*parts, name), receipt)
+                    emptied = _retire(child, (*parts, name), receipt, keep_measurements=keep_measurements)
                 finally:
                     os.close(child)
                 if emptied:
@@ -117,6 +117,14 @@ def _retire(fd, parts, receipt):
                 continue
             kind = _category(parts, name)
             if not kind:
+                continue
+            # Robustness trials need the per-origin time series and event joins
+            # after aggregate reduction. Preserve these, never private key files.
+            if keep_measurements and (
+                    kind == 'replay' or
+                    (kind == 'journals' and name in _JOURNALS | {'host-events.jsonl'}) or
+                    (kind == 'payloads' and _COHORT.fullmatch(name))):
+                receipt['measurements_retained'] += 1
                 continue
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISREG(info.st_mode):
@@ -130,7 +138,7 @@ def _retire(fd, parts, receipt):
     return changed and not os.listdir(fd)
 
 
-def finish(root, *, report, sha256, isolated_failure=False):
+def finish(root, *, report, sha256, isolated_failure=False, keep_measurements=False):
     """Best effort, after verification and process isolation by the owning runner.
 
     A cleanup error is visible without turning an accepted result into a failed
@@ -139,6 +147,8 @@ def finish(root, *, report, sha256, isolated_failure=False):
     root, report = Path(root).absolute(), Path(report).absolute()
     receipt = dict(schema=1, status='deferred', report=report.name, report_sha256=sha256,
                    by_category=Counter(), removed_files=0, logical_bytes=0)
+    if keep_measurements:
+        receipt['measurements_retained'] = 0
     try:
         _check_report(root, report, sha256, isolated_failure)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -147,7 +157,7 @@ def finish(root, *, report, sha256, isolated_failure=False):
             marker = os.open('retention.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             with os.fdopen(marker, 'w') as log:
                 try:
-                    _retire(fd, (), receipt)
+                    _retire(fd, (), receipt, keep_measurements=keep_measurements)
                     receipt['status'] = 'completed'
                 except (OSError, ValueError, RecursionError) as error:
                     receipt.update(status='partial', error=type(error).__name__)

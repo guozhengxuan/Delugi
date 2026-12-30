@@ -414,6 +414,11 @@ pub mod cohort {
                         shared.writer.flush().expect("flush frozen full journal");
                         let mut receipt = shared.receipt.take().unwrap();
                         drop(shared);
+                        // The supervisor can stop the process as soon as it reads
+                        // this receipt, even when adaptive drain ends early.
+                        if crate::publication_observer::benchmark_enabled() {
+                            crate::publication_observer::flush().expect("flush publication ledger");
+                        }
                         receipt.export(if j.detailed { "full" } else { "compact" });
                         break;
                     }
@@ -569,8 +574,20 @@ pub mod cohort {
             .ok()
             .as_deref()
             == Some("compact-n10-n50-v1");
-        let global = if compact {
-            assert!(warmup == 0 && duration > 0 && duration <= 60_000_000 && drain <= 15_000_000);
+        let local_publications = crate::local_publications();
+        if local_publications {
+            assert!(warmup == 0 && duration > 0 && duration <= 180_000_000 && drain <= 21_000_000);
+            assert_eq!(setting("BENCHMARK_MEMBER_COUNT", 0), 20);
+        }
+        if crate::publication_observer::publications_enabled() {
+            // A v3 schedule is relative to the load epoch, including any warmup.
+            // The signed-profile check at process startup validates its end.
+            crate::publication_observer::arm(start);
+        }
+        let global = if compact || local_publications {
+            if compact {
+                assert!(warmup == 0 && duration > 0 && duration <= 60_000_000 && drain <= 15_000_000);
+            }
             let members = setting("BENCHMARK_MEMBER_COUNT", 0);
             assert!((4..=50).contains(&members) && origin < members);
             let origins: Vec<u64> = std::env::var("BENCHMARK_HONEST_ORIGINS")
@@ -624,13 +641,19 @@ pub mod cohort {
             global.map(|v| v.2).unwrap_or(0),
             if compact {
                 "compact-n10-n50-v1"
+            } else if local_publications {
+                "local-figure4-publications-v2"
             } else {
                 "legacy"
             }
         ));
         flush();
         let deadline = start + warmup + duration + drain;
-        let admission_end = if compact { start + duration } else { deadline };
+        let admission_end = if compact || local_publications {
+            start + duration
+        } else {
+            deadline
+        };
         let mut sequence = 0;
         while sequence < count && now_us() < admission_end {
             let scheduled = start + offset(sequence);
@@ -736,6 +759,9 @@ pub mod cohort {
             now_us()
         ));
         flush();
+        if crate::publication_observer::publications_enabled() {
+            crate::publication_observer::flush().expect("flush own-block ledger");
+        }
     }
     // Shared correctness receipt state. No native consensus/storage decisions use it.
     const MAX_ORIGIN_COUNT: u64 = 5_000_000;
@@ -1065,13 +1091,34 @@ pub mod cohort {
         }
         #[test]
         fn compact_high_rate_flushes_the_final_admitted_batch() {
+            run_compact_drain(false);
+        }
+        #[test]
+        fn benchmark_publication_preserves_compact_receipt_and_drain() {
+            run_compact_drain(true);
+        }
+        fn run_compact_drain(publications: bool) {
+            use crate::publication_observer as observer;
             // Isolate the process-global journal and settings from other tests.
             let Ok(root) = std::env::var("MYSTICETI_TEST_DRAIN_ROOT") else {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();
                 File::create(root.join("start")).unwrap();
-                let status = std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg("compact_high_rate_flushes_the_final_admitted_batch")
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                if publications {
+                    let folder = root.join("publication");
+                    std::fs::create_dir(&folder).unwrap();
+                    std::fs::write(
+                        folder.join("schedule.txt"),
+                        "publication-v3 1000 100000 0 1 1 0 31\n0\n",
+                    ).unwrap();
+                    command.arg("benchmark_publication_preserves_compact_receipt_and_drain")
+                        .env_remove("DELUGI_LOCAL_OMISSION_DIR")
+                        .env("DELUGI_BENCH_PUBLICATION_DIR", folder);
+                } else {
+                    command.arg("compact_high_rate_flushes_the_final_admitted_batch");
+                }
+                let status = command
                     .env("MYSTICETI_TEST_DRAIN_ROOT", root)
                     .env("BENCHMARK_COHORT_PATH", root.join("journal"))
                     .env("BENCHMARK_COHORT_START", root.join("start"))
@@ -1097,9 +1144,19 @@ pub mod cohort {
                     .unwrap();
                 assert!(status.success());
                 assert!(root.join("observer/header.json").is_file());
+                if publications {
+                    let ledger = std::fs::read_to_string(root.join("publication/replica-0.csv")).unwrap();
+                    assert_eq!(ledger.lines().count(), 2);
+                    assert!(ledger.contains("1010,0,30,OWN_BLOCK,100,1,test,1,0,1"));
+                }
                 return;
             };
             let root = std::path::Path::new(&root);
+            if publications {
+                observer::init_benchmark(0, 31, false).unwrap();
+                observer::validate_window(0, 124_000).unwrap();
+                assert!(observer::benchmark_enabled() && !crate::local_publications());
+            }
             let (sender, mut receiver) = mpsc::channel(1);
             let (metrics, _reporter) = Metrics::new(&prometheus::Registry::new(), None);
             let client = ClientParameters {
@@ -1110,6 +1167,15 @@ pub mod cohort {
             let mut node = NodePublicConfig::new_for_tests(31);
             node.parameters.max_block_size = 1 << 20;
             run(sender, 0, client, node, metrics);
+            if publications {
+                // Replay one synthetic event against the actual armed cohort epoch.
+                let start = journal().unwrap().shared.lock().unwrap()
+                    .receipt.as_ref().unwrap().window.unwrap().0;
+                assert!(matches!(
+                    observer::publication(start + 1010, 30, "OWN_BLOCK", "test", 100, 1),
+                    observer::Action::Drop
+                ));
+            }
             let tail = receiver
                 .try_recv()
                 .expect("admitted tail entered native queue");

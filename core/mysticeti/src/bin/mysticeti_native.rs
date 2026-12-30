@@ -13,6 +13,7 @@ use eyre::{eyre, Context, Result};
 use mysticeti_core::{
     committee::Committee,
     config::{ClientParameters, ImportExport, NodeParameters, NodePrivateConfig, NodePublicConfig},
+    publication_observer,
     types::AuthorityIndex,
     validator::Validator,
 };
@@ -166,6 +167,102 @@ fn benchmark_genesis(
     Ok(())
 }
 
+/// Publication-v3 is restricted to the finite, authenticated native validator
+/// launched by the benchmark controller. Validate before creating any ledgers
+/// or starting the asynchronous cohort generator.
+fn publication_window(
+    authority: AuthorityIndex,
+    committee: &Committee,
+    public: &NodePublicConfig,
+    private: &NodePrivateConfig,
+    client: &ClientParameters,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<u64> {
+    use mysticeti_core::config::PortMode;
+    let members = committee.len();
+    if !(4..=50).contains(&members)
+        || !committee.known_authority(authority)
+        || public.parameters.port_mode != PortMode::ExplicitSigned
+        || !public.parameters.consensus_only
+        || private.authority() != authority
+        || committee.get_public_key(authority) != Some(&private.keypair.public_key())
+        || public.identifiers.len() != members
+        || public.identifiers.iter().enumerate().any(|(id, peer)| {
+            committee.get_public_key(id as AuthorityIndex) != Some(&peer.public_key)
+        })
+    {
+        return Err(eyre!("publication trials require a signed 4..50 validator Mysticeti-C committee with matching keys"));
+    }
+    let compact = match get("BENCHMARK_POPULATION_PROFILE").as_deref() {
+        Some("compact-n10-n50-v1") => true,
+        Some("legacy") | None => false,
+        _ => return Err(eyre!("unsupported publication trial population")),
+    };
+    let required = |name: &str| {
+        get(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| eyre!("missing publication setting {name}"))
+    };
+    let number = |name: &str| {
+        required(name)?
+            .parse::<u64>()
+            .wrap_err_with(|| format!("invalid {name}"))
+    };
+    for field in [
+        "BENCHMARK_COHORT_PATH",
+        "BENCHMARK_COHORT_START",
+        "BENCHMARK_RECEIPT_DIR",
+        "BENCHMARK_RECEIPT_REQUEST",
+    ] {
+        required(field)?;
+    }
+    let warmup = number("BENCHMARK_WARMUP_US")?;
+    let duration = number("BENCHMARK_DURATION_US")?;
+    let end = warmup
+        .checked_add(duration)
+        .ok_or_else(|| eyre!("publication window overflow"))?;
+    let counts = required("BENCHMARK_RECEIPT_COUNTS")?
+        .split(',')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    if duration == 0
+        || end > 60_000_000
+        || number("BENCHMARK_DRAIN_US")? > 15_000_000
+        || number("BENCHMARK_INGRESS_US")? == 0
+        || get("BENCHMARK_FAULT_CONTROL").is_some()
+        || !matches!(
+            required("BENCHMARK_COHORT_OBSERVER")?.as_str(),
+            "full" | "compact"
+        )
+        || client.load == 0
+        || client.max_transactions == Some(0)
+        || counts.len() != members
+        || counts.iter().any(|&x| x > 5_000_000)
+        || number("BENCHMARK_RECEIPT_ORIGIN")? != authority
+        || client.transaction_size.checked_sub(40)
+            != Some(number("BENCHMARK_RECEIPT_USEFUL_BYTES")? as usize)
+        || (!compact && members > 31)
+    {
+        return Err(eyre!(
+            "publication trials require a finite native workload and receipt"
+        ));
+    }
+    if compact {
+        let origins = required("BENCHMARK_HONEST_ORIGINS")?
+            .split(',')
+            .map(str::parse::<usize>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if warmup != 0
+            || number("BENCHMARK_MEMBER_COUNT")? != members as u64
+            || !(1..=500_000).contains(&number("BENCHMARK_GLOBAL_RATE")?)
+            || !origins.into_iter().eq(0..members)
+        {
+            return Err(eyre!("invalid compact publication population"));
+        }
+    }
+    Ok(end)
+}
+
 /// Boot a single validator node.
 async fn run(
     authority: AuthorityIndex,
@@ -189,20 +286,36 @@ async fn run(
     ))?;
 
     let committee = Arc::new(committee);
-
-    let network_address = public_config
-        .network_address(authority)
-        .ok_or(eyre!("No network address for authority {authority}"))
-        .wrap_err("Unknown authority")?;
-    let mut binding_network_address = network_address;
-    binding_network_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
-    let metrics_address = public_config
-        .metrics_address(authority)
-        .ok_or(eyre!("No metrics address for authority {authority}"))
-        .wrap_err("Unknown authority")?;
-    let mut binding_metrics_address = metrics_address;
-    binding_metrics_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if publication_observer::benchmark_requested() {
+        let end = publication_window(
+            authority,
+            &committee,
+            &public_config,
+            &private_config,
+            &client_parameters,
+            |name| std::env::var(name).ok(),
+        )?;
+        publication_observer::init_benchmark(authority as usize, committee.len(), false)
+            .map_err(|error| eyre!(error))?;
+        publication_observer::validate_window(0, end).map_err(|error| eyre!(error))?;
+    } else if std::env::var("BENCHMARK_POPULATION_PROFILE").as_deref()
+        == Ok("local-figure4-publications-v2")
+    {
+        let local = authority < 20
+            && committee.len() == 20
+            && public_config.all_network_addresses().count() == 20
+            && public_config
+                .all_network_addresses()
+                .chain(public_config.all_metric_addresses())
+                .all(|addr| addr.ip().is_loopback());
+        if !local {
+            return Err(eyre!("publication trials require 20 local validators"));
+        }
+        publication_observer::init(authority as usize, local).map_err(|error| eyre!(error))?;
+        if !publication_observer::publications_enabled() {
+            return Err(eyre!("missing local publication schedule"));
+        }
+    }
 
     // Boot the validator node.
     let validator = Validator::start(
@@ -264,4 +377,95 @@ async fn dryrun(authority: AuthorityIndex, committee_size: usize) -> Result<()> 
     network_result.expect("Validator crashed");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use mysticeti_core::config::PortMode;
+    use std::{collections::HashMap, path::Path};
+
+    #[test]
+    fn publication_signed_genesis_checks_authority_and_finite_settings() {
+        for n in [4, 50] {
+            let id = (n - 1) as AuthorityIndex;
+            let mut public = NodePublicConfig::new_for_tests(n);
+            public.parameters.consensus_only = true;
+            public.parameters.port_mode = PortMode::ExplicitSigned;
+            let committee = Committee::new_for_benchmarks(n);
+            let private = NodePrivateConfig::new_for_benchmarks(Path::new("genesis"), n);
+            let client = ClientParameters {
+                load: 10,
+                transaction_size: 302,
+                ..Default::default()
+            };
+            let mut env = HashMap::from([
+                ("BENCHMARK_COHORT_PATH", "cohort.jsonl".into()),
+                ("BENCHMARK_COHORT_START", "arrivals.start".into()),
+                ("BENCHMARK_COHORT_OBSERVER", "full".into()),
+                ("BENCHMARK_RECEIPT_DIR", "observer".into()),
+                ("BENCHMARK_RECEIPT_REQUEST", "receipt-request".into()),
+                ("BENCHMARK_RECEIPT_COUNTS", vec!["200"; n].join(",")),
+                ("BENCHMARK_RECEIPT_ORIGIN", id.to_string()),
+                ("BENCHMARK_RECEIPT_USEFUL_BYTES", "262".into()),
+                ("BENCHMARK_WARMUP_US", "0".into()),
+                ("BENCHMARK_DURATION_US", "20000000".into()),
+                ("BENCHMARK_DRAIN_US", "5000000".into()),
+                ("BENCHMARK_INGRESS_US", "10000".into()),
+            ]);
+            if n == 50 {
+                env.insert("BENCHMARK_POPULATION_PROFILE", "compact-n10-n50-v1".into());
+                env.insert("BENCHMARK_MEMBER_COUNT", n.to_string());
+                env.insert("BENCHMARK_GLOBAL_RATE", "500".into());
+                env.insert(
+                    "BENCHMARK_HONEST_ORIGINS",
+                    (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+                );
+            }
+            let check =
+                |cfg: &NodePublicConfig, key: &NodePrivateConfig, vars: &HashMap<&str, String>| {
+                    publication_window(id, &committee, cfg, key, &client, |name| {
+                        vars.get(name).cloned()
+                    })
+                };
+            let mine = &private[n - 1];
+            assert_eq!(public.network_address(id).unwrap().port(), 1500 + id as u16);
+            assert_eq!(
+                public.metrics_address(id).unwrap().port(),
+                1500 + n as u16 + id as u16
+            );
+            assert_eq!(check(&public, mine, &env).unwrap(), 20_000_000);
+            env.insert("BENCHMARK_COHORT_OBSERVER", "compact".into());
+            assert_eq!(check(&public, mine, &env).unwrap(), 20_000_000);
+            assert!(check(&public, &private[0], &env).is_err());
+            let mut unsigned = public.clone();
+            unsigned.parameters.port_mode = PortMode::NativePort10x;
+            assert!(check(&unsigned, mine, &env).is_err());
+            let mut wrong_key = public.clone();
+            wrong_key.identifiers.swap(0, 1);
+            assert!(check(&wrong_key, mine, &env).is_err());
+            for (name, bad) in [
+                ("BENCHMARK_DURATION_US", "0"),
+                ("BENCHMARK_DURATION_US", "60000001"),
+                ("BENCHMARK_WARMUP_US", "18446744073709551615"),
+                ("BENCHMARK_DRAIN_US", "15000001"),
+                ("BENCHMARK_RECEIPT_REQUEST", ""),
+                ("BENCHMARK_RECEIPT_ORIGIN", "0"),
+                ("BENCHMARK_FAULT_CONTROL", "other-injector"),
+                (
+                    "BENCHMARK_POPULATION_PROFILE",
+                    "local-figure4-publications-v2",
+                ),
+            ] {
+                let mut invalid = env.clone();
+                invalid.insert(name, bad.into());
+                assert!(check(&public, mine, &invalid).is_err(), "{name}");
+            }
+            if n == 4 {
+                env.insert("BENCHMARK_DURATION_US", "18000000".into());
+                env.insert("BENCHMARK_WARMUP_US", "2000000".into());
+                assert_eq!(check(&public, mine, &env).unwrap(), 20_000_000);
+            }
+        }
+    }
 }

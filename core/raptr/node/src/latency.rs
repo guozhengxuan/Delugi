@@ -83,8 +83,13 @@ fn event_value(event: Event) -> Value {
             round,
             proof_count,
             batches,
+            subblock_sizes,
         } => {
-            json!({"round":round,"proof_count":proof_count,"batches":batches.iter().map(batch_value).collect::<Vec<_>>()})
+            let mut selected = json!({"round":round,"proof_count":proof_count,"batches":batches.iter().map(batch_value).collect::<Vec<_>>()});
+            if let Some(sizes) = subblock_sizes {
+                selected["subblock_sizes"] = json!(sizes);
+            }
+            selected
         }
         EventKind::Vote {
             round,
@@ -353,6 +358,29 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_trace_carries_exact_subblock_sizes_only_when_requested() {
+        let selected = |subblock_sizes| {
+            event_value(Event {
+                at_us: 10,
+                kind: EventKind::ProposalPayloadSelected {
+                    round: 1,
+                    proof_count: 0,
+                    batches: vec![],
+                    subblock_sizes,
+                },
+            })
+        };
+        let old = selected(None);
+        assert!(old.get("subblock_sizes").is_none());
+        let mut observed = selected(Some(vec![0; 8]));
+        assert_eq!(
+            observed.as_object_mut().unwrap().remove("subblock_sizes"),
+            Some(json!(vec![0; 8]))
+        );
+        assert_eq!(old, observed);
+    }
 
     fn event(round: i64) -> Event {
         Event {

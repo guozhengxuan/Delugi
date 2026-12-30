@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -37,6 +37,37 @@ pub struct CustomValidator<C: CommitObserver> {
     network_synchronizer: NetworkSyncer<RealBlockHandler, C>,
     metrics_handle: Option<JoinHandle<Result<(), hyper::Error>>>,
     metrics: Arc<Metrics>,
+}
+
+// Preserve the existing bind policy outside publication trials. In a trial,
+// RPC counters are sampled locally, and a loopback fixture must stay local.
+fn listener_addresses(
+    mut network: SocketAddr,
+    mut metrics: SocketAddr,
+    publications: bool,
+) -> (SocketAddr, SocketAddr) {
+    if !publications || !network.ip().is_loopback() {
+        network.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    metrics.set_ip(IpAddr::V4(if publications {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    }));
+    (network, metrics)
+}
+
+#[test]
+fn publication_listeners_preserve_loopback_and_keep_wan_metrics_local() {
+    let local = SocketAddr::from(([127, 0, 0, 1], 1500));
+    let wan = SocketAddr::from(([192, 0, 2, 1], 1500));
+    let metrics = SocketAddr::from(([192, 0, 2, 1], 1550));
+    let control = SocketAddr::from(([127, 0, 0, 1], 1550));
+    let wildcard = SocketAddr::from(([0, 0, 0, 0], 1500));
+    assert_eq!(listener_addresses(local, control, true), (local, control));
+    assert_eq!(listener_addresses(wan, metrics, true), (wildcard, control));
+    assert_eq!(listener_addresses(local, control, false),
+               (wildcard, SocketAddr::from(([0, 0, 0, 0], 1550))));
 }
 
 fn payload_budget(public: &NodePublicConfig, client: &ClientParameters) -> Result<usize> {
@@ -90,15 +121,15 @@ impl<C: CommitObserver + 'static> CustomValidator<C> {
             .network_address(authority)
             .ok_or(eyre!("No network address for authority {authority}"))
             .wrap_err("Unknown authority")?;
-        let mut binding_network_address = network_address;
-        binding_network_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
         let metrics_address = public_config
             .metrics_address(authority)
             .ok_or(eyre!("No metrics address for authority {authority}"))
             .wrap_err("Unknown authority")?;
-        let mut binding_metrics_address = metrics_address;
-        binding_metrics_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let (binding_network_address, binding_metrics_address) = listener_addresses(
+            network_address,
+            metrics_address,
+            crate::publication_observer::publications_enabled(),
+        );
 
         let registry = Registry::new();
         let metrics = if let Some(m) = prebuilt_metrics {
@@ -221,15 +252,15 @@ impl Validator {
             .network_address(authority)
             .ok_or(eyre!("No network address for authority {authority}"))
             .wrap_err("Unknown authority")?;
-        let mut binding_network_address = network_address;
-        binding_network_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
         let metrics_address = public_config
             .metrics_address(authority)
             .ok_or(eyre!("No metrics address for authority {authority}"))
             .wrap_err("Unknown authority")?;
-        let mut binding_metrics_address = metrics_address;
-        binding_metrics_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let (binding_network_address, binding_metrics_address) = listener_addresses(
+            network_address,
+            metrics_address,
+            crate::publication_observer::publications_enabled(),
+        );
 
         // Boot the prometheus server.
         let registry = Registry::new();
@@ -319,7 +350,7 @@ impl Validator {
         );
 
         tracing::info!("Validator {authority} listening on {network_address}");
-        tracing::info!("Validator {authority} exposing metrics on {metrics_address}");
+        tracing::info!("Validator {authority} exposing metrics on {binding_metrics_address}");
 
         Ok(Self {
             network_synchronizer,

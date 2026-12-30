@@ -27,6 +27,15 @@ def capabilities(protocol):
 
 
 def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
+    publication = config.get('publication_trial')
+    if publication is not None:
+        base = {k:v for k,v in config.items() if k!='publication_trial'}
+        if (not isinstance(publication,dict) or not contract.publication_schedule(base)
+                or contract.trial_config(base, publication) != config
+                or (protocol,nodes,rate,case) != (publication['protocol'],publication['nodes'],
+                                                publication['total_honest_input_tps'],publication['case'])):
+            raise ValueError('publication arm differs from the scheduled trial')
+        config = base
     arm = config.get('affinity_trial')
     if arm is not None:
         base = {k: v for k, v in config.items() if k != 'affinity_trial'}
@@ -36,6 +45,10 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         config = base
     contract.validate(config,
                       local_only_cases=('pause-first-leader','finite-missing-data') if local_ports else ())
+    if contract.publication_schedule(config) and publication is None:
+        raise ValueError('resolve an explicit publication arm, including controls')
+    if config.get('silent_window') and (nodes not in config['committees'] or rate not in config['total_honest_input_tps']):
+        raise ValueError('silent window outside the configured workload')
     if protocol not in config['protocols'] or type(nodes) is not int or nodes not in (4,*config['committees']):
         raise ValueError('adapter/committee is outside the selected campaign')
     if case not in ('healthy',*config['fault_cases']):raise ValueError('case is outside the campaign')
@@ -96,6 +109,11 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     if arm is not None:
         effective['affinity'] = dict(trial_id=arm['id'], trial_vcpus=arm['trial_vcpus'],
                                      config_sha256=contract.digest(config))
+    if publication is not None:
+        effective['publication_test'] = copy.deepcopy(publication['publication_test'])
+        effective['publication_trial_id'] = publication['id']
+    if config.get('silent_window'):
+        effective['silent_window'] = True
     if 'tcp_window' in config:
         effective['tcp_window'] = contract.tcp_window(config['tcp_window'])
     import adaptive_drain
@@ -267,6 +285,8 @@ def resolve_plan(plan):
 
 def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rate=None,uniform=False):
     """Fixed real runner commands. Overrides are diagnostic and recorded by caller."""
+    if set(resolved['effective']) & {'silent_window','publication_test'}:
+        raise ValueError('use the remote benchmark runner or the separate local robustness fixtures')
     import sys,json
     if 'affinity' in resolved['effective']:
         raise ValueError('per-replica CPU masks require a dedicated Linux supervisor on each host')

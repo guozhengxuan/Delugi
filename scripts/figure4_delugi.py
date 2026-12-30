@@ -6,6 +6,7 @@ uses the native origin-cohort observer. The output retains missing admissions
 and completions and uses each origin's monotonic load start as time zero.
 """
 import argparse
+import figure4_proxy
 from contextlib import ExitStack
 import csv
 import gzip
@@ -76,7 +77,7 @@ def launch(binary, directory, routes, settings, args):
         # Keep the replica and control addresses out of the 400 proxy binds.
         addresses = [reserve(stack) for _ in MEMBERS]
         controls = [reserve(stack) for _ in MEMBERS]
-        routes.proxy = delay.DelayProxy(addresses, 0, routes.delay_matrix_ms, EGRESS_MBPS).start()
+        routes.proxy = figure4_proxy.start(addresses, routes.delay_matrix_ms, EGRESS_MBPS, args.proxy_workers)
     config = {
         "instance": list(os.urandom(32)), "addresses": addresses, "control_addresses": controls,
         "control_token": os.urandom(32).hex(), **keys, "bound_ms": BOUND_MS,
@@ -226,7 +227,7 @@ def drive(controller, directory, duration, drain, result, proxy):
 
 
 def run(args):
-    from figure4_loss import prepare, verify
+    from figure4_loss import prepare_trial, verify
     binary, directory = args.binary.resolve(strict=True), args.directory.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     regions, places, matrix = regional_matrix()
@@ -246,9 +247,16 @@ def run(args):
               "endpoint": "origin admission to first eligible local materialized output"}
     routes = delay.ProxiedChildren(0, matrix, EGRESS_MBPS)
     try:
-        omission = prepare(directory / "omission", args.fault_at, args.duration,
-                           loss=args.loss, seed=args.seed, sender=0)
-        with patch.dict(os.environ, {"DELUGI_LOCAL_OMISSION_DIR": str(omission)}):
+        omission = prepare_trial(directory / "omission", args)
+        if args.publications:
+            result.update(publications=True, trace=args.trace, proxy_workers=args.proxy_workers, fault_end_s=args.fault_end, delay_ms=args.delay_ms,
+                          publication_kind="BATCH", target_leader=args.target_leader,
+                          encoded_transaction_bytes=310, useful_bytes=250)
+        environment = {"DELUGI_LOCAL_OMISSION_DIR": str(omission)}
+        if args.trace:
+            environment.update(DELUGI_CAUSAL_TRACE_DIR=str(directory / "causal"),
+                               DELUGI_CAUSAL_TRACE_STRIDE="1", DELUGI_CAUSAL_TRACE_MAX_EVENTS="400000")
+        with patch.dict(os.environ, environment):
             controller = launch(binary, directory, routes, settings, args)
         try:
             result["config_sha256"] = digest(directory / "config.json")
@@ -294,14 +302,18 @@ def main():
     parser.add_argument("--rate", type=int, default=RATE)
     parser.add_argument("--ordering-batch", action="store_true",
                         help="bundle enabled ordering messages after per-recipient omission")
+    parser.add_argument("--trace", action="store_true")
     parser.add_argument("--measure-costs", action="store_true")
     parser.add_argument("--loss", action="store_true")
     parser.add_argument("--seed", type=int, default=91)
     parser.add_argument("--fault-at", type=int, default=60)
+    from figure4_loss import add_publication_options
+    add_publication_options(parser)
+    parser.add_argument("--proxy-workers", type=int, default=1, choices=range(1, 9))
     args = parser.parse_args()
     args.directory = args.output or args.directory
-    if not (0 < args.fault_at < args.duration <= 120 and 0 < args.drain <= 25):
-        parser.error("require 0 < fault-at < duration ≤ 120 and 0 < drain ≤ 25")
+    if not (0 < args.fault_at < args.duration <= (180 if args.publications else 120) and 0 < args.drain <= 25):
+        parser.error("require 0 < fault-at < duration ≤ 120 (180 for publications) and 0 < drain ≤ 25")
     os.umask(0o077)
     run(args)
 

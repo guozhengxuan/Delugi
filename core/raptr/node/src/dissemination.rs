@@ -369,6 +369,8 @@ impl DisseminationLayer for NativeDissemination {
             round,
             proof_count: payload.poas().len(),
             batches: payload.all().map(raptr_qs::latency::key).collect(),
+            subblock_sizes: shared_network::omission::publications_enabled()
+                .then(|| payload.sub_blocks().map(Vec::len).collect()),
         });
         payload
     }

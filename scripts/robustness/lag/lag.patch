@@ -1,0 +1,374 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ //! Deterministic Delugi ordering and dissemination reference.
++mod lag;
+ mod causal;
+ pub mod history;
+ pub mod replica;
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -67,9 +67,9 @@
+         }
+     }
+ }
+-/// Leave room for the protocol's `r + 3` indexing without wrapping.
+-pub const MAX_ROUND: u64 = u64::MAX - 3;
+-pub const GENESIS_HISTORY_ROUNDS: u64 = 3;
++/// Leave room for the experiment's `r + LAG` indexing without wrapping.
++pub const MAX_ROUND: u64 = u64::MAX - crate::lag::LAG;
++pub const GENESIS_HISTORY_ROUNDS: u64 = crate::lag::LAG;
+ const PROFILE: &str = "delugi/reference/ordering/v4-timer-free-obs";
+ const SIGNATURE_BYTES: usize = 64;
+ const SIGNATURE_CACHE_ENTRIES: usize = 4096;
+@@ -292,6 +292,7 @@
+ /// report, a pivot proof, and two positive predecessor proofs. VOTE triggers
+ /// (n-f) are larger than CER triggers (f+1), so they bound either proof form.
+ fn maximum_control_frames(n: usize) -> [Message; 3] {
++    let lag = GENESIS_HISTORY_ROUNDS;
+     let quorum = n - (n - 1) / 3;
+     let context = Context {
+         instance: [0; 32],
+@@ -318,31 +319,31 @@
+             signer: id as Id,
+             body: history::ReportHeader {
+                 context: context.clone(),
+-                horizon: 3,
+-                positives: vec![(3, [0; 32]), (2, [0; 32]), (1, [0; 32])],
++                horizon: lag,
++                positives: (1..=lag).rev().map(|r| (r, [0; 32])).collect(),
+             },
+             signature: vec![0; SIGNATURE_BYTES],
+         })
+         .collect();
+     let report = Report {
+         header: reports[0].clone(),
+-        proofs: vec![proof_at(3), proof_at(2), proof_at(1)],
++        proofs: (1..=lag).rev().map(proof_at).collect(),
+     };
+     let history = History::Evidence {
+         reports,
+-        pivot: 3,
+-        proof: Some(proof_at(3)),
+-        previous: vec![(1, Some(proof_at(1))), (2, Some(proof_at(2)))],
++        pivot: lag,
++        proof: Some(proof_at(lag)),
++        previous: (1..lag).map(|r| (r, Some(proof_at(r)))).collect(),
+     };
+     let header = Signed {
+-        signer: (5 % n) as Id,
++        signer: ((2 * lag as usize - 1) % n) as Id,
+         body: Header {
+             context,
+-            round: 6,
++            round: 2 * lag,
+             value_hash: [0; 32],
+             witness_hash: [0; 32],
+             history_hash: [0; 32],
+-            entries: history::project(6, &history),
++            entries: history::project(2 * lag, &history),
+         },
+         signature: vec![0; SIGNATURE_BYTES],
+     };
+@@ -352,7 +353,7 @@
+             body: Statement {
+                 context: header.body.context.clone(),
+                 kind: Kind::Vote,
+-                round: 6,
++                round: 2 * lag,
+                 digest: Some([0; 32]),
+             },
+             signature: vec![0; SIGNATURE_BYTES],
+--- a/src/history.rs
++++ b/src/history.rs
+@@ -4,6 +4,7 @@
+ //! signed report headers and its pivot/two predecessor proofs; verifying that
+ //! compact history deliberately does not demand the omitted report proofs.
+
++use crate::lag::LAG;
+ use crate::wire::{
+     encode, encoded_size, Committee, Context, Digest, Kind, MessageRef, Signed, SigningDomain,
+     Statement, MAX_ROUND,
+@@ -96,7 +97,7 @@
+ }
+
+ fn predecessors(pivot: u64) -> Vec<u64> {
+-    (pivot.saturating_sub(2).max(1)..pivot).collect()
++    (pivot.saturating_sub(LAG - 1).max(1)..pivot).collect()
+ }
+
+ /// Whether the signed top-three list actually asserts NO-CER at `j`.
+@@ -105,7 +106,7 @@
+     j >= 1
+         && j <= header.horizon
+         && !header.positives.iter().any(|(round, _)| *round == j)
+-        && (header.positives.len() < 3
++        && (header.positives.len() < LAG as usize
+             || header
+                 .positives
+                 .last()
+@@ -164,8 +165,8 @@
+     if body.horizon == 0 || body.horizon > MAX_ROUND {
+         return Err("HISTORY3 horizon is outside the supported positive range".into());
+     }
+-    if body.positives.len() > 3 {
+-        return Err("HISTORY3 contains more than three positive entries".into());
++    if body.positives.len() > LAG as usize {
++        return Err("HISTORY3 contains too many positive entries".into());
+     }
+     let mut last = body.horizon + 1;
+     for (round, _) in &body.positives {
+@@ -203,14 +204,14 @@
+     if round == 0 || round > MAX_ROUND {
+         return Err("proposal round is outside the supported positive range".into());
+     }
+-    if round <= 3 {
++    if round <= LAG {
+         return if *entries == Entries::empty() {
+             Ok(())
+         } else {
+             Err("initial proposal entries must be empty".into())
+         };
+     }
+-    if entries.horizon != round - 3 || entries.pivot > entries.horizon {
++    if entries.horizon != round - LAG || entries.pivot > entries.horizon {
+         return Err("decision entry horizon or pivot mismatch".into());
+     }
+     if entries.digest.is_some() != (entries.pivot != 0) {
+@@ -229,11 +230,11 @@
+     if round == 0 || round > MAX_ROUND {
+         return Err("history proposal round is outside the supported positive range".into());
+     }
+-    if round <= 3 {
++    if round <= LAG {
+         return if *history == History::Empty {
+             Ok(())
+         } else {
+-            Err("rounds 1 through 3 require the unique empty history".into())
++            Err("bootstrap rounds require the unique empty history".into())
+         };
+     }
+     let (reports, pivot, proof, previous) = match history {
+@@ -245,7 +246,7 @@
+             previous,
+         } => (reports, *pivot, proof, previous),
+     };
+-    let horizon = round - 3;
++    let horizon = round - LAG;
+     if reports.len() != quorum(committee) || pivot > horizon {
+         return Err("history requires an exact report quorum and an in-range pivot".into());
+     }
+@@ -304,7 +305,7 @@
+             previous,
+             ..
+         } => Entries {
+-            horizon: round.saturating_sub(3),
++            horizon: round.saturating_sub(LAG),
+             pivot: *pivot,
+             digest: proof.as_ref().and_then(|p| p.cer.body.digest),
+             previous: previous
+@@ -341,10 +342,10 @@
+     if round == 0 || round > MAX_ROUND {
+         return Err("history proposal round is outside the supported positive range".into());
+     }
+-    if round <= 3 {
++    if round <= LAG {
+         return Ok(History::Empty);
+     }
+-    let horizon = round - 3;
++    let horizon = round - LAG;
+     // Sort full encoded reports to break even Byzantine same-signer equivocation
+     // deterministically. A rejected report never reserves that signer's slot.
+     let mut usable: Vec<_> = reports
+--- a/src/scanner.rs
++++ b/src/scanner.rs
+@@ -66,7 +66,7 @@
+             Status::Commit(*digest)
+         } else {
+             let mut resolved = Status::Undecided;
+-            if let Some(first) = round.checked_add(3) {
++            if let Some(first) = round.checked_add(crate::lag::LAG) {
+                 for later in first..=horizon {
+                     match statuses.get(&later) {
+                         Some(Status::Skip) => continue,
+--- a/src/replica/recovery.rs
++++ b/src/replica/recovery.rs
+@@ -62,8 +62,8 @@
+     }
+
+     pub(super) fn progress_threshold(&mut self, q: u64) {
+-        if q >= 5 {
+-            self.progress_ready.insert(q - 4);
++        if q >= crate::lag::LAG + 2 {
++            self.progress_ready.insert(q - crate::lag::LAG - 1);
+         }
+     }
+
+--- a/src/replica.rs
++++ b/src/replica.rs
+@@ -2367,7 +2367,7 @@
+             proofs: BTreeMap::new(),
+             main_timers: BTreeMap::new(),
+             catchup_timers: BTreeMap::new(),
+-            main_arm_ready: BTreeSet::from([1, 2, 3]),
++            main_arm_ready: (1..=crate::lag::LAG).collect(),
+             catchup_arm_ready: BTreeSet::new(),
+             main_deadlines: BTreeSet::new(),
+             catchup_deadlines: BTreeSet::new(),
+@@ -2507,8 +2507,8 @@
+         round > 0
+             && round <= self.current
+             && self.leader(round) == self.id
+-            && (round <= 3
+-                || self.reports.get(&(round - 3)).map_or(0, BTreeMap::len) >= self.quorum())
++            && (round <= crate::lag::LAG
++                || self.reports.get(&(round - crate::lag::LAG)).map_or(0, BTreeMap::len) >= self.quorum())
+     }
+     /// Return the local leader's immutable input as originally supplied.
+     pub fn prepared_input(&self, round: u64) -> Option<(&[u8], &[u8])> {
+@@ -2819,9 +2819,9 @@
+                         >= self.amplification()
+                     {
+                         "amplification"
+-                    } else if r <= 4 {
++                    } else if r <= crate::lag::LAG + 1 {
+                         "bootstrap"
+-                    } else if self.closed.get(&(r - 4)).map_or(0, BTreeMap::len) >= self.quorum() {
++                    } else if self.closed.get(&(r - crate::lag::LAG - 1)).map_or(0, BTreeMap::len) >= self.quorum() {
+                         "closed_quorum"
+                     } else {
+                         "validated_proposal"
+@@ -2965,9 +2965,9 @@
+                 self.notice("admission", r);
+                 self.recovery_entry(r, k - 1)?;
+                 if self.cutoff_pacing.is_some() {
+-                    let closed = r > 4
+-                        && self.closed.get(&(r - 4)).map_or(0, BTreeMap::len) >= self.quorum();
+-                    if r <= 4 || closed {
++                    let closed = r > crate::lag::LAG + 1
++                        && self.closed.get(&(r - crate::lag::LAG - 1)).map_or(0, BTreeMap::len) >= self.quorum();
++                    if r <= crate::lag::LAG + 1 || closed {
+                         self.send_progress(r)?;
+                     } else if !self.progress_sent.contains(&r) {
+                         self.cutoff_pacing.as_mut().unwrap().pending.insert(r);
+@@ -3121,13 +3121,13 @@
+                                 "closed_threshold",
+                                 r,
+                                 json!({"signers":count,
+-                                "admitted":self.current,"main_round":r+3}),
++                                "admitted":self.current,"main_round":r + crate::lag::LAG}),
+                             );
+                         }
+                     }
+                     if count == self.quorum() {
+                         if let (Some(pacing), Some(next)) =
+-                            (&mut self.cutoff_pacing, r.checked_add(4))
++                            (&mut self.cutoff_pacing, r.checked_add(crate::lag::LAG + 1))
+                         {
+                             if pacing.pending.contains(&next) {
+                                 pacing.ready.insert(next);
+@@ -3135,7 +3135,7 @@
+                         }
+                     }
+                     if count == self.quorum() {
+-                        self.main_arm_ready.insert(r + 3);
++                        self.main_arm_ready.insert(r + crate::lag::LAG);
+                     }
+                     if count >= self.amplification() && !self.catchup_timers.contains_key(&r) {
+                         self.catchup_arm_ready.insert(r);
+@@ -3345,7 +3345,7 @@
+                 for proof in &report.proofs {
+                     self.retain_proof(proof.clone());
+                 }
+-                if self.leader(h + 3) == self.id {
++                if self.leader(h + crate::lag::LAG) == self.id {
+                     let sender = report.header.signer;
+                     let report_bytes = self
+                         .causal
+@@ -3359,16 +3359,16 @@
+                         if let Some(trace) = &self.causal {
+                             trace.mark(
+                                 "history_report_received",
+-                                h + 3,
++                                h + crate::lag::LAG,
+                                 json!({"horizon":h,
+                                 "sender":sender,"encoded_report_bytes":report_bytes}),
+                             );
+                         }
+                         if self.reports[&h].len() == self.quorum() {
+                             if let Some(trace) = &self.causal {
+-                                trace.mark("history_quorum", h + 3, json!({"horizon":h}));
++                                trace.mark("history_quorum", h + crate::lag::LAG, json!({"horizon":h}));
+                             }
+-                            self.notice("proposal_history_ready", h + 3);
++                            self.notice("proposal_history_ready", h + crate::lag::LAG);
+                         }
+                     }
+                 }
+@@ -3539,14 +3539,14 @@
+                 trace.mark(
+                     "history_ready",
+                     h,
+-                    json!({"next_proposal_round":h + 3,"admitted":self.current}),
++                    json!({"next_proposal_round":h + crate::lag::LAG,"admitted":self.current}),
+                 );
+             }
+             let proofs: Vec<_> = self
+                 .own_proofs
+                 .range(..=h)
+                 .rev()
+-                .take(3)
++                .take(crate::lag::LAG as usize)
+                 .map(|(_, p)| p.clone())
+                 .collect();
+             let positives = proofs
+@@ -3567,7 +3567,7 @@
+             };
+             history::verify_report(&self.committee, &report)?;
+             // Queue the complete exact report before signing and queuing CLOSED.
+-            self.send(Some(self.leader(h + 3)), Message::History3(report.clone()))?;
++            self.send(Some(self.leader(h + crate::lag::LAG)), Message::History3(report.clone()))?;
+             self.own_reports.insert(h, report);
+             self.version += 1;
+             let kind = if self
+@@ -3594,15 +3594,15 @@
+     /// If a report raises the pivot, any relevant local predecessor is still
+     /// within these rounds. Keep every digest there for canonical proof choice.
+     fn proposal_proofs(&self, round: u64) -> Vec<CerProof> {
+-        if round <= 3 {
++        if round <= crate::lag::LAG {
+             return Vec::new();
+         }
+-        let Some((&(pivot, _), _)) = self.proofs.range(..=(round - 3, [u8::MAX; 32])).next_back()
++        let Some((&(pivot, _), _)) = self.proofs.range(..=(round - crate::lag::LAG, [u8::MAX; 32])).next_back()
+         else {
+             return Vec::new();
+         };
+         self.proofs
+-            .range((pivot.saturating_sub(2).max(1), [0; 32])..=(pivot, [u8::MAX; 32]))
++            .range((pivot.saturating_sub(crate::lag::LAG - 1).max(1), [0; 32])..=(pivot, [u8::MAX; 32]))
+             .map(|(_, proof)| proof.clone())
+             .collect()
+     }
+@@ -3629,10 +3629,10 @@
+             .pending_proposals
+             .range(..=self.current)
+             .filter(|r| {
+-                **r <= 3
++                **r <= crate::lag::LAG
+                     || self
+                         .reports
+-                        .get(&(**r - 3))
++                        .get(&(**r - crate::lag::LAG))
+                         .is_some_and(|reports| reports.len() >= self.quorum())
+             })
+             .map(|r| (*r, self.inputs[r].clone()))
+@@ -3649,7 +3649,7 @@
+             // verification below remains the boundary for the assembled value.
+             let reports = self
+                 .reports
+-                .get(&r.saturating_sub(3))
++                .get(&r.saturating_sub(crate::lag::LAG))
+                 .map(|v| v.values().cloned().collect::<Vec<_>>())
+                 .unwrap_or_default();
+             let proofs = self.proposal_proofs(r);

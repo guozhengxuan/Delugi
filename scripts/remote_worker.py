@@ -259,6 +259,23 @@ def sample_affinity(audit, pgid):
         audit['max_threads'] = max(audit['max_threads'], tasks)
 
 
+def validator_environment(request):
+    """Only an explicitly staged, nonce-owned run can arm publication faults."""
+    env = {k:v for k,v in os.environ.items()
+           if k not in ("DELUGI_LOCAL_OMISSION_DIR", "DELUGI_BENCH_PUBLICATION_DIR")}
+    if "publication_schedule_sha256" in request:
+        root = Path(request["directory"])
+        directory = root / "publication"
+        schedule = directory / "schedule.txt"
+        if (root != Path("/tmp/delugi-evaluation-" + request["nonce"]) or root.is_symlink()
+                or directory.is_symlink() or schedule.is_symlink() or not schedule.is_file()
+                or schedule.stat().st_size > 1_048_576
+                or sha(schedule) != request["publication_schedule_sha256"]):
+            raise ValueError("unbound Delugi remote publication schedule")
+        env["DELUGI_BENCH_PUBLICATION_DIR"] = str(directory)
+    return env
+
+
 def process_run(request):
     binary = Path(request["binary"]).resolve()
     if sha(binary) != request["binary_sha256"]:
@@ -283,6 +300,7 @@ def process_run(request):
             (cgroup / "cgroup.procs").write_text(str(os.getpid()))
     try:
         child = subprocess.Popen([str(binary), *request["arguments"]], cwd=request["directory"],
+                                 env=validator_environment(request),
                                  start_new_session=True, preexec_fn=configure_child)
         state = {"nonce": nonce, "pid": child.pid, "pid_start": pid_start(child.pid),
                  "binary": str(binary), "binary_sha256": request["binary_sha256"], "cgroup": str(cgroup) if cgroup else None}

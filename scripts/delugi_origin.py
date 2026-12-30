@@ -91,8 +91,18 @@ def _reduce_stages(replica, instance, start, end, index, requests, outputs, cuto
     return dict(stages.report(), **index.spans)
 
 
-def guest(controller, replica, instance, start, end):
+def guest(controller, replica, instance, start, end, *, publication_sender=None, opening=False):
     trace = detail.trace_stream(controller, replica, instance)
+    if opening:
+        if publication_sender is not None:
+            raise ValueError('choose either publication or opening evidence')
+        from robustness.wan_silent import observe_opening
+        milestones = dict(load_start_us=start)
+        trace['events'] = observe_opening(trace['events'], len(controller.config['addresses']), milestones)
+    elif publication_sender is not None:
+        from robustness.wan_delay import observe_frontiers
+        proposals = []
+        trace['events'] = observe_frontiers(trace['events'], publication_sender, start, proposals)
 
     def rows(kind):
         offset, total = 0, None
@@ -113,6 +123,10 @@ def guest(controller, replica, instance, start, end):
                 return
 
     report = reduce_origin(replica, instance, start, end, trace, rows('cohort'), rows('outputs'))
+    if opening:
+        report['opening_ordering'] = milestones
+    elif publication_sender is not None:
+        report['publication_inputs'] = proposals
     return dict(report, loopback_control=controller.traffic[replica])
 
 
@@ -342,5 +356,10 @@ if __name__ == '__main__':
         options = json.load(sys.stdin)
         print(json.dumps(collect_shard(path, controller, replica, **options)))
     else:
-        start, end = map(int, sys.argv[3:])
-        print(json.dumps(guest(controller, replica, config['instance'], start, end)))
+        start, end = map(int, sys.argv[3:5])
+        opening = sys.argv[5:] == ['--opening']
+        sender = None if len(sys.argv)==5 or opening else int(sys.argv[5])
+        if len(sys.argv)>6 or sender is not None and not 0 <= sender < len(addresses):
+            raise ValueError('invalid publication observer')
+        print(json.dumps(guest(controller, replica, config['instance'], start, end,
+                               publication_sender=sender, opening=opening)))

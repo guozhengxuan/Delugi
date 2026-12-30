@@ -44,6 +44,22 @@ enum QsWire {
     Response { id: u64, response: BatchResponse },
 }
 
+/// Only broadcast_batch_msg constructs this variant. RPC responses may
+/// carry exactly the same batch bytes but are never original publications.
+fn publication_key(message: QsWire) -> Result<Option<String>> {
+    let QsWire::Message(QsMessage::Batch(batch)) = message else {
+        return Ok(None);
+    };
+    let batches = batch.take();
+    ensure!(!batches.is_empty(), "empty native publication");
+    let key = batches
+        .iter()
+        .map(|b| crate::config::hex(b.batch_info().digest().as_ref()))
+        .collect::<Vec<_>>()
+        .join("+");
+    Ok(Some(key))
+}
+
 struct Pending {
     recipient: Author,
     // Keep the entry charged against maximum_rpcs until RpcRemoval runs,
@@ -133,6 +149,14 @@ impl Default for ReplyGate {
     }
 }
 
+// Only allocated for the explicit Figure 4 publication schedule. One bounded
+// encoded copy per remote peer at most, retained outside the transport FIFO.
+#[derive(Clone)]
+struct PublicationQueue {
+    tasks: shared_runtime_async::TaskGroup,
+    slots: Arc<Semaphore>,
+}
+
 #[derive(Clone)]
 pub struct NativeSender {
     shared: Sender,
@@ -148,6 +172,7 @@ pub struct NativeSender {
     rejected: Arc<AtomicU64>,
     payload_fault: fault::PayloadFault,
     rotating: Option<Arc<Mutex<RotatingBroadcast>>>,
+    publications: Option<PublicationQueue>,
 }
 
 impl NativeSender {
@@ -185,6 +210,20 @@ impl NativeSender {
             rejected: Arc::new(AtomicU64::new(0)),
             payload_fault: fault::PayloadFault::default(),
             rotating: None,
+            publications: None,
+        })
+    }
+
+    pub(crate) fn configure_publications(&mut self, tasks: shared_runtime_async::TaskGroup) {
+        self.publications = Some(PublicationQueue {
+            tasks,
+            slots: Arc::new(Semaphore::new(self.authors.len() - 1)),
+        });
+    }
+
+    pub(crate) fn publications_drained(&self) -> bool {
+        self.publications.as_ref().map_or(true, |queue| {
+            queue.slots.available_permits() == self.authors.len() - 1
         })
     }
 
@@ -340,6 +379,55 @@ impl NativeSender {
         }
     }
 
+    fn defer_publication(
+        &self,
+        target: usize,
+        key: &str,
+        deadline_us: u64,
+        bytes: &[u8],
+        accounting: &ByteAccounting,
+    ) -> Result<()> {
+        let queue = self.publications.as_ref().expect("publication queue");
+        let slot = queue
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("deferred publication queue exhausted"))?;
+        let sender = self.clone();
+        let (key, bytes, accounting) = (key.to_owned(), bytes.to_vec(), accounting.clone());
+        // The shared executor owns and joins this task. No transport sequence,
+        // lease, QS lock or ACK is held while waiting for the absolute deadline.
+        drop(queue.tasks.spawn(async move {
+            let _slot = slot;
+            let send = async {
+                loop {
+                    let now = shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?;
+                    if now >= deadline_us {
+                        break;
+                    }
+                    shared_runtime_async::time::sleep(Duration::from_micros(deadline_us - now))
+                        .await;
+                }
+                ensure!(
+                    sender
+                        .bytes(target, Channel::QuorumStore, bytes, accounting)
+                        .await?,
+                    "delayed publication to peer {target} dropped by transport"
+                );
+                shared_network::omission::released(
+                    shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?,
+                    target,
+                    &key,
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            if let Err(error) = send.await {
+                sender.fail(error);
+            }
+        }));
+        Ok(())
+    }
+
     async fn qs(&self, message: QsWire, targets: Vec<usize>) -> Result<bool> {
         let bytes = shared_crypto_aptos::encode(&message)?;
         // Native repair replies are separated from initial dissemination. Exact
@@ -379,7 +467,18 @@ impl NativeSender {
         };
         // The signed transport owns the per-peer FIFO and stall accounting.
         // Keep self-delivery independent of remote ACKs and destination order.
-        drop(message);
+        let publication = if self.publications.is_some() {
+            ensure!(bytes.len() <= self.maximum_bytes, "oversize native message");
+            if let Some(key) = publication_key(message)? {
+                let now = shared_runtime::monotonic_us().map_err(anyhow::Error::msg)?;
+                Some((now, key))
+            } else {
+                None
+            }
+        } else {
+            drop(message);
+            None
+        };
         let targets = targets
             .iter()
             .copied()
@@ -387,6 +486,29 @@ impl NativeSender {
             .chain(targets.iter().copied().filter(|p| *p != self.own_id));
         let mut accepted = true;
         for target in targets {
+            if let Some((now, key)) = &publication {
+                if target != self.own_id {
+                    use shared_network::omission::Action;
+                    match shared_network::omission::publication(
+                        *now,
+                        target,
+                        "QS_BATCH",
+                        key,
+                        bytes.len(),
+                        accounting.ranges.len(),
+                    ) {
+                        Action::Pass => {}
+                        Action::Drop => continue,
+                        Action::Delay(us) => {
+                            let deadline = now
+                                .checked_add(us)
+                                .ok_or_else(|| anyhow!("publication deadline overflow"))?;
+                            self.defer_publication(target, key, deadline, &bytes, &accounting)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             accepted &= self
                 .bytes(
                     target,
@@ -396,6 +518,10 @@ impl NativeSender {
                 )
                 .await?;
         }
+        ensure!(
+            publication.is_none() || accepted,
+            "native publication dropped by transport"
+        );
         Ok(accepted)
     }
 
@@ -1470,6 +1596,32 @@ mod reply_tests {
             })
             .collect();
         Batch::new(BatchId::new_for_test(1), txns, 1, u64::MAX, Author::ZERO, 0)
+    }
+
+    #[test]
+    fn local_publication_keys_preserve_batch_order_and_exclude_repairs() {
+        let a = batch(1);
+        let b = batch(2);
+        let key = |b: &Batch| crate::config::hex(b.batch_info().digest().as_ref());
+        let wire = |bs| QsWire::Message(QsMessage::Batch(BatchMsg::new(bs)));
+        assert_eq!(
+            publication_key(wire(vec![a.clone(), b.clone()])).unwrap(),
+            Some(format!("{}+{}", key(&a), key(&b)))
+        );
+        assert!(publication_key(wire(vec![])).is_err());
+        assert!(publication_key(QsWire::Response {
+            id: 1,
+            response: BatchResponse::Batch(a),
+        })
+        .unwrap()
+        .is_none());
+        assert!(
+            publication_key(QsWire::Message(QsMessage::Proof(ProofOfStoreMsg::new(
+                vec![]
+            ),)))
+            .unwrap()
+            .is_none()
+        );
     }
 
     fn reply(id: u64, batch: &Batch) -> Vec<u8> {

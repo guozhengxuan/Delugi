@@ -205,6 +205,8 @@ def plan(publication, values):
         hosts,pin,build_recipe,source_hash=legacy_artifacts(publication,protocol)
     values=copy_json(values);network=values.pop("network",None)
     cfg=native.settings(values,len(hosts),protocol)
+    if 'publication_test' in cfg and build_recipe.get('kind') != unified.KIND:
+        raise ValueError("Mysticeti publication trials require a unified release")
     if cfg.get("threshold_signatures") and build_recipe.get("kind")!=unified.KIND:
         raise ValueError("threshold signatures require a unified Linux publication")
     ips=[host["advertised"].rsplit(":",1)[0] for host in sorted(hosts,key=lambda h:h["replica"])]
@@ -342,6 +344,7 @@ def arm_barrier(request):
     # Only deferred Autobahn uses its observer clock latch. Other profiles
     # keep the fixed epoch in the native processes' launch environment.
     return (protocol == "shoal" or protocol.startswith("simpleit")
+            or (protocol == "mysticeti" and "publication_test" in request.get("settings", {}))
             or (protocol in ("mysticeti", "autobahn") and request.get("defer_verification") is True))
 
 
@@ -669,6 +672,8 @@ def run_host(request):
     in_tree=request.get("build_recipe",{}).get("kind")==unified.KIND
     compact_mysticeti = (in_tree and protocol == "mysticeti"
                          and compact_drain(protocol, cfg))
+    if "publication_test" in cfg and (protocol != "mysticeti" or not in_tree or request.get("defer_verification")):
+        raise ValueError("publication loss requires full Mysticeti evidence on the integrated runner")
     if protocol == "mysticeti" and cfg.get("discard_prefix_s") and not compact_mysticeti:
         raise ValueError("Mysticeti warmup requires unified healthy replica-local evidence")
     if cfg.get("threshold_signatures") and not in_tree:
@@ -864,6 +869,53 @@ def run_host(request):
     return 0 if result["status"] in ("completed", "captured") else 1
 
 
+def publication_names(i):
+    """Only schedules and logical send records from the named validator."""
+    from robustness import wan_publication
+    if type(i) is not int or not 0 <= i < 50:
+        raise ValueError("invalid publication member")
+    return tuple(f"publication/{name}" for name in ("schedule.txt", *wan_publication.names(i)))
+
+
+def publication_files(root, cfg, i):
+    from robustness import wan_publication
+    names = publication_names(i)
+    paths = [runtime_evidence.beneath(root, name) for name in names]
+    if not all(p.is_file() for p in paths):
+        raise ValueError("missing native publication record")
+    expected = wan_publication.schedule(cfg["publication_test"], len(cfg["rates"]), "mysticeti-c")
+    if paths[0].stat().st_size != len(expected) or paths[0].read_bytes() != expected:
+        raise ValueError("native publication schedule differs from the trial")
+    return {name: wan_publication.file_hash(path) for name, path in zip(names, paths)}
+
+
+def merge_publications(output, cfg, hosts):
+    """Recheck the sealed host records after transfer and replay the schedule."""
+    from robustness import wan_publication
+    n = len(cfg["rates"])
+    target = output / "publication"
+    plan = cfg["publication_test"]
+    expected = wan_publication.schedule(plan, n, "mysticeti-c")
+    target.mkdir(mode=0o700)
+    (target / "schedule.txt").write_bytes(expected)
+    sealed = {}
+    for i in range(n):
+        directory = output / f"host-{i}"
+        state = hosts[i]["result"]
+        actual = publication_files(directory, cfg, i)
+        if (state.get("replica") != i or state.get("status") != "completed"
+                or state.get("publication_files_sha256") != actual
+                or bounded_json(directory / "result.json") != state):
+            raise ValueError("transferred publication evidence differs from host receipt")
+        wan_publication.merge_member(target, directory / "publication", i, expected)
+        for name in wan_publication.names(i):
+            sealed[name] = actual[f"publication/{name}"]
+    report = wan_publication.verify(target, plan, n, "mysticeti-c")
+    if report["ledgers"] != sealed:
+        raise ValueError("publication ledger changed during reduction")
+    return report
+
+
 def verify_frozen(root, request, result, verification_fd=None, observer=None, admitted=None, ceremony=None):
     protocol, index, cfg = request["protocol"], request["host"]["replica"], request["settings"]
     in_tree = request.get("build_recipe", {}).get("kind") == unified.KIND
@@ -873,6 +925,8 @@ def verify_frozen(root, request, result, verification_fd=None, observer=None, ad
     if in_tree and protocol=="mysticeti":
         result["native_output"]=proofs.verify_mysticeti(root,index,cfg)
         frozen_us=result["native_output"]["frozen_us"]
+        if "publication_test" in cfg:
+            result["publication_files_sha256"] = publication_files(root, cfg, index)
     if cfg.get("threshold_signatures"):
         with _verification_phase(verification_fd, "capture_threshold"):
             if ceremony is None:
@@ -1003,6 +1057,8 @@ def execute(selected, output, connection_factory=Connection, *, log_sample_hosts
     if selected["runtime_sources"]!={name:prep.sha(prep.ROOT/name) for name in RUNTIME_FILES}:raise ValueError("native controller source changed after planning")
     build_recipe=selected["build_recipe"]
     in_tree=build_recipe.get("kind")==unified.KIND
+    if "publication_test" in cfg and (not in_tree or defer_verification):
+        raise ValueError("Mysticeti publication trials require a unified release and full evidence")
     if cfg.get("threshold_signatures") and not in_tree:
         raise ValueError("threshold signatures require a unified Linux publication")
     if in_tree:
@@ -1234,6 +1290,8 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
         result.update(native.reduce_archives([archives[i] for i in sorted(archives)],selected["settings"],output),status="completed")
         if in_tree and not selected["protocol"].startswith("simpleit"):
             proofs.reconcile(output,selected["protocol"],cfg,archives,result)
+        if "publication_test" in cfg:
+            result["publication_evidence"] = merge_publications(output, cfg, result["hosts"])
         if in_tree and (selected["protocol"] == "simpleit-mempool" or selected["protocol"].startswith("autobahn")):
             from stage_summary import merge
             reports = [result['hosts'][i]['result']['origin_stages'] for i in cfg['correct']]
@@ -1364,6 +1422,7 @@ def compact_drain(protocol, cfg):
 
 def can_sample_logs(cfg):
     return (cfg["population_profile"] == "compact-n10-n50-v1" and cfg["case"] == "healthy"
+            and "publication_test" not in cfg
             and not cfg["faulty"] and cfg["omit_replica"] is None and cfg["pause_replica"] is None)
 
 
@@ -1371,6 +1430,12 @@ def export_evidence(request, output):
     root = checked_root(request)
     result = bounded_json(root/"result.json")
     names = list(runtime_evidence.selected_files(root))
+    if "publication_test" in request["settings"] and result["status"] == "completed":
+        i = request["host"]["replica"]
+        if (request["protocol"] != "mysticeti" or result["replica"] != i
+                or result.get("publication_files_sha256") != publication_files(root, request["settings"], i)):
+            raise ValueError("invalid native publication evidence")
+        names.extend(publication_names(i))
     if request['protocol'].startswith('simpleit'):
         from baselines import simpleit_remote
         names = list(dict.fromkeys(names + simpleit_remote.evidence_files(root, request['host']['replica'])))

@@ -22,6 +22,16 @@ pub mod log;
 pub mod metrics;
 pub mod net_sync;
 pub mod network;
+// Reuse the std-only logical schedule without altering either native dependency graph.
+// Local v2 and authenticated finite v3 trials are separate, opt-in profiles.
+#[doc(hidden)]
+#[path = "../../../../../shared/network/src/omission.rs"]
+pub mod publication_observer;
+
+pub(crate) fn local_publications() -> bool {
+    publication_observer::publications_enabled() && !publication_observer::benchmark_enabled()
+}
+
 pub mod prometheus;
 mod range_map;
 pub mod runtime;

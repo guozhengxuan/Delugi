@@ -39,6 +39,8 @@ def settings(value, nodes, protocol="autobahn"):
         result["use_fast_path"] = True
     if protocol == "mysticeti":
         result["leader_timeout_ms"] = None
+        if "publication_test" in value:
+            result["publication_test"] = None
     if protocol.startswith('simpleit'):
         import run_simpleit_local as simpleit
         result['round_timeout_multiplier'] = simpleit.DEFAULT_ROUND_TIMEOUT_MULTIPLIER
@@ -120,6 +122,16 @@ def settings(value, nodes, protocol="autobahn"):
             counts[result['omit_replica']]=round(result['duration']*1e6)*result['attacker_rate']//1000000
     if protocol == 'mysticeti' and max(counts) > 5_000_000:
         raise ValueError('Mysticeti receipt exceeds 5,000,000 requests per origin')
+    if 'publication_test' in result:
+        from robustness import wan_publication
+        if (not compact or result['warmup'] != 0 or 'discard_prefix_s' in result
+                or result['drain'] != 15 or type(result['duration']) is not int
+                or result['case'] != 'healthy' or faulty or result['pause_replica'] is not None
+                or result['omit_replica'] is not None):
+            raise ValueError("Mysticeti publication trials require all validators, no other faults, "
+                             "compact load, no warmup and a fixed 15 s drain")
+        wan_publication.validate(result['publication_test'], nodes, 'mysticeti-c',
+                                 duration_us=result['duration'] * 1_000_000)
     return {**result, "correct": correct, "rates": rates, "counts": counts}
 
 
@@ -144,7 +156,10 @@ def generate(protocol, root, ips, binaries, cfg, run_id, run=subprocess.run):
         return result.stdout
     if protocol == "mysticeti":
         in_tree = "replay" in binaries
-        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(cfg["leader_timeout_ms"], in_tree=in_tree))
+        # The publication observer binds each per-peer record to the signed
+        # handshake. Use the same transport for control and loss trials.
+        (fixture/"node-parameters.yaml").write_text(mysticeti.node_parameters_text(
+            cfg["leader_timeout_ms"], in_tree=in_tree, signed_transport="publication_test" in cfg))
         command([binaries["mysticeti"], "benchmark-genesis", "--ips", *ips, "--working-directory", str(fixture/"genesis"),
                  "--node-parameters-path", str(fixture/"node-parameters.yaml")])
         for i in range(n):
@@ -233,6 +248,12 @@ def launches(protocol, root, replica, binaries, cfg, python, epoch_ns):
     if protocol=="mysticeti":
         env.update(CONSENSUS_ONLY="1",BENCHMARK_COHORT_PATH=str(root/"cohort.jsonl"),BENCHMARK_COHORT_START=str(root/"arrivals.start"),
             BENCHMARK_WARMUP_US=str(int(cfg["warmup"]*1e6)),BENCHMARK_DURATION_US=str(int(cfg["duration"]*1e6)),BENCHMARK_DRAIN_US=str(int(cfg["drain"]*1e6)),BENCHMARK_INGRESS_US=str(cfg["batch_ms"]*1000))
+        if "publication_test" in cfg:
+            from robustness import wan_publication
+            if "replay" not in binaries:
+                raise ValueError("Mysticeti publication trials require the integrated receipt verifier")
+            env.update(wan_publication.stage(root/"publication", cfg["publication_test"], i,
+                                             len(cfg["rates"]), "mysticeti-c"))
         if cfg.get('population_profile')=='compact-n10-n50-v1':
             env.update(BENCHMARK_POPULATION_PROFILE='compact-n10-n50-v1',BENCHMARK_GLOBAL_RATE=str(cfg['rate']),
                 BENCHMARK_HONEST_ORIGINS=','.join(map(str,cfg['correct'])),BENCHMARK_MEMBER_COUNT=str(len(cfg['rates'])))
@@ -463,6 +484,9 @@ def collected_shoal_receipt(root, replica, cfg, run_id, epoch_ns, evidence, arch
 
 def child_environment(protocol, values, inherited=None):
     env={k:v for k,v in (os.environ if inherited is None else inherited).items() if not k.startswith("BENCHMARK_")}
+    # Only a validated, explicitly staged plan may enable an impairment.
+    env.pop("DELUGI_LOCAL_OMISSION_DIR", None)
+    env.pop("DELUGI_BENCH_PUBLICATION_DIR", None)
     if protocol.startswith("autobahn"):
         env=autobahn_threshold.clean_environment(env)
         env.pop("DELUGI_AUTOBAHN_SLOT_EVIDENCE", None)

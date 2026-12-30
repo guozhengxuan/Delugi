@@ -248,20 +248,33 @@ fn missing_trace_forces_failure_and_preserves_runtime_diagnostics() {
 }
 
 async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()> {
-    shared_network::omission::init(
-        id as usize,
-        config
-            .addresses
-            .iter()
-            .all(|address| address.ip().is_loopback()),
-    )
-    .map_err(anyhow::Error::msg)?;
+    use shared_network::omission;
     let configuration_sha256 = config::digest(raw);
     let mut keys = Keys::load(&config.key_directory, id)?;
     ensure!(
         keys.authors.len() == config.addresses.len(),
         "config/key membership differs"
     );
+    if omission::benchmark_requested() {
+        config.validate_publication_benchmark()?;
+        omission::init_benchmark(id as usize, config.addresses.len(), true)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            omission::benchmark_enabled() && omission::publications_enabled(),
+            "requested publication benchmark was not initialized"
+        );
+    } else {
+        omission::init(
+            id as usize,
+            config.addresses.iter().all(|a| a.ip().is_loopback()),
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+    // Match the finite offered-load clock only. Preparation and drain never
+    // count. Any controller-side warmup in a schema-2 load is part of that
+    // clock and must be reflected in the shared schedule's relative offsets.
+    omission::validate_window(0, config.measurement_duration_ms * 1000)
+        .map_err(anyhow::Error::msg)?;
     let directory = config.output_directory.join(format!("node-{id}"));
     fs::create_dir(&directory)?; // A result directory is never reused or overwritten.
     let latency_trace = config
@@ -355,6 +368,14 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
     )?;
     let node_tasks = executor.group("node")?;
     let network_tasks = executor.group("network")?;
+    if omission::publications_enabled() {
+        ensure!(
+            omission::benchmark_enabled()
+                || config.deployment_profile.as_deref() == Some(config::FIGURE4_PROFILE),
+            "legacy local publication tests require the explicit Figure 4 profile"
+        );
+        sender.configure_publications(network_tasks.clone());
+    }
     let dl_group = executor.group("dissemination")?;
     let qs_group = executor.group("quorum-store")?;
     let (pool_tx, mut pool_rx) = futures_channel::mpsc::channel(limits.ingress_capacity);
@@ -609,6 +630,11 @@ async fn run(config: Arc<Config>, raw: &[u8], id: u32, cpus: usize) -> Result<()
     let costs = shared_metrics::snapshot();
     let ingest = workload.freeze_ingest();
     let payload_fault = sender.payload_fault_snapshot();
+    if !sender.publications_drained() {
+        result = Err(anyhow!(
+            "observer froze with deferred publications outstanding"
+        ));
+    }
     let executor_at_freeze = executor.snapshot();
     if let Err(error) = executor.check() {
         result = Err(error.into());

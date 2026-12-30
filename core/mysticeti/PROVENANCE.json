@@ -41,7 +41,8 @@
     },
     {
       "file": "crates/mysticeti-core/src/net_sync.rs",
-      "reason": "Synced WAL via Core::sync_wal() during graceful NetworkSyncer::shutdown so clean stops never leave un-flushed committed prefixes; wired configurable max_block_requests_per_message and cleanup_interval."
+      "reason": "Synced WAL via Core::sync_wal() during graceful NetworkSyncer::shutdown so clean stops never leave un-flushed committed prefixes; wired configurable max_block_requests_per_message and cleanup_interval. Pass the subscriber identity to the own-block stream for first-publication accounting.",
+      "port_sha256": "4dab3e2e966152230e2270bf632da57146cd92a2aa763b76ca5ec95c83aaa0fc"
     },
     {
       "file": "crates/mysticeti-core/src/network.rs",
@@ -50,13 +51,13 @@
     },
     {
       "file": "crates/mysticeti-core/src/transactions_generator.rs",
-      "reason": "Added configurable batch_interval, max_transactions cap, and optional DLGCOH01 verifiable application payloads while preserving the 100ms native batching cadence. The compact generator accepts 4 to 50 members and up to 500,000 aggregate tx/s with the original global arrival schedule and existing per-origin limit. It closes admission under the receipt lock, allows the last admitted batch into the native queue during drain and optionally signals local completion after committed output reaches the WAL. Delay export of a frozen receipt until the sub-DAG commit is written, preserving the original output cutoff. This does not imply fsync.",
-      "port_sha256": "b613d8a18b6e95f7a4b1898a2c201606b52443fd94e9a9d19e423d923df790f4"
+      "reason": "Added configurable batch_interval, max_transactions cap, and optional DLGCOH01 verifiable application payloads while preserving the 100ms native batching cadence. The compact generator accepts 4 to 50 members and up to 500,000 aggregate tx/s with the original global arrival schedule and existing per-origin limit. It closes admission under the receipt lock, allows the last admitted batch into the native queue during drain and optionally signals local completion after committed output reaches the WAL. Delay export of a frozen receipt until the sub-DAG commit is written, preserving the original output cutoff. This does not imply fsync. The 20-member local publication profile uses the cohort clock and global arrival offsets, with up to 180 s of continuous arrivals plus 21 s drain. V3 uses the native workload epoch and flushes its ledgers before the frozen receipt, including adaptive drain.",
+      "port_sha256": "cb0f4148667c1647e6b9ff1d27a1fb8b7c4208923d6709ccd2bcb7fa73a8baf1"
     },
     {
       "file": "crates/mysticeti-core/src/validator.rs",
-      "reason": "Added CustomValidator::start_with_observer and optional Prometheus HTTP server toggle while preserving Validator::start. Check that one transaction fits, reserve frame metadata space, pass the public consensus mode to both handlers and check positive commit counters locally in tests.",
-      "port_sha256": "aa694d7bb34d5d11415d97c7d53c1351aa46fa8b43c583b763f16183e06446dd"
+      "reason": "Added CustomValidator::start_with_observer and optional Prometheus HTTP server toggle while preserving Validator::start. Check that one transaction fits, reserve frame metadata space, pass the public consensus mode to both handlers and check positive commit counters locally in tests. Bind only loopback addresses for the local publication profile. V3 preserves the native peer listener for WAN addresses and restricts the metrics listener to loopback.",
+      "port_sha256": "8e2323caf317f87992eff07efa98243ae450d97355048ac31d49c6f90741d10a"
     },
     {
       "file": "crates/mysticeti-core/src/block_handler.rs",
@@ -72,6 +73,21 @@
       "file": "src/process.rs",
       "reason": "Set the direct and generated wrapper defaults to false, enabling actual background fetching at the pinned revision. Explicit overrides remain literal.",
       "port_sha256": "f297ecbd78e4ffad843eb573b6f795bdac89f6a281d7a3347b3bca80f49ae29d"
+    },
+    {
+      "file": "crates/mysticeti-core/src/synchronizer.rs",
+      "reason": "In opt-in publication profiles count only the first payload-bearing own block per remote peer. Leave repairs, relays and empty blocks unchanged. Preserve the per-subscriber high-water mark across reconnections for committees through 50.",
+      "port_sha256": "51d351e7ac90a2f488ff2153209368bc3c964c4031d7422027f30a5cfaef0a5c"
+    },
+    {
+      "file": "crates/mysticeti-core/src/lib.rs",
+      "reason": "Share the std-only schedule implementation in shared/network/src/omission.rs, identified in the workspace source inventory. Separate loopback v2 from the finite v3 benchmark.",
+      "port_sha256": "70d678568234c16fd74218c015e2ad875686b9319fbf4452a527094845da6680"
+    },
+    {
+      "file": "src/bin/mysticeti_native.rs",
+      "reason": "Require a 20-authority loopback committee for local v2. Require explicit signed transport, matching keys, finite cohort, and receipt settings for v3 publication loss or its control.",
+      "port_sha256": "b005815dc821703df793c1f822da7bc0865908a4726ceaf99628a54274eedf3c"
     }
   ]
 }

@@ -46,6 +46,20 @@ def send(request, stream):
         if root.is_symlink():
             raise ValueError('linked trial directory')
         config = worker.read(root/'config.json')
+        if 'publication_schedule_sha256' in request:
+            from robustness import wan_publication
+            saved = worker.read(root/'run.json')
+            state = worker.read(root/'process.json')
+            expected = request['publication_schedule_sha256']
+            if (saved['nonce'] != nonce or state['nonce'] != nonce or state['exit_code'] != 0
+                    or saved['arguments'] != ['--config', str(root/'config.json'), '--id', str(i)]
+                    or saved['publication_schedule_sha256'] != expected
+                    or worker.digest(root/'publication/schedule.txt') != expected):
+                raise ValueError('unconfirmed publication source')
+            metadata['publication_schedule_sha256'] = expected
+            names = ['schedule.txt', *wan_publication.names(i)]
+            native_capture.send(root/'publication', names, stream, metadata)
+            return
         names = ['config.json', 'local-cohorts/index.json']
         names.extend(str(path.relative_to(root)) for path in sorted(
             (root/f'local-cohorts/replica-{i}').glob('*')) if re.fullmatch(

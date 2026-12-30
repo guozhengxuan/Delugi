@@ -42,6 +42,8 @@ pub enum EventKind {
         round: i64,
         proof_count: usize,
         batches: Vec<BatchKey>,
+        /// Exact per-subblock batch counts for the local publication trial.
+        subblock_sizes: Option<Vec<usize>>,
     },
     ProposalEmitted {
         round: i64,
@@ -193,8 +195,14 @@ impl Recorder {
         // A selected proposal may own many batch identities. Flush early so
         // each queued vector also has a heap budget plus one native event.
         state.heap_bytes += match &kind {
-            EventKind::ProposalPayloadSelected { batches, .. } => {
+            EventKind::ProposalPayloadSelected {
+                batches,
+                subblock_sizes,
+                ..
+            } => {
                 batches.capacity() * std::mem::size_of::<BatchKey>()
+                    + subblock_sizes.as_ref().map_or(0, Vec::capacity)
+                        * std::mem::size_of::<usize>()
             }
             EventKind::ProposalPullStarted {
                 excluded_authors, ..

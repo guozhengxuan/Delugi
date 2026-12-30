@@ -164,6 +164,10 @@ def native_settings(resolved):
     elif case=='missing-data' and not p.startswith('simpleit'):
         result.update(omit_replica=0,omission_after=0,omission_seconds=e['duration']['measure_s'],publish_to_replica=list(range(2,n)))
     if 'startup_seconds' in e:result['startup_seconds']=e['startup_seconds']
+    if 'publication_test' in e:
+        if p != 'mysticeti-c' or case != 'healthy':
+            raise ValueError('unexpected native publication treatment')
+        result['publication_test'] = copy.deepcopy(e['publication_test'])
     remote_native.native.settings({k:v for k,v in result.items() if k!='network'},n,NATIVE_ROLES[p])
     return result
 
@@ -230,6 +234,8 @@ def validate_artifacts(config,catalog):
                 moonshot_remote.checked_lane_dealer(item['lane_dealer'])
                 bindings[p]['lane_dealer'] = {key:file_binding(value) for key,value in item['lane_dealer'].items()}
         else:
+            if contract.publication_schedule(config) or config.get('silent_window'):
+                raise ValueError('WAN robustness requires a unified Linux publication')
             if config.get('host_vcpus') == 8:
                 raise ValueError('8-vCPU campaigns require one unified Linux build receipt')
             if p == 'mysticeti-c' and (config.get('duration', {}).get('warmup_s')
@@ -392,6 +398,15 @@ def trial_row(trial, plan):
            'phase':trial.get('phase', 'coarse' if trial['case']=='healthy' else 'fault')}
     if 'trial_vcpus' in trial:
         row['trial_vcpus'] = trial['trial_vcpus']
+    if 'publication_test' in trial:
+        test = trial['publication_test']
+        # Keep every producer in the native workload. Label controls separately
+        # in the exported CSV and plots so they cannot pool with impaired arms.
+        row['publication_test'] = copy.deepcopy(test)
+        row['case'] = 'publication-' + test['kind'] + ('-control' if test['control'] else '')
+        row['phase'] = 'control' if test['control'] else 'fault'
+    if trial.get('silent_window'):
+        row['silent_window'] = True
     if config.get('host_vcpus') == 8:
         row['profile_sha256'] = contract.digest(config)
         row['host_vcpus'] = 8
@@ -589,6 +604,18 @@ def check_progress(plan, state, output):
                     if 'trial_vcpus' in row:
                         check_cpu_controls(plan, row, read(controls))
                 if saved.get('status') in sweep_results.SUCCESS:
+                    if 'publication_test' in target or target.get('silent_window'):
+                        from robustness import wan
+                        controls = output/'resolved'/(row['trial_id'] + '.json')
+                        if controls.is_symlink() or not controls.is_file():
+                            raise ValueError('missing or linked robustness arm')
+                        arm = read(controls)
+                        trial = next(t for t in plan['trials'] if t['id'] == row['trial_id'])
+                        expected_arm = adapters.resolve(contract.trial_config(plan['config'], trial),
+                            trial['protocol'], trial['nodes'], row['rate'], trial['case'])
+                        if contract.digest(arm) != contract.digest(expected_arm):
+                            raise ValueError('stored robustness arm differs from plan')
+                        wan.check_evidence(arm, saved, path.parent)
                     sweep_results.check_controls(saved,row,plan['config']['protocol_options'][row['protocol']])
             if row['status'] != saved['status'] or sweep_results.metrics(saved, row) != row.get('metrics'):
                 raise ValueError('saved trial metrics changed')
@@ -633,6 +660,9 @@ def _analyze_trial(plan, state, result, row, effective, directory):
 
     if result['status'] not in sweep_results.SUCCESS:
         return result, None
+    if ('publication_test' in row and not all(result.get(k) for k in ('publication_evidence', 'publication_metrics'))
+            or row.get('silent_window') and not result.get('silent_evidence')):
+        raise ValueError('missing verified WAN robustness evidence')
     # Misapplied treatments, identity drift or failed TCP restoration must
     # stop the sweep even if the adapter successfully reaped its processes.
     check_trial_environment(plan, state, result, row)
@@ -655,6 +685,14 @@ def _analyze_trial(plan, state, result, row, effective, directory):
 
 def run_published(resolved, published, output, catalog, mode='controlled', *, log_sample_hosts=None, persist_result=True, defer_verification=False):
     import cpu_pilot
+    requested = resolved.get('requested', {})
+    robustness = (contract.publication_schedule(requested) or 'silent_window' in requested or
+                  bool({'silent_window','publication_test','publication_trial_id'} & set(resolved['effective'])))
+    if robustness:
+        from robustness import wan
+        if defer_verification:
+            raise ValueError('WAN robustness requires live collection of native evidence')
+        wan.check_arm(resolved)
     published = cpu_pilot.placement(resolved, published)
     def run():
         return _run_published(resolved, published, output, catalog, mode, log_sample_hosts=log_sample_hosts, defer_verification=defer_verification)
@@ -670,6 +708,8 @@ def run_published(resolved, published, output, catalog, mode='controlled', *, lo
         result['tcp_window'] = report
     else:
         result = run()
+    if robustness and result.get('status') in ('completed', 'passed'):
+        wan.check_evidence(resolved, result, Path(output), recording=True)
     if persist_result:
         return _store_or_fail(Path(output) / 'result.json', result, resolved['protocol'], resolved['nodes'])
     return result  # The campaign owns persistence after analysis and TCP collection.
@@ -815,6 +855,9 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
     required = {str(n):testbeds[str(n)]['bandwidth_test'] for n in plan['config']['committees']
                 if 'bandwidth_test' in testbeds.get(str(n), {})}
     deferred = authorization.get('offline_verifiers')
+    robustness = contract.publication_schedule(plan['config']) or plan['config'].get('silent_window')
+    if robustness and (deferred or authorization.get('kind') in ('uniform-loopback-v1','unshaped-loopback-v1')):
+        raise ValueError('WAN robustness requires live collection of native evidence')
     if deferred:
         import offline_campaign
         offline_campaign.validate_schedule(plan)
@@ -1001,7 +1044,8 @@ def execute(plan,authorization,output,*,backend_factory=Backend,validate=validat
                         if row.get('result') and row['status'] != 'not_run':
                             row['retention'] = experiment_retention.finish(
                                 directory, report=path, sha256=row['result']['sha256'],
-                                isolated_failure=row['status'] == 'failed')
+                                isolated_failure=row['status'] == 'failed',
+                                **({'keep_measurements':True} if robustness else {}))
                 finally:
                     state['fleets'][str(n)]=backend.release(n);aliyun_bench.save(state_path,state)
             if deferred:

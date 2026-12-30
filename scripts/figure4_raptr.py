@@ -7,6 +7,7 @@ and bound files. This diagnostic does not repeat per-transaction verification
 offline and is separate from sustained qualification and cloud deployment.
 """
 import argparse
+import figure4_proxy
 from contextlib import ExitStack
 import csv
 import gzip
@@ -31,12 +32,12 @@ QS = {"sender_max_batch_txns": 450, "sender_max_total_txns": 450,
       "receiver_max_batch_txns": 450, "batch_generation_poll_interval_ms": 150}
 
 
-def config_for(directory, addresses, rate, duration, drain, qs_memory_quota=None):
+def config_for(directory, addresses, rate, duration, drain, qs_memory_quota=None, *, publications=False):
     """Constrain this separate native profile to the measured local setting."""
     if not (len(addresses) == len(set(addresses)) == len(MEMBERS) == 20
             and all(delay.address_tuple(a)[0] == "127.0.0.1" for a in addresses)
             and 0 < rate <= RATE and rate % 20 == 0
-            and 0 < duration <= 100 and 0 < drain <= 21):
+            and 0 < duration <= (180 if publications else 100) and 0 < drain <= 21):
         raise ValueError("invalid Figure 4 load or local process configuration")
     per_origin = rate * duration // 20
     qs = QS.copy()
@@ -280,7 +281,7 @@ def collect_origin(writer, directory, member, epoch, deadline, planned, qs_memor
 
 
 def run(args):
-    from figure4_loss import prepare, verify
+    from figure4_loss import prepare_trial, verify
     directory = args.output.resolve()
     binary = args.binary.resolve()
     verifier, receipt = check_build(binary)
@@ -293,16 +294,19 @@ def run(args):
               "endpoint": "origin admission to first eligible local materialized output"}
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
-        omission = prepare(directory / "omission", args.fault_at, args.duration,
-                           loss=args.loss, seed=args.seed, sender=0)
+        omission = prepare_trial(directory / "omission", args)
+        if args.publications:
+            result.update(publications=True, proxy_workers=args.proxy_workers, fault_end_s=args.fault_end, delay_ms=args.delay_ms,
+                          publication_kind="QS_BATCH", target_leader=args.target_leader,
+                          encoded_transaction_bytes=310, useful_bytes=30)
         with ExitStack() as stack:
             addresses = [reserve(stack) for _ in MEMBERS]
             config = config_for(directory, addresses, args.rate, args.duration, args.drain,
-                                args.qs_memory_quota)
+                                args.qs_memory_quota, publications=args.publications)
             result["qs_memory_quota_override_bytes_per_author"] = args.qs_memory_quota
             if args.trace:
                 config["latency_trace"] = {"max_events": 250_000}
-            proxy = delay.DelayProxy(addresses, 0, matrix, EGRESS_MBPS).start()
+            proxy = figure4_proxy.start(addresses, matrix, EGRESS_MBPS, args.proxy_workers)
         try:
             run_nodes(binary, directory, args, result, omission, proxy, config)
         finally:
@@ -377,9 +381,12 @@ def main():
                         help="save native per-replica batch, proposal, commit and output timestamps")
     parser.add_argument("--seed", type=int, default=91)
     parser.add_argument("--fault-at", type=int, default=60)
+    from figure4_loss import add_publication_options
+    add_publication_options(parser)
+    parser.add_argument("--proxy-workers", type=int, default=1, choices=range(1, 9))
     args = parser.parse_args()
-    if not 0 < args.fault_at < args.duration <= 100:
-        parser.error("require 0 < fault-at < duration ≤ 100")
+    if not 0 < args.fault_at < args.duration <= (180 if args.publications else 100):
+        parser.error("require 0 < fault-at < duration ≤ 100 (180 for publications)")
     os.umask(0o077)
     run(args)
 

@@ -57,7 +57,7 @@ def main():
             raise ValueError("use a dedicated local Figure 4 work directory")
         sources = unified.inputs()
         snapshot = unified.read_preparation(prepared)
-        expected = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
+        expected = hashlib.sha256(json.dumps([sources, unified.NATIVE], sort_keys=True).encode()).hexdigest()
         if snapshot["input_key"] != expected:
             raise ValueError("prepared and current inputs differ")
         command = ["cargo", toolchain, "build", *flags, "--bin", node, "--bin", verifier]

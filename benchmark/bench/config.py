@@ -86,7 +86,7 @@ def parameters(value):
     campaign.fields(value, ('bench', 'node', 'specification'), 'benchmark parameters')
     b, n = value['bench'], value['node']
     campaign.fields(b, ('protocols','nodes','rate','tx_size','duration','drain','runs','faults','cases','fault_rate','seed',
-                        *(key for key in ('refinement', 'schedule', 'warmup', 'controller_version') if isinstance(b, dict) and key in b)), 'bench')
+                        *(key for key in ('refinement', 'schedule', 'warmup', 'controller_version', 'silent_window') if isinstance(b, dict) and key in b)), 'bench')
     campaign.fields(n, ('Delta_ms','delay_ms','egress_mbps','batching','proposal_budget','transport','protocol_options',
                         *(key for key in ('tcp_window','host_vcpus') if isinstance(n,dict) and key in n)), 'node')
     options=n['protocol_options']
@@ -111,7 +111,7 @@ def parameters(value):
         'timing':{'Delta_ms':n['Delta_ms'],'mapping':'native_reviewed'},'shared_transport':n['transport'],
         'batching':n['batching'],'proposal_budget':n['proposal_budget'],
         'protocol_options':{p:copy.deepcopy(options.get(p,{})) for p in b['protocols']},'specification':value['specification']}
-    for key in ('refinement', 'schedule', 'controller_version'):
+    for key in ('refinement', 'schedule', 'controller_version', 'silent_window'):
         if key in b:
             config[key] = b[key]
     for key in ('tcp_window','host_vcpus'):

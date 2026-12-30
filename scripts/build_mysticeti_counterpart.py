@@ -31,7 +31,8 @@ def source_files(root=ROOT, *, legacy=False):
     if legacy:
         files.extend((api / "src/lib.rs", root / "node/src/lib.rs"))
     else:
-        files.extend((root / "Cargo.toml", root / "Cargo.lock"))
+        # Mysticeti's local loopback observer shares the std-only schedule via #[path].
+        files.extend((root / "Cargo.toml", root / "Cargo.lock", root / "shared/network/src/omission.rs"))
         for directory in (api, root / "node"):
             files.extend((directory / "src").rglob("*.rs"))
         for parent in (package, *package.parents):

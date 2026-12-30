@@ -8,6 +8,8 @@ only, 100 seconds at 3,600 tx/s plus 21 seconds of drain. The observer drops
 whole logical messages before egress serialization and delay, never TCP
 segments, startup frames, or pings. As in the saved trial, the pinned
 enable_synchronizer=false setting runs periodic missing-block fetches.
+With --publications, the native process chooses only first payload-bearing
+own-block copies. The proxy then observes frames without impairing traffic.
 Output evidence comes from native JSONL logs.
 """
 import argparse
@@ -28,7 +30,7 @@ from unittest.mock import patch
 
 from figure4_delugi import (EGRESS_MBPS, MEMBERS, RATE, ROOT, digest,
                             regional_matrix, reserve, save)
-from figure4_loss import prepare, verify
+from figure4_loss import add_publication_options, prepare, prepare_trial, verify
 import run_tcp_delay as delay
 
 KINDS = ("Subscribe", "Block", "RequestBlocks", "BlockNotFound")
@@ -47,20 +49,23 @@ def synchronizer_settings():
 
 class Experiment:
     """The proxy accepts a single bidirectional session per pair of authorities."""
-    def __init__(self, proxy, directory, stack):
+    def __init__(self, proxy, directory, stack, *, publications=False):
         self.proxy = proxy
         self.address = {delay.address_tuple(addr)[1]: (i, j)
                         for i, row in enumerate(proxy.addresses_by_source) for j, addr in enumerate(row)}
         self.backends = {int(addr[1]): i for i, addr in enumerate(proxy.targets)}
-        header, offsets = (directory / "schedule.txt").read_text().splitlines()
-        self.begin, self.end, self.sender, self.loss = map(int, header.split()[1:])
-        self.positions = list(map(int, offsets.split()))
+        self.publications = publications
+        self.sender = 0
         self.logs = []
-        for i in MEMBERS:
-            stream = stack.enter_context((directory / f"replica-{i}.csv").open("x", newline=""))
-            writer = csv.writer(stream)
-            writer.writerow(("elapsed_us", "sequence", "peer", "kind", "bytes", "omitted"))
-            self.logs.append(writer)
+        if not publications:
+            header, offsets = (directory / "schedule.txt").read_text().splitlines()
+            self.begin, self.end, self.sender, self.loss = map(int, header.split()[1:])
+            self.positions = list(map(int, offsets.split()))
+            for i in MEMBERS:
+                stream = stack.enter_context((directory / f"replica-{i}.csv").open("x", newline=""))
+                writer = csv.writer(stream)
+                writer.writerow(("elapsed_us", "sequence", "peer", "kind", "bytes", "omitted"))
+                self.logs.append(writer)
         self.start = None
         self.stopping = False
         self.sequences = Counter()
@@ -82,7 +87,7 @@ class Experiment:
                 raise ValueError("invalid block reference count")
             refs = [body[i:i + 56].hex() for i in range(12, len(body), 56)]
         drop = False
-        if self.begin <= us < self.end:
+        if not self.publications and self.begin <= us < self.end:
             seq = self.sequences[src]
             drop = bool(self.loss and src == self.sender and seq % 100 == self.positions[seq // 100])
             self.sequences[src] += 1
@@ -169,6 +174,10 @@ def launch(directory, args, cfg, public, observer, children, stack):
                BENCHMARK_INGRESS_US="10000", BENCHMARK_COHORT_OBSERVER="full",
                BENCHMARK_GLOBAL_RATE=str(args.rate), BENCHMARK_HONEST_ORIGINS=",".join(map(str, MEMBERS)),
                BENCHMARK_MEMBER_COUNT=str(len(MEMBERS)))
+    env.pop("DELUGI_LOCAL_OMISSION_DIR", None)
+    if args.publications:
+        env.update(BENCHMARK_POPULATION_PROFILE="local-figure4-publications-v2",
+                   DELUGI_LOCAL_OMISSION_DIR=str(directory / "omission"))
     for i in MEMBERS:
         routes = {}
         for j, node in enumerate(cfg["nodes"]):
@@ -227,7 +236,7 @@ def check_prefix(directory, counts, hashes):
     return {"length": target, "sha256": observed[target]}
 
 
-def collect_origin(path, member, duration, drain, writer, rate=RATE):
+def collect_origin(path, member, duration, drain, writer, rate=RATE, *, publications=False):
     tag = f'"origin":{member},'.encode()
     admissions, done = {}, {}
     enqueued = rejected = count = 0
@@ -239,6 +248,10 @@ def collect_origin(path, member, duration, drain, writer, rate=RATE):
                 or start["origin"] != member or start["window_end_us"] != epoch + duration * 10**6
                 or start["observed_us"] != epoch + (duration + drain) * 10**6):
             raise ValueError("unexpected native cohort settings")
+        if publications and (start.get("population_profile") != "local-figure4-publications-v2"
+                or start.get("global_rate") != rate or start.get("origin_rank") != member
+                or start.get("honest_origin_count") != len(MEMBERS)):
+            raise ValueError("native publication observer and global arrivals required")
         for line in source:
             if not line.endswith(b"\n"):
                 raise ValueError("truncated native journal")
@@ -277,7 +290,7 @@ def collect_origin(path, member, duration, drain, writer, rate=RATE):
                                         "native_enqueued": enqueued, "ingress_not_enqueued": rejected}
 
 
-def collect(directory, duration, drain, rate=RATE):
+def collect(directory, duration, drain, rate=RATE, *, publications=False):
     origins = directory / "origins.csv.gz"
     counts, hashes, stats = [], [], []
     with gzip.open(origins, "xt", newline="", compresslevel=2) as stream:
@@ -285,7 +298,7 @@ def collect(directory, duration, drain, rate=RATE):
         writer.writerow(["origin", "admitted_us", "materialized_us"])
         for i in MEMBERS:
             count, ordered, population = collect_origin(directory / f"cohort-{i}.jsonl", i,
-                                                        duration, drain, writer, rate)
+                                                        duration, drain, writer, rate, publications=publications)
             counts.append(count)
             hashes.append(ordered)
             stats.append(population)
@@ -306,6 +319,13 @@ def run(args):
               "sender": 0, "fault_at_s": args.fault_at, "planned": args.duration * args.rate,
               "native_leaders": 2, "leader_timeout_ms": 1000, **synchronizer_settings(),
               "endpoint": "origin generator admission before batch flush to first local materialization"}
+    if args.publications:
+        result.update(publications=True, fault_end_s=args.fault_end, publication_kind="OWN_BLOCK",
+                      publication_scope="first own payload-bearing block per remote peer, including DAG metadata",
+                      useful_bytes=262, encoded_transaction_bytes=310, ingress_ms=10,
+                      loss_script_sha256=digest(ROOT / "scripts/figure4_loss.py"),
+                      git_head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+                      git_status=subprocess.check_output(["git", "status", "--short"], cwd=ROOT, text=True).splitlines())
     result["regions"], result["source_order"], result["one_way_ms"] = regional_matrix()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
@@ -314,7 +334,7 @@ def run(args):
         cfg = json.loads((directory / "config.json").read_text())
         public = configure((directory / "public-config.yaml").read_text())
         omission = directory / "omission"
-        prepare(omission, args.fault_at, args.duration, loss=args.loss, seed=args.seed)
+        prepare_trial(omission, args)
         with ExitStack() as stack:
             for member in cfg["nodes"]:
                 member["network_address_new"] = reserve(stack)
@@ -324,7 +344,7 @@ def run(args):
         children = []
         with ExitStack() as stack:
             stack.callback(proxy.close)
-            observer = Experiment(proxy, omission, stack)
+            observer = Experiment(proxy, omission, stack, publications=args.publications)
             with patch.object(delay, "delayed_stream", observer.wrap(delay.delayed_stream)):
                 try:
                     launch(directory, args, cfg, public, observer, children, stack)
@@ -356,9 +376,12 @@ def run(args):
             raise ValueError("invalid session coverage, framing error or saturated delay queue")
         result["counts"] = observer.stats
         result["omissions"] = verify(omission)
-        if any(observer.stats[k] != result["omissions"][k] for k in ("source", "during", "dropped")):
+        if args.publications:
+            if observer.stats["dropped"] or any(event[4] for event in observer.events):
+                raise ValueError("unexpected proxy impairment in native publication trial")
+        elif any(observer.stats[k] != result["omissions"][k] for k in ("source", "during", "dropped")):
             raise ValueError("logical message counts disagree")
-        result.update(collect(directory, args.duration, args.drain, args.rate))
+        result.update(collect(directory, args.duration, args.drain, args.rate, publications=args.publications))
         if digest(args.binary) != result["binary_sha256"] or digest(args.cli) != result["cli_sha256"]:
             raise ValueError("native build changed during run")
         result["status"] = "passed"
@@ -380,9 +403,13 @@ def main():
     parser.add_argument("--loss", action="store_true")
     parser.add_argument("--seed", type=int, default=91)
     parser.add_argument("--fault-at", type=int, default=60)
+    add_publication_options(parser)
     args = parser.parse_args()
-    if not (0 < args.fault_at < args.duration <= 100 and 0 < args.drain <= 21):
-        parser.error("require 0 < fault-at < duration ≤ 100 and 0 < drain ≤ 21")
+    limit = 180 if args.publications else 100
+    if args.delay_ms:
+        parser.error("Mysticeti supports publication omission and control only")
+    if not (0 < args.fault_at < args.duration <= limit and 0 < args.drain <= 21):
+        parser.error(f"require 0 < fault-at < duration ≤ {limit} and 0 < drain ≤ 21")
     if not 0 < args.rate <= RATE or args.rate % len(MEMBERS):
         parser.error(f"rate must be a positive multiple of {len(MEMBERS)} up to {RATE}")
     os.umask(0o077)

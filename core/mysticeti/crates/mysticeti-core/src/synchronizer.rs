@@ -17,6 +17,54 @@ use crate::{
     types::{AuthorityIndex, BlockReference, RoundNumber},
 };
 
+// The own-block store enumerates one block per round in increasing order.
+// Keep the high-water mark across resubscriptions, including requests that
+// rewind to a previous round. The observer runs one authority per process.
+fn first_publication(mark: &std::sync::atomic::AtomicU64, round: RoundNumber) -> bool {
+    mark.fetch_max(round, std::sync::atomic::Ordering::Relaxed) < round
+}
+
+fn omit_original(peer: usize, block: &crate::data::Data<crate::types::StatementBlock>) -> bool {
+    use crate::publication_observer::{publication, Action};
+    use std::sync::atomic::AtomicU64;
+    static LAST: [AtomicU64; 50] = [const { AtomicU64::new(0) }; 50];
+    if !first_publication(&LAST[peer], block.round()) {
+        return false;
+    }
+    let count = block.shared_transactions().count();
+    if count == 0 {
+        return false;
+    }
+    // Same bincode reference as in the proxy's RequestBlocks and Block events.
+    let key = hex::encode(bincode::serialize(block.reference()).expect("block reference"));
+    match publication(
+        crate::transactions_generator::cohort::now_us(),
+        peer,
+        "OWN_BLOCK",
+        &key,
+        12 + block.serialized_bytes().len(),
+        count,
+    ) {
+        Action::Pass => false,
+        Action::Drop => true,
+        Action::Delay(_) => panic!("Mysticeti publication trials support omissions only"),
+    }
+}
+
+#[test]
+fn original_only_once_per_peer_across_resubscriptions() {
+    let marks = [const { std::sync::atomic::AtomicU64::new(0) }; 50];
+    assert!(!first_publication(&marks[0], 0));
+    assert!(first_publication(&marks[0], 9));
+    assert!(first_publication(&marks[0], 11));
+    assert!(!first_publication(&marks[0], 9));
+    assert!(!first_publication(&marks[0], 11));
+    assert!(first_publication(&marks[1], 9));
+    assert!(first_publication(&marks[49], 9));
+    assert!(!first_publication(&marks[49], 9));
+    assert!(first_publication(&marks[0], 12));
+}
+
 // TODO: A central controller will eventually dynamically update these parameters.
 pub struct SynchronizerParameters {
     /// The maximum number of helpers (across all nodes).
@@ -123,13 +171,14 @@ where
             .ok()
     }
 
-    pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
+    pub async fn disseminate_own_blocks(&mut self, peer: AuthorityIndex, round: RoundNumber) {
         if let Some(existing) = self.own_blocks.take() {
             existing.abort();
             existing.await.ok();
         }
 
         let handle = Handle::current().spawn(Self::stream_own_blocks(
+            peer,
             self.sender.clone(),
             self.inner.clone(),
             round,
@@ -139,6 +188,7 @@ where
     }
 
     async fn stream_own_blocks(
+        peer: AuthorityIndex,
         to: mpsc::Sender<NetworkMessage>,
         inner: Arc<NetworkSyncerInner<H, C>>,
         mut round: RoundNumber,
@@ -149,6 +199,13 @@ where
             let blocks = inner.block_store.get_own_blocks(round, batch_size);
             for block in blocks {
                 round = block.round();
+                // Repairs (send_blocks), helpers and empty control-only blocks never
+                // enter the lottery. Advance the stream cursor even on an omission.
+                if crate::publication_observer::publications_enabled()
+                    && omit_original(peer as usize, &block)
+                {
+                    continue;
+                }
                 to.send(NetworkMessage::Block(block)).await.ok()?;
             }
             notified.await

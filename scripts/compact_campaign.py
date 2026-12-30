@@ -88,6 +88,10 @@ def _validate_schedule(config):
     if 'refinement' in config and (config['refinement'].get('scope') != 'protocol'
             or any(not isinstance(e, dict) or set(e) != {'protocol', 'rate'} for e in schedule)):
         raise ValueError('schedule refinement requires protocol scope and fixed CPU and TCP settings')
+    if publication_schedule(config):
+        from robustness.wan import validate_publications
+        validate_publications(config)
+        return
     paired = any(isinstance(e, dict) and 'trial_vcpus' in e for e in schedule)
     if paired:
         if (config.get('host_vcpus') != 8 or config['committees'] != [31]
@@ -138,6 +142,10 @@ def _validate_schedule(config):
         raise ValueError('schedule must cover every selected protocol and rate')
 
 
+def publication_schedule(config):
+    return any(isinstance(e, dict) and 'publication_test' in e for e in config.get('schedule', ()))
+
+
 def _scheduled_trial(entry, nodes):
     trial = {'protocol': entry['protocol'], 'nodes': nodes, 'case': 'healthy',
              'total_honest_input_tps': entry['rate'], 'repeat': 0}
@@ -145,6 +153,8 @@ def _scheduled_trial(entry, nodes):
         trial['trial_vcpus'] = entry['trial_vcpus']
     if 'tcp_window' in entry:
         trial['tcp_window'] = tcp_window(entry['tcp_window'])
+    if 'publication_test' in entry:
+        trial['publication_test'] = copy.deepcopy(entry['publication_test'])
     return trial
 
 
@@ -170,11 +180,13 @@ def trial_config(config, trial):
         raise ValueError('trial differs from the explicit schedule')
     if 'trial_vcpus' in expected:
         return dict(config, affinity_trial=expected)
+    if 'publication_test' in expected:
+        return dict(config, publication_trial=expected)
     return dict(config, tcp_window=expected['tcp_window']) if 'tcp_window' in expected else config
 
 
 def validate(config, *, local_only_protocols=(), local_only_cases=()):
-    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus','controller_version'} or FIELDS-set(config):
+    if not isinstance(config, dict) or set(config)-FIELDS-{'shared_transport','fault_input_tps','refinement','tcp_window','schedule','host_vcpus','controller_version','silent_window'} or FIELDS-set(config):
         raise ValueError('campaign has missing or unknown fields')
     if 'controller_version' in config:
         integer(config['controller_version'], 2, 2, 'controller version')
@@ -274,6 +286,9 @@ def validate(config, *, local_only_protocols=(), local_only_cases=()):
         raise ValueError('protocol options must match the selected adapters')
     if 'schedule' in config:
         _validate_schedule(config)
+    if 'silent_window' in config:
+        from robustness.wan import validate_silence
+        validate_silence(config)
     return config
 
 
@@ -376,6 +391,8 @@ def create_plan(config, *, root=spec_provenance.ROOT):
                                'total_honest_input_tps': config.get('fault_input_tps'), 'repeat': 0,
                                'load_selection': 'fixed explicit verification load' if config.get('fault_input_tps') else 'common accepted rate below all selected healthy frontiers'})
     trials=[dict(trial,repeat=repeat) for trial in trials for repeat in range(config['repeats'])]
+    if config.get('silent_window'):
+        trials = [dict(trial, silent_window=True) for trial in trials]
     trials = [_identify_trial(trial, ordinal) for ordinal, trial in enumerate(trials)]
     result = {'schema': 1, 'kind': KIND, 'status': 'planned', 'config': config,
               'specification': {'manifest_sha256': hashlib.sha256(raw).hexdigest(),

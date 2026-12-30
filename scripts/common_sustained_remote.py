@@ -7,6 +7,7 @@ are never rewritten to make remote evidence look like a local run.
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -27,6 +28,36 @@ import run_raptr_sustained as raptr
 import run_sustained as delugi
 from remote_deployment import RemoteDeployment
 from native_network import NativeNetwork, observed_wan
+
+
+def _publication(resolved, defer):
+    from robustness import wan_publication
+    e = resolved['effective']
+    if 'publication_test' not in e:
+        return None
+    d = e['duration']
+    if (defer or resolved['case'] != 'healthy' or d.get('warmup_s', 0) or d['drain_s'] <= 5
+            or resolved['protocol'] not in ('delugi','raptr')):
+        raise ValueError('publication tests require all validators and synchronous full evidence')
+    return wan_publication.validate(e['publication_test'], resolved['nodes'],
+                                    resolved['protocol'], d['measure_s'] * 1_000_000)
+
+
+def _raptr_publications(output, plan, n, nonce):
+    from robustness import wan_publication
+    target = output/'publication'
+    raw = wan_publication.schedule(plan, n, 'raptr')
+    target.mkdir(mode=0o700)
+    (target/'schedule.txt').write_bytes(raw)
+    for i in range(n):
+        files = output/f'host-{i}'/'files'
+        receipt = json.loads((files/'request.json').read_bytes())
+        if (receipt['nonce'] != nonce or receipt['protocol'] != 'raptr' or receipt['replica'] != i
+                or receipt['publication_test'] != plan
+                or receipt['publication_schedule_sha256'] != hashlib.sha256(raw).hexdigest()):
+            raise ValueError('wrong Raptr publication receipt')
+        wan_publication.merge_member(target, files/'publication', i, raw)
+    return wan_publication.verify(target, plan, n, 'raptr')
 
 
 def network_settings(effective, mode='controlled'):
@@ -184,13 +215,35 @@ class DelugiDeployment(RemoteDeployment):
     """Existing Delugi streaming control plus the shared aggregate egress tree."""
     def __init__(self, inventory):
         super().__init__(inventory)
+        self.publication_test = None
+        self.opening = False
         self.aggregate=self.inventory['netem']['rate_mbps']
         self.shared_storage=True
     egress_rpc=NativeNetwork.egress_rpc
     configure_network=NativeNetwork.configure_network
     clear_network=NativeNetwork.clear_network
 
+    def run_request(self, replica):
+        request = super().run_request(replica)
+        if self.publication_test is not None:
+            request['publication_schedule_sha256'] = self.schedule_sha256
+        return request
+
     def prepare(self, config, directory):
+        if self.publication_test is not None:
+            from robustness import wan_publication
+            raw = wan_publication.schedule(self.publication_test, len(self.hosts), 'delugi')
+            self.schedule_sha256 = hashlib.sha256(raw).hexdigest()
+            path = Path(directory)/'publication-schedule.txt'
+            with path.open('xb') as stream:
+                stream.write(raw)
+            controller = super().prepare(config, directory)
+            def install(host):
+                dest = self.remote_directory+'/publication'
+                self.execute(host, ['mkdir', '-m', '700', dest])
+                self.upload(host, path, dest+'/schedule.txt')
+            all_ok(self.hosts.values(), install, 'Delugi publication staging')
+            return controller
         if not getattr(self, 'defer_verification', False):
             return super().prepare(config, directory)
         # Share one authenticated session per host for short setup commands.
@@ -201,6 +254,29 @@ class DelugiDeployment(RemoteDeployment):
                 return super().prepare(config, directory)
             finally:
                 self._setup_connections = None
+
+    def collect_publications(self, output):
+        import native_capture
+        import tempfile
+        from robustness import wan_publication
+        n = len(self.hosts)
+        raw = wan_publication.schedule(self.publication_test, n, 'delugi')
+        target = output/'publication'
+        target.mkdir(mode=0o700)
+        (target/'schedule.txt').write_bytes(raw)
+        with cloud.campaign_connections() as connect, tempfile.TemporaryDirectory(dir=output) as tmp:
+            def receive(host):
+                i = host['replica']
+                meta = dict(protocol='delugi', nonce=self.nonce, replica=i,
+                            publication_schedule_sha256=self.schedule_sha256)
+                connection = connect(host)
+                command = [connection.python(), '-B',
+                           host['artifact']['directory']+'/source/scripts/common_capture.py']
+                transfer = native_capture.download(Path(tmp), i, connection, command, meta, 300)
+                with native_capture.extracted(Path(tmp), i, transfer, meta) as (root, _):
+                    wan_publication.merge_member(target, root, i, raw)
+            all_ok(self.hosts.values(), receive, 'Delugi publication capture')
+        return wan_publication.verify(target, self.publication_test, n, 'delugi')
 
     def control_command(self, host, arguments):
         if getattr(self, '_setup_connections', None):
@@ -242,11 +318,17 @@ class DelugiDeployment(RemoteDeployment):
             script = host['artifact']['directory']+'/source/scripts/delugi_origin.py'
             command = [self.remote_python(host), '-B', script, self.remote_directory+'/config.json',
                        str(i), str(start+round(warmup*1e6)), str(start+round((warmup+duration)*1e6))]
+            if self.publication_test and self.publication_test['kind'] == 'delay':
+                command.append(str(self.publication_test['sender']))
+            elif self.opening:
+                command.append('--opening')
             report = json.loads(self.execute(host, command, timeout=evidence_policy.limits(snapshots[i]['executed_count'])['rpc_s']).stdout)
             if report['replica'] != i:
                 raise ValueError('Delugi stage report belongs to another host')
             return report
         values = all_ok([self.hosts[i] for i in origins], collect, 'local Delugi stage reduction')
+        if self.publication_test and self.publication_test['kind'] == 'delay':
+            self.publication_inputs = [values[i].pop('publication_inputs') for i in origins]
         return [values[i] for i in origins]
 
 
@@ -254,6 +336,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     from compact_campaign import delugi_compression, delugi_compact_vote
     from run_network import verify_shared_delugi_build, archive_shared_delugi_build
     from spec_provenance import archive_current_spec as archive_spec, verify_spec_unchanged
+    publication = _publication(resolved, defer_verification)
     compression=delugi_compression(resolved)
     compact_vote=delugi_compact_vote(resolved)
     output=Path(output);output.mkdir(mode=0o700,parents=True,exist_ok=False)
@@ -281,6 +364,8 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     if case=='missing-data':fault=dict(fault_replica=0,fault_after=0,fault_duration=e['duration']['measure_s'],fault_peers=[1],
         fault_batches=3,fault_batch_transactions=1,fault_payload_bytes=e['useful_transaction_bytes'])
     deployment=DelugiDeployment(hosts)
+    deployment.publication_test = publication
+    deployment.opening = e.get('silent_window', False)
     deployment.defer_verification = deployment.skip_observation = defer_verification
     result=delugi.run_trial(binary,output/'trial',e['total_honest_input_tps'],e['duration'].get('warmup_s',0),e['duration']['measure_s'],
         useful_bytes=e['useful_transaction_bytes'],batch_ms=e['batching']['max_wait_ms'],
@@ -293,6 +378,13 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
         deployment=deployment,transport=e.get("transport"),
         arrival_queue_capacity=e.get("arrival_queue_capacity",65536),**fault)
     result['artifact']=artifact;result['specification']=selected
+    if publication is not None and result.get('status') == 'passed':
+        try:
+            result['publication_evidence'] = deployment.collect_publications(output)
+            if publication['kind'] == 'delay':
+                result['publication_inputs'] = deployment.publication_inputs
+        except Exception as exc:
+            result.update(status='failed', error=f'publication capture: {exc}')
     if defer_verification:
         result['nonce'] = deployment.nonce
     replicas = set(range(resolved['nodes']))
@@ -353,6 +445,7 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
 
 def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
               log_sample_hosts=None, persist_result=True, defer_verification=False):
+    publication = _publication(resolved, defer_verification)
     if connection_factory is cloud.Connection:
         with cloud.campaign_connections() as factory:
             return run_raptr(resolved, inventory, output, factory, network_mode=network_mode,
@@ -397,6 +490,8 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
                 'artifact':a['directory'],'binary_sha256':a['binary_sha256'],'config_text':raw,
                 'configuration_sha256':config_hash,'budget':h['budget'],'timeout_seconds':max(600, 420 + policy['finalize_s']),
                 'keys_hex':{name:keys['files_hex'][name] for name in (f'key-{i}.json','committee.json','genesis-ledger.bcs')}}
+            if publication is not None:
+                requests[i]['publication_test'] = publication
         # NativeNetwork runs its helpers and writes echo state under controller/scripts.
         if not defer_verification:
             all_ok(hosts, lambda h: rpc(h, 'stage-raptr-network', artifact=h['artifact']['directory']),
@@ -472,6 +567,8 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             return connections[i].collect(nonce, output/f'host-{i}', compact=True,
                                           **runtime_evidence.log_options(omit))
         result['collection']=all_ok(selected,collect_host,'evidence export')
+        if publication is not None:
+            result['publication_evidence'] = _raptr_publications(output, publication, n, nonce)
         replicas=output/'replicas';replicas.mkdir()
         for i in correct:
             collected=output/f'host-{i}'/'files'

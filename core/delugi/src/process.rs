@@ -267,6 +267,23 @@ impl SustainedConfig {
 }
 
 impl Config {
+    /// V3 is confined to the signed, all-origin sustained benchmark. Its
+    /// schedule runs from the common load epoch, including any warmup.
+    fn publication_load_us(&self) -> Result<u64, String> {
+        let load = self.sustained.as_ref().ok_or("publication requires sustained load")?;
+        if self.silent.is_some()
+            || self.fault.is_some()
+            || self.resource_profile == wire::ResourceProfile::LocalFigure4N20V1
+            || self.ordering_schedule()? != OrderingSchedule::Recovery
+            || !load.global_arrivals
+            || load.origin_ids(self.addresses.len()).len() != self.addresses.len()
+            || load.warmup_ms.saturating_add(load.measurement_ms) > 60_000
+        {
+            return Err("publication requires healthy recovery with all origins and at most 60s global load".into());
+        }
+        Ok((load.warmup_ms + load.measurement_ms) * 1000)
+    }
+
     pub fn ordering_schedule(&self) -> Result<OrderingSchedule, String> {
         for delay in [self.round_barrier_ms, self.progress_pacing_ms]
             .into_iter()
@@ -946,7 +963,19 @@ fn expand_received_with_limit(
         .collect())
 }
 
+// Only the local publication diagnostic can hold one original batch per peer.
+// Deferred copies have no transport sequence until their individual release.
+struct HeldPublication {
+    due_us: u64,
+    peer: Id,
+    key: String,
+    height: u64,
+    bytes: Vec<u8>,
+    payload: usize,
+}
+
 struct Runtime {
+    held_publications: VecDeque<HeldPublication>,
     committee: Committee,
     causal: Option<CausalTrace>,
     config: Config,
@@ -1156,6 +1185,36 @@ impl Runtime {
                     for peer in recipients(to, self.id, self.config.addresses.len()) {
                         if let Some(packet) = pending.take(peer) {
                             self.send_ordering_packet(peer, packet)?;
+                        }
+                    }
+                    if shared_network::omission::publications_enabled() {
+                        if let composed::Message::Batch(record) = &message {
+                            use shared_network::omission::{publication, Action};
+                            // Only produce() emits BATCH. Suffix repairs use DATA.
+                            let bytes = self.committee.encode(&message)?;
+                            let digest = crate::batch::record_digest(record);
+                            let key = format!("{}-{}", index, digest.iter()
+                                .map(|x| format!("{x:02x}")).collect::<String>());
+                            let txs = u64::from_le_bytes(record.payload[..8].try_into().unwrap()) as usize;
+                            let now = self.origin.elapsed().as_micros() as u64;
+                            for peer in recipients(to, self.id, self.config.addresses.len()) {
+                                match publication(now, peer as usize, kind, &key, bytes.len(), txs) {
+                                    Action::Pass => self.send_inner(Some(peer), Layer::Dissemination,
+                                        bytes.clone(), bytes.len(), kind, index, 0, 0, payload, true)?,
+                                    Action::Drop => self.fault_dropped.entry(kind.into()).or_default()
+                                        .add(bytes.len(), 0, 0, payload),
+                                    Action::Delay(delay) => {
+                                        if self.held_publications.len() >= self.config.addresses.len() - 1 {
+                                            return Err("publication hold queue exhausted".into());
+                                        }
+                                        self.held_publications.push_back(HeldPublication {
+                                            due_us: now + delay, peer, key: key.clone(), height: index,
+                                            bytes: bytes.clone(), payload,
+                                        });
+                                    }
+                                }
+                            }
+                            continue;
                         }
                     }
                     self.send(
@@ -1660,6 +1719,11 @@ impl Runtime {
         if let Some(ingress) = &mut self.load.ingress {
             ingress.stop();
         }
+        // The controller may collect the ledgers as soon as it gets an
+        // authenticated quiescence acknowledgment, before process exit.
+        if shared_network::omission::benchmark_enabled() {
+            shared_network::omission::flush()?;
+        }
         self.active = false;
         self.quiesced = true;
         let elapsed = self.origin.elapsed().as_micros() as u64;
@@ -1804,9 +1868,12 @@ impl Runtime {
                 self.load.start_us =
                     Some(self.origin.elapsed().as_micros() as u64 + requested - wall);
                 let config = self.config.sustained.as_ref().unwrap();
-                shared_network::omission::arm(
-                    self.load.start_us.unwrap() + config.warmup_ms * 1000,
-                );
+                let offset = if shared_network::omission::benchmark_enabled() {
+                    0
+                } else {
+                    config.warmup_ms * 1000
+                };
+                shared_network::omission::arm(self.load.start_us.unwrap() + offset);
                 self.load.next_batch_us = config.batch_ms * 1000;
                 if config.is_origin(self.id) {
                     let manifest = config.manifest(
@@ -2132,6 +2199,11 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             && config.silent.is_none()
             && config.fault.is_none(),
     )?;
+    if shared_network::omission::publications_enabled()
+        && config.resource_profile != wire::ResourceProfile::LocalFigure4N20V1
+    {
+        return Err("publication impairment requires the local n=20 profile".into());
+    }
     let schedule = config.ordering_schedule()?;
     match schedule {
         OrderingSchedule::Canonical => config.ordering_mode = Some(OrderingMode::Canonical),
@@ -2157,6 +2229,11 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
     let public = PublicKey::from(&secret);
     if committee.keys[id as usize] != public {
         return Err("private key does not match configured identity".into());
+    }
+    if shared_network::omission::benchmark_requested() {
+        let load_us = config.publication_load_us()?;
+        shared_network::omission::init_benchmark(id as usize, committee.keys.len(), true)?;
+        shared_network::omission::validate_window(0, load_us)?;
     }
     let key = Keypair { secret, public };
     let transport_key = Keypair::from_bytes(&key.to_bytes()).map_err(|e| e.to_string())?;
@@ -2213,6 +2290,7 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
         }
     }
     let mut rt = Runtime {
+        held_publications: VecDeque::new(),
         committee,
         causal: None,
         config,
@@ -2289,6 +2367,16 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
             // Retained effects progress independently for every peer, even
             // while another peer is unavailable or after protocol quiescence.
             let mut work = rt.transport.retry_deferred()? > 0;
+            while rt.held_publications.front().is_some_and(|p|
+                rt.origin.elapsed().as_micros() as u64 >= p.due_us) {
+                let p = rt.held_publications.pop_front().unwrap();
+                let len = p.bytes.len();
+                rt.send_inner(Some(p.peer), Layer::Dissemination, p.bytes, len,
+                    "BATCH", p.height, 0, 0, p.payload, true)?;
+                shared_network::omission::released(rt.origin.elapsed().as_micros() as u64,
+                    p.peer as usize, &p.key);
+                work = true;
+            }
             if let Ok(request) = rt.control.requests.try_recv() {
                 work = true;
                 let result = rt.command(&request.command);
@@ -2523,6 +2611,9 @@ pub fn run(mut config: Config, id: Id) -> Result<(), String> {
                     thread::sleep,
                 );
             }
+        }
+        if !rt.held_publications.is_empty() {
+            return Err("trial ended with unsent delayed publications".into());
         }
         Ok(())
     })();
@@ -3014,6 +3105,77 @@ mod tests {
             "key_files":["0.key","1.key","2.key","3.key"],"bound_ms":100,"chunk_capacity":4,
             "workload_rounds":4,"silent":null,"max_runtime_ms":5000});
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn publication_benchmark_accepts_signed_private_committee_profiles() {
+        for n in [4usize, 7, 10, 31, 50] {
+            let mut config = ordering_config();
+            config.public_keys = (0..n as Id)
+                .map(|id| wire::fixture_key(id).public.to_bytes().to_vec())
+                .collect();
+            config.key_files = (0..n).map(|id| format!("{id}.key").into()).collect();
+            config.addresses = (1..=n)
+                .map(|id| format!("192.0.2.{id}:12001").parse().unwrap())
+                .collect();
+            config.control_addresses = (0..n)
+                .map(|id| format!("127.0.0.1:{}", 13000 + id).parse().unwrap())
+                .collect();
+            config.resource_profile = if n == 50 {
+                wire::ResourceProfile::Complete64MibN50V1
+            } else {
+                wire::ResourceProfile::Complete32MibN31V1
+            };
+            config.max_runtime_ms = 120_000;
+            config.bound_ms = 2000;
+            config.ordering_mode = Some(OrderingMode::Recovery);
+            config.compact_vote = true;
+            config.sustained = Some(
+                serde_json::from_value(json!({
+                    "global_arrivals":true, "total_rate":100*n, "rate_per_replica":100,
+                    "transaction_bytes":85, "batch_ms":5, "warmup_ms":0,
+                    "measurement_ms":60_000
+                }))
+                .unwrap(),
+            );
+            assert!(!config.loopback_only());
+            let first = config.validate(0).unwrap();
+            let last = config.validate((n - 1) as Id).unwrap();
+            assert_eq!(first.context, last.context);
+            assert_eq!(config.publication_load_us().unwrap(), 60_000_000);
+            config.fault = Some(FaultConfig {
+                replica: 0,
+                start_after_load_ms: 0,
+                duration_ms: 1000,
+                scope: FaultScope::Payload,
+                peers: None,
+            });
+            assert!(config.publication_load_us().is_err());
+        }
+    }
+
+    #[test]
+    fn publication_benchmark_restricts_profile_and_preserves_recovery_context() {
+        let mut config = ordering_config();
+        assert!(config.publication_load_us().is_err());
+        config.sustained = Some(serde_json::from_value(json!({
+            "rate_per_replica":25,"total_rate":100,"global_arrivals":true,
+            "transaction_bytes":310,"batch_ms":10,"warmup_ms":1000,
+            "measurement_ms":59000
+        })).unwrap());
+        assert!(config.publication_load_us().is_err());
+        config.ordering_mode = Some(OrderingMode::Recovery);
+        let context = config.validate(0).unwrap().context;
+        assert_eq!(config.publication_load_us().unwrap(), 60_000_000);
+        assert_eq!(config.validate(0).unwrap().context, context);
+        config.silent = Some(1);
+        assert!(config.publication_load_us().is_err());
+        config.silent = None;
+        config.sustained.as_mut().unwrap().origins = Some(vec![0, 1, 2]);
+        assert!(config.publication_load_us().is_err());
+        config.sustained.as_mut().unwrap().origins = None;
+        config.sustained.as_mut().unwrap().measurement_ms += 1;
+        assert!(config.publication_load_us().is_err());
     }
 
     #[test]
