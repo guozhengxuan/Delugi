@@ -26,6 +26,7 @@ import uuid
 
 import adaptive_drain
 import native_capture
+import evidence_dedup
 import deployment_prepare as prep
 import failure_logs
 import evidence_progress as evidence_policy
@@ -1036,6 +1037,56 @@ def host_stage(items, operation, workers):
         return list(pool.map(operation, items))
 
 
+def _live_exports(output, selected, connections, root, requests, result, plan_hash):
+    """Fetch completed full journals. Keep guest summaries and crash diagnostics separate."""
+    import evidence_dedup as dedup
+    protocol = selected["protocol"]
+    timeout = max(900, result.get("evidence_limits", {}).get("rpc_s", 0))
+    def prepare(i):
+        connection = connections[i]
+        state = connection.rpc_native(root, requests[i] | {"action": "status"})
+        result["hosts"][i]["result"] = state
+        artifact = connection.rpc_native(root, requests[i] | {"action": "collect"})
+        metadata = {"nonce": selected["nonce"], "replica": i, "plan_sha256": plan_hash}
+        if artifact != {"format": runtime_evidence.FORMAT, "metadata": metadata}:
+            raise ValueError("native evidence receipt identity differs")
+        omit = ("log_sampling" in result and state["status"] == "completed"
+                and i not in result["log_sampling"]["selected_replicas"])
+        options = runtime_evidence.log_options(omit)
+        command = [interpreter(selected["hosts"][i]), str(root/"controller/scripts/remote_native.py"), "_export"]
+        return i, (connection, command, requests[i] | options, timeout), metadata | options
+
+    rows = host_stage(connections, prepare, len(connections))
+    jobs = {i: job for i, job, _ in rows}
+    expected = {i: meta for i, _, meta in rows}
+    if (protocol in ("simpleit-mempool", "autobahn", "mysticeti")
+            and not result["dispatch"]["failures"] and dedup.enabled(list(connections.values()))
+            and all(result["hosts"][i]["result"]["status"] == "completed" for i in connections)):
+        transfers = dedup.collect(output, protocol, jobs)
+        with dedup.replay(output, transfers) as archive:
+            def restore(i):
+                directory = output / f"host-{i}"
+                directory.mkdir(mode=0o700)
+                result["hosts"][i]["evidence"] = archive.extract(i, directory, expected[i])
+            host_stage(connections, restore, len(connections))
+        return
+
+    compressed = selected["settings"].get("population_profile") == "compact-n10-n50-v1"
+    def legacy(i):
+        connection, command, request, limit = jobs[i]
+        path = output / (f"evidence-{i}.stream.gz" if compressed else f"evidence-{i}.stream")
+        with path.open("xb") as stream:
+            payload = request | ({"compression": "gzip"} if compressed else {})
+            connection.command(command, input=json.dumps(payload).encode(), stdout=stream,
+                               stderr=subprocess.PIPE, timeout=limit)
+        directory = output / f"host-{i}"
+        directory.mkdir(mode=0o700)
+        with (gzip.open(path, "rb") if compressed else path.open("rb")) as stream:
+            evidence = runtime_evidence.unpack(stream, directory, expected_metadata=expected[i])
+        result["hosts"][i]["evidence"] = dict(evidence, archive_bytes=path.stat().st_size)
+    host_stage(connections, legacy, len(connections))
+
+
 def execute(selected, output, connection_factory=Connection, *, log_sample_hosts=None, persist_result=True, defer_verification=False):
     if connection_factory is Connection:
         from aliyun_bench import campaign_connections
@@ -1207,13 +1258,10 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
                 # only the private crash diagnostics in the cleanup path.
                 raise RuntimeError("native supervisor failed; compact reduction unavailable")
             if defer_verification:
-                def capture(i):
-                    host = selected["hosts"][i]
-                    command = [interpreter(host), str(root/"controller/scripts/remote_native.py"), "_export"]
-                    receipt = native_capture.download(output, i, connections[i], command, requests[i],
-                                                      max(900, result["evidence_limits"]["rpc_s"]))
-                    return i, receipt
-                result["transfers"] = dict(host_stage(connections, capture, len(connections)))
+                jobs = {i: (connections[i],
+                            [interpreter(selected["hosts"][i]), str(root/"controller/scripts/remote_native.py"), "_export"],
+                            requests[i], max(900, result["evidence_limits"]["rpc_s"])) for i in connections}
+                result["transfers"] = native_capture.download_group(output, selected["protocol"], jobs)
                 result["status"] = "captured"
                 return result
             import replica_evidence
@@ -1229,27 +1277,14 @@ p=Path(sys.argv[1]);p.mkdir(mode=0o700);(p/'incoming').mkdir()
             result["status"] = "completed"
             return result
         archives={};shoal_receipts={}
-        compressed=cfg.get('population_profile')=='compact-n10-n50-v1'
         # Some native faults are expressed as omission settings even when
         # the case field is healthy. Keep all diagnostics for those trials.
         if sample is not None and not result["dispatch"]["failures"] and can_sample_logs(cfg):
             result["log_sampling"] = sample
+        _live_exports(output, selected, connections, root, requests, result, plan_hash)
         def collect_one(i):
-            connection=connections[i]
-            state=connection.rpc_native(root,requests[i]|{"action":"status"});result["hosts"][i]["result"]=state
-            artifact=connection.rpc_native(root,requests[i]|{"action":"collect"});path=output/(f'evidence-{i}.stream.gz' if compressed else f'evidence-{i}.stream')
-            metadata={"nonce":selected["nonce"],"replica":i,"plan_sha256":plan_hash}
-            if artifact!={"format":runtime_evidence.FORMAT,"metadata":metadata}:raise ValueError("native evidence receipt identity differs")
-            omit = ("log_sampling" in result and state["status"] == "completed"
-                    and i not in sample["selected_replicas"])
-            options = runtime_evidence.log_options(omit)
-            with path.open("xb") as stream:
-                connection.command([interpreter(selected["hosts"][i]),str(root/"controller/scripts/remote_native.py"),"_export"],
-                    input=json.dumps(requests[i]|options|({'compression':'gzip'} if compressed else {})).encode(),stdout=stream,stderr=subprocess.PIPE,timeout=max(900,result.get("evidence_limits",{}).get("rpc_s",0)))
-            directory=output/f"host-{i}";directory.mkdir()
-            with (gzip.open(path,'rb') if compressed else path.open('rb')) as stream:
-                evidence = runtime_evidence.unpack(stream, directory, expected_metadata=metadata | options)
-            result["hosts"][i]["evidence"] = dict(evidence, archive_bytes=path.stat().st_size)
+            state = result["hosts"][i]["result"]
+            directory = output / f"host-{i}"
             if state["status"]!="completed":return None
             if state.get('cohort_excluded'):
                 if not (cfg['case']=='silent-first-leader' and i==1 and state.get('silent_leader') and
@@ -1382,7 +1417,7 @@ def verify_captured(output, result, binding):
         metadata = dict(protocol=protocol, nonce=plan["nonce"], replica=i, plan_sha256=result["plan_sha256"])
         request = dict(metadata, settings=cfg, defer_verification=True, build_recipe=plan["build_recipe"],
                        host=dict(replica=i, native_binaries={k: {"path": str(v)} for k, v in binaries.items()}))
-        with native_capture.extracted(output, i, result["transfers"][i], metadata) as (root, receipt):
+        with native_capture.extracted(output, i, result["transfers"][i], metadata, shared) as (root, receipt):
             state = bounded_json(root / "result.json")
             process = bounded_json(root / "process.json")
             if (state["replica"] != i or state["status"] != "captured" or state["preflight"] != result["hosts"][i]
@@ -1408,8 +1443,9 @@ def verify_captured(output, result, binding):
             return report
 
     # CPU and temporary disk on one workstation are shared across all replicas.
-    reports = host_stage(cfg["correct"], replay, min(2, len(cfg["correct"])))
-    replica_evidence.native_finish(result, protocol, cfg, plan["nonce"], generated, reports)
+    with evidence_dedup.replay(output, result["transfers"]) as shared:
+        reports = host_stage(cfg["correct"], replay, min(2, len(cfg["correct"])))
+        replica_evidence.native_finish(result, protocol, cfg, plan["nonce"], generated, reports)
     result["status"] = "completed"
     result["remote_evidence_policy"] = "frozen archives transferred, replayed on controller after release"
     return result
@@ -1455,8 +1491,10 @@ def export_evidence(request, output):
         elif request["protocol"] != "simpleit-mempool":
             raise ValueError("unsupported native capture protocol")
         names.append("process.json")
-        native_capture.send(root, names, output, dict(protocol=request["protocol"], nonce=request["nonce"],
-            replica=i, plan_sha256=request["plan_sha256"]))
+        metadata = dict(protocol=request["protocol"], nonce=request["nonce"],
+                        replica=i, plan_sha256=request["plan_sha256"])
+        if not evidence_dedup.send(request, root, names, output, metadata, request["protocol"], i):
+            native_capture.send(root, names, output, metadata)
         return
     options = runtime_evidence.log_options(request.get("omit_process_logs", False))
     if options:
@@ -1468,6 +1506,15 @@ def export_evidence(request, output):
         names = [name for name in names if name not in diagnostics]
     metadata = {"nonce": request["nonce"], "replica": result["replica"],
                 "plan_sha256": request["plan_sha256"], **options}
+    if "payload_dedup" in request:
+        import evidence_dedup as dedup
+        if (request["protocol"] not in ("simpleit-mempool", "autobahn", "mysticeti")
+                or result["status"] != "completed" or request["host"]["replica"] != result["replica"]
+                or "wire_codec" in request or request.get("compression") is not None):
+            raise ValueError("invalid native payload export")
+        if dedup.send(request, root, names, output, metadata, request["protocol"], result["replica"]):
+            return
+        raise ValueError("invalid native payload transfer request")
     if request.get("compression") == "gzip":
         with gzip.GzipFile(fileobj=output, mode="wb", compresslevel=1, mtime=0) as stream:
             runtime_evidence.pack(root, names, stream, metadata)

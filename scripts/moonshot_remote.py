@@ -26,6 +26,7 @@ import failure_logs
 import evidence_progress as evidence_policy
 import moonshot_budget
 import native_capture
+import evidence_dedup
 import remote_native as native
 import remote_worker
 import runtime_evidence
@@ -291,13 +292,58 @@ def export(request, stream):
                  *[f"observer-{i}/{n}" for n in ("ready.json", "final.json", "output.jsonl", "evidence.json")]]
         if request["settings"].get("dissemination") == "simpleit":
             names.extend([f"observer-{i}/lanes.bin", "keys/" + PUBLIC])
-        native_capture.send(root, names, stream, ownership(request))
+        if not evidence_dedup.send(request, root, names, stream, ownership(request), PROFILE, i):
+            native_capture.send(root, names, stream, ownership(request))
         return
     if (request["protocol"] != PROFILE or i not in request["settings"]["active"]
             or request["settings"].get("dissemination") == "simpleit"):
         raise ValueError("unexpected Moonshot observer")
+    if "payload_dedup" in request:
+        import evidence_dedup as dedup
+        names = evidence_names(i)
+        if dedup.send(request, root, names, stream, ownership(request), PROFILE, i, max_files=len(names)):
+            return
+        raise ValueError("invalid Moonshot payload transfer request")
     with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as out:
         runtime_evidence.pack(root, evidence_names(i), out, ownership(request))
+
+
+def _live_exports(output, active, connections, root, requests, timeout, result):
+    from contextlib import nullcontext
+    from common_sustained_remote import all_ok
+    import evidence_dedup as dedup
+    jobs = {}
+    for host in active:
+        i = host["replica"]
+        jobs[i] = (connections[i], [native.interpreter(host), str(root / HELPER), "_export"], requests[i], timeout)
+    shared = dedup.enabled([connections[i] for i in jobs])
+    transfers = dedup.collect(output, PROFILE, jobs) if shared else None
+    with (dedup.replay(output, transfers) if shared else nullcontext()) as archive:
+        def collect(host):
+            i = host["replica"]
+            directory = output / f"host-{i}"
+            directory.mkdir(mode=0o700)
+            meta = ownership(requests[i])
+            limit = len(evidence_names(i))
+            if shared:
+                record = archive.extract(i, directory, meta, max_files=limit)
+            else:
+                stream_path = output / f"evidence-{i}.stream.gz"
+                with stream_path.open("xb") as stream:
+                    connections[i].command(jobs[i][1], input=json.dumps(requests[i]).encode(),
+                                           stdout=stream, stderr=subprocess.PIPE, timeout=timeout)
+                with gzip.open(stream_path, "rb") as stream:
+                    record = runtime_evidence.unpack(stream, directory, expected_metadata=meta, max_files=limit)
+                record["archive_bytes"] = stream_path.stat().st_size
+            summary = check_collection(directory, requests[i], result["ready"][i],
+                                       result["arms"][i], result["authentication"][i])
+            # Preserve both the per-host archive and the reducer's conventional observer paths.
+            destination = output / f"observer-{i}"
+            destination.mkdir(mode=0o700)
+            for path in (directory / destination.name).iterdir():
+                os.link(path, destination / path.name)
+            return {"stream": record, "observer": summary}
+        return all_ok(active, collect, "Moonshot collection")
 
 
 def check_collection(directory, request, ready, arm, replay):
@@ -551,12 +597,10 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
         if defer_verification:
             if "adaptive_drain" not in result:
                 raise ValueError("deferred Moonshot replay requires complete drain evidence")
-            def capture(host):
-                i = host["replica"]
-                command = [native.interpreter(host), str(root / HELPER), "_export"]
-                return native_capture.download(output, i, connections[i], command,
-                    dict(requests[i], defer_verification=True), max(900, policy["rpc_s"]))
-            result["transfers"] = all_ok(active, capture, "Moonshot evidence download")
+            jobs = {h["replica"]: (connections[h["replica"]], [native.interpreter(h), str(root / HELPER), "_export"],
+                                    dict(requests[h["replica"]], defer_verification=True),
+                                    max(900, policy["rpc_s"])) for h in active}
+            result["transfers"] = native_capture.download_group(output, PROFILE, jobs)
             result["status"] = "captured"
             return result
         if "adaptive_drain" in result:
@@ -570,29 +614,8 @@ def run(resolved, published, output, *, network_mode="controlled", connection_fa
             raise ValueError("Moonshot threshold lanes require healthy adaptive drain")
         result["authentication"] = all_ok(active, lambda h: control(h, "verify"), "signed Moonshot replay")
 
-        def collect(host):
-            i = host["replica"]
-            directory = output / f"host-{i}"
-            directory.mkdir(mode=0o700)
-            stream_path = output / f"evidence-{i}.stream.gz"
-            with stream_path.open("xb") as stream:
-                connections[i].command([native.interpreter(host), str(root / HELPER), "_export"],
-                    input=json.dumps(requests[i]).encode(), stdout=stream, stderr=subprocess.PIPE, timeout=max(900, policy["rpc_s"]))
-            with gzip.open(stream_path, "rb") as stream:
-                record = runtime_evidence.unpack(stream, directory, expected_metadata=ownership(requests[i]),
-                                                 max_files=len(evidence_names(i)))
-            record["archive_bytes"] = stream_path.stat().st_size
-            summary = check_collection(directory, requests[i], result["ready"][i],
-                                       result["arms"][i], result["authentication"][i])
-            # Keep the self-contained per-host replay directory as well as the
-            # conventional observer paths used by the common reducer.
-            destination = output / f"observer-{i}"
-            destination.mkdir(mode=0o700)
-            for path in (directory / destination.name).iterdir():
-                os.link(path, destination / path.name)
-            return {"stream": record, "observer": summary}
-
-        result["collection"] = all_ok(active, collect, "Moonshot collection")
+        result["collection"] = _live_exports(output, active, connections, root, requests,
+                                              max(900, policy["rpc_s"]), result)
         verified = {str(i): row["observer"] for i, row in result["collection"].items()}
         arms = {i: row["arm"] for i, row in result["arms"].items()}
         result["view_one_timeout_observers"] = local.check_native_proof_counts(output, run_id, settings, verified)
@@ -709,7 +732,7 @@ def verify_captured(output, result, binding):
 
     def replay(i):
         request = requests[i]
-        with native_capture.extracted(output, i, result["transfers"][i], ownership(request)) as (root, _):
+        with native_capture.extracted(output, i, result["transfers"][i], ownership(request), shared) as (root, _):
             process = native.bounded_json(root/"process.json")
             if (process["exit_code"] != 0 or process["owned_group_cleanup"]["group_empty"] is not True
                     or process.get("timed_out") or process["pid"] != result["resources"][i]["pid"]
@@ -720,7 +743,8 @@ def verify_captured(output, result, binding):
             os.link(output / "ingress" / f"{i}.jsonl", root / "ingress" / f"{i}.jsonl")
             return i, verify_frozen(root, request, binary)
 
-    auth = dict(native.host_stage(ids, replay, min(2, len(ids))))
+    with evidence_dedup.replay(output, result["transfers"]) as shared:
+        auth = dict(native.host_stage(ids, replay, min(2, len(ids))))
     return finish_summary(result, requests, auth, config, selected, members)
 
 

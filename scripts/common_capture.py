@@ -10,6 +10,7 @@ import time
 
 import deployment_prepare as prep
 import native_capture
+import evidence_dedup
 
 
 def _metadata(protocol, nonce, i):
@@ -58,7 +59,8 @@ def send(request, stream):
                 raise ValueError('unconfirmed publication source')
             metadata['publication_schedule_sha256'] = expected
             names = ['schedule.txt', *wan_publication.names(i)]
-            native_capture.send(root/'publication', names, stream, metadata)
+            if not evidence_dedup.send(request, root/'publication', names, stream, metadata, p, i):
+                native_capture.send(root/'publication', names, stream, metadata)
             return
         names = ['config.json', 'local-cohorts/index.json']
         names.extend(str(path.relative_to(root)) for path in sorted(
@@ -66,13 +68,14 @@ def send(request, stream):
                 r'(requests|outputs|batches)(?:-[0-9]+\.json|\.index\.jsonl)', path.name))
         if config.get('causal_trace'):
             names.append('local-trace.jsonl')
-    native_capture.send(root, names, stream, metadata)
+    if not evidence_dedup.send(request, root, names, stream, metadata, p, i):
+        native_capture.send(root, names, stream, metadata)
 
 
-def download(output, host, connection, protocol, nonce, timeout):
+def download_job(host, connection, protocol, nonce, timeout):
     i = host['replica']
     command = [connection.python(), '-B', host['artifact']['directory']+'/source/scripts/common_capture.py']
-    return native_capture.download(output, i, connection, command, _metadata(protocol, nonce, i), max(timeout, 900))
+    return connection, command, _metadata(protocol, nonce, i), max(timeout, 900)
 
 
 def freeze_delugi(controller, window, snapshots, origins, **settings):
@@ -133,11 +136,11 @@ def _members(output, result, p, replay):
     transfers = result['transfers']
     def run(i):
         metadata = _metadata(p, result['nonce'], i)
-        with native_capture.extracted(output, i, transfers[str(i)], metadata) as (root, _):
+        with native_capture.extracted(output, i, transfers[str(i)], metadata, archive) as (root, _):
             return replay(root, i)
     # At most two expanded journals and native verifier processes at once.
     ids = range(len(transfers))
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with evidence_dedup.replay(output, transfers) as archive, ThreadPoolExecutor(max_workers=2) as pool:
         return dict(zip(ids, pool.map(run, ids), strict=True))
 
 

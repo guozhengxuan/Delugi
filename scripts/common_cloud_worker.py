@@ -498,6 +498,17 @@ def export(request):
         names += [p.relative_to(root).as_posix() for p in sorted((root / 'replicas').glob('node-*/*'))
                   if p.name in allowed and p.is_file()]
     if request.get('compression') not in (None,'gzip'):raise ValueError('unsupported evidence compression')
+    if 'payload_dedup' in request:
+        import evidence_dedup as dedup
+        if (saved.get('evaluation_profile') != COMPACT or saved.get('protocol') != 'raptr'
+                or request.get('compression') != 'gzip' or summary['status'] != 'completed'
+                or not (root/'verification.json').is_file()):
+            raise ValueError('payload export requires a verified Raptr sweep host')
+        metadata = dict(nonce=request['nonce'], format='common-sustained-evidence-v1', **options)
+        if dedup.send(request, root, names, sys.stdout.buffer, metadata, 'raptr', saved['replica'],
+                      max_payload_bytes=envelope(saved)['export_bytes'], max_files=100):
+            return
+        raise ValueError('invalid Raptr payload transfer request')
     stream=gzip.GzipFile(fileobj=sys.stdout.buffer,mode='wb',compresslevel=1,mtime=0) if request.get('compression')=='gzip' else sys.stdout.buffer
     try:runtime_evidence.pack(root, names, stream, {'nonce': request['nonce'], **options,
                           'format': 'common-sustained-evidence-v1' if saved.get('evaluation_profile') == COMPACT else 'common-pilot-evidence-v1'},

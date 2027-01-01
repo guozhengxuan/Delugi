@@ -634,6 +634,8 @@ def worker(request):
 
 
 class Connection:
+    payload_dedup = True
+
     def __init__(self, host, control_path=None):
         self.host = host
         self.control_path = control_path

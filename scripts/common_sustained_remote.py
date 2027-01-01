@@ -211,6 +211,35 @@ def _require_raptr_progress(result, replicas, summaries):
         raise ValueError(f'missing Raptr progress through round four on replicas {stalled}')
 
 
+def _receive_publications(tmp, hosts, connect, metadata, consume):
+    """Fetch only the authorized Delugi publication streams and validate restored members."""
+    import evidence_dedup as dedup
+    import native_capture
+    import tempfile
+    jobs = {}
+    for host in hosts:
+        i = host['replica']
+        connection = connect(host)
+        command = [connection.python(), '-B',
+                   host['artifact']['directory']+'/source/scripts/common_capture.py']
+        jobs[i] = (connection, command, metadata(i), 300)
+    if not dedup.enabled([job[0] for job in jobs.values()]):
+        def receive(host):
+            i = host['replica']
+            transfer = native_capture.download(tmp, i, *jobs[i])
+            with native_capture.extracted(tmp, i, transfer, jobs[i][2]) as (root, _):
+                return consume(root, i, transfer)
+        return all_ok(hosts, receive, 'Delugi publication capture')
+    transfers = dedup.collect(tmp, 'delugi', jobs)
+    with dedup.replay(tmp, transfers) as archive:
+        def restore(host):
+            i = host['replica']
+            with tempfile.TemporaryDirectory(dir=tmp) as member:
+                archive.extract(i, Path(member), jobs[i][2])
+                return consume(Path(member), i, transfers[i])
+        return all_ok(hosts, restore, 'Delugi publication capture')
+
+
 class DelugiDeployment(RemoteDeployment):
     """Existing Delugi streaming control plus the shared aggregate egress tree."""
     def __init__(self, inventory):
@@ -265,17 +294,12 @@ class DelugiDeployment(RemoteDeployment):
         target.mkdir(mode=0o700)
         (target/'schedule.txt').write_bytes(raw)
         with cloud.campaign_connections() as connect, tempfile.TemporaryDirectory(dir=output) as tmp:
-            def receive(host):
-                i = host['replica']
-                meta = dict(protocol='delugi', nonce=self.nonce, replica=i,
+            def metadata(i):
+                return dict(protocol='delugi', nonce=self.nonce, replica=i,
                             publication_schedule_sha256=self.schedule_sha256)
-                connection = connect(host)
-                command = [connection.python(), '-B',
-                           host['artifact']['directory']+'/source/scripts/common_capture.py']
-                transfer = native_capture.download(Path(tmp), i, connection, command, meta, 300)
-                with native_capture.extracted(Path(tmp), i, transfer, meta) as (root, _):
-                    wan_publication.merge_member(target, root, i, raw)
-            all_ok(self.hosts.values(), receive, 'Delugi publication capture')
+            def consume(root, i, transfer):
+                return wan_publication.merge_member(target, root, i, raw)
+            _receive_publications(Path(tmp), self.hosts.values(), connect, metadata, consume)
         return wan_publication.verify(target, self.publication_test, n, 'delugi')
 
     def control_command(self, host, arguments):
@@ -305,11 +329,12 @@ class DelugiDeployment(RemoteDeployment):
         return all_ok([self.hosts[i] for i in origins], invoke, 'Delugi replica evidence')
 
     def download_shards(self, origins, output):
-        from common_capture import download
+        from common_capture import download_job
+        import native_capture
         with cloud.campaign_connections() as connect:
-            return all_ok([self.hosts[i] for i in origins],
-                lambda h: download(output, h, connect(h), 'delugi', self.nonce,
-                    evidence_policy.limits(self.frozen_rows[h['replica']])['rpc_s']), 'Delugi capture')
+            jobs = {i: download_job(self.hosts[i], connect(self.hosts[i]), 'delugi', self.nonce,
+                                    evidence_policy.limits(self.frozen_rows[i])['rpc_s']) for i in origins}
+            return native_capture.download_group(output, 'delugi', jobs)
 
     def origin_stages(self, origins, snapshots, warmup, duration):
         def collect(host):
@@ -443,6 +468,42 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     return result
 
 
+def _raptr_exports(selected, connections, nonce, output, sample):
+    """Collect full replay inputs after live verification, including every distinct batch."""
+    import evidence_dedup as dedup
+    ids = [h['replica'] for h in selected]
+    options = {i: runtime_evidence.log_options(sample is not None and i not in sample['selected_replicas'])
+               for i in ids}
+    if not dedup.enabled([connections[i] for i in ids]):
+        def collect_host(host):
+            i = host['replica']
+            return connections[i].collect(nonce, output/f'host-{i}', compact=True, **options[i])
+        return all_ok(selected, collect_host, 'evidence export')
+    jobs = {}
+    for host in selected:
+        i = host['replica']
+        connection = connections[i]
+        command = [connection.python(), host['artifact']['directory']+'/source/scripts/common_cloud_worker.py']
+        request = dict(action='export', nonce=nonce, compression='gzip', **options[i])
+        jobs[i] = (connection, command, request, 900)
+    transfers = dedup.collect(output, 'raptr', jobs)
+    with dedup.replay(output, transfers) as archive:
+        def restore(host):
+            i = host['replica']
+            directory = output/f'host-{i}'
+            directory.mkdir(mode=0o700)
+            target = directory/'files'
+            target.mkdir(mode=0o700)
+            limit = 16 * 1024**3
+            if transfers[i]['archive_bytes'] > limit + 8 * 1024**2:
+                raise ValueError('collected evidence exceeds pilot bound')
+            meta = dict(nonce=nonce, format='common-sustained-evidence-v1', **options[i])
+            record = archive.extract(i, target, meta, max_files=100, max_payload_bytes=limit)
+            cloud.save(directory/'collection.json', record)
+            return record
+        return all_ok(selected, restore, 'evidence export')
+
+
 def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
               log_sample_hosts=None, persist_result=True, defer_verification=False):
     publication = _publication(resolved, defer_verification)
@@ -540,14 +601,15 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             return summary
         result['completion']=_poll_raptr(selected,completion,'finite completion',timeout=policy['finalize_s']+100,interval=.5)
         if defer_verification:
-            from common_capture import download
+            from common_capture import download_job
             if 'adaptive_drain' not in result:
                 raise ValueError('post-release capture requires healthy adaptive drain')
             result['warmup_us'] = warmup * 1_000_000
             result['committee_sha256'] = prep.sha(public/'committee.json')
-            result['transfers'] = all_ok(selected,
-                lambda h: download(output, h, connections[h['replica']], 'raptr', nonce, policy['rpc_s']),
-                'Raptr evidence download')
+            import native_capture
+            jobs = {h['replica']: download_job(h, connections[h['replica']], 'raptr', nonce,
+                                               policy['rpc_s']) for h in selected}
+            result['transfers'] = native_capture.download_group(output, 'raptr', jobs)
             result['status'] = 'captured'
             return result
         if 'adaptive_drain' in result:
@@ -561,12 +623,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
             result['cleanup'][1]=rpc(hosts[1],'abort')
         if sample is not None:
             result['log_sampling'] = sample
-        def collect_host(h):
-            i = h['replica']
-            omit = sample is not None and i not in sample['selected_replicas']
-            return connections[i].collect(nonce, output/f'host-{i}', compact=True,
-                                          **runtime_evidence.log_options(omit))
-        result['collection']=all_ok(selected,collect_host,'evidence export')
+        result['collection'] = _raptr_exports(selected, connections, nonce, output, sample)
         if publication is not None:
             result['publication_evidence'] = _raptr_publications(output, publication, n, nonce)
         replicas=output/'replicas';replicas.mkdir()

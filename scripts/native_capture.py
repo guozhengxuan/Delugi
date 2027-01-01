@@ -1,8 +1,8 @@
 """Capture bounded, compressed evidence while live, replay only on the controller.
 
-The only controller work per stream during the lease is recording its length
-and the transfer receipt. A fresh temp directory bounds expanded storage to the
-number of concurrent replay workers, even for very large per-replica WALs.
+During the lease the controller selects suppliers from hash inventories and
+records compressed streams and receipts. Replay uses one temporary object
+index per trial and one expanded directory per concurrent replay worker.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import time
 import counterpart_artifacts as artifacts
 import deployment_prepare as prep
 import runtime_evidence
+import evidence_dedup
 import unified_publication
 
 
@@ -55,6 +56,15 @@ def send(root, names, output, metadata):
     output.write(_END.pack(b'DLGCAP01', record['bytes'], bytes.fromhex(record['sha256'])))
 
 
+def download_group(output, protocol, jobs):
+    """All observers must support the same format. Never retry a failed check as legacy."""
+    if evidence_dedup.enabled(job[0] for job in jobs.values()):
+        return evidence_dedup.collect(output, protocol, jobs)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        return dict(zip(jobs, pool.map(lambda i: download(output, i, *jobs[i]), jobs), strict=True))
+
+
 def download(output, i, connection, command, request, timeout):
     path = output / f'evidence-{i}.stream.gz'
     started = time.monotonic_ns()
@@ -74,16 +84,19 @@ def download(output, i, connection, command, request, timeout):
 
 
 @contextmanager
-def extracted(output, i, transfer, metadata):
+def extracted(output, i, transfer, metadata, archive=None):
     path = output / f'evidence-{i}.stream.gz'
     if path.is_symlink() or path.stat().st_size != transfer['archive_bytes']:
         raise ValueError('native compressed archive size changed')
     with tempfile.TemporaryDirectory(prefix=f'replay-{i}-', dir=output) as temporary:
         root = Path(temporary)
         started = time.monotonic_ns()
-        with gzip.open(path, 'rb') as stream:
-            row = runtime_evidence.unpack(stream, root, expected_metadata=metadata,
-                                          expected_sha256=transfer['sha256'])
+        if archive is not None:
+            row = archive.extract(i, root, metadata)
+        else:
+            with gzip.open(path, 'rb') as stream:
+                row = runtime_evidence.unpack(stream, root, expected_metadata=metadata,
+                                              expected_sha256=transfer['sha256'])
         if row['bytes'] != transfer['bytes']:
             raise ValueError('native capture receipt length differs')
         opened = time.monotonic_ns()
