@@ -54,6 +54,25 @@ class SweepResults(unittest.TestCase):
         (self.root / 'manifest.json').write_text(json.dumps(manifest))
         return sweep.local_result(protocol, self.root)
 
+    def test_raptr_authentication_contract_cannot_be_mislabeled_or_pooled(self):
+        from run_raptr_sustained import authentication_summary
+        settings = {'transaction_authentication': 'consensus_only'}
+        reduced = {'cohort': cohort()}
+        reduced.update(authentication_summary(settings, reduced['cohort']))
+        result = self.local('raptr', dict(status='completed', reduction=reduced))
+        sweep.check_controls(result, row(), settings)
+        with self.assertRaisesRegex(ValueError, 'authentication differs'):
+            sweep.check_controls(result, row(), {})
+        metrics = sweep.metrics(result, row())
+        self.assertEqual(metrics['transaction_authentication'], 'consensus_only')
+        self.assertEqual(sweep.profile_id(row(metrics=metrics)), 'raptr-consensus-only')
+        self.assertEqual(sweep.profile_id(row()), 'raptr')
+        with self.assertRaisesRegex(ValueError, 'saved profile'):
+            sweep.grouped([row(profile_id='raptr', **settings)])
+        result['reduction']['cohort']['endpoint_contract'] = 'incorrect'
+        with self.assertRaisesRegex(ValueError, 'endpoint differs'):
+            sweep.check_controls(result, row(), settings)
+
     def test_log_sampling_and_transfer_counters_do_not_change_measurements(self):
         sample = {'requested_hosts': 1, 'selected_replicas': [3]}
         for protocol in ('raptr', 'autobahn', 'commit-moonshot'):

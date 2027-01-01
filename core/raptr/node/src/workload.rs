@@ -1,5 +1,6 @@
 //! Finite consensus-only application endpoint. Native signed transactions carry
 //! an authenticated experiment identity; no Aptos VM execution is claimed.
+pub(crate) mod authorization;
 pub(crate) mod ingest;
 #[cfg(test)]
 mod replica_stress;
@@ -47,6 +48,15 @@ struct Request {
 /// Logical verified FIFO application acceptance, before diagnostic formatting.
 /// Older journals used the same append_us field after JSON construction.
 pub const OUTPUT_ENDPOINT: &str = "verified_contiguous_application_acceptance_v2";
+
+impl config::TransactionAuthentication {
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::FullyVerified => OUTPUT_ENDPOINT,
+            Self::ConsensusOnly => "manifest_contiguous_application_acceptance_v1",
+        }
+    }
+}
 
 /// Immutable signer identity. Speculative application checks in ingest.rs
 /// are bound to the full verified descriptor and the payload it authenticates.
@@ -495,6 +505,7 @@ fn admit_prepared(
 
 #[derive(Clone)]
 pub struct Workload {
+    manifests_verified: bool,
     config: Arc<Config>,
     origins: Arc<Vec<Origin>>,
     id: u32,
@@ -647,6 +658,11 @@ fn parse_request(config: &Config, tx: &SignedTransaction) -> Result<Request> {
 }
 
 fn verify_request(tx: &SignedTransaction, body: &Request, origin: &Origin) -> Result<()> {
+    check_envelope(tx, body, origin)?;
+    shared_crypto_aptos::workload_validation(|| tx.verify_signature())
+}
+
+fn check_envelope(tx: &SignedTransaction, body: &Request, origin: &Origin) -> Result<()> {
     ensure!(
         matches!(tx.authenticator_ref(),TransactionAuthenticator::Ed25519{public_key,..} if public_key==&origin.public),
         "request signer differs from assigned origin"
@@ -660,7 +676,7 @@ fn verify_request(tx: &SignedTransaction, body: &Request, origin: &Origin) -> Re
             && tx.expiration_timestamp_secs() == u64::MAX,
         "noncanonical native transaction envelope"
     );
-    shared_crypto_aptos::workload_validation(|| tx.verify_signature())
+    Ok(())
 }
 
 impl Workload {
@@ -825,6 +841,7 @@ impl Workload {
                 .unwrap()
                 .then(|| Arc::new(Mutex::new(ingest::Cache::new(ingest_workers)))),
             config,
+            manifests_verified: false,
             origins: Arc::new(origins),
             id,
             transactions: Arc::new(transactions),
@@ -1078,12 +1095,22 @@ impl Workload {
     fn check_output(&self, tx: SignedTransaction) -> Result<CheckedTransaction> {
         // Validate every occurrence before any deduplication. An invalid
         // transaction still occupies its original place in the evidence.
+        let authorized = self.config.transaction_authentication
+            == config::TransactionAuthentication::ConsensusOnly;
+        ensure!(
+            !authorized || self.manifests_verified,
+            "workload authorizations are incomplete"
+        );
         let identity = parse_request(&self.config, &tx).and_then(|body| {
             let origin = self
                 .origins
                 .get(body.origin as usize)
                 .context("unknown request origin")?;
-            verify_request(&tx, &body, origin)?;
+            if authorized {
+                check_envelope(&tx, &body, origin)?;
+            } else {
+                verify_request(&tx, &body, origin)?;
+            }
             Ok((body.origin, body.sequence))
         });
         let Ok((origin, sequence)) = identity else {
@@ -1377,7 +1404,10 @@ impl Workload {
         output.serialize_entry("ordinal", &section.ordinal)?;
         output.serialize_entry("event", &event)?;
         output.serialize_entry("append_us", &append_us)?;
-        output.serialize_entry("timing_contract", OUTPUT_ENDPOINT)?;
+        output.serialize_entry(
+            "timing_contract",
+            self.config.transaction_authentication.endpoint(),
+        )?;
         output.serialize_entry("app_processing_start_us", &app_processing_start_us)?;
         output.serialize_entry("block", &json!({"epoch":section.block.epoch,"round":section.block.round,
             "author":config::hex(&section.block.author),"digest":config::hex(&section.block.digest)}))?;
@@ -1719,6 +1749,183 @@ mod endpoint_tests {
         Ok(shared_crypto_aptos::decode(&shared_crypto_aptos::encode(
             &(native, Some(&batch.transactions)),
         )?)?)
+    }
+
+    #[tokio::test]
+    async fn private_origins_verify_the_entire_relay_before_readiness() -> Result<()> {
+        let fixture = PublicationFixture::with_count(2)?;
+        let root = &fixture.root;
+        let mut cfg = (*fixture.workload.config).clone();
+        cfg.deployment_profile = Some("private-ipv4-n4-v1".into());
+        cfg.addresses = (1..=4)
+            .map(|i| format!("10.0.0.{i}:8000").parse().unwrap())
+            .collect();
+        cfg.schema = 2;
+        cfg.transaction_authentication = config::TransactionAuthentication::ConsensusOnly;
+        cfg.finite_workload.interval_us = 0;
+        cfg.sustained_workload = Some(config::SustainedConfig {
+            total_honest_input_tps: 2,
+            honest_origins: vec![0],
+            spool_limit_bytes: 1_048_576,
+        });
+        let raw = serde_json::to_vec(&cfg)?;
+        let hash = config::digest(&raw);
+        let cfg = Arc::new(Config::parse(&raw, 0)?);
+        let mut peers = Vec::new();
+        let dir = |id| root.join(format!("node-{id}"));
+        for id in 0..4 {
+            std::fs::create_dir(dir(id))?;
+            let keys = config::Keys::load(&root.join("keys"), id)?;
+            let workload = Workload::prepare(
+                cfg.clone(),
+                Arc::new(keys.committee.clone()),
+                id,
+                &keys.transport,
+            )?;
+            peers.push((workload, keys));
+        }
+        let relay = async {
+            let mut signatures = Vec::new();
+            for id in 0..4 {
+                let path = dir(id).join("authorization.json");
+                while !path.exists() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!dir(id).join("workload-manifest.json").exists());
+                let proof: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                assert_eq!(proof["origin"], id);
+                assert_eq!(proof["configuration_sha256"], hash);
+                signatures.push(proof["finite_request_authorization_hex"].clone());
+            }
+            for id in 0..4 {
+                config::write_json_new(
+                    &dir(id).join("authorizations.json"),
+                    &json!(signatures),
+                    false,
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let publish = futures::future::try_join_all(
+            peers.iter_mut().map(|(w, k)| w.publish_manifest(k, &hash)),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(publish, relay)
+        })
+        .await??;
+        let (w, keys) = &peers[1];
+        assert!(w.manifests_verified);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(dir(1).join("workload-manifest.json"))?)?;
+        let verify = |m: &Value, h: &str| {
+            authorization::verify(
+                &cfg,
+                m,
+                h,
+                &config::hex(&keys.public_hash),
+                &keys.committee,
+                1,
+            )
+        };
+        verify(&manifest, &hash)?;
+        assert!(verify(&manifest, &"ff".repeat(32)).is_err());
+        let mut bad = manifest.clone();
+        let field = "finite_request_authorizations_hex";
+        bad[field].as_array_mut().unwrap().swap(0, 3);
+        assert!(verify(&bad, &hash).is_err());
+        bad[field][0] = manifest[field][0].clone();
+        assert!(verify(&bad, &hash).is_err());
+        bad[field].as_array_mut().unwrap().pop();
+        assert!(verify(&bad, &hash).is_err());
+        bad[field] = Value::Null;
+        assert!(verify(&bad, &hash).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consensus_only_requires_all_origins_and_keeps_strict_replay() -> Result<()> {
+        use config::TransactionAuthentication::{ConsensusOnly, FullyVerified};
+        let fixture = PublicationFixture::with_count(2)?;
+        let root = &fixture.root;
+        let mut config = (*fixture.workload.config).clone();
+        assert_eq!(config.transaction_authentication, FullyVerified);
+        config.transaction_authentication = ConsensusOnly;
+        assert!(Config::parse(&serde_json::to_vec(&config)?, 0).is_err());
+        config.schema = 2;
+        config.finite_workload.interval_us = 0;
+        config.sustained_workload = Some(config::SustainedConfig {
+            total_honest_input_tps: 2,
+            honest_origins: vec![0],
+            spool_limit_bytes: 1_048_576,
+        });
+        let raw = serde_json::to_vec(&config)?;
+        let hash = config::digest(&raw);
+        let config = Arc::new(Config::parse(&raw, 0)?);
+        let tx = fixture.workload.transactions.get(0)?;
+        let mut peers = Vec::new();
+        for id in 0..4 {
+            std::fs::create_dir(root.join(format!("node-{id}")))?;
+            let keys = config::Keys::load(&root.join("keys"), id)?;
+            let workload = Workload::prepare(
+                config.clone(),
+                Arc::new(keys.committee.clone()),
+                id,
+                &keys.transport,
+            )?;
+            assert!(workload.check_output(tx.clone()).is_err());
+            peers.push((workload, keys));
+        }
+        futures::future::try_join_all(peers.iter_mut().map(|(w, k)| w.publish_manifest(k, &hash)))
+            .await?;
+        let (w, keys) = &peers[1];
+        assert!(matches!(
+            w.check_output(tx.clone())?,
+            CheckedTransaction::Verified(_)
+        ));
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(root.join("node-0/workload-manifest.json"))?)?;
+        let verify = |m: &Value, h: &str, id: u32| {
+            authorization::verify(
+                &config,
+                m,
+                h,
+                &config::hex(&keys.public_hash),
+                &keys.committee,
+                id,
+            )
+        };
+        verify(&manifest, &hash, 0)?;
+        assert!(verify(&manifest, &"ab".repeat(32), 0).is_err());
+        assert!(verify(&manifest, &hash, 1).is_err());
+        let mut bad = manifest.clone();
+        bad["finite_request_authorization_hex"] = json!("00".repeat(64));
+        assert!(verify(&bad, &hash, 0).is_err());
+        let TransactionAuthenticator::Ed25519 {
+            public_key,
+            signature,
+        } = fixture.workload.transactions.get(1)?.authenticator()
+        else {
+            panic!("expected Ed25519")
+        };
+        let wrong_sig = SignedTransaction::new(
+            tx.clone().into_raw_transaction(),
+            public_key,
+            signature.clone(),
+        );
+        // A signed generator authorizes the content. Only the offline gate
+        // validates the individual signature on the received native bytes.
+        assert!(matches!(
+            w.check_output(wrong_sig.clone())?,
+            CheckedTransaction::Verified(_)
+        ));
+        assert!(identify(&config, &keys.committee, &wrong_sig).is_err());
+        let wrong_key = Ed25519PublicKey::try_from(keys.transport.public.as_bytes().as_slice())?;
+        let foreign = SignedTransaction::new(tx.into_raw_transaction(), wrong_key, signature);
+        assert!(matches!(
+            w.check_output(foreign)?,
+            CheckedTransaction::Ineligible(_)
+        ));
+        Ok(())
     }
 
     #[tokio::test]

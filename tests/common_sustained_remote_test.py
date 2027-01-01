@@ -32,9 +32,13 @@ class CommonLifecycle(unittest.TestCase):
         self.assertEqual(trial.call_args.kwargs['ordering_mode'],'recovery')
         self.assertTrue(trial.call_args.kwargs['silent_first_leader'])
 
-    def run_fixture(self,case='healthy',fail_verify=False,n=4,log_sample_hosts=None):
+    def run_fixture(self,case='healthy',fail_verify=False,n=4,log_sample_hosts=None,
+                    manifest=False, invalid_proof=False):
         c=json.loads((ROOT/'benchmark/configs/compact-campaign.native-services.json').read_text())
         c['committees']=[n]
+        if manifest:
+            c['protocol_options']['raptr']['transaction_authentication'] = 'consensus_only'
+        signatures = [f'{i+1:0128x}' for i in range(n)]
         selected=campaign_adapters.resolve(c,'raptr',n,1001,case)
         prepared={};ready=set();events=[];verified={};parent=self
         hosts=[{'replica':i,'advertised':f'10.0.0.{i+1}:8000','artifact':{'directory':'/publication','binary_sha256':'a'*64},'budget':{}} for i in range(n)]
@@ -55,6 +59,14 @@ class CommonLifecycle(unittest.TestCase):
                 if r['action']=='prepare':
                     parent.assertEqual(set(r['keys_hex']),{f'key-{self.i}.json','committee.json','genesis-ledger.bcs'})
                     prepared[self.i]=copy.deepcopy(r);return {'prepared':True}
+                if r['action'] in ('raptr-authorization', 'install-raptr-authorizations'):
+                    parent.assertTrue(manifest)
+                    parent.assertEqual(r['configuration_sha256'], prepared[self.i]['configuration_sha256'])
+                    if r['action']=='raptr-authorization':
+                        return {'origin': self.i, 'configuration_sha256': r['configuration_sha256'],
+                                'finite_request_authorization_hex': signatures[0 if invalid_proof else self.i]}
+                    parent.assertEqual(r['signatures'], signatures)
+                    return {'installed': n, 'configuration_sha256': r['configuration_sha256']}
                 if r['action']=='ready':ready.add(self.i);return {'id':self.i,'configuration_sha256':prepared[self.i]['configuration_sha256']}
                 if r['action']=='arm':
                     parent.assertEqual(ready,set(range(n)))
@@ -85,14 +97,30 @@ class CommonLifecycle(unittest.TestCase):
             out=Path(tmp)/'run'
             with patch.object(remote,'NativeNetwork',Network),patch.object(remote.raptr,'bound_files',return_value={}),patch.object(remote.raptr,'normalize',return_value={'verified_test_reduction':True}) as normal:
                 result=remote.run_raptr(selected,{'hosts':hosts},out,Connection,log_sample_hosts=log_sample_hosts)
-                if not fail_verify:
+                if not fail_verify and not invalid_proof:
                     cfg=normal.call_args.args[0]
+                    self.assertEqual(cfg.get('transaction_authentication'), 'consensus_only' if manifest else None)
                     parent.assertEqual(cfg['deployment_profile'],remote.worker.raptr_private_profile(n))
                     self.assertEqual(cfg,json.loads((out/'config.json').read_text()))
                     self.assertTrue(cfg['output_directory'].startswith('/tmp/delugi-cloud-'))
                     self.assertEqual(normal.call_args.kwargs['replica_directory'],out/'replicas')
                     self.assertFalse(list(out.rglob('key-*.json')))
             return result,events
+    def test_collect_then_install_before_readiness_including_silent_origins(self):
+        for n, case in [(31, 'healthy'), (4, 'silent-first-leader')]:
+            result, events = self.run_fixture(case=case, n=n, manifest=True)
+            self.assertEqual(result['status'], 'completed', result.get('error'))
+            self.assertEqual(result['origin_authorizations']['origins'], n)
+            steps = [a for _, a in events if a in ('raptr-authorization', 'install-raptr-authorizations', 'ready')]
+            self.assertEqual(steps, ['raptr-authorization']*n + ['install-raptr-authorizations']*n + ['ready']*n)
+
+    def test_duplicate_authorization_aborts_without_arming(self):
+        result, events = self.run_fixture(manifest=True, invalid_proof=True)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('duplicate Raptr origin authorization', result['error'])
+        self.assertFalse(any(a in ('arm', 'ready', 'verify', 'install-raptr-authorizations') for _, a in events))
+        self.assertEqual({i for i, a in events if a=='abort'}, set(range(4)))
+
     def test_sampling_only_after_every_verification_and_only_on_healthy_runs(self):
         for k in (0,1,4):
             result,events=self.run_fixture(log_sample_hosts=k)

@@ -77,6 +77,10 @@ def local_result(protocol, trial_directory):
     result = {'status': status, 'protocol': protocol, 'runner_status': manifest['status'],
               'local_manifest_sha256': hashlib.sha256(raw).hexdigest(),
               'reduction': {'cohort': cohort}}
+    if protocol == 'raptr':
+        for key in ('transaction_authentication', 'completion_endpoint'):
+            if key in reduced:
+                result['reduction'][key] = reduced[key]
     for source in (trial, reduced):
         if 'origin_stages' in source:
             result.update(origin_stages=source['origin_stages'], stage_run_id=source['stage_run_id'])
@@ -148,6 +152,16 @@ def check_authentication(result, enabled, *, recorded_mode=None):
 def check_controls(result, row, options, *, recorded_mode=None):
     """Check signing, fast-path and proposal controls on live runs and replay."""
     p = row['protocol']
+    if p == 'raptr':
+        reduced = result.get('reduction', result)
+        expected = options.get('transaction_authentication', 'fully_verified')
+        if (expected not in ('fully_verified', 'consensus_only')
+                or reduced.get('transaction_authentication', 'fully_verified') != expected):
+            raise ValueError('Raptr transaction authentication differs from plan')
+        from run_raptr_sustained import MANIFEST_COHORT
+        manifest = reduced.get('cohort', {}).get('endpoint_contract') == MANIFEST_COHORT
+        if manifest != (expected == 'consensus_only'):
+            raise ValueError('Raptr measurement endpoint differs from plan')
     if row.get('warmup_s'):
         cohort = result.get('reduction',result).get('cohort',{})
         if (result.get('warmup_us') != row['warmup_s']*1_000_000
@@ -493,6 +507,7 @@ def metrics(result, row):
                                     if written is not None and duration and nodes else None,
         **traffic, **_gaps(result, reduced)}
     if row['protocol'] == 'raptr':
+        data['transaction_authentication'] = reduced.get('transaction_authentication', 'fully_verified')
         data.update(_raptr_admission(result.get('replica_evidence', []), nodes))
     if 'replica_evidence_bytes' in result:
         drains = [campaign_traffic.count(o['drain_us']) for o in cohort['origins']]
@@ -624,8 +639,17 @@ def _variant(row, options=None):
             path = {True: 'on', False: 'off', None: 'unspecified'}[fast]
             label = 'Ed25519' if mode == 'ed25519' else mode
             return f'{p}-{mode}-fast-{path}', f'{name} ({label}, fast-path {path})'
-    elif p in ('delugi', 'raptr', 'mysticeti-c'):
-        return p, {'delugi':'Delugi', 'raptr':'Raptr', 'mysticeti-c':'Mysticeti-C'}[p]
+    elif p == 'raptr':
+        mode = row.get('transaction_authentication', options.get('transaction_authentication', 'fully_verified'))
+        if planned and mode != options.get('transaction_authentication', 'fully_verified'):
+            raise ValueError('Raptr profile differs from plan')
+        if mode == 'consensus_only':
+            return 'raptr-consensus-only', 'Raptr (manifest-authorized clients)'
+        if mode != 'fully_verified':
+            raise ValueError('unknown Raptr transaction authentication profile')
+        return p, 'Raptr'
+    elif p in ('delugi', 'mysticeti-c'):
+        return p, {'delugi':'Delugi', 'mysticeti-c':'Mysticeti-C'}[p]
     return p + '-unspecified', p + ' (unspecified)'
 
 
@@ -742,6 +766,9 @@ def grouped(rows):
         if ('profile_id' in row and row['protocol'] == 'commit-moonshot' and 'dissemination' in row
                 and profile_fields(row)['profile_id'] != row['profile_id']):
             raise ValueError('saved profile differs from Moonshot dissemination')
+        if (row['protocol'] == 'raptr' and 'transaction_authentication' in row
+                and profile_id(row) != profile_fields(row)['profile_id']):
+            raise ValueError('saved profile differs from Raptr authentication')
         curve = row['nodes'], row['case'], series_key(row)
         if row['status'] in SUCCESS:
             if row['protocol'] == 'delugi':
@@ -773,7 +800,7 @@ def grouped(rows):
             raise ValueError('cannot pool trials with different signature modes')
         if any('signature_mode' in r for r in measured):
             item['signature_mode'] = next(iter(modes))
-        for field in ('warmup_s','dissemination','profile_sha256','build_binding_sha256',
+        for field in ('warmup_s','dissemination','transaction_authentication','profile_sha256','build_binding_sha256',
                       'qs_poll_ms','heavy_trace','host_vcpus',
                       'threshold_lanes_only','author_collected','use_fast_path','ordering_rbc',
                       'proposal_compression','proposal_compression_role',

@@ -28,6 +28,18 @@ class SustainedTests(unittest.TestCase):
         with patch.object(runner.native,'unused_addresses',side_effect=lambda n:[f'127.0.0.1:{8000+i}' for i in range(n)]):
             return runner.make_config('/tmp/sustained-test',**kwargs)
 
+    def test_consensus_only_requires_explicit_selection_and_a_relay(self):
+        self.assertNotIn('transaction_authentication', self.config())
+        self.assertNotIn('transaction_authentication', self.config(transaction_authentication='fully_verified'))
+        mode = self.config(transaction_authentication='consensus_only')
+        self.assertEqual(mode['transaction_authentication'], 'consensus_only')
+        for profile in ('off', None, False):
+            with self.assertRaises(ValueError):
+                self.config(transaction_authentication=profile)
+        with self.assertRaisesRegex(ValueError, 'remote controller'):
+            self.config(transaction_authentication='consensus_only',
+                        addresses=[f'10.0.0.{i}:8000' for i in range(1, 5)])
+
     def test_exact_global_population_including_fifty_and_silent_origin(self):
         for n in (4,10,50):
             cfg=self.config(nodes=n,rate=7,duration_ms=1000,case='silent-first-leader')

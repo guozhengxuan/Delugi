@@ -163,6 +163,15 @@ fn old_pipeline_serializes_unchanged_and_extra_qs_lanes_are_opt_in() {
     assert!(pipeline.validate().is_err());
 }
 
+/// Client workload authentication only. Consensus and QS are independent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionAuthentication {
+    #[default]
+    FullyVerified,
+    ConsensusOnly,
+}
+
 /// Workload identity checks only. This never changes native vote or proof verification.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -311,6 +320,8 @@ fn worker_counts_are_bounded_and_independently_configurable() {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub transaction_authentication: TransactionAuthentication,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduling: Option<Scheduling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +414,13 @@ impl Config {
 
     pub fn parse(bytes: &[u8], id: u32) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
+        if config.transaction_authentication == TransactionAuthentication::ConsensusOnly {
+            // Figure 4's digest-only replay cannot enforce this contract.
+            ensure!(
+                config.schema == 2 && config.deployment_profile.as_deref() != Some(FIGURE4_PROFILE),
+                "consensus-only transaction authentication requires full sustained replay"
+            );
+        }
         config.scheduling.unwrap_or_default().workers(1)?;
         config.network_pipeline.unwrap_or_default().validate()?;
         if let Some(qs) = &config.quorum_store {

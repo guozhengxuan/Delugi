@@ -55,7 +55,7 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
     contract.integer(rate,1,500_000,'total honest tx/s')
     cap=capabilities(protocol);batch=config['batching'];proposal=config['proposal_budget']
     options=config['protocol_options'][protocol]
-    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote','batching'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling'} if protocol=='raptr' else {'batching','startup_seconds'}
+    allowed={'transport','arrival_queue_capacity','resource_profile','causal_trace','ordering_mode','proposal_compression','compact_vote','batching'} if protocol=='delugi' else {'transport','limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling','transaction_authentication'} if protocol=='raptr' else {'batching','startup_seconds'}
     if protocol=='commit-moonshot':
         import moonshot_budget
         if case not in ('healthy','silent-first-leader'):
@@ -187,6 +187,9 @@ def resolve(config,protocol,nodes,rate,case='healthy', *, local_ports=False):
         effective['batching']={'policy':'native Quorum Store defaults; effective-profile.json is authoritative'}
         effective['timing']['policy']='native Raptr relationships; effective-profile.json is authoritative'
         from evaluation_parameters import raptr_options
+        if 'transaction_authentication' in options:
+            from run_raptr_sustained import authentication_fields
+            effective.update(authentication_fields(options['transaction_authentication']))
         effective['node_options']=raptr_options({k:options[k] for k in ('limits','consensus','quorum_store','latency_trace','network_pipeline','output_verification','scheduling') if k in options})
         if effective['node_options'].get('quorum_store'):
             effective['batching']={
@@ -320,6 +323,8 @@ def local_command(resolved,artifacts,output,*,nodes=None,seconds=60,drain=15,rat
         base+=['--transport-json',json.dumps(e.get('transport',{}),sort_keys=True)]
         if set(artifacts)!= {'binary','build_receipt'}:raise ValueError('common binary and exact build receipt required')
         if p=='raptr':
+            if 'transaction_authentication' in e:
+                base += ['--transaction-authentication', e['transaction_authentication']]
             return base+['--node-options-json',json.dumps(e.get('node_options',{}),sort_keys=True),'--binary',artifacts['binary'],'--build-receipt',artifacts['build_receipt'],
                 '--nodes',str(n),'--rate',str(r),'--duration-ms',str(seconds*1000),'--drain-ms',str(drain*1000),
                 '--useful-bytes',str(u),'--delta-ms',str(d),'--case',{'missing-data':'missing-payload-recovery'}.get(case,case),'--output',out]

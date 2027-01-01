@@ -443,6 +443,38 @@ def run_delugi(resolved, inventory, verifier, output, *, network_mode='controlle
     return result
 
 
+def _relay_raptr_authorizations(hosts, rpc, binding, deadline):
+    """Collect every origin before arming or pausing even a single validator."""
+    n = len(hosts)
+
+    def collect(h):
+        proof = rpc(h, 'raptr-authorization', configuration_sha256=binding)
+        if proof == {'pending': True}:
+            return None
+        if (set(proof) != {'origin', 'configuration_sha256', 'finite_request_authorization_hex'}
+                or type(proof['origin']) is not int or proof['origin'] != h['replica']
+                or proof['configuration_sha256'] != binding
+                or not worker.raptr_signature_hex(proof['finite_request_authorization_hex'])):
+            raise ValueError('invalid Raptr origin authorization')
+        return proof['finite_request_authorization_hex']
+
+    by_origin = _poll_raptr(hosts, collect, 'origin authorizations',
+                            timeout=deadline-time.monotonic(), interval=.2)
+    signatures = [by_origin[i] for i in range(n)]
+    if len(set(signatures)) != n:
+        raise ValueError('duplicate Raptr origin authorization')
+
+    def install(h):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Raptr authorization relay deadline')
+        response = rpc(h, 'install-raptr-authorizations', configuration_sha256=binding,
+                       signatures=signatures)
+        if response != {'installed': n, 'configuration_sha256': binding}:
+            raise ValueError('Raptr authorization installation failed')
+    all_ok(hosts, install, 'Raptr authorization installation')
+    return {'origins': n, 'sha256': hashlib.sha256(bytes.fromhex(''.join(signatures))).hexdigest()}
+
+
 def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, *, network_mode='controlled',
               log_sample_hosts=None, persist_result=True, defer_verification=False):
     publication = _publication(resolved, defer_verification)
@@ -464,6 +496,7 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
     config.update(run_id=nonce+nonce,key_directory=str(root/'keys'),output_directory=str(root/'replicas'),
         arm_path=str(root/'arm.json'),addresses=[h['advertised'] for h in hosts],
         deployment_profile=worker.raptr_private_profile(n))
+    config.update(raptr.authentication_fields(e.get('transaction_authentication', 'fully_verified')))
     raw=json.dumps(config,sort_keys=True)+'\n';config_hash=cloud.hashlib.sha256(raw.encode()).hexdigest()
     (output/'config.json').write_text(raw)
     correct=[i for i in range(n) if not (case=='silent-first-leader' and i==1)]
@@ -508,13 +541,16 @@ def run_raptr(resolved, inventory, output, connection_factory=cloud.Connection, 
         for request in requests.values():request.pop('keys_hex',None)
         keys=None
         result['started']=all_ok(hosts,lambda h:rpc(h,'start'),'start')
+        deadline = time.monotonic() + 240
+        if config.get('transaction_authentication') == 'consensus_only':
+            result['origin_authorizations'] = _relay_raptr_authorizations(hosts, rpc, config_hash, deadline)
         def wait_ready(h):
             try:return rpc(h,'ready')
             except Exception:
                 state=rpc(h,'status')
                 if 'resource-summary' in state:raise RuntimeError('replica exited before ready')
                 return None
-        result['ready']=_poll_raptr(hosts,wait_ready,'committee readiness',timeout=240,interval=.2)
+        result['ready']=_poll_raptr(hosts,wait_ready,'committee readiness',timeout=deadline-time.monotonic(),interval=.2)
         if case=='silent-first-leader':result['pause']=rpc(hosts[1],'pause')
         # Record controller-local RPC bounds even if another arm fails.
         # Host epochs remain in their own clock domains.
@@ -647,7 +683,8 @@ def finish_raptr(result, auth, config, config_hash, correct, warmup_us):
     totals = {k:sum(s['counts'][k] for s in local) for k in
               ('planned','offered','admitted','rejected','cancelled','completed','unfinished','unoffered')}
     _require_raptr_progress(result, correct, local)
-    result['reduction'] = dict(cohort=cohort, populations=totals,
+    result['reduction'] = dict(populations=totals,
+        **raptr.authentication_summary(config, cohort),
         per_origin={str(i):s['counts'] for i,s in enumerate(local)},
         traffic={str(i):s['traffic'] for i,s in enumerate(local)})
     result['status'] = 'completed'

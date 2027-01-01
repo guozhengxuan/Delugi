@@ -16,6 +16,7 @@ import run_raptr_shared_local as native
 import raptr_trace
 
 ENDPOINT = 'verified_contiguous_application_acceptance_v2'
+MANIFEST_ENDPOINT = 'manifest_contiguous_application_acceptance_v1'
 STAGES = ('Batch formation', 'Dissemination / inclusion', 'Consensus',
           'Payload retrieval / validation', 'Contiguous output wait',
           'Output consumer wait', 'Application acceptance')
@@ -178,7 +179,7 @@ def indexes(events, db=None):
     return batches, proposals, commits, payloads, prefixes
 
 
-def request_stages(request, output, batch, indexed):
+def request_stages(request, output, batch, indexed, endpoint=ENDPOINT):
     batches, proposals, commits, payloads, prefixes = indexed
     key = batch_key(batch['key'])
     block = block_key(output['block'])
@@ -195,7 +196,7 @@ def request_stages(request, output, batch, indexed):
         payload, prefix = payloads[section], prefixes[section]
     except KeyError as error:
         raise ValueError('missing_payload_or_contiguous_release') from error
-    if (output.get('timing_contract') != ENDPOINT
+    if (output.get('timing_contract') != endpoint
             or output.get('app_processing_start_us') is None
             or output.get('journal_constructed_us') is None):
         raise ValueError('missing_minimal_application_boundary')
@@ -255,6 +256,10 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication,
     config_path, replica_directory = Path(config_path), Path(replica_directory)
     config = native.bounded_json(config_path)
     config_hash = native.sha256(config_path)
+    authentication_mode = config.get('transaction_authentication', 'fully_verified')
+    if authentication_mode not in ('fully_verified', 'consensus_only'):
+        raise ValueError('unknown Raptr transaction authentication profile')
+    endpoint = MANIFEST_ENDPOINT if authentication_mode == 'consensus_only' else ENDPOINT
     options = config.get('latency_trace')
     if not isinstance(options, dict) or type(options.get('max_events')) is not int or options['max_events'] <= 0:
         raise ValueError('configuration did not enable bounded latency tracing')
@@ -299,7 +304,8 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication,
         for name in needed:
             sources.append(_bound(native.safe_file(directory, name), files[name]))
         profile = native.bounded_json(directory/'effective-profile.json')
-        if profile.get('output_endpoint') != ENDPOINT:
+        if (profile.get('output_endpoint') != endpoint
+                or profile.get('transaction_authentication', 'fully_verified') != authentication_mode):
             raise ValueError('archive uses a different application endpoint')
         with raptr_trace.storage() as db:
             with raptr_trace.read(directory/'latency-trace.json', config, config_hash, origin,
@@ -342,7 +348,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication,
                     continue
                 completed += 1; counts['completed'] += 1
                 try:
-                    stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed)
+                    stages, diagnostic_journal, availability = request_stages(request, output, batch, indexed, endpoint)
                 except ValueError as error:
                     excluded[str(error)] += 1
                     summary.add(request['admitted_us'], materialized, [], reason=str(error))
@@ -418,7 +424,7 @@ def analyze(config_path, replica_directory, correct_replicas, *, authentication,
         'schema': 'raptr-latency-decomposition-v1', 'run_id': config['run_id'],
         'origin_stages': summaries,
         **({'role_timing': roles} if roles is not None else {}),
-        'configuration_sha256': config_hash, 'endpoint_contract': ENDPOINT,
+        'configuration_sha256': config_hash, 'endpoint_contract': endpoint, 'transaction_authentication': authentication_mode,
         'scheduled': scheduled, 'admitted': admitted, 'completed': completed, 'covered': covered,
         'excluded': dict(excluded), 'by_replica': per_origin,
         'stages': [{'stage': name, 'sum_us': total, 'mean_ms': mean(total)} for name, total in zip(STAGES, sums)],

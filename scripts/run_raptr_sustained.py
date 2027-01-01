@@ -22,11 +22,37 @@ FORMAT = 'raptr-shared-sustained-v1'
 CASES = ('healthy', 'empty', 'silent-first-leader', 'missing-payload-recovery')
 
 
+MANIFEST_COHORT = 'admission_to_origin_local_manifest_authorized_contiguous_output_v1'
+
+
+def authentication_fields(transaction_authentication):
+    """Keep historical fully verified configurations byte-compatible."""
+    if transaction_authentication not in ('fully_verified', 'consensus_only'):
+        raise ValueError('unknown Raptr transaction authentication profile')
+    if transaction_authentication == 'consensus_only':
+        return {'transaction_authentication': transaction_authentication}
+    return {}
+
+
+def authentication_summary(config, cohort):
+    mode = config.get('transaction_authentication', 'fully_verified')
+    authentication_fields(mode)
+    if mode == 'consensus_only':
+        cohort = dict(cohort, endpoint_contract=MANIFEST_COHORT)
+    return {'cohort': cohort, 'transaction_authentication': mode,
+            'completion_endpoint': ('own-origin admission to manifest-authorized contiguous application acceptance'
+                                    if mode == 'consensus_only' else
+                                    'own-origin admission to first verified contiguous application append')}
+
+
 def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_000,
                 useful_bytes=128, case='healthy', delta_ms=100, ingress_capacity=4096, addresses=None, transport=None, node_options=None,
-                batch_policy='native', rotating_omission=None):
+                batch_policy='native', rotating_omission=None, transaction_authentication='fully_verified'):
     if type(nodes) is not int or nodes not in contract.SHARED_COMMITTEES or case not in CASES:
         raise ValueError('choose a supported committee and qualification case')
+    fields = authentication_fields(transaction_authentication)
+    if transaction_authentication == 'consensus_only' and addresses is not None:
+        raise ValueError('use the remote controller for consensus_only with explicit addresses')
     contract.integer(duration_ms, 1, 60_000, 'measurement ms')
     contract.integer(drain_ms, 0, 15_000, 'drain ms')
     contract.integer(useful_bytes, 1, 4096, 'useful bytes')
@@ -71,6 +97,7 @@ def make_config(output, *, nodes=4, rate=1000, duration_ms=60_000, drain_ms=15_0
             'materialization_delay_ms':0,
             'payload_fault':{'node':0,'drop_initial_batch_messages':3} if case == 'missing-payload-recovery' else None}
     result['transport']=validate_transport(transport or {})
+    result.update(fields)
     if batch_policy != 'native':
         result['batch_policy'] = batch_policy
     if rotating_omission is not None:
@@ -268,9 +295,9 @@ def normalize(config, correct, output, case='healthy', *, replica_directory=None
         raise ValueError('a correct replica did not materialize native output through round4')
     if case=='silent-first-leader' and any(any(values.get(r)!=r%len(config['addresses']) for r in (2,3,4)) for values in rounds.values()):
         raise ValueError('missing three honest anchors after the silent first leader')
-    return {'cohort':cohort,'populations':total,'per_origin':populations,
+    return {'populations':total,'per_origin':populations,
             'round_authors':rounds,'payload_recovery':recovery,
-            'completion_endpoint':'own-origin admission to first verified contiguous application append',
+            **authentication_summary(config, cohort),
             'traffic':{str(i):traffic_windows(b,config) for i,b in bodies.items()},
             'traffic_scope':'signed per-origin measurement-window and post-shutdown counters; actual sample offsets retained',
             'comparison_eligible':False}
@@ -372,6 +399,8 @@ def main():
                    help='Source tree validated against the build receipt at both ends of the run')
     p.add_argument('--output',type=Path,required=True);p.add_argument('--case',choices=CASES,default='healthy')
     p.add_argument('--batch-policy', choices=('native','without_author_exclusion','proofs_only'), default='native')
+    p.add_argument('--transaction-authentication', choices=('fully_verified', 'consensus_only'),
+                   default='fully_verified', help='Live client authentication. Both modes replay every signature offline.')
     p.add_argument('--rotating-omission', type=json.loads, help='Local fixed-fault-set broadcast omission schedule in JSON')
     p.add_argument('--nodes',type=int,choices=contract.SHARED_COMMITTEES,default=4)
     p.add_argument('--rate',type=int,default=1000);p.add_argument('--duration-ms',type=int,default=60_000)

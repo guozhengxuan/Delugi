@@ -59,6 +59,19 @@ class FabricBenchmark(unittest.TestCase):
                 self.assertEqual(row['effective']['ordering_mode'],'recovery')
                 self.assertEqual(row['effective']['history_lag'],3)
 
+    def test_raptr_authentication_changes_plan_and_only_raptr_controls(self):
+        baseline = self.bench().describe()
+        self.params['node']['protocol_options']['raptr']['transaction_authentication'] = 'consensus_only'
+        self.write()
+        updated = self.bench().describe()
+        self.assertNotEqual(baseline['plan']['plan_sha256'], updated['plan']['plan_sha256'])
+        self.assertEqual(len(baseline['resolved']), len(updated['resolved']))
+        for old, new in zip(baseline['resolved'], updated['resolved']):
+            expected = dict(old['effective'])
+            if old['protocol'] == 'raptr':
+                expected['transaction_authentication'] = 'consensus_only'
+            self.assertEqual(new['effective'], expected)
+
     def test_parameter_changes_change_every_protocol_and_the_plan_identity(self):
         before=self.bench().plan['plan_sha256']
         self.params['bench'].update(rate=[123],fault_rate=123,tx_size=7,duration=7,runs=2)

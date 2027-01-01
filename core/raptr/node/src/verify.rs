@@ -867,9 +867,19 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
         );
     }
     let endpoint_v2 = profile.get("output_endpoint").is_some();
+    if config.transaction_authentication == config::TransactionAuthentication::ConsensusOnly
+        || profile.get("transaction_authentication").is_some()
+    {
+        ensure!(
+            endpoint_v2
+                && profile["transaction_authentication"]
+                    == serde_json::to_value(config.transaction_authentication)?,
+            "transaction authentication differs from configuration"
+        );
+    }
     if endpoint_v2 {
         ensure!(
-            string(&profile, "output_endpoint")? == workload::OUTPUT_ENDPOINT
+            string(&profile, "output_endpoint")? == config.transaction_authentication.endpoint()
                 && profile.get("latency_trace").cloned().unwrap_or(Value::Null)
                     == serde_json::to_value(&config.latency_trace)?,
             "output observer profile mismatch"
@@ -900,6 +910,14 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
             && string(&manifest, "configuration_sha256")? == config::digest(raw),
         "workload manifest binding mismatch"
     );
+    workload::authorization::verify(
+        &config,
+        &manifest,
+        &config::digest(raw),
+        &committee_hash,
+        &committee,
+        signer,
+    )?;
     let planned = config.finite_workload.counts[signer as usize];
     if scope == Scope::LocalFigure4Digests {
         ensure!(
@@ -1079,7 +1097,7 @@ fn verify_inner(raw: &[u8], path: &Path, scope: Scope) -> Result<Verified> {
             let time = uint(&section, "append_us")?;
             if endpoint_v2 {
                 ensure!(
-                    string(&section, "timing_contract")? == workload::OUTPUT_ENDPOINT
+                    string(&section, "timing_contract")? == config.transaction_authentication.endpoint()
                         && uint(&section, "app_processing_start_us")? <= time
                         && time <= uint(&section, "journal_constructed_us")?
                         && uint(&section, "journal_constructed_us")? <= freeze,

@@ -400,6 +400,60 @@ def status(request):
     return result
 
 
+def raptr_signature_hex(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{128}', value) is not None
+
+
+def raptr_authorization(request):
+    """Relay public proofs only. Native validators check every signature before ready."""
+    root = root_for(request['nonce'])
+    with locked(root):
+        active(root)
+        saved = read(root/'request.json')
+        config = read(root/'config.json')
+        n = len(config['addresses'])
+        i = saved['replica']
+        binding = saved['configuration_sha256']
+        if (saved['protocol'] != 'raptr' or saved.get('evaluation_profile') != COMPACT
+                or saved['nonce'] != request['nonce'] or request['configuration_sha256'] != binding
+                or digest(root/'config.json') != binding or config['run_id'] != saved['nonce'] * 2
+                or config.get('deployment_profile') != raptr_private_profile(n)
+                or config.get('transaction_authentication') != 'consensus_only'
+                or type(i) is not int or i not in range(n) or (root/'arm.json').exists()
+                or (root/'resource-summary.json').exists()):
+            raise ValueError('invalid Raptr authorization phase or binding')
+        directory = root/'replicas'/f'node-{i}'
+        proof = directory/'authorization.json'
+        install = request['action'] == 'install-raptr-authorizations'
+        if not (root/'process.json').exists() or not proof.exists():
+            if install:
+                raise ValueError('missing own Raptr authorization')
+            return {'pending': True}
+        process = read(root/'process.json')
+        if (process['nonce'] != saved['nonce'] or process['configuration_sha256'] != binding
+                or not process_matches(process['pid'], process['pid_start'])):
+            raise ValueError('stale Raptr authorization process')
+        own = read(proof)
+        if (set(own) != {'origin', 'configuration_sha256', 'finite_request_authorization_hex'}
+                or type(own['origin']) is not int or own['origin'] != i
+                or own['configuration_sha256'] != binding
+                or not raptr_signature_hex(own['finite_request_authorization_hex'])):
+            raise ValueError('invalid own Raptr authorization')
+        if not install:
+            return own
+        bundle = request['signatures']
+        if (not isinstance(bundle, list) or len(bundle) != n or not all(map(raptr_signature_hex, bundle))
+                or len(set(bundle)) != n or bundle[i] != own['finite_request_authorization_hex']):
+            raise ValueError('invalid Raptr authorization set')
+        path = directory/'authorizations.json'
+        if path.exists():
+            if read(path) != bundle:
+                raise ValueError('cannot replace installed Raptr authorizations')
+        else:
+            write(path, bundle)
+        return {'installed': n, 'configuration_sha256': binding}
+
+
 def ready(root):
     saved = read(root / 'request.json')
     p = read(root / 'process.json')
@@ -545,6 +599,8 @@ def rpc(request):
     if action == 'status': return status(request)
     if action == 'abort': return stop(request)
     if action == 'arm': return arm(request)
+    if action in ('raptr-authorization', 'install-raptr-authorizations'):
+        return raptr_authorization(request)
     root = root_for(request['nonce'])
     if action == 'ready': return ready(root)
     if action == 'failure-logs':

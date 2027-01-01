@@ -57,6 +57,21 @@ class RaptrDecomposition(unittest.TestCase):
         self.assertEqual(availability, {'status': 'observed', 'duration_us': 5,
                                        'relative_to_proposal_us': 2, 'after_proposal': True})
 
+    def test_manifest_contract_is_distinct_but_uses_the_same_clock(self):
+        output = dict(self.output, timing_contract=d.MANIFEST_ENDPOINT)
+        with self.assertRaisesRegex(ValueError, 'missing_minimal_application_boundary'):
+            self.stages(output=output)
+        self.assertEqual(d.request_stages(self.request, output, self.batch, d.indexes(self.events),
+                                          d.MANIFEST_ENDPOINT), self.stages())
+        with tempfile.TemporaryDirectory() as root:
+            path, node, auth = self.fixture(root)
+            profile = node/'effective-profile.json'
+            profile.write_text(json.dumps(dict(output_endpoint=d.ENDPOINT,
+                                               transaction_authentication='consensus_only')))
+            self.refresh(node, auth)
+            with self.assertRaisesRegex(ValueError, 'different application endpoint'):
+                self.analyze_fixture(path, node, auth)
+
     def test_message_boundaries_preserve_origin_local_stage_endpoints(self):
         extra = [
             event('batch_broadcast', 102, batch=self.key),

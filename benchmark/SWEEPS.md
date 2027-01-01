@@ -12,6 +12,20 @@ qualification and downloads frozen logs while the meter runs. After teardown
 the controller runs the per-replica verifiers and pools results. The live
 refinement and guest-side summary workflows below apply to other runners.
 
+## Raptr client authentication
+
+Use a matching controller, worker, verifier and native build. To measure
+consensus with pre-authorized synthetic requests, set
+`node.protocol_options.raptr.transaction_authentication` to `"consensus_only"`
+in a copy of the parameters file. Preserve the other Raptr options.
+Omit the field or set `"fully_verified"` for individual live client verification.
+Review the resolved settings with `fab plan --workload-only --params FILE`.
+
+The opt-in series is labeled **Raptr (manifest-authorized clients)**. Report
+its admission-to-output latency separately. Both modes retain consensus and
+availability signatures and require strict transaction replay before accepting
+results. See the [authentication and timing contract](../core/raptr/BLS_TIMING.md#client-authentication-in-sustained-experiments).
+
 ## Five-second adaptive drain and replica-local evidence
 
 [The high-rate example](parameters.adaptive-n50.example.json) covers Delugi,
